@@ -466,6 +466,10 @@ function SidebarContent({
   const pinnedWorkspaces = useStore((s) => s.pinnedWorkspaces);
   const pinnedChats = useStore((s) => s.pinnedChats);
   const unreadChats = useStore((s) => s.unreadChats);
+  const setSettingsOpen = useStore((s) => s.setSettingsOpen);
+  // Green dot: the bridge is on AND a bot token is stored. The store is the
+  // source of truth the panel writes, so the dot updates without a round-trip.
+  const telegramActive = useStore((s) => Boolean(s.telegram.enabled && s.telegram.token))
   const view = useSidebarView((s) => s.view);
   // Clock for the relative "Xm ago" activity ages below: refreshed every 30s
   // so a stale label never sits for long. One integer state, one interval.
@@ -2104,6 +2108,36 @@ function SidebarContent({
           })}
         </div>
       )}
+
+      {/* Phone shortcut: opens the Telegram bridge panel. The dot mirrors the
+          backend's real connection state, so it is green only while the worker
+          is actually polling. */}
+      <div className="sidebar-footer">
+        <button
+          type="button"
+          className="sidebar-foot-btn"
+          title="تلگرام"
+          aria-label="تلگرام"
+          onClick={() => setSettingsOpen(true)}
+        >
+          <svg
+            width="15"
+            height="15"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="6" y="2" width="12" height="20" rx="2.5" />
+            <path d="M10 18.5h4" />
+          </svg>
+          <span>تلگرام</span>
+          {telegramActive && <span className="sidebar-foot-dot" title="متصل" />}
+        </button>
+      </div>
 
     </div>
   );

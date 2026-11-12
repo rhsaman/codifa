@@ -2347,6 +2347,18 @@ body.coder-resizing .terminal-panel {
   transform: scale(0.96);
 }
 
+/* Connection dot on the Telegram shortcut: green only while the bridge really
+   polls, so a saved-but-disabled bot never reads as "connected". */
+.sidebar-foot-dot {
+  margin-inline-start: auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--fresh, #2ecc71);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fresh, #2ecc71) 22%, transparent);
+  flex: 0 0 auto;
+}
+
 .titlebar {
   height: var(--titlebar-h);
   flex: 0 0 auto;

@@ -1,6 +1,7 @@
 import type { Chat } from './chat.ts'
 import type { MarketplaceSource } from './market.ts'
 import type { McpServerConfig, SearchConsoleConfig, SearchPluginConfig } from './mcp.ts'
+import type { TelegramSettings } from './coderApi'
 import type { AgentModeDef, CustomSubagent, MediaFallback, ProviderConfig, RecentModel, RunMode, SttFallback, ThinkingLevel, ToolFallback, TtsFallback } from './providers.ts'
 
 
@@ -85,6 +86,8 @@ export interface Settings {
   /** Realtime (speech-to-speech) provider id. Empty = live voice runs the
    *  chunked STT + TTS pipeline instead of a realtime session. */
   liveProviderId?: string
+  /** Telegram bridge: bot token, bot name and the on/off switch. */
+  telegram?: TelegramSettings
   /** Live voice (realtime speech-to-speech) model id (e.g. gpt-realtime). */
   liveModel?: string
   /** Live voice id used for the realtime session (e.g. alloy). */

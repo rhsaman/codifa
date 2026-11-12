@@ -1410,13 +1410,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // text, a collapsed paste card, or an attached image. Attaching a screenshot
   // and pressing Send (without typing anything) must work; the old text-only
   // gate forced the user to invent a caption.
-  const showSendOnly = !liveHere && !isStreamingActive && hasComposerText && !recording;
-  // Footer voice cluster (below the composer, right side): live and dictate
-  // sit NEXT TO EACH OTHER and are ALWAYS visible (even while typing) — the
-  // one that does NOT own the microphone right now dims and locks instead of
-  // disappearing: live active here → the dictate mic dims; recording a
-  // dictate → the live button dims. Another chat owning live hides both here.
-  const footerVoiceVisible = !liveOwnedByOtherChat;
+  // The button stays visible while the composer is empty and renders dim
+  // (disabled); it lights up once there is something to send.
+  const showSendOnly = !liveHere && !isStreamingActive && !recording;
+  // Footer voice cluster (below the composer, right side): live, dictate and
+  // the mic picker are visible while typing, but the whole cluster is hidden
+  // while a live session runs here or a dictation is recording (user ask) —
+  // those states have their own controls inside the input card (live stop
+  // pill, dictation row). Another chat owning live hides it too.
+  const footerVoiceVisible = !liveOwnedByOtherChat && !liveHere && !recording;
   const sttProviderId = useStore((s) => s.sttProviderId);
   const sttModel = useStore((s) => s.sttModel);
   const sttFallbacks = useStore((s) => s.sttFallbacks ?? []);
@@ -12465,6 +12467,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   )}
                 </div>
                 <div className="composer-right-actions" ref={composerRightRef}>
+                  {/* Live voice shows the SAME moving bars as dictation, here in
+                      the input card (the footer cluster is hidden while live
+                      runs), then the Stop pill. */}
+                  {showLiveActive && (
+                    <span className="dictate-typing" aria-hidden="true">
+                      <span /><span /><span /><span /><span /><span /><span />
+                    </span>
+                  )}
                   {showLiveActive && (
                     <button
                       type="button"
@@ -12636,6 +12646,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                     <button
                       className="send-circle-btn"
                       onClick={() => submit()}
+                      disabled={!hasComposerText}
                       title="Send"
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
@@ -12756,42 +12767,26 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               <div className="live-btn-wrap" ref={micMenuRef}>
                 <button
                   type="button"
-                  className={`icon-btn attach-btn live-btn${showLiveActive ? " live-active" : ""}`}
-                  disabled={recording}
+                  className="icon-btn attach-btn live-btn"
                   onClick={toggleLive}
-                  title={
-                    recording
-                      ? "Dictation is using the microphone"
-                      : showLiveActive
-                        ? "Stop live voice"
-                        : "Live voice conversation (Ctrl+X then L)"
-                  }
+                  title="Live voice conversation (Ctrl+X then L)"
                 >
-                  {showLiveActive ? (
-                    <span className="wave animate" aria-hidden="true">
-                      <span className="wave-bar" />
-                      <span className="wave-bar" />
-                      <span className="wave-bar" />
-                      <span className="wave-bar" />
-                    </span>
-                  ) : (
-                    <span className="wave" aria-hidden="true">
-                      <svg
-                        viewBox="0 0 24 24"
-                        fill="none"
-                        stroke="currentColor"
-                        strokeWidth="2"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      >
-                        <path d="M4.5 10v4" />
-                        <path d="M8.5 7v10" />
-                        <path d="M12 4v16" />
-                        <path d="M15.5 7v10" />
-                        <path d="M19.5 10v4" />
-                      </svg>
-                    </span>
-                  )}
+                  <span className="wave" aria-hidden="true">
+                    <svg
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M4.5 10v4" />
+                      <path d="M8.5 7v10" />
+                      <path d="M12 4v16" />
+                      <path d="M15.5 7v10" />
+                      <path d="M19.5 10v4" />
+                    </svg>
+                  </span>
                 </button>
                 {micMenuOpen && (
                   <div className="mic-menu" role="menu" aria-label="Microphone" dir="ltr">

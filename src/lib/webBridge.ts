@@ -233,6 +233,20 @@ const bridge: CoderApi = {
     }
   },
   secretsGetKey: () => call<string>('secrets_get_key'),
+  telegramStatus: () => call('telegram_status'),
+  telegramTestToken: (token: string) =>
+    call('telegram_test_token', { token }) as Promise<{
+      ok: boolean
+      username: string
+      name: string
+      id: number | null
+    }>,
+  telegramCreateCode: () =>
+    call('telegram_create_code') as Promise<{ code: string; url: string; username: string }>,
+  telegramUnlink: (userId: string) => call('telegram_unlink', { userId }),
+  telegramApply: () => call('telegram_apply'),
+  // Serve mode has no Tauri event bus; the panel reloads on its own.
+  onTelegramChat: () => () => {},
   getEnv: (key) => call<string | null>('get_env', { key }),
 
   googleSignIn: async () => {

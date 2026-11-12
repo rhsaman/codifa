@@ -78,6 +78,7 @@ const RUN_MODE_SECTIONS: Array<{
  *  at the row's start. Draggability comes from useDragReorder's handleProps. */
 
 import { MarketplaceEditor, PluginBundleEditor, PluginEditor } from './settings/marketEditor'
+import { TelegramPanel } from './settings/TelegramPanel'
 import { FallbackRows, MediaFallbackList, MediaProviderSelect, fetchProviderModels, sameRows } from './settings/media'
 import { CARD_BATCH, CTX_STEPS, ContextSizeSlider, GripDots, SEARCH_ENGINE_KINDS, ThinkingBar, ToolSlotRow, formatCtxTokens, isProviderConfigured, nearestCtxStep, providerHue, skillKey, toolModelLabel, toolModelTarget, useMainModel } from './settings/rows'
 import { PLACEHOLDER_SKILL_NAMES, SkillFilesEditor, isPlaceholderSkillName, resolveSkillName, skillMeta, skillTitleFallback, withSkillName } from './settings/skillEditor'
@@ -254,7 +255,7 @@ export function SettingsModal({
     return d
   })
 
-  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general'>(initialTab as any || 'providers')
+  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram'>(initialTab as any || 'providers')
   // Search Console OAuth (Settings → Auth) — the ONLY Google sign-in. Gemini
   // models authenticate with an API key like every other provider.
   const searchConsole = useStore((s) => s.searchConsole)
@@ -1235,6 +1236,16 @@ export function SettingsModal({
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <circle cx="12" cy="12" r="3" />
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+        </svg>
+      ),
+    },
+    {
+      id: 'telegram',
+      label: 'Telegram',
+      group: 'App',
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="6" y="2" width="12" height="20" rx="2.5" /><path d="M10 18.5h4" />
         </svg>
       ),
     },
@@ -2714,6 +2725,8 @@ export function SettingsModal({
             </div>
         </>
         )}
+
+        {tab === 'telegram' && <TelegramPanel />}
 
         {tab === 'general' && (
         <>

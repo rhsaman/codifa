@@ -59,27 +59,67 @@
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 
-/* 3) Composer — the card shares the SIDEBAR's background (one surface family
-   across the app chrome); the shadow alone lifts it off the transcript — no
-   outline (user ask: the hairline ring around the input read as a box).
+/* 3) Composer — a fill one clear step off the page plus a soft shadow lift it
+   off the transcript — no outline (user ask: the hairline ring around the input read as a box).
    Radius follows the target mock (12px) — the previous pill-like 28px read as
    an oversized bubble. */
 .composer-inner {
-  background: var(--bg-sidebar);
+  /* The fill is the theme's text tone mixed 8% into --bg (same recipe as the
+     user message card): always one clear step off the transcript on every
+     theme, where --bg-sidebar sat almost on --bg. Still no outline. */
+  background: color-mix(in srgb, var(--text) 8%, var(--bg));
   border-color: transparent;
   border-radius: 12px;
-  box-shadow: 0 2px 14px -6px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 6px 24px -8px rgba(0, 0, 0, 0.55);
 }
-/* focus-within used to brighten the border; with the border gone it only
-   re-showed a ring on click, so it is gone with it. */
+.composer-inner:focus-within {
+  background: color-mix(in srgb, var(--text) 10%, var(--bg));
+}
 .composer-input::placeholder {
   color: color-mix(in srgb, var(--text-dim) 75%, transparent);
 }
+/* Send: dim while the composer is empty (disabled), bright once there is
+   something to send. Background only on hover. */
+.composer-inner .send-circle-btn:disabled {
+  color: var(--text-dim);
+  opacity: 0.3;
+}
+.composer-inner .send-circle-btn,
+.composer-inner .send-circle-btn.stop-btn {
+  /* Same rounded square as the + button (send AND stop), so every hover
+     background matches. */
+  border-radius: 10px;
+}
+.composer-inner .send-circle-btn:not(:disabled):not(.stop-btn) {
+  color: var(--text);
+  background: transparent;
+}
+.composer-inner .send-circle-btn:not(:disabled):not(.stop-btn):hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+/* Live voice: the moving bars sit in the card next to the Stop pill; the row
+   gap is only 2px, so they read as glued to it without this. */
+.composer-right-actions > .dictate-typing {
+  margin-inline-end: 12px;
+}
 .composer-inner .icon-btn.plus-btn {
+  /* Same 28px box as the send button, so with the row's symmetric 8px padding
+     both glyph centers sit the same distance from their card edge (the old
+     32px box pushed the + about 2px further in). */
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
   border: 0;
   background: transparent;
   border-radius: 10px;
   color: var(--text-dim);
+}
+.composer-inner .icon-btn.plus-btn svg {
+  /* Same 20px glyph box as the send arrow: the + has empty margin inside its
+     viewBox, so at 17px its visible edge sat ~2.5px further from the card edge
+     than the arrow's. */
+  width: 20px;
+  height: 20px;
 }
 .composer-inner .icon-btn.plus-btn:hover {
   background: color-mix(in srgb, var(--text) 8%, transparent);

@@ -1,0 +1,246 @@
+//! Thin Telegram Bot API client.
+//!
+//! Only the methods the bridge actually uses: long-polling updates, sending
+//! text/media with inline keyboards, and downloading a file the user sent. The
+//! origin and the token both come from settings, so a self-hosted Bot API server
+//! works without a code change and no credential is ever hard-coded.
+
+use serde_json::{json, Value};
+
+/// Default Bot API origin (overridable through `telegram.apiBase`).
+pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
+
+pub struct Api {
+    token: String,
+    base: String,
+    http: reqwest::Client,
+}
+
+impl Api {
+    pub fn new(token: &str, base: &str) -> Self {
+        let base = base.trim();
+        Self {
+            token: token.trim().to_string(),
+            base: if base.is_empty() {
+                DEFAULT_API_BASE.to_string()
+            } else {
+                base.trim_end_matches('/').to_string()
+            },
+            http: crate::llm::http_client(),
+        }
+    }
+
+    /// The token this handle carries (for a cheap clone in another task).
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// The resolved Bot API origin.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    fn url(&self, method: &str) -> String {
+        format!("{}/bot{}/{}", self.base, self.token, method)
+    }
+
+    async fn call(&self, method: &str, body: Value) -> Result<Value, String> {
+        let res = self
+            .http
+            .post(self.url(method))
+            .timeout(std::time::Duration::from_secs(60))
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("{method}: {e}"))?;
+        let status = res.status();
+        let raw = res.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if !status.is_success() || !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let detail = parsed
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&raw)
+                .to_string();
+            return Err(format!("{method} failed: {detail}"));
+        }
+        Ok(parsed.get("result").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Identity of the bot behind the token — used by the Settings "Save & test".
+    pub async fn get_me(&self) -> Result<Value, String> {
+        self.call("getMe", json!({})).await
+    }
+
+    /// Long-poll for updates. `timeout` is the server-side hold in seconds.
+    pub async fn get_updates(&self, offset: i64, timeout: u32) -> Result<Vec<Value>, String> {
+        let res = self
+            .http
+            .post(self.url("getUpdates"))
+            .timeout(std::time::Duration::from_secs(u64::from(timeout) + 20))
+            .json(&json!({
+                "offset": offset,
+                "timeout": timeout,
+                "allowed_updates": ["message", "callback_query"],
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("getUpdates: {e}"))?;
+        let status = res.status();
+        let raw = res.text().await.unwrap_or_default();
+        let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+        if !status.is_success() || !parsed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let detail = parsed
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or(&raw)
+                .to_string();
+            return Err(format!("getUpdates failed: {detail}"));
+        }
+        Ok(parsed
+            .get("result")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        keyboard: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        if let Some(kb) = keyboard {
+            body["reply_markup"] = kb;
+        }
+        self.call("sendMessage", body).await
+    }
+
+    pub async fn edit_message_text(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        keyboard: Option<Value>,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": true,
+        });
+        if let Some(kb) = keyboard {
+            body["reply_markup"] = kb;
+        }
+        self.call("editMessageText", body).await
+    }
+
+    pub async fn answer_callback_query(&self, id: &str, text: Option<&str>) -> Result<(), String> {
+        let mut body = json!({ "callback_query_id": id });
+        if let Some(t) = text {
+            body["text"] = json!(t);
+        }
+        self.call("answerCallbackQuery", body).await.map(|_| ())
+    }
+
+    pub async fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), String> {
+        self.call("sendChatAction", json!({ "chat_id": chat_id, "action": action }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Resolve a `file_id` to the server-side path `download` needs.
+    pub async fn get_file(&self, file_id: &str) -> Result<String, String> {
+        let v = self.call("getFile", json!({ "file_id": file_id })).await?;
+        v.get("file_path")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| "getFile returned no file_path".to_string())
+    }
+
+    pub async fn download(&self, file_path: &str) -> Result<Vec<u8>, String> {
+        let url = format!("{}/file/bot{}/{}", self.base, self.token, file_path);
+        let res = self
+            .http
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| format!("download: {e}"))?;
+        if !res.status().is_success() {
+            return Err(format!("download failed ({})", res.status().as_u16()));
+        }
+        res.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| format!("download: {e}"))
+    }
+
+    /// Download a `file_id` and return its bytes.
+    pub async fn fetch_file(&self, file_id: &str) -> Result<Vec<u8>, String> {
+        let path = self.get_file(file_id).await?;
+        self.download(&path).await
+    }
+
+    /// Upload bytes as one of the media methods (`sendPhoto`, `sendDocument`,
+    /// `sendVoice`, `sendAudio`). `filename`/`mime` decide how Telegram renders
+    /// it, so a `.ogg` voice note shows as a playable bubble.
+    pub async fn send_media(
+        &self,
+        method: &str,
+        field: &str,
+        chat_id: i64,
+        filename: &str,
+        mime: &str,
+        bytes: Vec<u8>,
+        caption: Option<&str>,
+    ) -> Result<(), String> {
+        let part = reqwest::multipart::Part::bytes(bytes)
+            .file_name(filename.to_string())
+            .mime_str(mime)
+            .map_err(|e| format!("bad mime {mime}: {e}"))?;
+        let mut form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part(field.to_string(), part);
+        if let Some(c) = caption {
+            if !c.trim().is_empty() {
+                form = form.text("caption", c.chars().take(1000).collect::<String>());
+            }
+        }
+        let res = self
+            .http
+            .post(self.url(method))
+            .timeout(std::time::Duration::from_secs(180))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| format!("{method}: {e}"))?;
+        if !res.status().is_success() {
+            let body = res.text().await.unwrap_or_default();
+            return Err(format!("{method} failed: {}", body.chars().take(300).collect::<String>()));
+        }
+        Ok(())
+    }
+}
+
+/// One-column inline keyboard from `(label, callback_data)` pairs.
+pub fn keyboard(rows: Vec<Vec<(String, String)>>) -> Value {
+    let inline: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            Value::Array(
+                row.into_iter()
+                    .map(|(label, data)| json!({ "text": label, "callback_data": data }))
+                    .collect(),
+            )
+        })
+        .collect();
+    json!({ "inline_keyboard": inline })
+}

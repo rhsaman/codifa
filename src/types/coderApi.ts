@@ -11,6 +11,40 @@ export interface FileEntry {
   path: string
 }
 
+export interface TelegramSettings {
+  /** Whether the background long-poll worker runs. */
+  enabled: boolean
+  /** Bot `@name` reported by getMe — used to build the t.me deep link. */
+  botUsername: string
+  /** Bot API token, encrypted at rest by `secrets.ts`. Empty = not configured. */
+  token: string
+  /** Bot API origin override for a self-hosted Bot API server. */
+  apiBase: string
+  /** Speak every answer as a voice note through the TTS provider. */
+  voiceReplies: boolean
+}
+
+/** Connection state of the Telegram bridge, reported by the backend. */
+export interface TelegramLinkInfo {
+  telegram_user_id: number
+  chat_id: number
+  username: string
+  linked_at: number
+  root: string
+  chat: string
+  model: string
+  mode: string
+}
+
+export interface TelegramStatusInfo {
+  enabled: boolean
+  hasToken: boolean
+  running: boolean
+  botUsername: string
+  links: TelegramLinkInfo[]
+  checkedAt: number
+}
+
 export interface SearchMatch {
   file: string
   line: number
@@ -63,6 +97,11 @@ export interface CoderApi {
   getSidecarUrl(): Promise<string | null>
   probeSidecar(): Promise<boolean>
   secretsGetKey(): Promise<string>
+  telegramStatus(): Promise<TelegramStatusInfo>
+  telegramTestToken(token: string): Promise<{ ok: boolean; username: string; name: string; id: number | null }>
+  telegramCreateCode(): Promise<{ code: string; url: string; username: string }>
+  telegramUnlink(userId: string): Promise<{ ok: boolean; links: TelegramLinkInfo[] }>
+  telegramApply(): Promise<TelegramStatusInfo>
   getEnv(key: string): Promise<string | null>
   googleSignIn(
     clientId: string,
@@ -157,6 +196,9 @@ export interface CoderApi {
   onSidecarChanged(cb: () => void): () => void
   onSidecarDead(cb: () => void): () => void
   onFlushPersist(cb: () => void): () => void
+  /** A chat body changed outside this renderer (a Telegram message landed in
+   *  it). The listener re-reads that one chat. */
+  onTelegramChat(cb: (evt: { root: string; chatId: string }) => void): () => void
   flushPersistDone(): void
   onMigrateProgress(cb: (evt: { label: string; pct: number }) => void): () => void
   /** Full-app backup (Settings → Storage): packs the data root into

@@ -16,6 +16,7 @@ mod screen;
 mod trace;
 mod retention;
 mod scheduler;
+mod telegram;
 mod lsp;
 mod mcp;
 mod mcp_index;
@@ -259,6 +260,12 @@ fn main() {
             commands::sidecar_probe,
             // secrets
             commands::secrets_get_key,
+            // telegram bridge (Settings → Telegram)
+            telegram::commands::telegram_status,
+            telegram::commands::telegram_test_token,
+            telegram::commands::telegram_create_code,
+            telegram::commands::telegram_unlink,
+            telegram::commands::telegram_apply,
             // open external
             commands::open_external,
             commands::open_external_chrome,
@@ -372,6 +379,10 @@ fn main() {
                 // sidecar's _start_schedule_loop): polls every 30s, runs due
                 // tasks headless through the native agent, records runs.
                 scheduler::start_loop(root.clone());
+                // Telegram bridge: a long-poll worker that turns Telegram
+                // messages into real agent turns. Started only when the user
+                // left it enabled, and stoppable without an app restart.
+                telegram::commands::boot(app.handle());
                 // Install the built-in connector bundle (docker) that is missing
                 // — a connector rides on a bundle like everything else — then drop
                 // the retired browser connector from installs that were seeded

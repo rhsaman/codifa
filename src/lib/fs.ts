@@ -65,6 +65,8 @@ export const api = {
   onSidecarChanged: (cb: () => void): (() => void) => window.coder.onSidecarChanged(cb),
   onSidecarDead: (cb: () => void): (() => void) => window.coder.onSidecarDead(cb),
   onFlushPersist: (cb: () => void): (() => void) => window.coder.onFlushPersist(cb),
+  onTelegramChat: (cb: (evt: { root: string; chatId: string }) => void): (() => void) =>
+    window.coder.onTelegramChat(cb),
   flushPersistDone: (): void => window.coder.flushPersistDone(),
   onMigrateProgress: (cb: (evt: { label: string; pct: number }) => void): (() => void) =>
     window.coder.onMigrateProgress(cb),

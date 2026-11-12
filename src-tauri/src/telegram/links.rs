@@ -1,0 +1,202 @@
+//! One-time connection codes and the linked Telegram accounts.
+//!
+//! Knowing a bot's `@name` must never be enough to reach the agent or the
+//! user's files, so a Telegram account only becomes usable after presenting a
+//! code this app generated: the user opens the `t.me` deep link from Settings
+//! and the code is consumed on first use. Links are keyed by Telegram user id
+//! and remember the selected workspace/chat so the next message lands there.
+
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+/// How long an unused connection code stays valid.
+const CODE_TTL_SECS: u64 = 15 * 60;
+
+fn dir(data_root: &Path) -> PathBuf {
+    data_root.join("telegram")
+}
+
+pub fn links_path(data_root: &Path) -> PathBuf {
+    dir(data_root).join("links.json")
+}
+
+fn read_doc(data_root: &Path) -> Value {
+    std::fs::read_to_string(links_path(data_root))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({ "codes": {}, "links": {} }))
+}
+
+fn write_doc(data_root: &Path, doc: &Value) -> Result<(), String> {
+    let d = dir(data_root);
+    std::fs::create_dir_all(&d).map_err(|e| format!("telegram dir: {e}"))?;
+    let path = links_path(data_root);
+    let tmp = path.with_extension("json.tmp");
+    let text = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, text).map_err(|e| format!("links write: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("links commit: {e}"))
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Eight-character code from an unambiguous alphabet (no O/0, I/1) so it can be
+/// read out loud or typed from a phone keyboard.
+fn mint_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut seed = now_secs()
+        .wrapping_mul(1_000_003)
+        .wrapping_add(std::process::id() as u64)
+        .wrapping_add(nanos());
+    let mut out = String::with_capacity(8);
+    for _ in 0..8 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        let idx = ((seed >> 33) as usize) % ALPHABET.len();
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+fn nanos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Mint a fresh one-time code and drop every expired one.
+///
+/// Only one code is kept at a time: issuing a new one revokes the previous, so a
+/// code the user pasted into a chat by accident cannot be reused later.
+pub fn create_code(data_root: &Path) -> Result<String, String> {
+    let mut doc = read_doc(data_root);
+    let now = now_secs();
+    let code = mint_code();
+    doc["codes"] = json!({ code.clone(): { "created_at": now, "expires_at": now + CODE_TTL_SECS } });
+    write_doc(data_root, &doc)?;
+    Ok(code)
+}
+
+/// Consume `code` for one Telegram account. True when the link was created or
+/// refreshed; false for an unknown or expired code.
+pub fn consume_code(
+    data_root: &Path,
+    code: &str,
+    user_id: i64,
+    chat_id: i64,
+    username: &str,
+) -> bool {
+    let mut doc = read_doc(data_root);
+    let now = now_secs();
+    let Some(entry) = doc
+        .get("codes")
+        .and_then(|c| c.get(code.trim().to_uppercase()))
+        .cloned()
+    else {
+        return false;
+    };
+    let expires = entry.get("expires_at").and_then(Value::as_u64).unwrap_or(0);
+    if expires < now {
+        if let Some(codes) = doc.get_mut("codes").and_then(Value::as_object_mut) {
+            codes.clear();
+        }
+        let _ = write_doc(data_root, &doc);
+        return false;
+    }
+    let existing = doc
+        .get("links")
+        .and_then(|l| l.get(user_id.to_string()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut link = json!({
+        "telegram_user_id": user_id,
+        "chat_id": chat_id,
+        "username": username,
+        "linked_at": now,
+        "root": "",
+        "chat": "",
+        "model": "",
+        "mode": "",
+    });
+    // A re-link keeps the workspace/chat the user already picked.
+    for key in ["root", "chat", "model", "mode"] {
+        if let Some(v) = existing.get(key) {
+            link[key] = v.clone();
+        }
+    }
+    link["chat_id"] = json!(chat_id);
+    if !doc.get("links").map(Value::is_object).unwrap_or(false) {
+        doc["links"] = json!({});
+    }
+    doc["links"][user_id.to_string()] = link;
+    // The code is single-use.
+    doc["codes"] = json!({});
+    write_doc(data_root, &doc).is_ok()
+}
+
+/// The stored link for one Telegram account, if any.
+pub fn get(data_root: &Path, user_id: i64) -> Option<Value> {
+    read_doc(data_root)
+        .get("links")
+        .and_then(|l| l.get(user_id.to_string()))
+        .cloned()
+}
+
+pub fn is_linked(data_root: &Path, user_id: i64) -> bool {
+    get(data_root, user_id).is_some()
+}
+
+/// Patch one link's fields (`root`, `chat`, `model`, `mode`).
+pub fn update(data_root: &Path, user_id: i64, patch: Value) -> Result<(), String> {
+    let mut doc = read_doc(data_root);
+    let key = user_id.to_string();
+    let Some(link) = doc
+        .get_mut("links")
+        .and_then(Value::as_object_mut)
+        .and_then(|l| l.get_mut(&key))
+    else {
+        return Err("this Telegram account is not linked".into());
+    };
+    if let (Some(dst), Some(src)) = (link.as_object_mut(), patch.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    write_doc(data_root, &doc)
+}
+
+/// Every linked account, newest first.
+pub fn list(data_root: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = read_doc(data_root)
+        .get("links")
+        .and_then(Value::as_object)
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    out.sort_by(|a, b| {
+        let ua = a.get("linked_at").and_then(Value::as_u64).unwrap_or(0);
+        let ub = b.get("linked_at").and_then(Value::as_u64).unwrap_or(0);
+        ub.cmp(&ua)
+    });
+    out
+}
+
+/// Revoke one account (or every account when `user_id` is empty).
+pub fn remove(data_root: &Path, user_id: &str) -> Result<(), String> {
+    let mut doc = read_doc(data_root);
+    match doc.get_mut("links").and_then(Value::as_object_mut) {
+        Some(links) => {
+            if user_id.trim().is_empty() {
+                links.clear();
+            } else {
+                links.remove(user_id.trim());
+            }
+        }
+        None => {}
+    }
+    write_doc(data_root, &doc)
+}

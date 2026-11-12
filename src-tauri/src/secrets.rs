@@ -196,6 +196,31 @@ pub fn decrypt_at_rest(value: &str) -> String {
     }
 }
 
+/// Encrypt one secret for storage, in the same `enc:v1:` form the renderer
+/// writes, so a value saved by the backend is readable by both sides.
+pub fn encrypt_at_rest(plain: &str) -> Result<String, String> {
+    if plain.is_empty() {
+        return Ok(String::new());
+    }
+    let Some(key_b64) = cached_key() else {
+        return Err("encryption key unavailable — refusing to store the token in plaintext".into());
+    };
+    let key = base64::engine::general_purpose::STANDARD
+        .decode(key_b64.as_bytes())
+        .map_err(|e| format!("install key: {e}"))?;
+    if key.len() != 32 {
+        return Err("install key has the wrong length".into());
+    }
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| format!("cipher: {e}"))?;
+    let mut iv = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut iv);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&iv), plain.as_bytes())
+        .map_err(|e| format!("encrypt: {e}"))?;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    Ok(format!("{PREFIX_ENC}{}.{}", b64.encode(iv), b64.encode(ct)))
+}
+
 /// Decrypt every provider's API key inside a raw settings document, in place.
 ///
 /// The renderer encrypts `apiKeys`/`apiKey` before writing settings.json, so a

@@ -113,6 +113,7 @@ mod models;
 mod plan_routes;
 mod plugins_routes;
 mod slots;
+mod telegram_routes;
 mod web;
 
 // Private glob re-imports: the route table below names every handler exactly
@@ -127,6 +128,7 @@ use git_routes::*;
 use models::*;
 use plan_routes::*;
 use plugins_routes::*;
+use telegram_routes::*;
 use web::*;
 
 pub use slots::{split_slot_entry, resolve_slot_target, resolve_slot_kind, other_slot_entry,
@@ -274,6 +276,13 @@ pub fn router(state: AppState) -> Router {
         // styled-HTML rendering for the file viewer. Registered natively so the
         // path no longer needs the Python sidecar.
         .route("/doc/read", post(doc_read))
+        // Telegram bridge (Settings → Telegram): the same commands the Tauri
+        // panel calls, so the web panel drives the identical worker.
+        .route("/telegram/status", get(telegram_status))
+        .route("/telegram/test-token", post(telegram_test_token))
+        .route("/telegram/code", post(telegram_create_code))
+        .route("/telegram/unlink", post(telegram_unlink))
+        .route("/telegram/apply", post(telegram_apply))
         .route("/health", get(health))
         .fallback(mode_fallback);
 

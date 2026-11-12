@@ -19,6 +19,7 @@ pub mod screen;
 pub mod trace;
 pub mod retention;
 pub mod scheduler;
+pub mod telegram;
 pub mod lsp;
 pub mod mcp;
 pub mod mcp_index;

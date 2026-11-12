@@ -34,6 +34,7 @@ import type {
   SearchPluginKind,
   Settings,
   SttFallback,
+  TelegramSettings,
   TtsFallback,
   MediaFallback,
   CustomSubagent,
@@ -725,8 +726,8 @@ function writeSettingsNow(s: ReturnType<typeof useStore.getState>): Promise<unkn
   if (!s.settingsHydrated || persistSuspended) return Promise.resolve()
   const seq = ++persistSeq
   return (async () => {
-    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
-    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
     if (seq !== persistSeq) return
     await api.storeSet('settings', payload)
   })()
@@ -827,7 +828,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
   // as well — this is the path the quit flush uses, and the active snapshot
   // must match the live top-level fields at that moment.
   persistWorkspaceBuckets(s)
-  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
   const seq = ++persistSeq
   const writes: Promise<unknown>[] = [
     (async () => {
@@ -843,7 +844,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
     // Encrypt API keys / OAuth secrets before they reach settings.json on disk.
     writes.unshift(
       (async () => {
-        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
         if (seq !== persistSeq) return
         await api.storeSet('settings', payload)
       })(),
@@ -1349,6 +1350,9 @@ interface State {
   liveModel: string
   /** Realtime voice id sent to the session mint (e.g. alloy). */
   liveVoice: string
+  /** Telegram bridge config (bot token, bot name, on/off, voice replies). */
+  telegram: TelegramSettings
+  setTelegram: (patch: Partial<TelegramSettings>) => void
   setSttProviderId: (id: string) => void
   setSttModel: (m: string) => void
   setSttFallbacks: (f: SttFallback[]) => void
@@ -1924,6 +1928,29 @@ export function ensureChatTail(id: string): Promise<void> {
   })
 }
 
+/** Re-read ONE chat's newest page from disk, unconditionally.
+ *
+ *  `ensureChatTail` is a no-op once a chat is hydrated, which is right for
+ *  opening a chat but wrong for a chat that changed BEHIND the renderer — a
+ *  Telegram message appends to the same body file. The merge keeps the live
+ *  renderer state (draft, scroll, pending gates), so nothing the user is typing
+ *  is lost.
+ */
+export function reloadChatBody(id: string): Promise<void> {
+  return queueChatBody(id, async () => {
+    try {
+      const body = await api.chatGet<Chat>(id, { limit: CHAT_BODY_PAGE })
+      if (body && typeof body === 'object' && !Array.isArray(body)) {
+        applyChatBody(body)
+      }
+    } catch {
+      /* A chat deleted meanwhile simply stays out of the list. */
+    } finally {
+      evictChatBodies()
+    }
+  })
+}
+
 /** Load ONE page above the current window. Returns how many messages landed.
  *  Called from the transcript's scroll-to-top / "Load earlier" path. */
 export function loadEarlierChatMessages(
@@ -2474,6 +2501,7 @@ export const useStore = create<State>((set, get) => ({
   liveProviderId: '',
   liveModel: '',
   liveVoice: '',
+  telegram: { enabled: false, botUsername: '', token: '', apiBase: '', voiceReplies: false },
   liveVoiceChatId: null,
   liveVoiceState: 'idle',
   recentModels: [],
@@ -3062,6 +3090,22 @@ export const useStore = create<State>((set, get) => ({
       liveProviderId: typeof raw.liveProviderId === 'string' ? raw.liveProviderId.trim() : '',
       liveModel: typeof raw.liveModel === 'string' ? raw.liveModel.trim() : '',
       liveVoice: typeof raw.liveVoice === 'string' ? raw.liveVoice.trim() : '',
+      // A partial `telegram` block is normal (an older settings.json), so every
+      // field falls back on its own instead of dropping the whole object.
+      telegram: (() => {
+        const t = (raw as Record<string, unknown>).telegram
+        if (typeof t !== 'object' || t === null) {
+          return { enabled: false, botUsername: '', token: '', apiBase: '', voiceReplies: false }
+        }
+        const o = t as Record<string, unknown>
+        return {
+          enabled: o.enabled === true,
+          botUsername: typeof o.botUsername === 'string' ? o.botUsername.trim() : '',
+          token: typeof o.token === 'string' ? o.token : '',
+          apiBase: typeof o.apiBase === 'string' ? o.apiBase.trim() : '',
+          voiceReplies: o.voiceReplies === true,
+        }
+      })(),
       subagentModels: (() => {
         if (typeof raw.subagentModels !== 'object' || raw.subagentModels === null) return {};
         // One Tools → "Other" row stores ONE model under compact / web / title,
@@ -3721,6 +3765,10 @@ export const useStore = create<State>((set, get) => ({
     // Empty is allowed (= no realtime provider): live voice then falls back to
     // the chunked STT + TTS pipeline, which works with any STT provider.
     set({ liveProviderId: (id ?? '').trim() })
+    get().persist()
+  },
+  setTelegram: (patch) => {
+    set((s) => ({ telegram: { ...s.telegram, ...patch } }))
     get().persist()
   },
   setLiveModel: (m) => {

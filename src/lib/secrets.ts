@@ -155,7 +155,11 @@ export async function encryptSettings(raw: Settings): Promise<Settings> {
         raw.searchPlugins.map(async (p: SearchPluginConfig) => ({ ...p, apiKey: await encryptSecret(p.apiKey || '') })),
       )
     : raw.searchPlugins
-  return { ...raw, providers, searchConsole, searchPlugins }
+  // The bot token is a credential like any provider key: never persisted plain.
+  const telegram = raw.telegram
+    ? { ...raw.telegram, token: await encryptSecret(raw.telegram.token || '') }
+    : raw.telegram
+  return { ...raw, providers, searchConsole, searchPlugins, telegram }
 }
 
 /** Decrypt every secret field in settings loaded from disk. */
@@ -182,5 +186,8 @@ export async function decryptSettings(raw: Partial<Settings> & { provider?: Prov
   const provider = raw.provider
     ? await decryptProvider(raw.provider)
     : raw.provider
-  return { ...raw, providers, searchConsole, searchPlugins, provider }
+  const telegram = raw.telegram
+    ? { ...raw.telegram, token: await decryptSecret(raw.telegram.token || '') }
+    : raw.telegram
+  return { ...raw, providers, searchConsole, searchPlugins, provider, telegram }
 }

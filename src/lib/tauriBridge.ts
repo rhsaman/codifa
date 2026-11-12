@@ -11,6 +11,8 @@ import type {
   FileEntry,
   OpResult,
   SearchMatch,
+  TelegramLinkInfo,
+  TelegramStatusInfo,
   TerminalSessionInfo,
   UpdateInfo,
   UpdateProgress,
@@ -44,6 +46,16 @@ const bridge: CoderApi = {
   probeSidecar: () => invoke<boolean>('sidecar_probe'),
   secretsGetKey: () => invoke<string>('secrets_get_key'),
   getEnv: (key) => invoke<string | null>('get_env', { key }),
+  telegramStatus: () => invoke<TelegramStatusInfo>('telegram_status'),
+  telegramTestToken: (token: string) =>
+    invoke<{ ok: boolean; username: string; name: string; id: number | null }>('telegram_test_token', {
+      token,
+    }),
+  telegramCreateCode: () =>
+    invoke<{ code: string; url: string; username: string }>('telegram_create_code'),
+  telegramUnlink: (userId: string) =>
+    invoke<{ ok: boolean; links: TelegramLinkInfo[] }>('telegram_unlink', { userId }),
+  telegramApply: () => invoke<TelegramStatusInfo>('telegram_apply'),
   googleSignIn: (clientId, clientSecret, scope) =>
     invoke('google_sign_in', {
       clientId,
@@ -128,6 +140,8 @@ const bridge: CoderApi = {
   onSidecarChanged: (cb) => eventSubscribe<null>('sidecar:changed', () => cb()),
   onSidecarDead: (cb) => eventSubscribe<null>('sidecar:dead', () => cb()),
   onFlushPersist: (cb) => eventSubscribe<null>('flush-persist', () => cb()),
+  onTelegramChat: (cb) =>
+    eventSubscribe<{ root: string; chatId: string }>('telegram:chat', (evt) => cb(evt)),
   flushPersistDone: () => {
     void invoke('flush_persist_done')
   },

@@ -86,6 +86,7 @@ import { fetchAndPersist } from './lib/provider-fetch'
 import { WindowStripCluster } from './components/WindowStripCluster'
 import { WorkspaceMenuButton } from './components/WorkspaceMenuButton'
 import { ScheduleRunsWatcher } from './components/ScheduleRunsWatcher'
+import { TelegramChatWatcher } from './components/TelegramChatWatcher'
 // xterm.js (term rendering) is only needed once the panel is actually opened,
 // so it is split out of the startup chunk: the panel is a plain component with
 // no imperative handle, and it renders `null` until the first open anyway.
@@ -1322,6 +1323,10 @@ export default function App() {
       {/* Headless: polls scheduled-task runs so the dock's Inbox badge and the
           finished-run notification work while the inbox page is closed. */}
       <ScheduleRunsWatcher />
+
+      {/* Headless: a Telegram message appends to the SAME chat body the window
+          shows, so an open chat refreshes instead of going stale. */}
+      <TelegramChatWatcher />
 
       {settingsOpen && <SettingsModal onClose={() => useStore.getState().setSettingsOpen(false)} />}
       {searchOpen && <SearchOverlay onClose={() => setSearchOpen(false)} />}

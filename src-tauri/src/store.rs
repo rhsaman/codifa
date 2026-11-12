@@ -577,6 +577,76 @@ fn write_document(path: &Path, value: &serde_json::Map<String, Value>) -> bool {
     fs::rename(&tmp, path).is_ok()
 }
 
+/// Publish ONE chat into the `settings.json` index so the sidebar lists it.
+///
+/// A chat is visible in the app only when its metadata row lives in the index;
+/// the body file alone is not enough. The desktop renderer publishes that row on
+/// every turn, but a backend path that writes a body directly (the Telegram
+/// worker) has no renderer to do it — which is why Telegram-created chats stayed
+/// invisible. This merges the row with the same newest-wins rule the store
+/// already uses, so a concurrent desktop write is never clobbered.
+///
+/// Returns `false` when the document could not be committed.
+///
+/// The app mirrors its handle into `webmode` ONLY in `codifa serve` mode, so a
+/// handle-free caller — the Telegram worker inside the desktop app — used to be
+/// rejected outright and every Telegram chat stayed invisible in the sidebar.
+/// The document is therefore read from the file whenever no handle is available.
+pub fn publish_chat_row(data_root: &Path, body: &Value) -> bool {
+    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let path = data_root.join("settings.json");
+    let _guard = write_lock().lock().unwrap();
+    let app = crate::webmode::app().filter(|a| get_data_root(a) == data_root);
+    let mut map = match app {
+        Some(app) => Arc::try_unwrap(read_all(app)).unwrap_or_else(|shared| (*shared).clone()),
+        None => read_document(&path),
+    };
+    // The row points at its body through `dir`, so a later desktop write updates
+    // the same file instead of creating a second copy under a guessed slug.
+    let rel = body_path(data_root, body)
+        .strip_prefix(data_root)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let Some(row) = index_row(body, rel) else {
+        return false;
+    };
+    let stored = map.get("chats").cloned().unwrap_or(Value::Array(Vec::new()));
+    let dead = map.get("deleted_chats").cloned().unwrap_or(Value::Null);
+    let merged = merge_chat_index(data_root, &stored, &Value::Array(vec![row]), &dead);
+    // A tombstoned id must not come back, even when the caller re-publishes it.
+    let ids: Vec<String> = merged
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !ids.iter().any(|x| x == id) {
+        return false;
+    }
+    map.insert("chats".to_string(), merged);
+    if app.is_none() {
+        // Hand the merged document to the debounced writer too: a flush already
+        // queued by the desktop store would otherwise publish a snapshot
+        // without this row and the chat would vanish again a moment later.
+        let mut q = write_queue().pending.lock().unwrap();
+        *q = Some((path.clone(), Arc::new(map.clone())));
+    }
+    write_document(&path, &map)
+}
+
+/// Parse the store document straight from disk — no handle, no cache.
+fn read_document(path: &Path) -> serde_json::Map<String, Value> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
 #[tauri::command]
 pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
     tauri::async_runtime::spawn_blocking(move || {

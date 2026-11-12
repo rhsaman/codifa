@@ -1664,6 +1664,11 @@ interface State {
   redoMessage: () => boolean
 
   setSettingsOpen: (open: boolean) => void
+  /** Tab Settings opens on. A shortcut that targets one panel (the Telegram
+   *  glyph) sets this instead of landing on the default Providers tab. The
+   *  modal follows it reactively, so a shortcut also works while it is open. */
+  settingsTab: string
+  openSettings: (tab?: string) => void
   setStreaming: (active: boolean, thinking: boolean) => void
   /** باز/بسته بودن فرم ساخت تسک زمان‌بندی در پنل راست (session-scoped). */
   scheduleFormOpen: boolean
@@ -2501,7 +2506,7 @@ export const useStore = create<State>((set, get) => ({
   liveProviderId: '',
   liveModel: '',
   liveVoice: '',
-  telegram: { enabled: false, botUsername: '', token: '', apiBase: '', voiceReplies: false },
+  telegram: { enabled: false, botUsername: '', token: '', apiBase: '' },
   liveVoiceChatId: null,
   liveVoiceState: 'idle',
   recentModels: [],
@@ -2555,6 +2560,11 @@ export const useStore = create<State>((set, get) => ({
   unreadChats: [],
   prefixNotice: null,
   settingsOpen: false,
+  settingsTab: 'providers',
+  openSettings: (tab) =>
+    // An untargeted open always lands on Providers: `settingsTab` is reactive
+    // now, so a stale value would drag a plain "open settings" onto Telegram.
+    set({ settingsOpen: true, settingsTab: tab ?? 'providers' }),
   scheduleFormOpen: false,
   schedules: [],
   setScheduleFormOpen: (open) => set({ scheduleFormOpen: open }),
@@ -3095,7 +3105,7 @@ export const useStore = create<State>((set, get) => ({
       telegram: (() => {
         const t = (raw as Record<string, unknown>).telegram
         if (typeof t !== 'object' || t === null) {
-          return { enabled: false, botUsername: '', token: '', apiBase: '', voiceReplies: false }
+          return { enabled: false, botUsername: '', token: '', apiBase: '' }
         }
         const o = t as Record<string, unknown>
         return {
@@ -3103,7 +3113,6 @@ export const useStore = create<State>((set, get) => ({
           botUsername: typeof o.botUsername === 'string' ? o.botUsername.trim() : '',
           token: typeof o.token === 'string' ? o.token : '',
           apiBase: typeof o.apiBase === 'string' ? o.apiBase.trim() : '',
-          voiceReplies: o.voiceReplies === true,
         }
       })(),
       subagentModels: (() => {

@@ -18,12 +18,13 @@ export const THEMES: Theme[] = [
     vars: {
       '--bg': '#181818',
       '--bg-alt': '#181818',
+      '--bg-sidebar': '#252525',
       '--bg-panel': '#252525',
       '--bg-input': '#2a2a2a',
       '--bg-hover': '#303030',
       '--border': '#343434',
-      '--text': '#ececec',
-      '--text-dim': '#a1a1a1',
+      '--text': '#efefef',
+      '--text-dim': '#929292',
       '--accent': '#d97757',
       '--accent-dim': '#2e2e2e',
       '--on-accent': '#141413',
@@ -734,6 +735,197 @@ export const THEMES: Theme[] = [
       '#c792ea', // purple
       '#f78c6c', // orange
       '#a6accd', // light
+    ],
+  },
+  {
+    id: 'night-owl',
+    name: 'Night Owl',
+    blurb: 'night owl — deep navy, soft contrast',
+    vars: {
+      '--bg': '#011627',
+      '--bg-alt': '#011627',
+      '--bg-panel': '#0b2136',
+      '--bg-input': '#112a42',
+      '--bg-hover': '#173450',
+      '--border': '#1d3b57',
+      '--text': '#c5d3e0',
+      '--text-dim': '#8a9fb5',
+      '--accent': '#82aaff',
+      '--accent-dim': '#173450',
+      '--on-accent': '#011627',
+      '--danger': '#ef6b73',
+      '--success': '#7fd99a',
+      '--link': '#7fdbca',
+      '--thinking': '#e5c37a',
+      '--provider-openrouter': '#e5c37a',
+      '--provider-google': '#7fd99a',
+      '--provider-nvidia': '#7fdbca',
+      '--provider-cloudflare': '#82aaff',
+      '--provider-ollama': '#f2a56b',
+      '--provider-custom': '#c5d3e0',
+    },
+    workspaceColors: [
+      '#ef6b73', // red
+      '#e5c37a', // yellow
+      '#7fd99a', // green
+      '#7fdbca', // teal
+      '#82aaff', // blue
+      '#c792ea', // purple
+      '#f2a56b', // orange
+      '#c5d3e0', // light
+    ],
+  },
+  {
+    id: 'graphite',
+    name: 'Graphite',
+    blurb: 'cool neutral grey — calm, no colour cast',
+    vars: {
+      '--bg': '#1c1e21',
+      '--bg-alt': '#1c1e21',
+      '--bg-panel': '#25282c',
+      '--bg-input': '#2b2f34',
+      '--bg-hover': '#32363c',
+      '--border': '#383d44',
+      '--text': '#d4d7dc',
+      '--text-dim': '#9298a1',
+      '--accent': '#6fa8dc',
+      '--accent-dim': '#32363c',
+      '--on-accent': '#13161a',
+      '--danger': '#ec7a7a',
+      '--success': '#6cc58c',
+      '--link': '#7db4e6',
+      '--thinking': '#d6b673',
+      '--provider-openrouter': '#d6b673',
+      '--provider-google': '#6cc58c',
+      '--provider-nvidia': '#6dc4b4',
+      '--provider-cloudflare': '#6fa8dc',
+      '--provider-ollama': '#e0a070',
+      '--provider-custom': '#b8bdc5',
+    },
+    workspaceColors: [
+      '#ec7a7a', // red
+      '#d6b673', // yellow
+      '#6cc58c', // green
+      '#6dc4b4', // teal
+      '#6fa8dc', // blue
+      '#b29be0', // purple
+      '#e0a070', // orange
+      '#d4d7dc', // light
+    ],
+  },
+  {
+    id: 'mocha-warm',
+    name: 'Mocha',
+    blurb: 'warm brown-grey with amber accent',
+    vars: {
+      '--bg': '#1e1b18',
+      '--bg-alt': '#1e1b18',
+      '--bg-panel': '#282420',
+      '--bg-input': '#2f2a26',
+      '--bg-hover': '#37322d',
+      '--border': '#3e3832',
+      '--text': '#e3dcd2',
+      '--text-dim': '#a39a8e',
+      '--accent': '#d9a45b',
+      '--accent-dim': '#37322d',
+      '--on-accent': '#1e1b18',
+      '--danger': '#e57a6e',
+      '--success': '#8fbf7f',
+      '--link': '#d9a45b',
+      '--thinking': '#c9b27c',
+      '--provider-openrouter': '#c9b27c',
+      '--provider-google': '#8fbf7f',
+      '--provider-nvidia': '#7fb5a6',
+      '--provider-cloudflare': '#d98a5b',
+      '--provider-ollama': '#b8a58c',
+      '--provider-custom': '#a39a8e',
+    },
+    workspaceColors: [
+      '#e57a6e', // red
+      '#d9a45b', // amber
+      '#8fbf7f', // green
+      '#7fb5a6', // teal
+      '#8fa9c9', // blue
+      '#b995b8', // mauve
+      '#d98a5b', // orange
+      '#e3dcd2', // cream
+    ],
+  },
+  {
+    id: 'oceanic-teal',
+    name: 'Oceanic Teal',
+    blurb: 'deep sea green-grey, restful teal accent',
+    vars: {
+      '--bg': '#16201f',
+      '--bg-alt': '#16201f',
+      '--bg-panel': '#1e2b2a',
+      '--bg-input': '#243433',
+      '--bg-hover': '#2b3d3c',
+      '--border': '#304644',
+      '--text': '#cfdcd9',
+      '--text-dim': '#8ea3a0',
+      '--accent': '#4fc1b0',
+      '--accent-dim': '#2b3d3c',
+      '--on-accent': '#0f1717',
+      '--danger': '#ec7b7b',
+      '--success': '#7fd08a',
+      '--link': '#6fd0e0',
+      '--thinking': '#dbc27a',
+      '--provider-openrouter': '#dbc27a',
+      '--provider-google': '#7fd08a',
+      '--provider-nvidia': '#4fc1b0',
+      '--provider-cloudflare': '#7fa8e8',
+      '--provider-ollama': '#e6a070',
+      '--provider-custom': '#cfdcd9',
+    },
+    workspaceColors: [
+      '#ec7b7b', // red
+      '#dbc27a', // yellow
+      '#7fd08a', // green
+      '#4fc1b0', // teal
+      '#6fd0e0', // cyan
+      '#7fa8e8', // blue
+      '#b79be0', // purple
+      '#cfdcd9', // light
+    ],
+  },
+  {
+    id: 'paper-light',
+    name: 'Paper',
+    blurb: 'light — soft warm grey paper, no white glare',
+    vars: {
+      '--bg': '#f3f1ed',
+      '--bg-alt': '#f3f1ed',
+      '--bg-panel': '#e9e6e0',
+      '--bg-input': '#e2dfd8',
+      '--bg-hover': '#dbd7cf',
+      '--border': '#d0ccc3',
+      '--text': '#34322e',
+      '--text-dim': '#615e57',
+      '--accent': '#b5532f',
+      '--accent-dim': '#dbd7cf',
+      '--on-accent': '#f3f1ed',
+      '--danger': '#c0392b',
+      '--success': '#3d7a3a',
+      '--diff-text': '#3a3835',
+      '--link': '#9a4624',
+      '--thinking': '#8a6a1f',
+      '--provider-openrouter': '#b5532f',
+      '--provider-google': '#8a6a1f',
+      '--provider-nvidia': '#2f7d72',
+      '--provider-cloudflare': '#3b6fb5',
+      '--provider-ollama': '#a0527a',
+      '--provider-custom': '#615e57',
+    },
+    workspaceColors: [
+      '#c0392b', // red
+      '#b5532f', // rust
+      '#8a6a1f', // ochre
+      '#3d7a3a', // green
+      '#2f7d72', // teal
+      '#3b6fb5', // blue
+      '#7a5aa6', // violet
+      '#615e57', // grey
     ],
   },
   {

@@ -41,9 +41,10 @@
      the bar is near-black or warm paper) — the old 46% turned light palettes
      into a dark blob, 18% keeps the same sunken read without it. The black
      inset shadow stays: a shadow is black in every theme. */
-  background: color-mix(in srgb, #000 18%, transparent);
-  box-shadow: inset 0 1px 2px color-mix(in srgb, #000 22%, transparent),
-    inset 0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent);
+  /* Claude-app look: a flat, faintly lifted track with a hairline, not a
+     recessed black trough. */
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 11%, transparent);
 }
 
 /* THE PILL: one element, slid — not two backgrounds that swap. It rides BEHIND
@@ -59,10 +60,9 @@
   /* THE PILL: the theme's own raised surface — --bg-panel with a hairline and
      a black drop shadow — so it lifts off the track in every palette (light
      pill on dark themes, deep panel pill on light ones). */
-  background: var(--bg-panel);
-  box-shadow: 0 1px 3px color-mix(in srgb, #000 45%, transparent),
-    0 0 0 0.5px color-mix(in srgb, #000 20%, transparent),
-    0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent);
+  /* A clearly lighter grey thumb with a soft edge, like the Claude app. */
+  background: color-mix(in srgb, var(--text) 22%, var(--bg));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 10%, transparent);
   transition: transform 0.2s cubic-bezier(0.32, 0.72, 0, 1);
   pointer-events: none;
 }
@@ -89,7 +89,7 @@
   padding: 0;
   /* Unselected: unmistakably retired next to the lit half. Selection is read
      from brightness, so the gap has to be wide, not a nudge. */
-  color: color-mix(in srgb, var(--text-dim) 62%, transparent);
+  color: color-mix(in srgb, var(--text-dim) 90%, transparent);
   cursor: pointer;
   transition: color 0.14s;
 }

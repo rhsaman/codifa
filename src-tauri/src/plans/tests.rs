@@ -84,6 +84,33 @@
     }
 
     #[test]
+    fn checklist_folds_status_aliases_onto_the_three_canonical_states() {
+        // The panel ticks a row only on the exact word `completed`, so a model
+        // that wrote `done` finished the work and left the box unticked.
+        let root = tmp_root("alias");
+        save_checklist(
+            &root,
+            "ws-x",
+            "chat-3",
+            &json!([
+                {"content": "a", "status": "done"},
+                {"content": "b", "status": "Finished"},
+                {"content": "c", "status": "running"},
+                {"content": "d", "status": "In-Progress"},
+                {"content": "e", "status": "blocked"}
+            ]),
+        );
+        let items = get_checklist(&root, "ws-x", "chat-3");
+        let arr = items.as_array().unwrap();
+        assert_eq!(arr[0]["status"], "completed");
+        assert_eq!(arr[1]["status"], "completed");
+        assert_eq!(arr[2]["status"], "in_progress");
+        assert_eq!(arr[3]["status"], "in_progress");
+        assert_eq!(arr[4]["status"], "pending");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn checklist_roundtrip_and_cleanup() {
         let root = tmp_root("cl");
         save_checklist(

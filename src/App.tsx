@@ -270,6 +270,8 @@ export default function App() {
     (s) => s.chats.find((c) => c.id === s.activeChatId)?.root ?? s.root,
   )
   const settingsOpen = useStore((s) => s.settingsOpen)
+  // Reactive: a sidebar shortcut re-opens Settings directly on its own tab.
+  const settingsTab = useStore((s) => s.settingsTab)
   const sidebarOpen = useStore((s) => s.sidebarOpen)
   // Keyboard suggestions follow this setting instead of the platform default
   // (see src/lib/inputSuppress.ts). `?? true` keeps them suppressed while the
@@ -983,7 +985,9 @@ export default function App() {
       switch (k) {
         case ',': {
           e.preventDefault()
-          useStore.getState().setSettingsOpen(true)
+          // `openSettings()` (not `setSettingsOpen`) so the tab resets to the
+          // default instead of reopening on whatever a shortcut used last.
+          useStore.getState().openSettings()
           break
         }
         case 'p': {
@@ -1145,34 +1149,12 @@ export default function App() {
                     toggle-maximize (restore = previous bounds) on every OS. */}
                 <span className="titlebar-drag-spacer" data-tauri-drag-region="deep" aria-hidden="true" />
                 {/* Right-side mount, leading→trailing: the static model-usage
-                    chip, then SLOT_BALANCE, then the settings gear. The wallet
-                    chip is portaled here from ChatPanel, and a portal APPENDS
-                    to its container, so the empty anchor below keeps the
-                    wallet's place directly LEFT of the gear. */}
+                    chip, then SLOT_BALANCE. The settings gear lives in the
+                    sidebar footer now, and the wallet chip is portaled here
+                    from ChatPanel, so this cluster only carries the two chips. */}
                 <div id="titlebar-right">
                   <UsageChip />
                   <span id="titlebar-balance-slot" />
-                  <button
-                    className="titlebar-icon-btn titlebar-settings-btn"
-                    aria-label="Open settings (⌘,)"
-                    title="Settings (⌘,)"
-                    onClick={() => useStore.getState().setSettingsOpen(true)}
-                  >
-                    <svg
-                      width="17"
-                      height="17"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="1.8"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      aria-hidden
-                    >
-                      <circle cx="12" cy="12" r="3" />
-                      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.09a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-                    </svg>
-                  </button>
                 </div>
                 {/* The single side-pane switch (like the reference app): opens
                     the right pane when it's closed. While the pane is OPEN the
@@ -1328,7 +1310,12 @@ export default function App() {
           shows, so an open chat refreshes instead of going stale. */}
       <TelegramChatWatcher />
 
-      {settingsOpen && <SettingsModal onClose={() => useStore.getState().setSettingsOpen(false)} />}
+      {settingsOpen && (
+        <SettingsModal
+          initialTab={settingsTab}
+          onClose={() => useStore.getState().setSettingsOpen(false)}
+        />
+      )}
       {searchOpen && <SearchOverlay onClose={() => setSearchOpen(false)} />}
     </div>
   )

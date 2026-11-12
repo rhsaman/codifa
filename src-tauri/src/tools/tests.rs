@@ -100,6 +100,39 @@
     }
 
     #[test]
+    fn a_pre_answered_op_is_echoed_without_dispatching() {
+        // `update_plan` needs the turn's chat id and emitter, so the agent loop
+        // answers it in place and hands the executor the text. The op must keep
+        // its label and position and must NOT be dispatched as an unknown tool
+        // (it came back `tool "update_plan" is not available` and the checkbox
+        // never ticked).
+        let root = std::env::temp_dir().join(format!(
+            "codifa-batch-answered-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let base = root.to_str().unwrap();
+        let out = dispatch_bounded(
+            base,
+            "batch_search",
+            &json!({"ops": [
+                {"tool": "update_plan", "args": {"items": []},
+                 "answered": "Checklist saved: 1/1 items completed."},
+                {"tool": "run_terminal", "args": {"command": "echo after-answer"}}
+            ]}),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(out.contains("[1/2] update_plan"), "{out}");
+        assert!(out.contains("Checklist saved: 1/1 items completed."), "{out}");
+        assert!(!out.contains("is not available"), "must not dispatch: {out}");
+        assert!(out.contains("after-answer"), "the rest still runs: {out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_writer_is_refused_inside_a_batch_and_names_its_own_call_shape() {
         // A writer nested in `batch_search` would land with NO pre-edit snapshot,
         // NO out-of-workspace permit and NO diff, because the agent loop only

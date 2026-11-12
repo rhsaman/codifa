@@ -182,6 +182,86 @@ pub(super) fn run_stop_hooks(
     }
 }
 
+/// Persist the checklist and hand the renderer the authoritative list.
+///
+/// Shared by the top-level `update_plan` call and by a `update_plan` op that
+/// rides inside `batch_search` (the executor cannot emit: it holds neither the
+/// chat id nor the turn's emitter). Returns the model-facing line plus `ok`.
+pub(super) fn save_checklist_and_emit(
+    req: &AgentRequest,
+    emit: &mut (dyn FnMut(&AgentEvent) + Send),
+    root: &str,
+    items: &Value,
+) -> (String, bool) {
+    let data_root = if req.data_root.trim().is_empty() {
+        native_data_root()
+    } else {
+        req.data_root.clone()
+    };
+    let ws = crate::plans::workspace_slug_for_root(root);
+    crate::plans::save_checklist(&data_root, &ws, &req.chat_id, items);
+    // Read back what was WRITTEN: `save_checklist` folds status aliases and
+    // drops empty rows, so echoing `items` would show the panel a list the disk
+    // never accepted.
+    let stored = crate::plans::get_checklist(&data_root, &ws, &req.chat_id);
+    emit(&AgentEvent::Plan {
+        items: stored.clone(),
+        chat_id: req.chat_id.clone(),
+    });
+    let total = stored.as_array().map(|a| a.len()).unwrap_or(0);
+    let done = stored
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|i| i["status"].as_str() == Some("completed"))
+                .count()
+        })
+        .unwrap_or(0);
+    (format!("Checklist saved: {done}/{total} items completed."), true)
+}
+
+/// Close the checklist at a SUCCESSFUL turn end.
+///
+/// `update_plan` belongs to the model, and it reliably marks the LAST item
+/// `in_progress` and then answers with no tool call — the work is done and the
+/// tick never lands (traced: `Checklist saved: 5/6` followed by
+/// `finish_reason:"stop"`). Here the turn is already over, so a leftover
+/// `in_progress` cannot mean "still running": it means the model did not report
+/// the finish. Ticking it costs one disk read and one event — never a model
+/// round and never an extra step.
+pub(super) fn close_checklist_at_turn_end(
+    data_root: &str,
+    root: &str,
+    chat_id: &str,
+    emit: &mut (dyn FnMut(&AgentEvent) + Send),
+) {
+    let ws = crate::plans::workspace_slug_for_root(root);
+    let items = crate::plans::get_checklist(data_root, &ws, chat_id);
+    let Some(arr) = items.as_array() else { return };
+    if !arr
+        .iter()
+        .any(|i| i["status"].as_str() == Some("in_progress"))
+    {
+        return;
+    }
+    let closed: Vec<Value> = arr
+        .iter()
+        .map(|i| {
+            let status = if i["status"].as_str() == Some("in_progress") {
+                "completed"
+            } else {
+                i["status"].as_str().unwrap_or("pending")
+            };
+            json!({"content": i["content"].clone(), "status": status})
+        })
+        .collect();
+    crate::plans::save_checklist(data_root, &ws, chat_id, &Value::Array(closed));
+    emit(&AgentEvent::Plan {
+        items: crate::plans::get_checklist(data_root, &ws, chat_id),
+        chat_id: chat_id.to_string(),
+    });
+}
+
 /// What the "Working" pill names while a tool runs. `batch_search` is only a
 /// wrapper, so the pill lists the tools it carries ("read ×2, grep") instead
 /// of the tool's own name; every other tool keeps its own name.
@@ -2527,6 +2607,18 @@ the Vision model's description instead.\n"
             // bubble stayed "steering…" forever because `push_steer` had already
             // answered ok. Report it like every other terminal exit, so the
             // post-turn drain re-sends it as the next turn.
+            //
+            // The model may also have answered while its last item was still
+            // marked running; close it here. One disk read plus one event —
+            // no model round, no extra step.
+            if req.mode != "subagent" {
+                let data_root = if req.data_root.trim().is_empty() {
+                    native_data_root()
+                } else {
+                    req.data_root.clone()
+                };
+                close_checklist_at_turn_end(&data_root, &root, &req.chat_id, emit);
+            }
             drop_steers(steer_chat, emit);
             run_stop_hooks(&hooks, emit);
             emit(&AgentEvent::Done { aborted: false });
@@ -3523,6 +3615,25 @@ user to ask for it. Available this turn: `list` and `run`."
                             op["refused"] = json!(reason);
                         }
                     }
+                    // `update_plan` cannot run in the executor: the save needs
+                    // THIS turn's chat id and the Plan event needs THIS turn's
+                    // emitter, neither of which the dispatcher holds — so the
+                    // op came back `tool "update_plan" is not available` while
+                    // the rest of the batch ran, and the checkbox never ticked
+                    // (traced: 29 batches carried the op, 4 refused outright,
+                    // 1 saved). Answer it HERE, in place, and let the executor
+                    // echo the text so op order and labels stay identical —
+                    // same round-trip, no extra call.
+                    for op in ops.iter_mut() {
+                        let raw =
+                            op["tool"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+                        if tools::batch_tool_name(&raw).unwrap_or(raw) != "update_plan" {
+                            continue;
+                        }
+                        let (text, ok) = save_checklist_and_emit(req, emit, &root, &op["args"]);
+                        op["answered"] = json!(text);
+                        op["failed"] = json!(!ok);
+                    }
                     if let Some(obj) = batch_args.as_object_mut() {
                         obj.insert("ops".into(), json!(ops));
                     }
@@ -3918,30 +4029,7 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                 // authoritative list: the renderer replaces its Todos with it,
                 // and the file survives a restart (read back into the prompt by
                 // the SAVED PLAN / CHECKLIST blocks above).
-                let data_root = if req.data_root.trim().is_empty() {
-                    native_data_root()
-                } else {
-                    req.data_root.clone()
-                };
-                let ws = crate::plans::workspace_slug_for_root(&root);
-                crate::plans::save_checklist(&data_root, &ws, &req.chat_id, &args["items"]);                let stored = crate::plans::get_checklist(&data_root, &ws, &req.chat_id);
-                emit(&AgentEvent::Plan {
-                    items: stored.clone(),
-                    chat_id: req.chat_id.clone(),
-                });
-                let total = stored.as_array().map(|a| a.len()).unwrap_or(0);
-                let done = stored
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter(|i| i["status"].as_str() == Some("completed"))
-                            .count()
-                    })
-                    .unwrap_or(0);
-                (
-                    format!("Checklist saved: {done}/{total} items completed."),
-                    true,
-                )
+                save_checklist_and_emit(req, emit, &root, &args["items"])
             } else if name == "ask_user" {
                 // A scheduled run has NO renderer and NO user: the Ask event is
                 // dropped and `await_answer` (deliberately deadline-free) parks

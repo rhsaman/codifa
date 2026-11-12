@@ -143,6 +143,27 @@ merge them. END the plan with a short summary section (a '## ' heading in the us
 language): 2-4 plain sentences saying what will be done overall and what the user gets when \
 it is finished. Name the mode each out-of-scope item belongs to instead of expanding on it.";
 
+/// UI/UX rule for a CODE turn: the shipped `Test UI` skill carries the harness
+/// (dev-server reuse, `tests/ui/harness.html`, DOM asserts, screenshots), so a
+/// frontend change must be verified THROUGH it instead of through a harness the
+/// model invents on the spot.
+///
+/// The rule is deliberately CONDITIONAL on both sides: naming the trigger
+/// (a change you would have to LOOK AT) and the counter-trigger (backend, build,
+/// config, docs, non-rendering tests) is what keeps a backend turn from spending
+/// a `load_plugin` round it never needed. A rule that only says "use the skill"
+/// makes the model load it on every turn.
+const UI_TEST_RULE: &str = "UI/UX WORK — the shipped harness comes FIRST: when the task touches this app's \
+FRONTEND (layout, CSS, a panel, the composer, a component's behavior or anything else you \
+would have to LOOK AT to call done), your FIRST call of the turn is `load_plugin` with \
+`slug=builtin-plugin` and `skill=Test UI` — in the SAME step as your other tool calls, never as \
+a solo round — and then follow that skill's harness: reuse the dev server already running, \
+assert on the DOM and take a screenshot. Never stand up a harness of your own, and never call a \
+UI change done because the code \"looks right\". If that skill is not installed here (another \
+project), fall back to that project's OWN dev workflow as described above. A turn that touches \
+ONLY the backend, a build, config, docs or tests that never render anything has nothing to load \
+— do NOT call `load_plugin` for it. ";
+
 /// The main agent's system prompt.
 ///
 /// Everything before the FINAL sentence must stay byte-identical across turns:
@@ -180,6 +201,10 @@ pub(super) fn default_system_prompt(run_mode: &str, mode: &str, root: &str) -> S
     };
     let persona = if code { CODE_PERSONA } else { CHAT_PERSONA };
     let write_rule = if code { CODE_WRITE_RULE } else { CHAT_WRITE_RULE };
+    // UI verification is a coding-turn concern: a chat turn may write a document
+    // that mentions a layout, and it must not be told to spin up a renderer
+    // harness for it.
+    let ui_rule = if code { UI_TEST_RULE } else { "" };
     let mode_rule = if caps_for_mode(mode).write_files {
         // Build (and any unknown writable mode): the edit IS the artifact, so the
         // reply is a short report OF it. The rule has to live here — the
@@ -357,7 +382,7 @@ CODE FENCES (```) are for CODE ONLY: never put prose, tables, price levels, \
 lists or any other non-code text inside a code fence — write that data as a \
 markdown table or plain lines instead, even when column alignment tempts you \
 to fence it; a fence around Persian text renders as scrambled LTR code. \
-Workspace root: {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{mode_rule}"
+Workspace root: {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{mode_rule}{ui_rule}"
     )
 }
 

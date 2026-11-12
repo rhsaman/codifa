@@ -5,7 +5,6 @@ import { APP_DIR, useStore } from "../lib/store";
 import type { ChatDropPos, ChatTreeNode } from "../lib/chatTree";
 import { beforePos, buildFromList, CHAT_WINDOW_MAX, CHAT_WINDOW_MIN_H, CHAT_WINDOW_MIN_W, collectChatIds, dirForPos, findNodeById, flexWeights, ghostInsertIndex, isVacatedByDrag, leafCount, normalizeTree, pickNeighborWindow, resolveLeafPos, shouldShowNestedGhost, shouldShowSiblingGhost } from "../lib/chatTree";
 import { focusChatInput } from "../lib/chatFocus";
-import { workspaceDisplayFor } from "../lib/chatWindowMeta";
 import { physicalKey } from "../lib/shortcuts";
 import { syncViewerToChat } from "../lib/viewerTabs";
 import { ChatPanel } from "./Chat";
@@ -141,15 +140,12 @@ const WindowHeader = memo(function WindowHeader({
   const chat = useStore((s) => s.chats.find((c) => c.id === chatId));
   const activeChatId = useStore((s) => s.activeChatId);
   const unreadChats = useStore((s) => s.unreadChats);
-  const workspaces = useStore((s) => s.workspaces);
-  const workspaceColors = useStore((s) => s.workspaceColors);
   const dir = APP_DIR;
   const [editing, setEditing] = useState(false);
   useEffect(() => {
     setEditing(false);
   }, [chatId]);
   const status = windowStatusFor(chat, chatId, activeChatId, unreadChats);
-  const ws = workspaceDisplayFor(chat?.root, workspaces, workspaceColors);
   const beginDrag = (e: DragEvent) => {
     if (!multi) return;
     e.stopPropagation();
@@ -246,13 +242,6 @@ const WindowHeader = memo(function WindowHeader({
           {title}
         </span>
       )}
-      <span
-        className="chat-window-ws"
-        style={{ "--ws": ws.color } as CSSProperties}
-        title={ws.root ? `${ws.label} — ${ws.root}` : ws.label}
-      >
-        <span className="chat-window-ws-label">{ws.label}</span>
-      </span>
       {multi && (
         <>
           <button

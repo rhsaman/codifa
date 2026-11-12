@@ -1,0 +1,179 @@
+/* Telegram bridge panel (Settings → App → Telegram).
+
+   The panel reuses the shared `settings-group` / `settings-row` cards every
+   other tab is built from, so only what is SPECIFIC to Telegram lives here:
+   the status pill, the token+button row, the pairing block, the account avatar
+   and the error line. */
+
+.telegram-panel {
+  padding-bottom: 8px;
+}
+
+/* The group title wrapper must NOT grow: it shrinks to fit so the status pill
+   sits right beside the title instead of floating at the far edge of a wide
+   card. */
+.telegram-panel .settings-group-title-wrap {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* The status pill belongs NEXT TO the title, not floating at the far edge of a
+   wide card. The title wrapper grows, so the pill simply follows it. */
+.telegram-panel .settings-group-head {
+  align-items: center;
+}
+
+/* `.settings-group:has(.btn.danger)` tints the whole card red for a Danger-Zone
+   group. Here the danger button is a per-row "Revoke" in a normal card, so that
+   treatment is wrong — keep the neutral surface. */
+.telegram-panel .settings-group:has(.btn.danger) .settings-group-head {
+  background: none;
+  border-bottom-color: var(--border);
+}
+
+/* ---------------------------------------------------------------------------
+   Status pill on the group head
+   Three states must be readable at a glance: nothing configured, a token saved
+   but the poller stopped, and a worker that really talks to Telegram. */
+.telegram-status {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.telegram-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.75;
+}
+
+.telegram-status.live {
+  color: #2fbf71;
+  background: color-mix(in srgb, #2fbf71 15%, transparent);
+}
+
+.telegram-status.live .telegram-status-dot {
+  opacity: 1;
+  box-shadow: 0 0 0 3px color-mix(in srgb, #2fbf71 22%, transparent);
+}
+
+/* ---------------------------------------------------------------------------
+   Token field + button.
+   A plain flex row of its own: the field must FILL the row. `settings-row-control`
+   is `flex-shrink: 0` (right for a switch or a number stepper, wrong for a
+   text field), which collapsed the token box to an unreadable sliver. */
+.telegram-field-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.telegram-field-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: var(--bg-input);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 8px 11px;
+  font-size: 13px;
+  caret-color: var(--accent);
+  transition:
+    background-color 0.16s ease,
+    box-shadow 0.2s ease;
+}
+
+.telegram-field-row input::placeholder {
+  color: var(--text-dim);
+  opacity: 1;
+}
+
+.telegram-field-row input:hover {
+  background-color: color-mix(in srgb, var(--bg-input) 93%, var(--text) 7%);
+}
+
+.telegram-field-row input:focus {
+  outline: none;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--text) 6%, transparent),
+    0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.telegram-field-row .btn {
+  flex: 0 0 auto;
+}
+
+/* ---------------------------------------------------------------------------
+   Pairing block: the code is the one thing the user has to TYPE, so it gets a
+   real display face and stays LTR even though the app runs RTL. */
+.telegram-pair {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  margin-top: 2px;
+}
+
+.telegram-pair-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  padding: 10px 16px;
+  border-radius: 12px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  /* A long code must never widen the card on a narrow window. */
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.telegram-pair-hint {
+  font-size: 12px;
+  color: var(--text-dim);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.telegram-pair-actions {
+  display: flex;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
+/* ---------------------------------------------------------------------------
+   Linked-account rows: an initial-letter avatar in place of a favicon. */
+.telegram-avatar {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+/* Error line: an actual failure (bad token, unreachable Bot API), so it uses
+   the danger tone instead of the muted hint color. */
+.telegram-error {
+  margin: 12px 2px 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--danger);
+}

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { speakTextStream, splitTtsSentences, type SpeakProviderOpts } from './api'
+import { createChunkPlayer, type ChunkPlayer } from './ttsPlayback'
 import { planDisplay } from './planDoc'
 import type { ChatMessage } from '../types'
 import { fixZwsp, stripBidiMarks } from './bidi'
@@ -10,12 +11,11 @@ export type TtsStatus = 'idle' | 'loading' | 'speaking' | 'paused'
 // ── تک‌پخش سراسری ──────────────────────────────────────────────────────────
 // هر پیام چت یک نمونه از useTtsPlayback می‌سازد؛ بدون حالت مشترک، پخش پیام
 // دیگر (یا چت دیگر) از پخش فعلی خبر ندارد و چند ویس همزمان پخش می‌شود.
-// این ماژول یک HTMLAudioElement واحد نگه می‌دارد: پخش جدید، ویس قبلی را قطع
-// می‌کند و همه نمونه‌ها را به idle برمی‌گرداند. هسته فریم‌ورک‌فری است تا
-// بدون DOM هم تست شود؛ هوک فقط یک لایه نازک روی آن است.
+// این ماژول یک پخش‌کنندهٔ واحد نگه می‌دارد: پخش جدید، ویس قبلی را قطع می‌کند و
+// همه نمونه‌ها را به idle برمی‌گرداند. هسته فریم‌ورک‌فری است تا بدون DOM هم تست
+// شود؛ هوک فقط یک لایه نازک روی آن است.
 
-let activeAudio: HTMLAudioElement | null = null
-let activeUrl: string | null = null
+let activePlayer: ChunkPlayer | null = null
 let activeOwner = -1
 let activeStatus: TtsStatus = 'idle'
 let nextOwnerId = 0
@@ -88,15 +88,11 @@ function stopTtsGlobal() {
     activeAbort.abort()
     activeAbort = null
   }
-  if (activeAudio) {
-    activeAudio.onended = null
-    activeAudio.onerror = null
-    activeAudio.pause()
-    activeAudio = null
-  }
-  if (activeUrl) {
-    URL.revokeObjectURL(activeUrl)
-    activeUrl = null
+  // The player owns every resource it opened (audio nodes, decoded buffers,
+  // the fallback element and its blob URL); stopping it releases them all.
+  if (activePlayer) {
+    activePlayer.stop()
+    activePlayer = null
   }
   activeOwner = -1
   if (activeStatus !== 'idle') {
@@ -371,13 +367,69 @@ export function fetchSentenceRobust(
   return run()
 }
 
-const PLAYBACK_WATCHDOG_MIN_MS = 20_000
-const PLAYBACK_WATCHDOG_PER_BYTE_MS = 0.25
-const PLAYBACK_WATCHDOG_MAX_MS = 180_000
-// Natural pause between spoken sentences: back-to-back chunks with no gap
-// sound rushed, as if the playback rate went up. Abort-aware (barge-in
-// skips it instantly via the shared controller signal).
-const INTER_SENTENCE_GAP_MS = 350
+// ── پیش‌واکشی جمله‌ها ────────────────────────────────────────────────────────
+// Sentence requests are cheap to overlap and expensive to serialize: a chunk
+// that arrives only after the previous one finished playing is exactly the
+// dead air this queue exists to remove. A small window is kept in flight, and
+// it collapses to ONE request at a time when a provider answers 429 — a wide
+// window against a throttled provider is what turned long answers into a quota
+// error before.
+const PREFETCH_AHEAD = 3
+/** After a 429, how long to wait before overlapping requests again (ms). */
+const PREFETCH_COOLDOWN_MS = 4_000
+
+class SentencePrefetcher {
+  private readonly pending = new Map<number, Promise<Blob>>()
+  private width = PREFETCH_AHEAD
+  private cooldownUntil = 0
+
+  constructor(
+    private readonly fetchOne: (sentence: string, signal: AbortSignal) => Promise<Blob>,
+    private readonly signal: AbortSignal,
+  ) {}
+
+  /** Start background downloads for every chunk inside the current window. */
+  fill(from: number, sentences: string[]): void {
+    if (this.signal.aborted) return
+    const until = Math.min(sentences.length, from + this.width)
+    for (let i = from; i < until; i++) {
+      if (this.pending.has(i)) continue
+      // While a throttled provider cools down, only the awaited chunk goes out.
+      if (i > from && Date.now() < this.cooldownUntil) continue
+      const job = this.fetchOne(sentences[i], this.signal)
+      // Rejections surface at take(); keep them from being unhandled here.
+      job.catch(() => undefined)
+      this.pending.set(i, job)
+    }
+  }
+
+  /** Audio for one chunk: the prefetched job when there is one, else a fresh fetch. */
+  async take(idx: number, sentence: string): Promise<Blob> {
+    const job = this.pending.get(idx)
+    this.pending.delete(idx)
+    try {
+      const blob = job ? await job : await this.fetchOne(sentence, this.signal)
+      this.relax()
+      return blob
+    } catch (err) {
+      this.throttle(err)
+      throw err
+    }
+  }
+
+  /** A provider that answered normally may carry a wider window again. */
+  private relax(): void {
+    if (this.width >= PREFETCH_AHEAD || Date.now() < this.cooldownUntil) return
+    this.width++
+  }
+
+  /** A throttled provider gets one request at a time until it recovers. */
+  private throttle(err: unknown): void {
+    if (!isRateLimitedError(err)) return
+    this.width = 1
+    this.cooldownUntil = Date.now() + PREFETCH_COOLDOWN_MS
+  }
+}
 
 /**
  * پخش متن با مالک مشخص. ویس قبلی (هر پیام/چت) اول قطع می‌شود؛ اگر حین fetch
@@ -416,34 +468,24 @@ export async function playTts(
   // inside a merged batch and its natural pacing (~120 ms gap) landed
   // mid-sentence at arbitrary word boundaries. Per-sentence requests keep
   // every pause on a real sentence boundary; the backend synthesis lock
-  // serializes them and stays ahead of playback (RTF ~0.33 warm).
-  // پیش‌واکشی دو جمله جلوتر حین پخش جمله فعلی تا مکث بین جمله‌ها حذف شود:
-  // دانلود N+1 و N+2 موازی با پخش N انجام می‌شود، پس پایان N بلافاصله جمله
-  // بعدی شروع می‌شود و پخش وسط صحبت گیر نمی‌کند.
-  const pending = new Map<number, Promise<Blob>>()
-  const ensureFetch = (idx: number) => {
-    if (idx >= queue.length || pending.has(idx) || controller.signal.aborted) return
-    const job = fetchOne(queue[idx], controller.signal)
-    // رد پس‌زمینه تا await بعدی unhandled نماند.
-    job.catch(() => {})
-    pending.set(idx, job)
-  }
-  ensureFetch(0)
-  ensureFetch(1)
+  // serializes them, so a slow provider is bridged by the prefetch window
+  // rather than by merging sentences (see SentencePrefetcher).
+  // The player owns the gaps between sentences: every chunk is scheduled on one
+  // running timeline, so a boundary costs the pause reserved for it — not a
+  // fresh request plus a device wake-up. Prefetch keeps that pause from ever
+  // waiting on the network.
+  const fetcher = new SentencePrefetcher(fetchOne, controller.signal)
+  const player = createChunkPlayer(controller.signal)
+  activePlayer = player
   let playedAny = false
   let lastErr: unknown = null
   try {
     for (let i = 0; i < queue.length; i++) {
       if (activeSeq !== seq || controller.signal.aborted) return
-      // Only ONE sentence ahead of the one being played: three requests in
-      // flight at once tripped provider rate limits on long answers (the
-      // speaker button then failed with a "quota" error).
-      ensureFetch(i + 1)
-      const job = pending.get(i)
-      pending.delete(i)
+      fetcher.fill(i, queue)
       let blob: Blob
       try {
-        blob = job ? await job : await fetchOne(queue[i], controller.signal)
+        blob = await fetcher.take(i, queue[i])
       } catch (err) {
         if (activeSeq !== seq || controller.signal.aborted) return
         // جمله خراب رد می‌شود — بقیه پاسخ هنوز پخش می‌شود.
@@ -453,18 +495,17 @@ export async function playTts(
       if (activeSeq !== seq || controller.signal.aborted) return
       // جمله خالی (پروایدر هیچ بایتی نداد): رد شو تا صف گیر نکند.
       if (blob.size === 0) continue
-      await playBlobChunk(blob, seq, controller, !playedAny)
-      playedAny = true
-      // Breathe between sentences so long answers do not sound rushed.
-      // Skipped after the final chunk so playback idles promptly.
-      if (i < queue.length - 1 && !controller.signal.aborted && activeSeq === seq) {
-        try {
-          await sleepAbortAware(INTER_SENTENCE_GAP_MS, controller.signal)
-        } catch {
-          return
-        }
+      await player.enqueue(blob)
+      if (activeSeq !== seq || controller.signal.aborted) return
+      if (!playedAny) {
+        playedAny = true
+        activeStatus = 'speaking'
+        notifyTts()
       }
     }
+    // Everything is scheduled; wait for the timeline to reach its end before
+    // releasing the output device (an empty queue resolves at once).
+    await player.drain()
   } catch (err) {
     if (activeAbort === controller) activeAbort = null
     // درخواست کهنه یا لغوشده (استاپ/پخش جدید حین لودینگ): بی‌صدا برگرد —
@@ -560,17 +601,9 @@ export async function playTtsStream(
   // answer does not stay silent until the turn ends.
   let tailText = ''
   let tailSince = Date.now()
-  // Prefetch up to 3 chunks ahead while the current one plays, so the
-  // next one starts the moment the current one ends (no dead air
-  // between chunks while a fresh fetch runs).
-  const pending = new Map<number, Promise<Blob>>()
-  const ensureFetch = (idx: number, sentence: string) => {
-    if (idx < played || pending.has(idx) || controller.signal.aborted) return
-    const job = fetchOne(sentence, controller.signal)
-    // رد پس‌زمینه تا await بعدی unhandled نماند.
-    job.catch(() => {})
-    pending.set(idx, job)
-  }
+  const fetcher = new SentencePrefetcher(fetchOne, controller.signal)
+  const player = createChunkPlayer(controller.signal)
+  activePlayer = player
   try {
     for (;;) {
       if (stale()) return
@@ -615,15 +648,11 @@ export async function playTtsStream(
       }
       // Keep the prefetch window full: chunks already completed but not
       // yet played download in the background during playback.
-      for (let i = played; i < Math.min(queue.length, played + 2); i++) {
-        ensureFetch(i, queue[i])
-      }
+      fetcher.fill(played, queue)
       if (queue.length > played) {
         let blob: Blob
-        const job = pending.get(played)
-        pending.delete(played)
         try {
-          blob = job ? await job : await fetchOne(queue[played], controller.signal)
+          blob = await fetcher.take(played, queue[played])
         } catch (err) {
           if (stale()) return
           lastErr = err
@@ -639,13 +668,12 @@ export async function playTtsStream(
         failStreak = 0
         played++
         if (blob.size === 0) continue
-        await playBlobChunk(blob, seq, controller, !playedAny)
+        await player.enqueue(blob)
         if (stale()) return
-        playedAny = true
-        try {
-          await sleepAbortAware(INTER_SENTENCE_GAP_MS, controller.signal)
-        } catch {
-          return
+        if (!playedAny) {
+          playedAny = true
+          activeStatus = 'speaking'
+          notifyTts()
         }
         continue
       }
@@ -663,6 +691,8 @@ export async function playTtsStream(
     throw err
   }
   if (activeAbort === controller) activeAbort = null
+  // Let the timeline finish what is already scheduled before going idle.
+  if (activeSeq === seq) await player.drain()
   const stillMine = activeSeq === seq
   // "Produced no audio" must be read BEFORE stopTtsGlobal() bumps the sequence
   // (which would make stale() true and hide the fact). Either every fetch failed
@@ -676,210 +706,6 @@ export async function playTtsStream(
   if (mute) throw lastErr ?? new Error("progressive speech produced no audio")
 }
 
-/** Silence put in front of the FIRST chunk of a playback (ms). */
-const LEAD_IN_MS = 280
-
-/**
- * Prepend silence to a WAV blob.
- *
- * The audio output device (built-in speakers, and above all Bluetooth) needs a
- * moment to wake when playback starts: the first ~200–300 ms of the first
- * sentence is swallowed, so the opening word ("سلام") was never heard even
- * though the server synthesized it. A short run of zeros in front gives the
- * device time to open before the speech begins. Only plain PCM WAV can be
- * padded safely; any other container (mp3 from a remote provider) is returned
- * untouched.
- */
-export async function padWavLeadIn(blob: Blob, ms: number = LEAD_IN_MS): Promise<Blob> {
-  try {
-    if (!(blob.type || '').toLowerCase().includes('wav')) return blob
-    const buf = await blob.arrayBuffer()
-    const view = new DataView(buf)
-    if (buf.byteLength < 44) return blob
-    const tag = (o: number) => String.fromCharCode(view.getUint8(o), view.getUint8(o + 1), view.getUint8(o + 2), view.getUint8(o + 3))
-    if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return blob
-    let sampleRate = 0
-    let channels = 0
-    let bits = 0
-    let dataStart = -1
-    let dataSizeOffset = -1
-    let pos = 12
-    while (pos + 8 <= buf.byteLength) {
-      const id = tag(pos)
-      const size = view.getUint32(pos + 4, true)
-      if (id === 'fmt ') {
-        channels = view.getUint16(pos + 10, true)
-        sampleRate = view.getUint32(pos + 12, true)
-        bits = view.getUint16(pos + 22, true)
-      } else if (id === 'data') {
-        dataStart = pos + 8
-        dataSizeOffset = pos + 4
-        break
-      }
-      pos += 8 + size + (size % 2)
-    }
-    if (dataStart < 0 || !sampleRate || !channels || bits !== 16) return blob
-    const pad = Math.floor((sampleRate * ms) / 1000) * channels * 2
-    const declared = view.getUint32(dataSizeOffset, true)
-    const dataLen = Math.min(declared, buf.byteLength - dataStart)
-    const out = new Uint8Array(dataStart + pad + dataLen)
-    out.set(new Uint8Array(buf, 0, dataStart), 0)
-    out.set(new Uint8Array(buf, dataStart, dataLen), dataStart + pad)
-    const ov = new DataView(out.buffer)
-    ov.setUint32(dataSizeOffset, pad + dataLen, true)
-    ov.setUint32(4, out.length - 8, true)
-    return new Blob([out], { type: blob.type })
-  } catch {
-    return blob
-  }
-}
-
-/** پخش یک تکه صوتی (یک جمله) و انتظار تا پایان آن. */
-async function playBlobChunk(
-  blob: Blob,
-  seq: number,
-  controller: AbortController,
-  leadIn = false,
-): Promise<void> {
-  if (leadIn) blob = await padWavLeadIn(blob)
-  return playBlobChunkNow(blob, seq, controller)
-}
-
-function playBlobChunkNow(blob: Blob, seq: number, controller: AbortController): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (activeSeq !== seq || controller.signal.aborted) {
-      resolve()
-      return
-    }
-    const url = URL.createObjectURL(blob)
-    // بین resolve شدن fetch و ساخت Audio ممکن است پخش دیگری شروع شده باشد؛
-    // دوباره بررسی کن تا دو Audio همزمان ساخته نشود.
-    if (activeSeq !== seq || controller.signal.aborted) {
-      URL.revokeObjectURL(url)
-      resolve()
-      return
-    }
-    // اگر ویس قبلی هنوز در حال پخش است (مسابقه دو fetch همزمان)، قطعش کن.
-    if (activeAudio) {
-      activeAudio.onended = null
-      activeAudio.onerror = null
-      activeAudio.pause()
-      activeAudio = null
-    }
-    if (activeUrl) {
-      URL.revokeObjectURL(activeUrl)
-      activeUrl = null
-    }
-    activeUrl = url
-    const audio = new Audio(url)
-    // Pin the rate: back-to-back chunk playback must never inherit a
-    // non-1.0 rate, otherwise long answers sound rushed after a while.
-    try {
-      audio.playbackRate = 1
-    } catch {
-      // Ignore — the default rate already applies.
-    }
-    activeAudio = audio
-    // Free this sentence's ObjectURL + audio element as soon as playback
-    // finishes (end/error/abort). A finished Audio keeps its decoded buffer and
-    // the blob URL keeps the whole clip alive, so holding both until the next
-    // sentence (or the end of the queue) accumulates RAM on long reads.
-    // stopTtsGlobal's later revoke is a safe no-op: the shared refs are cleared
-    // here whenever they still point at this chunk.
-    let settled = false
-    let watchdog: ReturnType<typeof setTimeout> | null = null
-    const clearWatchdog = () => {
-      if (watchdog !== null) {
-        clearTimeout(watchdog)
-        watchdog = null
-      }
-    }
-    const release = () => {
-      clearWatchdog()
-      audio.onended = null
-      audio.onerror = null
-      if (activeAudio === audio) activeAudio = null
-      if (activeUrl === url) activeUrl = null
-      URL.revokeObjectURL(url)
-    }
-    // نگهبان پخش: Audioی گیرکرده (بدون end/error) صف را برای همیشه نگه
-    // نمی‌دارد — به جمله بعدی رد می‌شود. حین pause تایمر تمدید می‌شود تا
-    // ادامه پخش هیچ صدایی را از دست ندهد.
-    const armWatchdog = () => {
-      clearWatchdog()
-      const budget = Math.min(
-        PLAYBACK_WATCHDOG_MAX_MS,
-        Math.max(PLAYBACK_WATCHDOG_MIN_MS, blob.size * PLAYBACK_WATCHDOG_PER_BYTE_MS),
-      )
-      watchdog = setTimeout(() => {
-        if (settled) return
-        try {
-          if (audio.paused && activeSeq === seq && !controller.signal.aborted) {
-            armWatchdog()
-            return
-          }
-        } catch {
-          // Fall through and skip the stuck chunk.
-        }
-        settled = true
-        release()
-        controller.signal.removeEventListener('abort', onAbort)
-        resolve()
-      }, budget)
-    }
-    const onAbort = () => {
-      if (settled) return
-      settled = true
-      release()
-      try {
-        audio.pause()
-      } catch {
-        // توقف روی Audioی نیمه‌ساخته نباید صف را خراب کند
-      }
-      resolve()
-    }
-    controller.signal.addEventListener('abort', onAbort, { once: true })
-    audio.onended = () => {
-      if (settled) return
-      settled = true
-      release()
-      controller.signal.removeEventListener('abort', onAbort)
-      resolve()
-    }
-    audio.onerror = () => {
-      if (settled) return
-      settled = true
-      release()
-      controller.signal.removeEventListener('abort', onAbort)
-      // خطای پخش جمله میانی نباید کل صف را بکشد — فقط رد شو.
-      resolve()
-    }
-    activeStatus = 'speaking'
-    notifyTts()
-    armWatchdog()
-    audio.play().then(() => {
-      // حین audio.play استاپ زده شده؟ ویسی که تازه شروع شده را بخوابان.
-      if (activeSeq !== seq || controller.signal.aborted) {
-        try {
-          audio.pause()
-        } catch {
-          // نادیده بگیر — قطع همان هدف است
-        }
-      }
-    }).catch((err: unknown) => {
-      settled = true
-      clearWatchdog()
-      controller.signal.removeEventListener('abort', onAbort)
-      // درخواست کهنه (حین پخش، ویس دیگری شروع/استاپ شده): خطا را قورت بده —
-      // کاربر دیگر منتظر این ویس نیست.
-      if (activeSeq !== seq || controller.signal.aborted) {
-        resolve()
-        return
-      }
-      reject(err)
-    })
-  })
-}
 
 /**
  * تغییر وضعیت پخش با تصمیم همگام و اتمیک: اگر همین مالک در حال پخش/لودینگ
@@ -889,12 +715,8 @@ function playBlobChunkNow(blob: Blob, seq: number, controller: AbortController):
  */
 /** Pause the active voice in place — resume continues from the same spot. */
 function pauseActive() {
-  if (activeStatus !== 'speaking' || !activeAudio) return
-  try {
-    activeAudio.pause()
-  } catch {
-    // Ignore — the playback watchdog still guards a stuck element.
-  }
+  if (activeStatus !== 'speaking' || !activePlayer) return
+  activePlayer.pause()
   activeStatus = 'paused'
   notifyTts()
 }
@@ -916,17 +738,13 @@ export function pauseTts(owner?: number) {
 /** Resume a paused voice from the same position (never restarts). */
 export async function resumeTts(owner?: number): Promise<void> {
   if (owner !== undefined && activeOwner !== owner) return
-  const audio = activeAudio
-  if (activeStatus !== 'paused' || !audio) return
+  const player = activePlayer
+  if (activeStatus !== 'paused' || !player) return
   activeStatus = 'speaking'
   notifyTts()
-  try {
-    await audio.play()
-  } catch {
-    // Resume lost the race (a stop/new playback replaced us): only idle when
-    // this element is still the active one.
-    if (activeAudio === audio) stopTtsGlobal()
-  }
+  // A stop or newer playback during the await replaced the player; resume()
+  // never throws, so nothing else is left to recover here.
+  await player.resume()
 }
 
 /**

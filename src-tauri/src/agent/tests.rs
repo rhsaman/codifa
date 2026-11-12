@@ -5,6 +5,59 @@
     use super::*;
 
     #[test]
+    fn a_running_item_is_ticked_when_the_turn_ends_successfully() {
+        // The model reliably marks the LAST item `in_progress` and then answers
+        // with no tool call, so the tick never landed (traced: `5/6` followed by
+        // `finish_reason:"stop"`). The turn end closes it without a model round.
+        let root = std::env::temp_dir().join(format!(
+            "codifa-close-checklist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.to_str().unwrap();
+        let ws = crate::plans::workspace_slug_for_root(base);
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-9",
+            &json!([
+                {"content": "one", "status": "completed"},
+                {"content": "two", "status": "in_progress"},
+                {"content": "three", "status": "pending"}
+            ]),
+        );
+        let mut events: Vec<Value> = Vec::new();
+        {
+            let mut emit = |e: &AgentEvent| {
+                if let AgentEvent::Plan { items, .. } = e {
+                    events.push(items.clone());
+                }
+            };
+            close_checklist_at_turn_end(base, base, "chat-9", &mut emit);
+        }
+        let items = crate::plans::get_checklist(base, &ws, "chat-9");
+        assert_eq!(items[1]["status"], "completed", "{items}");
+        assert_eq!(
+            items[2]["status"], "pending",
+            "only the running item closes: {items}"
+        );
+        assert_eq!(events.len(), 1, "exactly one Plan event repaints the panel");
+        // A checklist with nothing running must stay untouched (no event).
+        events.clear();
+        {
+            let mut emit = |e: &AgentEvent| {
+                if let AgentEvent::Plan { .. } = e {
+                    events.push(json!(null));
+                }
+            };
+            close_checklist_at_turn_end(base, base, "chat-9", &mut emit);
+        }
+        assert!(events.is_empty(), "a finished checklist emits nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn edit_target_event_serializes_target_action_name_and_path() {
         let v = AgentEvent::EditTarget {
             target: "plugin".into(),
@@ -9577,6 +9630,45 @@ done
         );
     }
 
+    /// A CODE turn must reach the shipped `Test UI` harness before touching the
+    /// frontend, and must NOT pay for it on a turn that touches no UI at all.
+    ///
+    /// The rule is the only place this obligation reaches the model:
+    /// `appstate::system_prompts` is display-only, and `test-ui.md`'s keywords
+    /// only help when the request happens to name the skill.
+    #[test]
+    fn code_turns_load_the_test_ui_skill_and_chat_turns_never_do() {
+        let root = "/tmp/ws";
+        for mode in ["build", "plan", "ask"] {
+            let p = default_system_prompt("code", mode, root);
+            assert!(
+                p.contains("`slug=builtin-plugin`") && p.contains("`skill=Test UI`"),
+                "code/{mode} must name the exact load_plugin call for the UI harness"
+            );
+            // The counter-trigger matters as much as the trigger: without it the
+            // model loads the skill on a pure-backend turn and wastes a round.
+            assert!(
+                p.contains("has nothing to load"),
+                "code/{mode} must say when NOT to load it, or every turn pays for it"
+            );
+        }
+        // A chat turn writes documents, not app UI: no harness obligation.
+        for mode in ["build", "plan", "ask"] {
+            let p = default_system_prompt("chat", mode, root);
+            assert!(
+                !p.contains("Test UI"),
+                "chat/{mode} must not be told to run a renderer harness"
+            );
+        }
+        // The rule rides the TAIL, so it may not disturb the cached body.
+        let body = |p: &str| p.split("Workspace root:").next().unwrap_or_default().to_string();
+        assert_eq!(
+            body(&default_system_prompt("code", "build", root)),
+            body(&default_system_prompt("chat", "build", root)),
+            "the UI rule belongs to the per-run_mode tail, not the shared body"
+        );
+    }
+
     /// The concrete refused-shape list must reach EVERY mode, from the shared
     /// body — not from a per-mode tail.
     ///
@@ -9766,7 +9858,7 @@ done
         }
         let mut seen = std::collections::HashSet::new();
         // Keep only the newest round, cut everything older to 100 chars.
-        fold_with(&mut messages, &mut seen, 1, 100, 100, 100);
+        fold_with(&mut messages, &mut seen, 1, 100, 100, 100, 1, 100);
 
         let stale = messages[1]["content"].as_str().unwrap();
         assert!(
@@ -9787,7 +9879,7 @@ done
 
         // Folding is idempotent: a second pass changes nothing.
         let before = stale.to_string();
-        fold_with(&mut messages, &mut seen, 1, 100, 100, 100);
+        fold_with(&mut messages, &mut seen, 1, 100, 100, 100, 1, 100);
         assert_eq!(messages[1]["content"].as_str().unwrap(), before);
     }
 

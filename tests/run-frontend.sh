@@ -107,6 +107,8 @@ transcribe|tests/transcribe.test.ts|--packages=external --external:electron
 voice|tests/voice.test.ts|-
 liveVoiceLease|tests/liveVoiceLease.test.ts|
 webResults|tests/webResults.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
+settingsTabRouting|tests/settingsTabRouting.test.ts|-
+telegramMenu|tests/telegramMenu.test.ts|-
 engineBadge|tests/engineBadge.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
 inlineRetry|tests/inlineRetry.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 streamChatReconnect|tests/streamChatReconnect.test.ts|--packages=external --external:electron
@@ -187,6 +189,7 @@ reviewAccordion|tests/reviewAccordion.ssr.test.tsx|--jsx=automatic --packages=ex
 diffSearch|tests/diffSearch.test.ts|-
 uncommitted|tests/uncommitted.test.ts|--packages=external --external:electron
 tts|tests/tts.test.ts|--packages=external --external:electron
+ttsPlayback|tests/ttsPlayback.test.ts|--packages=external --external:electron
 schedule|tests/schedule.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --loader:.mp3=file --external:electron
 fetchModels|tests/SettingsModal.fetchModels.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 chatLag|tests/chatLag.test.ts|--packages=external --external:electron

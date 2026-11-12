@@ -977,6 +977,15 @@ ceiling; clamped to {timeout}s (long jobs must use background=true)"
                     out.push_str(&format!("\n=== {label} → REFUSED ===\n{reason}\n"));
                     continue;
                 }
+                // Already answered by the agent loop before dispatch: a tool
+                // whose handler needs the turn's chat id or emitter
+                // (`update_plan`) is executed in place there and handed here as
+                // text. Echo it under the same label so the op keeps its slot
+                // in the result and never reaches the "not available" arm.
+                if let Some(answered) = op["answered"].as_str() {
+                    out.push_str(&format!("\n=== {label} ===\n{answered}\n"));
+                    continue;
+                }
                 if is_batch_tool(&tool) {
                     out.push_str(&format!(
                         "\n=== {label} → REFUSED ===\nnested {BATCH_TOOL} is not allowed — one level only\n"

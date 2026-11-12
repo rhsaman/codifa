@@ -198,6 +198,8 @@ pub(super) fn fold_with(
     explore_budget: usize,
     result_budget: usize,
     min_result_chars: usize,
+    old_boundary_rounds: usize,
+    old_budget: usize,
 ) -> (usize, usize) {
     // A "round" is one `assistant` message carrying tool_calls, together with
     // the `tool` results that follow it. The boundary is the FIRST of the last
@@ -245,24 +247,52 @@ pub(super) fn fold_with(
     // user steer.)
     let mut removed_chars = 0usize;
     let mut folded = 0usize;
-    for m in messages[..cut].iter_mut() {
+    // The OLD zone: results older than `old_boundary_rounds` rounds. Traced
+    // (mwbmxr0r, 12 Nov): a 151-round turn plateaued at ~103K input tokens per
+    // round because HUNDREDS of already-folded 2000-char stubs accumulated —
+    // the head of a result 10 rounds old is dead weight the model will never
+    // re-read (re-access is one cheap tool call). Everything in the old zone
+    // shrinks to `old_budget` (200 chars) — reachability stays via the marker.
+    let old_cut = if rounds.len() > old_boundary_rounds {
+        rounds[rounds.len() - old_boundary_rounds]
+    } else {
+        0
+    };
+    for (mi, m) in messages[..cut].iter_mut().enumerate() {
         if m["role"] != "tool" { continue; }
-        // Skip already-folded stubs (idempotence).
-        if m["content"].as_str().is_some_and(|c| c.contains(MAIN_FOLD_MARKER)) { continue; }
         let meta = m["tool_call_id"].as_str().and_then(|id| call_meta.get(id));
         let is_explore = meta.is_some_and(|(name, _)| name == "explore");
-        let budget = if is_explore { explore_budget } else { result_budget };
+        // Zone by message index: `i < old_cut` is the OLD zone (its results
+        // predate the old boundary round); the rest is the normal zone.
+        let in_old_zone = mi < old_cut && !is_explore;
+        let (budget, is_resizable_stub) = if in_old_zone {
+            // Old zone: EVERYTHING (already-folded stubs included) re-truncates
+            // to the short pointer — the idempotence guard below only applies
+            // outside it.
+            (old_budget, true)
+        } else if is_explore {
+            (explore_budget, false)
+        } else {
+            (result_budget, false)
+        };
+        let Some(content) = m["content"].as_str().map(String::from) else { continue };
+        let old_chars = content.chars().count();
+        // Outside the old zone the marker means "already folded" — idempotent
+        // skip. Inside it the marker is RE-truncated down to the short stub.
+        if !is_resizable_stub {
+            if content.contains(MAIN_FOLD_MARKER) { continue; }
+        }
         // `min_result_chars` is the ELIGIBILITY floor, separate from the head
         // size: the oversized pass wants "fold only when the result alone is
         // worth a fold" (>= 8K chars) while still leaving the SHORT stub head,
         // and the gated passes pass their own budget here so nothing changes.
-        let eligible_below = if is_explore {
+        let eligible_below = if in_old_zone {
+            old_budget
+        } else if is_explore {
             budget
         } else {
             budget.max(min_result_chars)
         };
-        let Some(content) = m["content"].as_str().map(String::from) else { continue };
-        let old_chars = content.chars().count();
         if old_chars <= eligible_below { continue; }
         // Char-boundary-safe truncation: byte slicing panics (and with
         // panic=abort kills the app) on a multi-byte Persian character.
@@ -356,6 +386,8 @@ pub(super) fn fold_stale_tool_results(
         MAIN_FOLD_EXPLORE_CHARS,
         MAIN_FOLD_RESULT_CHARS,
         MAIN_FOLD_RESULT_CHARS,
+        FOLD_OLD_BOUNDARY_ROUNDS,
+        FOLD_OLD_STUB_CHARS,
     )
 }
 
@@ -376,6 +408,8 @@ pub(super) fn fold_subagent_tool_results(
         SUB_FOLD_RESULT_CHARS,
         SUB_FOLD_RESULT_CHARS,
         SUB_FOLD_RESULT_CHARS,
+        SUB_FOLD_KEEP_ROUNDS + 4,
+        FOLD_OLD_STUB_CHARS,
     )
 }
 
@@ -403,6 +437,8 @@ pub(super) fn fold_oversized_search_results(
         usize::MAX,
         MAIN_FOLD_RESULT_CHARS,
         FOLD_OVERSIZED_RESULT_CHARS,
+        usize::MAX,
+        0,
     )
 }
 

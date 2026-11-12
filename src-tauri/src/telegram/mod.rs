@@ -64,11 +64,6 @@ pub fn api_base(cfg: &Value) -> String {
         .to_string()
 }
 
-/// Should the reply also be spoken (TTS)?
-fn voice_replies(cfg: &Value) -> bool {
-    cfg.get("voiceReplies").and_then(Value::as_bool).unwrap_or(false)
-}
-
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -92,6 +87,12 @@ pub fn start(data_root: PathBuf) {
             // skipping one. `get_updates` is asked to drop the backlog first.
             let mut offset: i64 = 0;
             let mut first_pass = true;
+            // Token whose `/` menu was already published: Telegram keeps the
+            // list server-side, so re-sending it every poll would be pure noise.
+            // The key includes the COMMAND LIST too: an update that adds a
+            // command must publish it, otherwise the phone's `/` menu stays on
+            // the old set forever because the token never changed.
+            let mut registered_for = String::new();
             loop {
                 if STOP.load(Ordering::Relaxed) {
                     return;
@@ -103,6 +104,31 @@ pub fn start(data_root: PathBuf) {
                     continue;
                 }
                 let api = Api::new(&token, &api_base(&cfg));
+                // Publish the `/` menu for this token. Without it Telegram has
+                // no command list and typing `/` shows nothing at all, even
+                // though every command already works. A failure retries on the
+                // next poll instead of blocking the loop.
+                //
+                // Both the table and its key are rebuilt per iteration: an
+                // install that starts with an empty list (or a bot whose menu
+                // was cleared from another client) must heal itself without an
+                // app restart, which is what a mount-time snapshot prevented.
+                let linked = linked_chat_ids(&data_root);
+                let mut menu_key = slash::commands(&data_root)
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                // A phone linked while the app runs needs its own scope
+                // published, so the linked chat ids belong in the key too.
+                for id in &linked {
+                    menu_key.push_str(&format!("|{id}"));
+                }
+                if registered_for != format!("{token}|{menu_key}") {
+                    if publish_menu(&api, &data_root, &linked).await.is_ok() {
+                        registered_for = format!("{token}|{menu_key}");
+                    }
+                }
                 if first_pass {
                     // Drop whatever queued up while the app was closed.
                     if let Ok(pending) = api.get_updates(-1, 0).await {
@@ -138,6 +164,39 @@ pub fn stop() {
 
 fn is_running() -> bool {
     !STOP.load(Ordering::Relaxed)
+}
+
+/// Every chat id of a linked account, so the menu can be published to each.
+fn linked_chat_ids(data_root: &Path) -> Vec<i64> {
+    links::list(data_root)
+        .iter()
+        .filter_map(|l| l.get("chat_id").and_then(Value::as_i64))
+        .collect()
+}
+
+/// Publish the `/` menu everywhere Telegram may look for it.
+///
+/// The account-wide default alone is NOT enough: Telegram resolves the command
+/// list from the most specific scope that exists, so a per-chat entry left
+/// behind by an earlier version (even an EMPTY one) shadows the default and
+/// leaves that phone with no menu. Every linked chat therefore gets the list
+/// explicitly, and the stale group-wide entry is dropped rather than rewritten.
+async fn publish_menu(api: &Api, data_root: &Path, linked: &[i64]) -> Result<(), String> {
+    let menu = slash::commands(data_root);
+    api.set_my_commands(&menu).await?;
+    // `all_private_chats` is WRITTEN, not deleted. Deleting only removes the
+    // scope this install knows about, so an empty entry left behind by another
+    // client (or an older build) keeps shadowing the default and that phone
+    // shows no menu at all. Writing the list into every private chat makes the
+    // resolution order irrelevant.
+    let _ = api
+        .set_my_commands_in(Some(json!({ "type": "all_private_chats" })), &menu)
+        .await;
+    for chat_id in linked {
+        let scope = json!({ "type": "chat", "chat_id": chat_id });
+        let _ = api.set_my_commands_in(Some(scope), &menu).await;
+    }
+    api.set_chat_menu_button().await
 }
 
 /// Dispatch one update: either a button press or an incoming message.
@@ -200,6 +259,21 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
         let _ = api
             .send_message(chat_id, &gates::clip(&reply.text), reply.keyboard)
             .await;
+        // A plugin's own `/<slug>` command carries a prompt: run it as a real
+        // turn so the bundle actually does its job instead of only greeting.
+        if let Some(prompt) = reply.prompt {
+            run_message(
+                data_root,
+                api,
+                cfg,
+                user_id,
+                chat_id,
+                Value::Null,
+                prompt,
+                link,
+            )
+            .await;
+        }
         return;
     }
 
@@ -207,10 +281,14 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
 }
 
 /// A plain message (text, photo, document or voice) becomes one agent turn.
+///
+/// Returns whether this turn was driven by a VOICE note, so the reply can mirror
+/// it: a message you speak gets an answer you can listen to, with no setting to
+/// turn on.
 async fn run_message(
     data_root: &Path,
     api: &Api,
-    cfg: &Value,
+    _cfg: &Value,
     user_id: i64,
     chat_id: i64,
     msg: Value,
@@ -220,13 +298,19 @@ async fn run_message(
     let mut prompt = text.trim().to_string();
     let mut images: Vec<String> = Vec::new();
     let mut attachments: Vec<String> = Vec::new();
+    // A spoken message is answered with a spoken reply: the medium the user
+    // chose is the medium they get back. Nothing to configure.
+    let mut spoken = false;
 
     // A voice note is transcribed with the SAME STT provider the composer uses.
     if let Some(voice) = msg.get("voice").or_else(|| msg.get("audio")) {
         if let Some(file_id) = voice.get("file_id").and_then(Value::as_str) {
             match api.fetch_file(file_id).await {
                 Ok(bytes) => match media::transcribe(data_root, bytes, "voice.ogg").await {
-                    Ok(t) => prompt = t,
+                    Ok(t) => {
+                        prompt = t;
+                        spoken = true;
+                    }
                     Err(e) => {
                         let _ = api.send_message(chat_id, &format!("🎙 {e}"), None).await;
                         return;
@@ -347,8 +431,17 @@ async fn run_message(
     if !answer.trim().is_empty() {
         let _ = chat::append(data_root, &root, &chat_id_field, "assistant", &answer, None);
         emit_chat_changed(&root, &chat_id_field);
-        send_long(api, chat_id, &answer).await;
-        if voice_replies(cfg) {
+        // The stored transcript keeps `codifa-media://` (the desktop renders it
+        // as a clickable chip), but Telegram cannot open that scheme: flatten
+        // it for the phone and attach the REAL file underneath, so the reply is
+        // the file the user asked for and not a dead link.
+        let files = media::answer_files(data_root, &chat_id_field, &answer);
+        send_long(api, chat_id, &media::plain_refs(&answer)).await;
+        send_files(api, chat_id, &files).await;
+        // Answer in kind: a voice message gets a voice note too. `synthesize`
+        // returns Err when no TTS provider is configured, and then the text
+        // reply above is the whole answer — never a second error message.
+        if spoken {
             if let Ok((bytes, mime, ext)) = media::synthesize(data_root, &answer).await {
                 let name = format!("answer.{ext}");
                 let _ = api
@@ -356,6 +449,56 @@ async fn run_message(
                     .await;
             }
         }
+    }
+}
+
+/// Attach every file the answer produced as a real Telegram document/photo.
+///
+/// A path in the text is useless on a phone, so the bytes themselves are sent.
+/// Anything over the Bot API's 50 MB cap, or a photo Telegram refuses, is
+/// reported by name instead of being dropped without a word.
+async fn send_files(api: &Api, chat_id: i64, files: &[std::path::PathBuf]) {
+    for path in files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if meta.len() > media::FILE_LIMIT {
+            let _ = api
+                .send_message(
+                    chat_id,
+                    &format!(
+                        "⚠️ فایل <code>{}</code> بزرگ‌تر از سقف ۵۰ مگابایتی تلگرام است و ارسال نشد.",
+                        gates::esc(&name)
+                    ),
+                    None,
+                )
+                .await;
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mime = media::mime_of(path);
+        // A still image goes as a photo so it previews inline; a GIF or any
+        // other file stays a document, which keeps it byte-for-byte intact.
+        let is_photo = mime.starts_with("image/")
+            && !name.to_ascii_lowercase().ends_with(".gif");
+        if is_photo {
+            let sent = api
+                .send_media("sendPhoto", "photo", chat_id, &name, mime, bytes.clone(), None)
+                .await;
+            if sent.is_ok() {
+                continue;
+            }
+        }
+        let _ = api
+            .send_media("sendDocument", "document", chat_id, &name, mime, bytes, None)
+            .await;
     }
 }
 
@@ -520,6 +663,30 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
             let _ = api
                 .send_message(chat_id, "✅ چت تازه ساخته شد. پیام بعدی همان‌جا می‌رود.", None)
                 .await;
+        }
+        Callback::Sub(cmd, sub) => {
+            // A sub-menu button IS the typed command: it goes back through the
+            // same dispatcher, so a press can never do something typing cannot.
+            let _ = api.answer_callback_query(cb_id, None).await;
+            let link = links::get(data_root, user_id).unwrap_or(Value::Null);
+            let typed = format!("/{cmd} {sub}");
+            let reply = slash::handle(data_root, user_id, &link, &typed).await;
+            let _ = api
+                .send_message(chat_id, &gates::clip(&reply.text), reply.keyboard)
+                .await;
+            if let Some(prompt) = reply.prompt {
+                run_message(
+                    data_root,
+                    api,
+                    &Value::Null,
+                    user_id,
+                    chat_id,
+                    Value::Null,
+                    prompt,
+                    link,
+                )
+                .await;
+            }
         }
         Callback::Noop => {
             let _ = api.answer_callback_query(cb_id, None).await;

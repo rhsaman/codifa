@@ -156,6 +156,29 @@ pub fn prime_key(app: &tauri::AppHandle) {
     }
 }
 
+/// Prime the install key from the data root alone — no `AppHandle` needed.
+///
+/// The key file lives outside the data root (per-OS app-data dir), so callers
+/// without a handle — a live integration test — pass its path explicitly.
+#[doc(hidden)]
+#[allow(dead_code)]
+pub fn prime_key_file(key_file: &std::path::Path) {
+    if let Ok(g) = CACHED_KEY.lock() {
+        if g.is_some() {
+            return;
+        }
+    }
+    let Some(b64) = fs::read_to_string(key_file)
+        .ok()
+        .and_then(|raw| raw.trim().strip_prefix(PREFIX_PLAIN).map(str::to_string))
+    else {
+        return;
+    };
+    if let Ok(mut g) = CACHED_KEY.lock() {
+        *g = Some(b64);
+    }
+}
+
 fn cached_key() -> Option<String> {
     CACHED_KEY.lock().ok().and_then(|g| g.clone())
 }

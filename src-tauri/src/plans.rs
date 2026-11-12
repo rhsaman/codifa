@@ -257,11 +257,18 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
                 .get("status")
                 .and_then(|s| s.as_str())
                 .unwrap_or("pending")
+                .trim()
                 .to_lowercase();
-            let status = if matches!(status.as_str(), "pending" | "in_progress" | "completed") {
-                status
-            } else {
-                "pending".into()
+            // The panel ticks a row only on the exact word `completed`, so a
+            // model that wrote `done` finished the work and left the box empty.
+            // Fold the spellings it actually emits onto the three canonical
+            // states instead of silently demoting them to `pending`.
+            let status = match status.as_str() {
+                "completed" | "complete" | "done" | "finished" | "closed" | "resolved" | "true"
+                | "x" | "✓" => "completed",
+                "in_progress" | "in-progress" | "inprogress" | "running" | "started" | "doing"
+                | "active" | "wip" => "in_progress",
+                _ => "pending",
             };
             Some(json!({"content": content, "status": status}))
         })

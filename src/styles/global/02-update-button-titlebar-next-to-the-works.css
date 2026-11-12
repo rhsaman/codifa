@@ -753,36 +753,6 @@
   font-size: 12px;
 }
 
-.chat-window-ws {
-  flex: 0 1 auto;
-  display: inline-flex;
-  align-items: center;
-  min-width: 0;
-  max-width: 38%;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--ws, var(--accent)) 30%, transparent);
-  background: color-mix(in srgb, var(--ws, var(--accent)) 10%, transparent);
-  color: var(--text-dim);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.5;
-  white-space: nowrap;
-  cursor: default;
-}
-
-.chat-window-head.focused .chat-window-ws {
-  color: var(--text);
-  border-color: color-mix(in srgb, var(--ws, var(--accent)) 45%, transparent);
-  background: color-mix(in srgb, var(--ws, var(--accent)) 14%, transparent);
-}
-
-.chat-window-ws-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .chat-window-close,
 .chat-window-minimize {
   flex: 0 0 auto;

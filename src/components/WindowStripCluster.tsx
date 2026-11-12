@@ -8,8 +8,8 @@ import { RunModeSwitch } from "./RunModeSwitch";
  *  lights. Left to right: the update pill (only when a newer version exists),
  *  the sidebar toggle, then the Chat/Code persona switch.
  *
- *  Settings does NOT live here — it sits on the app bar's right end, directly
- *  right of the wallet chip (see `#titlebar-right` in App.tsx).
+ *  Settings does NOT live here — it sits in the sidebar footer, right of the
+ *  Telegram shortcut (see `foot` in Sidebar.tsx).
  *
  *  The strip sets `data-compact` by MEASURING its host, because the sidebar is
  *  drag-resizable and a viewport media query cannot see that. No step ever hides

@@ -235,7 +235,9 @@ console.log('۴) first chunk solo, the rest packed + natural gap:')
     seenTexts[1],
   )
   const gap = MockAudio.instances.length >= 2 ? MockAudio.instances[1].playedAt - MockAudio.instances[0].playedAt : -1
-  check('natural pause between chunks', gap >= 300, gap)
+  // The boundary costs exactly the pause reserved for it — a natural break, not
+  // the 350 ms sleep the queue used to insert on top of the request latency.
+  check('natural pause between chunks', gap >= 150 && gap < 400, gap)
   stopTts()
 }
 

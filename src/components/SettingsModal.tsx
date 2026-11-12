@@ -256,6 +256,22 @@ export function SettingsModal({
   })
 
   const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram'>(initialTab as any || 'providers')
+  // `initialTab` is a mount-time snapshot, so a shortcut fired while the modal
+  // is ALREADY mounted (the sidebar footer glyphs) could not move the tab. The
+  // store value is reactive: follow it whenever it CHANGES.
+  //
+  // The first render must be skipped: `settingsTab` still holds whatever the
+  // last open used (often 'providers'), and an unconditional effect would stomp
+  // the `initialTab` we were just mounted with — which is exactly how a deep
+  // link to ?tab=telegram landed on Providers.
+  const requestedTab = useStore((s) => s.settingsTab)
+  const lastRequestedTab = useRef(requestedTab)
+  useEffect(() => {
+    if (lastRequestedTab.current === requestedTab) return
+    lastRequestedTab.current = requestedTab
+    if (requestedTab) setTab(requestedTab as typeof tab)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requestedTab])
   // Search Console OAuth (Settings → Auth) — the ONLY Google sign-in. Gemini
   // models authenticate with an API key like every other provider.
   const searchConsole = useStore((s) => s.searchConsole)

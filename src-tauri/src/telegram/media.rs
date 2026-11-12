@@ -71,173 +71,457 @@ fn settings_of(data_root: &Path) -> Value {
     doc
 }
 
-/// `(kind, base_url, api_key, model)` for a media slot, mirroring how the
-/// renderer resolves `sttProviderId` / `ttsProviderId`.
-fn media_target(
-    settings: &Value,
-    slot_key: &str,
-    model_key: &str,
-) -> Option<(String, String, String, String)> {
-    let id = settings
-        .get(slot_key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())?;
-    let provider = settings
+/// Telegram's Bot API refuses any upload above 50 MB, so a bigger output is
+/// reported instead of being read into memory and rejected at the end.
+pub const FILE_LIMIT: u64 = 50 * 1024 * 1024;
+
+/// Ordered STT rungs for this install: the primary slot first, then every
+/// configured fallback, exactly the ladder the renderer walks.
+///
+/// Without it a failing primary turned every voice note into an error even
+/// though a working fallback was configured — which is why the composer could
+/// transcribe while a Telegram voice note could not: the app retried down the
+/// ladder and this path gave up on the first rung.
+pub fn stt_ladder(settings: &Value) -> Vec<crate::media_gen::MediaTarget> {
+    let providers: std::collections::HashMap<String, Value> = settings
         .get("providers")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|p| p.get("id").and_then(Value::as_str) == Some(id))?;
-    let kind = provider
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("custom")
-        .to_string();
-    let base = provider
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim_end_matches('/')
-        .to_string();
-    if base.is_empty() {
-        return None;
-    }
-    let key = provider
-        .get("apiKey")
-        .and_then(Value::as_str)
-        .map(String::from)
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| {
-            provider
-                .get("apiKeys")
-                .and_then(Value::as_array)
-                .and_then(|a| a.iter().filter_map(Value::as_str).find(|k| !k.trim().is_empty()))
-                .map(String::from)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    p.get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| (id.to_string(), p.clone()))
+                })
+                .collect()
         })
         .unwrap_or_default();
-    let model = settings
-        .get(model_key)
+    let id = settings
+        .get("sttProviderId")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    Some((kind, base, key, model))
+        .unwrap_or_default();
+    let model = settings
+        .get("sttModel")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let fallbacks = settings
+        .get("sttFallbacks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut ladder = crate::media_gen::media_ladder(id, model, &fallbacks, &providers);
+    // A rung with no model of its own still has to name one: Whisper is the
+    // OpenAI-compatible default every STT endpoint accepts.
+    for rung in &mut ladder {
+        if rung.model.trim().is_empty() {
+            rung.model = "whisper-1".to_string();
+        }
+    }
+    ladder
 }
 
-/// Transcribe a voice note through the configured STT provider.
-pub async fn transcribe(
-    data_root: &Path,
-    bytes: Vec<u8>,
-    filename: &str,
+/// One transcription attempt against ONE rung of the ladder.
+///
+/// Mirrors the composer's `/transcribe` request byte for byte: the clip's name
+/// and MIME come from SNIFFING its first bytes, and no field beyond
+/// `file`/`model`/`language`/`temperature` is sent. Telegram names every voice
+/// note `voice.oga`, so trusting the supplied name made the gateway decode OGG
+/// bytes with the wrong parser — and the extra `response_format` the app never
+/// sends was rejected outright by strict OpenAI-compatible gateways.
+async fn transcribe_rung(
+    target: &crate::media_gen::MediaTarget,
+    bytes: &[u8],
+    lang: &str,
 ) -> Result<String, String> {
-    let settings = settings_of(data_root);
-    let (kind, base, key, model) = media_target(&settings, "sttProviderId", "sttModel")
-        .ok_or_else(|| "STT تنظیم نشده — در Settings → Media Providers یک سرویس تبدیل گفتار انتخاب کنید.".to_string())?;
-    let model = if model.trim().is_empty() {
-        "whisper-1".to_string()
+    let key = target
+        .keys
+        .iter()
+        .find(|k| !k.trim().is_empty())
+        .cloned()
+        .unwrap_or_default();
+    // Greedy decoding keeps the same clip from coming back as a different word
+    // on a retry, and only the Whisper family understands the field.
+    let temperature = if target.model.to_ascii_lowercase().contains("whisper") {
+        "0"
     } else {
-        model
+        ""
     };
-    let mut key = key;
-    if key.trim().is_empty() {
-        key = crate::providers::env_key(&kind, "");
-    }
-    let part = reqwest::multipart::Part::bytes(bytes)
-        .file_name(filename.to_string())
-        .mime_str("audio/ogg")
-        .map_err(|e| e.to_string())?;
-    let mut form = reqwest::multipart::Form::new()
-        .part("file", part)
-        .text("model", model);
-    let lang = settings
-        .get("sttLanguage")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !lang.is_empty() {
-        form = form.text("language", lang);
-    }
-    let mut req = crate::llm::http_client()
-        .post(format!("{base}/audio/transcriptions"))
-        .timeout(std::time::Duration::from_secs(120))
-        .multipart(form);
-    if !key.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", key.trim()));
-    }
-    let res = req.send().await.map_err(|e| format!("STT: {e}"))?;
-    let status = res.status();
-    let body = res.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let clean = crate::media::strip_tags(&body);
-        return Err(format!(
-            "STT failed ({}): {}",
-            status.as_u16(),
-            clean.chars().take(200).collect::<String>()
-        ));
-    }
-    let parsed: Value = serde_json::from_str(&body).map_err(|e| format!("STT: {e}"))?;
-    let text = parsed
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let text = crate::media::forward_transcribe(
+        &target.base_url,
+        &target.kind,
+        &key,
+        &target.model,
+        lang,
+        "",
+        temperature,
+        bytes.to_vec(),
+    )
+    .await?;
     if text.is_empty() {
         return Err("چیزی شنیده نشد.".into());
     }
     Ok(text)
 }
 
-/// Synthesize a spoken answer. Returns `(bytes, mime, extension)`.
-pub async fn synthesize(
+/// Transcribe a voice note, walking the same fallback ladder as the composer.
+///
+/// Every rung is tried in order and the LAST error is returned only when all of
+/// them failed, so one broken gateway no longer hides a working provider.
+pub async fn transcribe(
     data_root: &Path,
-    text: &str,
-) -> Result<(Vec<u8>, String, String), String> {
+    bytes: Vec<u8>,
+    _filename: &str,
+) -> Result<String, String> {
     let settings = settings_of(data_root);
-    let (kind, base, key, model) =
-        media_target(&settings, "ttsProviderId", "ttsModel").ok_or_else(|| {
-            "TTS تنظیم نشده — در Settings → Media Providers یک سرویس گفتار انتخاب کنید."
-                .to_string()
-        })?;
-    let mut key = key;
-    if key.trim().is_empty() {
-        key = crate::providers::env_key(&kind, "");
+    let ladder = stt_ladder(&settings);
+    if ladder.is_empty() {
+        return Err(
+            "STT تنظیم نشده — در Settings → Media Providers یک سرویس تبدیل گفتار انتخاب کنید."
+                .to_string(),
+        );
     }
-    let mut payload = serde_json::json!({ "input": text });
-    if !model.trim().is_empty() {
-        payload["model"] = serde_json::json!(model.trim());
-    }
-    let voice = settings
-        .get("ttsVoice")
+    let lang = settings
+        .get("sttLanguage")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim()
         .to_string();
-    if !voice.is_empty() {
-        payload["voice"] = serde_json::json!(voice);
+    let mut last = String::from("STT failed");
+    let mut tried: Vec<String> = Vec::new();
+    for target in &ladder {
+        match transcribe_rung(target, &bytes, &lang).await {
+            Ok(text) => return Ok(text),
+            Err(e) => {
+                // Every rung's own error is kept: returning only the last one
+                // hid a working fallback behind an unrelated final failure.
+                tried.push(format!("{} model={}: {e}", target.base_url, target.model));
+                last = e;
+            }
+        }
     }
-    let mut req = crate::llm::http_client()
-        .post(format!("{base}/audio/speech"))
-        .timeout(std::time::Duration::from_secs(120))
-        .json(&payload);
-    if !key.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", key.trim()));
+    Err(format!(
+        "{last}\n\nهمه‌ی {} سرویس تبدیل گفتار شکست خوردند:\n{}",
+        tried.len(),
+        tried.join("\n")
+    ))
+}
+
+/// Walk the STT ladder and report EVERY rung's outcome, one line each.
+///
+/// `transcribe` returns only the last failure, which hides which rung broke.
+/// This is the diagnosis hook a live test prints when a voice note misbehaves.
+#[doc(hidden)]
+#[cfg(test)]
+pub async fn diagnose_ladder(data_root: &Path, bytes: &[u8]) -> Vec<String> {
+    let settings = settings_of(data_root);
+    let ladder = stt_ladder(&settings);
+    if ladder.is_empty() {
+        return vec!["no STT rung configured".to_string()];
     }
-    let res = req.send().await.map_err(|e| format!("TTS: {e}"))?;
-    if !res.status().is_success() {
-        let body = res.text().await.unwrap_or_default();
-        let clean = crate::media::strip_tags(&body);
-        return Err(format!(
-            "TTS failed: {}",
-            clean.chars().take(200).collect::<String>()
-        ));
+    let lang = settings
+        .get("sttLanguage")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let (name, mime) = crate::media::sniff_audio_upload(bytes);
+    let mut out = Vec::new();
+    for target in &ladder {
+        let label = format!(
+            "{} model={} upload={name}/{mime}",
+            target.base_url, target.model
+        );
+        let line = match transcribe_rung(target, bytes, &lang).await {
+            Ok(text) => format!("{label} -> OK {text:?}"),
+            Err(e) => format!("{label} -> {e}"),
+        };
+        out.push(line);
     }
-    let mime = res
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| "audio/mpeg".to_string());
+    out
+}
+
+/// MIME type for a file the agent produced, chosen by extension so Telegram
+/// shows it as the right document instead of an opaque blob.
+pub fn mime_of(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "csv" => "text/csv",
+        "txt" | "md" => "text/plain",
+        "json" => "application/json",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "mp4" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "ogg" => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer a phone receives must not contain a `codifa-media://` link:
+    /// Telegram cannot open that scheme, so it stayed a dead link and the user
+    /// never got the file. The flattening keeps the NAME and drops the scheme.
+    #[test]
+    fn media_refs_are_flattened_for_the_phone() {
+        let text = "فایل آماده شد: [دانلود](codifa-media://media/c1/deck.pptx)";
+        assert_eq!(plain_refs(text), "فایل آماده شد: [دانلود](deck.pptx)");
+    }
+
+    /// Both shapes an answer uses must be picked up: a markdown link and a bare
+    /// `codifa-media://` line, and neither may be truncated at the extension.
+    #[test]
+    fn every_media_ref_is_found() {
+        let text = "a codifa-media://media/c1/x.pptx b\n```\ncodifa-media://y.zip\n```";
+        let refs = refs_of(text);
+        assert!(refs.contains(&"codifa-media://media/c1/x.pptx".to_string()));
+        assert!(refs.contains(&"codifa-media://y.zip".to_string()));
+    }
+
+    /// A backticked ABSOLUTE path is how an agent usually names its output, so
+    /// it has to resolve too — but a slash command in the prose must not.
+    #[test]
+    fn absolute_paths_are_found_but_commands_are_not() {
+        let refs = refs_of("saved to `/Users/x/Desktop/deck.pptx` then /use 2");
+        assert_eq!(refs, vec!["/Users/x/Desktop/deck.pptx".to_string()]);
+    }
+
+    /// MIME by extension keeps a document recognizable on the phone instead of
+    /// arriving as an opaque blob.
+    #[test]
+    fn mime_follows_the_extension() {
+        assert_eq!(mime_of(Path::new("a.pptx")), "application/vnd.openxmlformats-officedocument.presentationml.presentation");
+        assert_eq!(mime_of(Path::new("a.PNG")), "image/png");
+        assert_eq!(mime_of(Path::new("a.unknown")), "application/octet-stream");
+    }
+
+    fn provider(id: &str, base: &str) -> Value {
+        serde_json::json!({
+            "id": id,
+            "kind": "custom",
+            "baseUrl": base,
+            "apiKeys": [format!("key-{id}")]
+        })
+    }
+
+    /// The ladder must be primary-then-fallbacks, exactly `buildTtsChain`.
+    #[test]
+    fn the_tts_ladder_walks_primary_then_every_fallback() {
+        let settings = serde_json::json!({
+            "ttsProviderId": "a",
+            "ttsModel": "m-a",
+            "ttsVoice": "v-a",
+            "providers": [provider("a", "http://a"), provider("b", "http://b")],
+            "ttsFallbacks": [{ "providerId": "b", "model": "m-b" }]
+        });
+        let ladder = tts_ladder(&settings);
+        assert_eq!(ladder.len(), 2, "primary + one fallback");
+        assert_eq!(ladder[0].0.model, "m-a");
+        assert_eq!(ladder[0].1, "v-a");
+        assert_eq!(ladder[1].0.model, "m-b");
+    }
+
+    /// A fallback naming its OWN voice keeps it; one naming none sends NO voice,
+    /// exactly what `buildTtsChain` does (it passes `fb.voice`, which is
+    /// `undefined`). Inheriting the slot voice sent a voice id the fallback
+    /// provider did not own, turning a working rung into another failure.
+    #[test]
+    fn a_fallback_uses_its_own_voice_and_inherits_nothing() {
+        let settings = serde_json::json!({
+            "ttsProviderId": "a",
+            "ttsVoice": "slot-voice",
+            "providers": [provider("a", "http://a"), provider("b", "http://b")],
+            "ttsFallbacks": [
+                { "providerId": "b", "model": "m-b", "voice": "own-voice" }
+            ]
+        });
+        assert_eq!(tts_ladder(&settings)[1].1, "own-voice", "its own voice must win");
+
+        let no_voice = serde_json::json!({
+            "ttsProviderId": "a",
+            "ttsVoice": "slot-voice",
+            "providers": [provider("a", "http://a"), provider("b", "http://b")],
+            "ttsFallbacks": [{ "providerId": "b", "model": "m-b" }]
+        });
+        assert_eq!(
+            tts_ladder(&no_voice)[1].1,
+            "",
+            "a fallback without a voice must not inherit the slot voice"
+        );
+    }
+
+    /// A slot naming a deleted provider contributes no rung instead of panicking.
+    #[test]
+    fn a_ladder_skips_providers_that_no_longer_exist() {
+        let settings = serde_json::json!({
+            "ttsProviderId": "gone",
+            "providers": [provider("a", "http://a")],
+            "ttsFallbacks": [{ "providerId": "a", "model": "m-a" }]
+        });
+        let ladder = tts_ladder(&settings);
+        assert_eq!(ladder.len(), 1);
+        assert_eq!(ladder[0].0.base_url, "http://a");
+    }
+
+    /// The request must carry the SNIFFED mime, never a hard-coded `audio/ogg`:
+    /// Telegram names every voice note `voice.oga`, so trusting the name made
+    /// the gateway decode the wrong container.
+    #[test]
+    fn the_upload_name_and_mime_come_from_the_bytes() {
+        let ogg = b"OggS\0\x02\0\0\0\0\0\0\0\0";
+        assert_eq!(crate::media::sniff_audio_upload(ogg), ("clip.ogg", "audio/ogg"));
+        let webm = b"\x1a\x45\xdf\xa3\0\0\0\0\0\0\0\0";
+        assert_eq!(
+            crate::media::sniff_audio_upload(webm),
+            ("clip.webm", "audio/webm")
+        );
+        let mp3 = b"ID3\x03\0\0\0\0\0\0\0\0";
+        assert_eq!(
+            crate::media::sniff_audio_upload(mp3),
+            ("clip.mp3", "audio/mpeg")
+        );
+    }
+}
+
+/// Characters that end a bare path token inside prose or markdown.
+fn is_ref_end(c: char) -> bool {
+    c.is_whitespace() || "\"'`<>()[]{}|,،؛;".contains(c)
+}
+
+/// Every file reference in an answer: `codifa-media://` links plus the
+/// backticked absolute / `~/` paths an agent writes when it names its output.
+fn refs_of(text: &str) -> Vec<String> {
+    const SCHEME: &str = "codifa-media://";
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(SCHEME) {
+        let tail = &rest[i + SCHEME.len()..];
+        let end = tail.find(is_ref_end).unwrap_or(tail.len());
+        let tok = tail[..end].trim_matches(|c| c == '.' || c == '،');
+        if !tok.is_empty() {
+            out.push(format!("{SCHEME}{tok}"));
+        }
+        rest = &tail[end..];
+    }
+    // Inline code naming a path, never a slash command like `/use`.
+    for span in text.split('`').skip(1).step_by(2) {
+        let s = span.trim();
+        if (s.starts_with('~') || s.starts_with('/')) && s.contains('.') {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
+/// Candidate on-disk paths for one reference, most specific first: the virtual
+/// media path, this chat's media folder, the uploads folder, then an absolute
+/// or home-relative path the agent spelled out.
+fn resolve_ref(data_root: &Path, chat_id: &str, token: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let root = data_root.to_string_lossy().to_string();
+    let rel = token.trim_start_matches("codifa-media://").trim();
+    if !rel.is_empty() {
+        if let Ok(p) = crate::media_gen::resolve_media_virtual(&root, rel) {
+            out.push(p);
+        }
+        let base = Path::new(rel)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rel);
+        out.push(crate::media_gen::chat_media_dir(&root, chat_id).join(base));
+        out.push(data_root.join("uploads").join(base));
+    }
+    let trimmed = token.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            out.push(Path::new(&home).join(rest));
+        }
+    } else if trimmed.starts_with('/') {
+        out.push(PathBuf::from(trimmed));
+    }
+    out
+}
+
+/// The files a finished answer points at, resolved to real paths on disk.
+///
+/// Telegram cannot open a `codifa-media://` reference, so a reply that only
+/// named one left the phone with a link that does nothing. These are the files
+/// that get attached beside the text instead.
+pub fn answer_files(data_root: &Path, chat_id: &str, text: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for token in refs_of(text) {
+        for cand in resolve_ref(data_root, chat_id, &token) {
+            if cand.is_file() {
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// The answer with `codifa-media://` references reduced to bare file names.
+///
+/// The stored transcript keeps the scheme (the desktop renders it as a chip),
+/// only the Telegram copy is flattened — the file arrives as an attachment, so
+/// the dead link would be noise on a phone.
+pub fn plain_refs(text: &str) -> String {
+    const SCHEME: &str = "codifa-media://";
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(SCHEME) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i + SCHEME.len()..];
+        let end = tail.find(is_ref_end).unwrap_or(tail.len());
+        let tok = tail[..end].trim_matches(|c| c == '.' || c == '،');
+        let name = Path::new(tok)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(tok);
+        out.push_str(name);
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One synthesis attempt against ONE rung of the TTS ladder.
+async fn synthesize_rung(
+    target: &crate::media_gen::MediaTarget,
+    voice: &str,
+    text: &str,
+) -> Result<(Vec<u8>, String, String), String> {
+    let key = target
+        .keys
+        .iter()
+        .find(|k| !k.trim().is_empty())
+        .cloned()
+        .unwrap_or_default();
+    let (bytes, mime) = crate::media::forward_tts(
+        &target.base_url,
+        &target.kind,
+        &key,
+        &target.model,
+        voice,
+        text,
+    )
+    .await?;
     let ext = if mime.contains("ogg") || mime.contains("opus") {
         "ogg"
     } else if mime.contains("wav") {
@@ -248,10 +532,101 @@ pub async fn synthesize(
         "mp3"
     }
     .to_string();
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|e| format!("TTS body: {e}"))?
-        .to_vec();
     Ok((bytes, mime, ext))
 }
+
+/// Ordered TTS rungs for this install: the primary slot first, then every
+/// configured fallback, exactly the chain `buildTtsChain` builds in the app.
+///
+/// Each rung carries its OWN voice: a fallback that names none uses the slot
+/// default, never the primary's voice (a provider would reject a voice id it
+/// does not own, turning a working fallback into another failure).
+fn tts_ladder(settings: &Value) -> Vec<(crate::media_gen::MediaTarget, String)> {
+    let providers: std::collections::HashMap<String, Value> = settings
+        .get("providers")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|p| {
+                    p.get("id")
+                        .and_then(Value::as_str)
+                        .map(|id| (id.to_string(), p.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let voice = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let slot_voice = voice(settings.get("ttsVoice"));
+    let mut out: Vec<(crate::media_gen::MediaTarget, String)> = Vec::new();
+    let id = settings
+        .get("ttsProviderId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !id.is_empty() {
+        if let Some(cfg) = providers.get(id) {
+            let model = settings
+                .get("ttsModel")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(t) = crate::media_gen::target_from_cfg(cfg, model) {
+                out.push((t, slot_voice.clone()));
+            }
+        }
+    }
+    if let Some(fallbacks) = settings.get("ttsFallbacks").and_then(Value::as_array) {
+        for fb in fallbacks {
+            let fid = fb
+                .get("providerId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if fid.is_empty() {
+                continue;
+            }
+            let Some(cfg) = providers.get(fid) else { continue };
+            let model = fb.get("model").and_then(Value::as_str).unwrap_or_default();
+            let Some(t) = crate::media_gen::target_from_cfg(cfg, model) else {
+                continue;
+            };
+            // `buildTtsChain` hands a fallback its OWN voice — `undefined` when
+            // it names none — so nothing is inherited. Inheriting the slot voice
+            // sent a voice id the fallback provider did not own, turning a
+            // working rung into another failure.
+            out.push((t, voice(fb.get("voice"))));
+        }
+    }
+    out
+}
+
+/// Synthesize a spoken answer. Returns `(bytes, mime, extension)`.
+///
+/// Walks the whole TTS ladder, so one broken voice provider no longer silences
+/// the reply: the last error is reported only when every rung failed.
+pub async fn synthesize(
+    data_root: &Path,
+    text: &str,
+) -> Result<(Vec<u8>, String, String), String> {
+    let settings = settings_of(data_root);
+    let ladder = tts_ladder(&settings);
+    if ladder.is_empty() {
+        return Err(
+            "TTS تنظیم نشده — در Settings → Media Providers یک سرویس گفتار انتخاب کنید."
+                .to_string(),
+        );
+    }
+    let mut last = String::from("TTS failed");
+    for (target, voice) in &ladder {
+        match synthesize_rung(target, voice, text).await {
+            Ok(out) => return Ok(out),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+

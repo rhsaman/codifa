@@ -71,7 +71,7 @@ fn looks_like_html_error(text: &str) -> bool {
 /// webm/opus, but the upload carries no reliable name, and some STT gateways
 /// choose their decoder from the extension (`clip.wav` holding webm bytes is
 /// rejected with "could not process file").
-fn sniff_audio_upload(data: &[u8]) -> (&'static str, &'static str) {
+pub fn sniff_audio_upload(data: &[u8]) -> (&'static str, &'static str) {
     let head: &[u8] = &data[..data.len().min(12)];
     if head.starts_with(b"\x1a\x45\xdf\xa3") {
         return ("clip.webm", "audio/webm");
@@ -265,6 +265,141 @@ pub async fn transcribe(mp: Multipart) -> Response<Body> {
 // ---------------------------------------------------------------------------
 // TTS — POST /tts (JSON in, audio stream out)
 // ---------------------------------------------------------------------------
+
+/// Forward ONE clip to an OpenAI-compatible `/audio/transcriptions` endpoint.
+///
+/// This is the ONE request shape the app speaks. The desktop composer reaches
+/// it through `POST /transcribe`; the Telegram bridge calls it directly, once
+/// per ladder rung. Keeping a single implementation is what stops the two
+/// paths from drifting apart (the Telegram copy had grown an extra field the
+/// strict gateways rejected, so voice notes failed there but not in the app).
+pub async fn forward_transcribe(
+    base_url: &str,
+    provider_kind: &str,
+    key: &str,
+    model: &str,
+    lang: &str,
+    prompt: &str,
+    temperature: &str,
+    data: Vec<u8>,
+) -> Result<String, String> {
+    let mut key = key.trim().to_string();
+    if key.is_empty() {
+        key = crate::providers::env_key(provider_kind, "");
+    }
+    let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
+    let (filename, mime) = sniff_audio_upload(&data);
+    let part = reqwest::multipart::Part::bytes(data)
+        .file_name(filename.to_string())
+        .mime_str(mime)
+        .unwrap_or_else(|_| reqwest::multipart::Part::bytes(Vec::new()));
+    let mut form = reqwest::multipart::Form::new()
+        .part("file", part)
+        .text("model", model.to_string());
+    if !lang.is_empty() {
+        form = form.text("language", lang.to_string());
+    }
+    if !prompt.is_empty() {
+        form = form.text("prompt", prompt.to_string());
+    }
+    if !temperature.is_empty() {
+        form = form.text("temperature", temperature.to_string());
+    }
+    let mut req = crate::llm::http_client()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(MEDIA_TIMEOUT_SECS))
+        .multipart(form);
+    if !key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("remote transcription failed: {e}"))?;
+    let status = res.status();
+    let body = res.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let cleaned = strip_tags(&body);
+        return Err(if cleaned.is_empty() {
+            format!("remote transcription failed ({})", status.as_u16())
+        } else {
+            cleaned.chars().take(300).collect()
+        });
+    }
+    let parsed: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("remote transcription bad response: {e}"))?;
+    Ok(parsed
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string())
+}
+
+/// Synthesize speech through an OpenAI-compatible `/audio/speech` endpoint.
+///
+/// Shared by `POST /tts` (which streams it to the renderer) and the Telegram
+/// bridge (which walks its fallback ladder through it), so the fallback models
+/// and their voices behave exactly as they do in the app.
+pub async fn forward_tts(
+    base_url: &str,
+    provider_kind: &str,
+    key: &str,
+    model: &str,
+    voice: &str,
+    text: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let mut key = key.trim().to_string();
+    if key.is_empty() {
+        key = crate::providers::env_key(provider_kind, "");
+    }
+    // Skip empty model/voice: some providers reject unknown extra fields.
+    let mut payload = json!({ "input": text });
+    if !model.trim().is_empty() {
+        payload["model"] = json!(model.trim());
+    }
+    if !voice.trim().is_empty() {
+        payload["voice"] = json!(voice.trim());
+    }
+    let url = format!("{}/audio/speech", base_url.trim_end_matches('/'));
+    let mut req = crate::llm::http_client()
+        .post(&url)
+        .timeout(std::time::Duration::from_secs(MEDIA_TIMEOUT_SECS))
+        .header("User-Agent", UA_AGENT_CLI)
+        .json(&payload);
+    if !key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    let res = req
+        .send()
+        .await
+        .map_err(|e| format!("remote speech synthesis failed: {e}"))?;
+    let status = res.status();
+    if !status.is_success() {
+        let body = res.text().await.unwrap_or_default();
+        let cleaned = strip_tags(&body);
+        return Err(if cleaned.is_empty() {
+            format!("remote speech synthesis failed ({})", status.as_u16())
+        } else {
+            cleaned.chars().take(500).collect()
+        });
+    }
+    let mime = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("audio/mpeg")
+        .to_string();
+    let bytes = res
+        .bytes()
+        .await
+        .map_err(|e| format!("TTS body: {e}"))?
+        .to_vec();
+    Ok((bytes, mime))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct TtsBody {

@@ -72,6 +72,50 @@ impl Api {
         self.call("getMe", json!({})).await
     }
 
+    /// Publish the list Telegram shows when the user types `/`.
+    ///
+    /// The Bot API stores it server-side per bot, so this is a one-time setup
+    /// call rather than part of a reply: without it the menu stays empty even
+    /// though the commands themselves work.
+    pub async fn set_my_commands(&self, commands: &[(String, String)]) -> Result<(), String> {
+        self.set_my_commands_in(None, commands).await
+    }
+
+    /// Publish the `/` menu for ONE scope; `None` is the account-wide default.
+    ///
+    /// Telegram resolves the menu from the MOST SPECIFIC scope that exists, so
+    /// an empty per-chat entry WINS over a populated default and leaves that
+    /// phone with no menu at all. Writing the default alone therefore cannot
+    /// fix a chat that already carries its own empty list — the chat scope has
+    /// to be written explicitly.
+    pub async fn set_my_commands_in(
+        &self,
+        scope: Option<Value>,
+        commands: &[(String, String)],
+    ) -> Result<(), String> {
+        let list: Vec<Value> = commands
+            .iter()
+            .map(|(command, description)| {
+                json!({ "command": command, "description": description })
+            })
+            .collect();
+        let mut body = json!({ "commands": list });
+        if let Some(scope) = scope {
+            body["scope"] = scope;
+        }
+        self.call("setMyCommands", body).await.map(|_| ())
+    }
+
+    /// Make the chat's menu button open that same command list.
+    pub async fn set_chat_menu_button(&self) -> Result<(), String> {
+        self.call(
+            "setChatMenuButton",
+            json!({ "menu_button": { "type": "commands" } }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Long-poll for updates. `timeout` is the server-side hold in seconds.
     pub async fn get_updates(&self, offset: i64, timeout: u32) -> Result<Vec<Value>, String> {
         let res = self

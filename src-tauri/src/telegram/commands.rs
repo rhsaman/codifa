@@ -86,6 +86,12 @@ pub fn telegram_apply(app: AppHandle) -> Value {
 /// Start the worker at app startup when the feature was left enabled.
 pub fn boot(app: &AppHandle) {
     let data_root = root(app);
+    // Chats written before the index publish worked live only as body files, so
+    // the sidebar never listed them. Repair them once, before the worker starts.
+    let repaired = super::chat::backfill_index(&data_root);
+    if repaired > 0 {
+        println!("[telegram] re-indexed {repaired} chat(s) into the sidebar");
+    }
     let cfg = super::config(&data_root);
     if cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
         start(data_root);

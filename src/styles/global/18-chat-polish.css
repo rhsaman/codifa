@@ -540,6 +540,95 @@
   word-break: break-word;
 }
 
+/* ── Pane focus: no bright border; a quiet header cue instead ──
+   The outline stays the same neutral hairline whether or not a pane is
+   focused (no border-colour change, no outline, no animation). Focus is read
+   from three calm cues: a small accent dot before the title, a faint header
+   tint, and the other panes receding slightly. */
+.chat-windows.tree .chat-window,
+.chat-windows.tree .chat-window.focused,
+.chat-windows.multi .chat-window.focused {
+  border-color: var(--border);
+  box-shadow: none;
+  outline: none;
+  animation: none;
+  transition: none;
+}
+.chat-windows.multi .chat-window.focused {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.chat-windows .chat-window:focus,
+.chat-windows .chat-window:focus-visible,
+.chat-windows .chat-window:focus-within {
+  outline: none;
+}
+/* Focus cue = the header itself changes colour: a clearly lighter fill and
+   full-strength title on the focused pane, a plain dim header on the rest. */
+.chat-window-head {
+  background: transparent;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.chat-window-head.focused {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  color: var(--text);
+}
+.chat-window-head.focused .chat-window-title {
+  color: var(--text);
+}
+.chat-window-head:not(.focused) .chat-window-title {
+  color: var(--text-dim);
+  font-weight: 500;
+}
+.chat-windows.tree .chat-window.dimmed .chat-window-body {
+  opacity: 0.82;
+}
+.chat-windows.tree .chat-window.focused .chat-window-body {
+  opacity: 1;
+}
+
+/* ── Ctrl+X / click focus flash (src/lib/paneFlash.ts) ──
+   The JS injects an accent-coloured bordered ring with a glow. Override it
+   (!important, because that <style> is added later at runtime): no border, no
+   glow, no scale — just a soft tint that fades in and out over the pane, so
+   you still see WHERE focus landed without a hard outline. */
+.pane-focus-ring {
+  border: 0 !important;
+  box-shadow: none !important;
+  background: color-mix(in srgb, var(--text) 7%, transparent) !important;
+  animation: pane-tint-flash 420ms ease-out forwards !important;
+}
+@keyframes pane-tint-flash {
+  0% {
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Titlebar sidebar toggle: same grey as the right-panel toggle, even when open. */
+.window-strip-cluster .titlebar-icon-btn,
+.window-strip-cluster .titlebar-icon-btn[aria-pressed="true"] {
+  color: var(--text-dim);
+}
+.window-strip-cluster .titlebar-icon-btn:hover,
+.window-strip-cluster .titlebar-icon-btn[aria-pressed="true"]:hover {
+  color: var(--text);
+}
+
+/* Sidebar footer: Telegram icon uses the same tone as the settings icon. */
+.sidebar-footer .sidebar-foot-icon,
+.sidebar-footer .sidebar-foot-icon[aria-pressed="true"] {
+  color: var(--text-dim);
+}
+.sidebar-footer .sidebar-foot-icon:hover,
+.sidebar-footer .sidebar-foot-icon[aria-pressed="true"]:hover {
+  color: var(--text);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .trace-head,
   .trace-row-head,

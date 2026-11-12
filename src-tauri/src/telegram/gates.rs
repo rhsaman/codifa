@@ -45,6 +45,8 @@ pub enum Callback {
     Chat(usize),
     /// Start a fresh chat in the selected workspace.
     NewChat,
+    /// Run the sub-command `/command sub` — a button in a sub-menu.
+    Sub(String, String),
     /// A button that only acknowledges (no state change).
     Noop,
 }
@@ -81,6 +83,18 @@ pub fn parse_callback(data: &str) -> Callback {
             .map(Callback::Chat)
             .unwrap_or(Callback::Noop),
         "n" => Callback::NewChat,
+        // `x:<command>:<sub>` — a sub-menu button. The command and the
+        // sub-command are both re-run through `slash::handle`, so a button and
+        // the same words typed by hand cannot diverge.
+        "x" => {
+            let cmd = parts.next().unwrap_or_default();
+            let sub = parts.next().unwrap_or_default();
+            if cmd.is_empty() || sub.is_empty() {
+                Callback::Noop
+            } else {
+                Callback::Sub(cmd.to_string(), sub.to_string())
+            }
+        }
         _ => Callback::Noop,
     }
 }

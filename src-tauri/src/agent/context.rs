@@ -308,6 +308,17 @@ pub(super) const MAIN_FOLD_MIN_TOKENS: usize = 20_000;
 /// next round, where they either grown past this floor (they usually do —
 /// the same stale results are still there) or the turn ends first.
 pub(super) const MAIN_FOLD_MIN_REMOVAL: usize = 4_000;
+/// Results older than this many rounds shrink to `FOLD_OLD_STUB_CHARS` — the
+/// second-pass stub shrink that caps the long-turn plateau (see fold_with):
+/// traced (mwbmxr0r) a 151-round turn plateaued at ~103K input/round with
+/// hundreds of 2000-char stubs in the wire.
+pub(super) const FOLD_OLD_BOUNDARY_ROUNDS: usize = 6;
+/// The short pointer an OLD result keeps (see FOLD_OLD_BOUNDARY_ROUNDS).
+pub(super) const FOLD_OLD_STUB_CHARS: usize = 200;
+/// Results older than this many rounds shrink to `FOLD_OLD_STUB_CHARS` — the
+/// second-pass stub shrink that caps the long-turn plateau (see fold_with):
+/// traced (mwbmxr0r) a 151-round turn plateaued at ~103K input/round with
+/// hundreds of 2000-char stubs in the wire.
 /// A tool result this size alone is foldable without the turn-size gate:
 /// traced 6 Nov, `read` results (n=344) averaged 5.4K chars with a p90 of
 /// ~16K (~4K tokens) — 75% of every tool-result character the model received.

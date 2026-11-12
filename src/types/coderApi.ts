@@ -20,8 +20,6 @@ export interface TelegramSettings {
   token: string
   /** Bot API origin override for a self-hosted Bot API server. */
   apiBase: string
-  /** Speak every answer as a voice note through the TTS provider. */
-  voiceReplies: boolean
 }
 
 /** Connection state of the Telegram bridge, reported by the backend. */

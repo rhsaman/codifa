@@ -3177,13 +3177,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       ? contextPercent(contextUsed, usable)
       : contextPercent(contextUsed, ctxWindow);
 
-  // ---- Context-breakdown popover (hover the ring next to Send) ----
+  // ---- Context-breakdown popover (click the ring in the composer footer) ----
   const [ctxPopoverChatId, setCtxPopoverChatId] = useState<string | null>(null);
   const [ctxPopoverPos, setCtxPopoverPos] = useState<{
     top: number;
     left: number;
   } | null>(null);
   const ctxRingWrapRef = useRef<HTMLDivElement | null>(null);
+  const ctxPopoverRef = useRef<HTMLDivElement | null>(null);
   // Real per-turn part sizes reported by the backend's ctx_parts event
   // (system prompt tail, skills section, bound MCP schemas) — keyed by chat.
   type CtxParts = {
@@ -3195,26 +3196,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     systemToolsChars?: number;
   };
   const [ctxPartsByChat, setCtxPartsByChat] = useState<Record<string, CtxParts>>({});
-  const ctxPopoverCloseTimer = useRef<number | null>(null);
-  const cancelCtxPopoverClose = () => {
-    if (ctxPopoverCloseTimer.current != null) {
-      window.clearTimeout(ctxPopoverCloseTimer.current);
-      ctxPopoverCloseTimer.current = null;
-    }
-  };
-  const scheduleCtxPopoverClose = () => {
-    cancelCtxPopoverClose();
-    // Grace period so the pointer can cross the gap into the popover itself.
-    ctxPopoverCloseTimer.current = window.setTimeout(
-      () => setCtxPopoverChatId(null),
-      180,
-    );
-  };
   const openCtxPopover = () => {
     // The ring moved to the composer footer, but only one composer popover
     // should ever be open: dismiss the "+" menu explicitly.
     setPlusMenuOpen(false);
-    cancelCtxPopoverClose();
     // The mount-time fetch can race the sidecar (empty result) or the backend
     // can restart with new prompts — retry whenever this mode's built-in
     // prompt is still missing so the popover's System prompt row isn't stuck
@@ -3241,7 +3226,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     }
     setCtxPopoverChatId(activeChatId);
   };
-  useEffect(() => cancelCtxPopoverClose, []);
   // Keep file-viewer comment popups on screen and keep the commented text
   // visibly marked while the popup is open. The viewer anchors the popup at
   // the highlight position, which can sit close to the right/bottom edge, and
@@ -3881,6 +3865,26 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     activeChatId,
     contextUsed,
   );
+  // Click-only popover: while it is open, a click anywhere outside the ring and
+  // the popover itself (or Escape) dismisses it. Hovering never opens it.
+  useEffect(() => {
+    if (!ctxPopoverOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      const target = e.target as Node;
+      if (ctxRingWrapRef.current?.contains(target)) return;
+      if (ctxPopoverRef.current?.contains(target)) return;
+      setCtxPopoverChatId(null);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setCtxPopoverChatId(null);
+    }
+    document.addEventListener("mousedown", onDocMouseDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [ctxPopoverOpen]);
   const ctxBreakdown = useMemo(() => {
     if (!ctxPopoverOpen) return null;
     // Real per-turn sizes from the backend's ctx_parts event win: they cover
@@ -12505,6 +12509,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                         dir="ltr"
                         role="dialog"
                         aria-label="Context windows"
+                        ref={ctxPopoverRef}
                         style={{
                           position: "fixed",
                           top: ctxPopoverPos.top,
@@ -12512,8 +12517,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                           width: CTX_POPOVER_WIDTH,
                           transform: "translateY(-100%)",
                         }}
-                        onMouseEnter={cancelCtxPopoverClose}
-                        onMouseLeave={scheduleCtxPopoverClose}
                       >
                         <div className="ctx-pop-title">Context windows</div>
                         <div className="ctx-pop-total">
@@ -12729,12 +12732,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 so it belongs with the other status controls — and the input
                 row is the tightest space in the composer. The breakdown
                 popover still anchors to this element's viewport rect. */}
-            <div
-              className="ctx-ring-wrap"
-              ref={ctxRingWrapRef}
-              onMouseEnter={openCtxPopover}
-              onMouseLeave={scheduleCtxPopoverClose}
-            >
+            <div className="ctx-ring-wrap" ref={ctxRingWrapRef}>
               <button
                 type="button"
                 className={`ctx-ring-btn${contextWarn(contextUsed, usable) ? " warn" : ""}`}

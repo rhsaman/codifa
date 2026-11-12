@@ -1,0 +1,153 @@
+/* ── Live voice bar: the equaliser shown above the composer ──────────────────
+   Pure CSS motion driven by three per-bar variables set in LiveVoiceBar.tsx
+   (--a amplitude, --d tempo, --o phase: a wave radiating from the centre).
+   The state class only changes the height range and speed, so listening /
+   speaking / connecting share one keyframe. Colors come from theme variables
+   only. */
+.live-voice-bar {
+  --lv-lo: 0.1;
+  --lv-mid: 0.3;
+  --lv-hi: 0.6;
+  --lv-speed: 1.8;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  max-width: 680px;
+  height: 40px;
+  margin: 0 auto 4px;
+  animation: live-voice-in 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.live-voice-bar.speaking {
+  --lv-lo: 0.2;
+  --lv-mid: 0.55;
+  --lv-hi: 1;
+  --lv-speed: 1;
+}
+
+.live-voice-bar.connecting {
+  --lv-lo: 0.1;
+  --lv-mid: 0.15;
+  --lv-hi: 0.24;
+  --lv-speed: 1.5;
+}
+
+.live-voice-bars {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 36px;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+}
+
+/* A faint hairline through the middle: gives the bars a baseline to grow from
+   and keeps the strip readable when every bar is at its lowest. */
+.live-voice-bars::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  top: 50%;
+  height: 1px;
+  background: color-mix(in srgb, var(--text) 14%, transparent);
+  transform: translateY(-0.5px);
+}
+
+.live-voice-bars span {
+  position: relative;
+  flex: 0 0 auto;
+  width: 3px;
+  height: 100%;
+  border-radius: 3px;
+  /* Taller bars read brighter: depth without a second color. */
+  opacity: calc(0.4 + var(--a) * 0.6);
+  background: linear-gradient(
+    180deg,
+    var(--accent),
+    color-mix(in srgb, var(--accent) 50%, var(--text)) 50%,
+    var(--accent)
+  );
+  transform: scaleY(0.1);
+  transform-origin: center;
+  will-change: transform;
+  animation: live-voice-bar calc(var(--d) * var(--lv-speed)) cubic-bezier(0.45, 0, 0.55, 1)
+    var(--o) infinite;
+}
+
+/* The model is talking: a soft bloom around the whole strip. */
+.live-voice-bar.speaking .live-voice-bars {
+  filter: drop-shadow(0 0 10px color-mix(in srgb, var(--accent) 40%, transparent));
+}
+
+.live-voice-bar.connecting .live-voice-bars {
+  animation: live-voice-pulse 1.5s ease-in-out infinite;
+}
+
+/* Listening breathes slowly on top of the bar motion. */
+.live-voice-bar.listening .live-voice-bars {
+  animation: live-voice-breathe 3.6s ease-in-out infinite;
+}
+
+@keyframes live-voice-bar {
+  0%,
+  100% {
+    transform: scaleY(calc(var(--a) * var(--lv-lo)));
+  }
+  30% {
+    transform: scaleY(calc(var(--a) * var(--lv-hi)));
+  }
+  55% {
+    transform: scaleY(calc(var(--a) * var(--lv-mid)));
+  }
+  75% {
+    transform: scaleY(calc(var(--a) * var(--lv-hi) * 0.8));
+  }
+}
+
+@keyframes live-voice-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.85;
+  }
+}
+
+@keyframes live-voice-breathe {
+  0%,
+  100% {
+    opacity: 0.75;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes live-voice-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Live status is a signal, not decoration: reduced motion slows it down
+   instead of freezing it (same rule as the rest of the live UI). */
+@media (prefers-reduced-motion: reduce) {
+  .live-voice-bars span {
+    animation-duration: calc(var(--d) * var(--lv-speed) * 2);
+  }
+  .live-voice-bar,
+  .live-voice-bar.listening .live-voice-bars {
+    animation: none;
+  }
+}

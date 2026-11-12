@@ -251,6 +251,7 @@ import type { ChatCompactProgress } from "../types";
 import { FileIcon } from "./FileIcon";
 import { ModeIcon } from "./ModeIcon";
 import { ModeSelect } from "./ModeSelect";
+import { LiveVoiceBar } from "./LiveVoiceBar";
 import { ProviderModelSelect } from "./ProviderModelSelect";
 import { ToolCallView } from "./ToolCallView";
 import { isDelegationTool, subagentDisplayName } from "./toolcall/naming";
@@ -11828,6 +11829,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             })}
           </div>
         )}
+        {showLiveActive && <LiveVoiceBar state={liveState} />}
         <div className="composer-inner">
           <div className="composer-input-wrap">
             {historyOpen && (
@@ -12467,14 +12469,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   )}
                 </div>
                 <div className="composer-right-actions" ref={composerRightRef}>
-                  {/* Live voice shows the SAME moving bars as dictation, here in
-                      the input card (the footer cluster is hidden while live
-                      runs), then the Stop pill. */}
-                  {showLiveActive && (
-                    <span className="dictate-typing" aria-hidden="true">
-                      <span /><span /><span /><span /><span /><span /><span />
-                    </span>
-                  )}
+                  {/* The live animation is the LiveVoiceBar above the card (the
+                      footer cluster is hidden while live runs); only the Stop
+                      pill lives here. */}
                   {showLiveActive && (
                     <button
                       type="button"

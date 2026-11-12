@@ -97,11 +97,6 @@
 .composer-inner .send-circle-btn:not(:disabled):not(.stop-btn):hover {
   background: color-mix(in srgb, var(--text) 8%, transparent);
 }
-/* Live voice: the moving bars sit in the card next to the Stop pill; the row
-   gap is only 2px, so they read as glued to it without this. */
-.composer-right-actions > .dictate-typing {
-  margin-inline-end: 12px;
-}
 .composer-inner .icon-btn.plus-btn {
   /* Same 28px box as the send button, so with the row's symmetric 8px padding
      both glyph centers sit the same distance from their card edge (the old

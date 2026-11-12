@@ -202,6 +202,42 @@
     }
 
     #[tokio::test]
+    async fn media_file_rejects_a_caller_chosen_wild_root() {
+        // /media/file falls back to the workspace sandbox with the CALLER'S
+        // `root` query. Desktop mode serves the route unauthenticated (loopback
+        // + a permissive CORS), so a `root=/` request must NOT become an
+        // arbitrary-file read: unknown roots are clamped to the data root and
+        // the file outside it is refused.
+        let tmp = std::env::temp_dir().join(format!("codifa-mclamp-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        // The victim sits OUTSIDE every trusted root (temp dirs and the data
+        // root are allowances resolve_safe deliberately grants), so ONLY the
+        // wild-root clamp decides this request.
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap()
+            .join(format!("codifa-mclamp-out-{}", std::process::id()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let victim = outside.join("victim.txt");
+        std::fs::write(&victim, b"secret").unwrap();
+        let app = router(new_state(std::env::temp_dir()));
+
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(format!("/media/file?root=/&path={}", victim.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404, "a wild root must not serve an arbitrary file");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
     async fn agent_terminals_lists_and_stops_over_http() {
         // The renderer's Terminals section polls GET /agent-terminals for the
         // ACTIVE chat and posts Stop here — this exercises that whole surface

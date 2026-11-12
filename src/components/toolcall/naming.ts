@@ -77,9 +77,9 @@ export const TOOL_LABEL: Record<string, string> = {
   search_console: "Search Console",
   // Safety net only: a batch_search card is labelled with the tools it ran
   // (`activityLabel`), so this shows just when no op is known yet.
-  batch_search: "Tools",
+  batch_search: "Batch Search",
   // The pre-rename spelling, kept so stored history still labels correctly.
-  batch: "Tools",
+  batch: "Batch Search",
 };
 
 /** True for the batch composer under its CURRENT name or the pre-rename one.

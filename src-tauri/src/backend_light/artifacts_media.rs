@@ -87,7 +87,22 @@ pub(super) struct MediaFileQuery {
 pub(super) async fn media_file(State(st): State<AppState>, Query(q): Query<MediaFileQuery>) -> Response<Body> {
     let data_root = st.root().to_string_lossy().into_owned();
     let ws_root = q.root.trim();
-    let ws_root = if ws_root.is_empty() { data_root.as_str() } else { ws_root };
+    // The renderer names one of the app's OWN workspaces; any other root must
+    // not widen the sandbox. Desktop mode serves this route UNAUTHENTICATED
+    // (loopback + a permissive CORS), so a caller-chosen `root=/` would let a
+    // local process — or any website in the user's browser — read arbitrary
+    // files through resolve_safe. Unknown roots degrade to the data root; the
+    // virtual leg (generated media) is unaffected.
+    let ws_root = if ws_root.is_empty() {
+        data_root.as_str()
+    } else {
+        let known = crate::appstate::known_workspace_roots(std::path::Path::new(&data_root));
+        if known.iter().any(|r| r == ws_root) {
+            ws_root
+        } else {
+            data_root.as_str()
+        }
+    };
     // Virtual sandbox first (full bytes, the generated-media contract), then
     // the workspace file. Both legs containment-checked; whichever READS wins.
     let read_ok = |abs: std::path::PathBuf| {

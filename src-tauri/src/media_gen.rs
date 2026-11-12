@@ -122,10 +122,28 @@ pub fn resolve_media_input(
             return Ok(ws);
         }
     }
-    let in_chat = chat_media_dir(data_root, chat_id)
-        .join(trimmed.trim_start_matches('/'));
-    if in_chat.exists() {
-        return Ok(in_chat);
+    // Bare name (or sub-path) inside the chat's media folder — with the SAME
+    // lexical containment resolve_media_virtual enforces. This leg is also the
+    // /media/file route's fallback with an EMPTY chat id, so an unchecked join
+    // would let `../..` read any file the process can.
+    let base = chat_media_dir(data_root, chat_id);
+    let mut clean = base.clone();
+    for comp in Path::new(trimmed.trim_start_matches('/')).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                if !clean.pop() {
+                    return Err(format!("media path escapes the chat media folder: {rel}"));
+                }
+            }
+            std::path::Component::CurDir => {}
+            c => clean.push(c.as_os_str()),
+        }
+    }
+    if !clean.starts_with(&base) || clean == base {
+        return Err(format!("media path escapes the chat media folder: {rel}"));
+    }
+    if clean.exists() {
+        return Ok(clean);
     }
     Err(format!("no such file: {rel}"))
 }
@@ -308,8 +326,12 @@ pub fn openai_images_request(model: &str, prompt: &str, size: Option<&str>) -> V
         body["size"] = json!(s);
     }
     // b64 keeps the bytes out of a second fetch (some gateways answer with a
-    // signed URL that expires before the download).
-    body["response_format"] = json!("b64_json");
+    // signed URL that expires before the download). Only the DALL·E-era
+    // endpoints take `response_format` — gpt-image-1 (the default image model)
+    // rejects it as an unknown parameter, and it always answers base64 anyway.
+    if model.to_ascii_lowercase().starts_with("dall-e") {
+        body["response_format"] = json!("b64_json");
+    }
     body
 }
 
@@ -1394,11 +1416,36 @@ where
             ));
         }
         let client = crate::llm::http_client();
-        let res = auth_headers(client.get(url), keys, 0, google)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await;
-        let res = res.map_err(|e| format!("video poll failed: {e}"))?;
+        // The create call may have succeeded on a LATER key (post_json walks
+        // the 401/403/429 ladder) — the poll must walk the SAME ladder, or the
+        // working credential is never tried and every poll 401s.
+        let attempts = keys.len().max(1);
+        let mut last = String::new();
+        let mut res = None;
+        for i in 0..attempts {
+            let r = auth_headers(client.get(url), keys, i, google)
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await;
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => {
+                    last = format!("video poll failed: {e}");
+                    break;
+                }
+            };
+            let status = r.status();
+            last = format!("HTTP {}", status.as_u16());
+            if matches!(status.as_u16(), 401 | 403 | 429) && i + 1 < attempts {
+                continue;
+            }
+            res = Some(r);
+            break;
+        }
+        let res = match res {
+            Some(r) => r,
+            None => return Err(last),
+        };
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
         if !status.is_success() {

@@ -88,8 +88,13 @@
         let body = openai_images_request("gpt-image-1", "a cat", Some("1024x1536"));
         assert_eq!(body["model"], "gpt-image-1");
         assert_eq!(body["size"], "1024x1536");
-        assert_eq!(body["response_format"], "b64_json");
+        // gpt-image-1 REJECTS `response_format` as an unknown parameter —
+        // only the DALL·E-era endpoints take it.
+        assert!(body.get("response_format").is_none());
         assert_eq!(body["n"], 1);
+
+        let dalle = openai_images_request("dall-e-3", "a cat", None);
+        assert_eq!(dalle["response_format"], "b64_json");
 
         let plain = openai_images_request("m", "p", None);
         assert!(plain.get("size").is_none());
@@ -391,6 +396,54 @@
         assert!(resolve_media_virtual(&data_root, "media/c1/../../etc/passwd").is_err());
         assert!(resolve_media_virtual(&data_root, "").is_err());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn media_input_fallback_is_contained() {
+        // The chat-media fallback leg (also the /media/file route's fallback
+        // with an EMPTY chat id) must refuse `..` exactly like the virtual
+        // resolver. The victim lives OUTSIDE every trusted root (temp dirs and
+        // the data root are allowances resolve_safe deliberately grants), so
+        // only a containment check can refuse it.
+        let tmp = std::env::temp_dir().join(format!("codifa-mtest-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir()
+            .parent()
+            .unwrap()
+            .join(format!("codifa-mtest-out-{}", uuid::Uuid::new_v4()));
+        let chat_dir = tmp
+            .join("data")
+            .join(MEDIA_DIR)
+            .join(crate::skills::safe_file("c1", "chat"));
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(tmp.join("ws")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("victim.txt"), b"secret").unwrap();
+        let data_root = tmp.join("data").to_string_lossy().into_owned();
+        // A NON-EXISTENT workspace: resolve_safe's own allowances (temp dirs
+        // are always accessible) must not engage — the asserts below exercise
+        // the chat-media fallback leg alone.
+        let ws = tmp.join("no-such-ws").to_string_lossy().into_owned();
+
+        // A bare filename that DOES exist inside the chat folder still works.
+        std::fs::write(chat_dir.join("ok.png"), b"x").unwrap();
+        let p = resolve_media_input(&ws, &data_root, "c1", "ok.png").unwrap();
+        assert!(p.starts_with(&chat_dir));
+
+        // Every traversal shape is refused outright — including one that
+        // lands on the EXISTING victim outside every trusted root (5 levels
+        // up from <tmp>/data/media/c1 reaches the temp dir's parent).
+        assert!(resolve_media_input(&ws, &data_root, "c1", "../victim.txt").is_err());
+        assert!(resolve_media_input(&ws, &data_root, "c1", "../../victim.txt").is_err());
+        assert!(resolve_media_input(&ws, &data_root, "c1", "..").is_err());
+        let out_name = outside.file_name().unwrap().to_string_lossy().into_owned();
+        let deep = format!("../../../../../{out_name}/victim.txt");
+        assert!(
+            resolve_media_input(&ws, &data_root, "c1", &deep).is_err(),
+            "a traversal that lands on an existing outside file must be refused"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 
     #[test]

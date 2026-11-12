@@ -20,6 +20,34 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
+/// The workspace roots the app itself knows (settings.json `workspaces[].root`
+/// / `key`). The `/media/file` route clamps its caller-supplied `root` query
+/// to this list: that route is unauthenticated in desktop mode (loopback + a
+/// permissive CORS), so a caller-chosen root like `/` must not widen the
+/// workspace sandbox to the whole filesystem.
+pub fn known_workspace_roots(data_root: &Path) -> Vec<String> {
+    let settings = match read_json(&data_root.join("settings.json")) {
+        Some(v) if v.is_object() => v,
+        _ => return Vec::new(),
+    };
+    let Some(list) = settings.get("workspaces").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|w| {
+            for k in ["root", "key"] {
+                if let Some(s) = w.get(k).and_then(Value::as_str) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        })
+        .collect()
+}
+
 fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

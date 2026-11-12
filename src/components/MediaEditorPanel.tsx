@@ -911,7 +911,7 @@ function VideoEditor({
               disabled={i === queue.length - 1}
               onClick={() => {
                 const next = [...queue];
-                [next[i + 1], next[i]] = [next[i], next[i - 1]];
+                [next[i + 1], next[i]] = [next[i], next[i + 1]];
                 persistQueue(next);
               }}
             >

@@ -1137,20 +1137,21 @@
   cursor: default;
 }
 
-.stop-btn {
-  width: 28px;
-  height: 28px;
-  background: color-mix(in srgb, var(--danger) 16%, var(--bg-input));
-  color: var(--danger);
+/* Stop button: plain ghost like the send button — no danger tint, no
+   background fill, no glow; the square glyph alone says "stop" (user
+   request). Two-class selector so it outranks .send-circle-btn:hover. */
+.send-circle-btn.stop-btn {
+  background: transparent;
+  color: var(--text-dim);
   border: none;
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--danger) 22%, transparent);
+  box-shadow: none;
 }
 
-.stop-btn:hover {
-  background: var(--danger);
-  color: #fff;
-  box-shadow: 0 6px 18px color-mix(in srgb, var(--danger) 42%, transparent);
-  transform: translateY(-1px);
+.send-circle-btn.stop-btn:hover {
+  background: color-mix(in srgb, var(--text) 10%, transparent);
+  color: var(--text);
+  box-shadow: none;
+  transform: none;
 }
 
 /* Queue button: shown next to Stop while a chat is working. Sends the typed

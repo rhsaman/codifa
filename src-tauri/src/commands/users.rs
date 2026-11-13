@@ -361,12 +361,14 @@ pub async fn set_current_user(app: AppHandle, user_id: Option<String>, pin: Opti
     tauri::async_runtime::spawn_blocking(move || {
         match &user_id {
             Some(id) => {
-                // Defense in depth: the hub verifies the PIN first, but the
-                // switch itself re-checks so a stale renderer cannot skip it.
-                if let Some(p) = pin.as_deref() {
-                    if !crate::db::verify_pin(&data_root, id, p).unwrap_or(false) {
-                        return false;
-                    }
+                // EVERY switch verifies — never "only when the caller supplied
+                // a PIN". The old `if let Some(p) = pin` made the check
+                // optional: a renderer that simply omitted `pin` entered any
+                // desk, which is an authentication bypass. A desk with no PIN
+                // still opens, because `verify_pin` reports true for it.
+                let p = pin.as_deref().unwrap_or("");
+                if !crate::db::verify_pin(&data_root, id, p).unwrap_or(false) {
+                    return false;
                 }
                 crate::db::set_current_user(Some(id.clone()));
             }

@@ -116,6 +116,10 @@ export const ToolGroupView = memo(function ToolGroupView({
   const lastLabel = activities.length
     ? activityLabel(activities[activities.length - 1].activity)
     : null;
+  // How many calls this run actually made. The label names only the LAST call
+  // (and a batch names its own ops), so a run of 19 searches used to read as a
+  // single one; the count is the size of the whole group (user request).
+  const callCount = activities.length;
   // The head states the run's elapsed time on the right (like the collapsed
   // and opened states of the reference UI), so the body never repeats it. The
   // clock keeps ticking while the turn is live, not only while a call runs.
@@ -171,6 +175,14 @@ export const ToolGroupView = memo(function ToolGroupView({
         {lastLabel && (
           <span className="trace-head-tool" title={lastLabel}>
             {lastLabel}
+          </span>
+        )}
+        {callCount > 1 && (
+          <span
+            className="trace-head-count"
+            title={`${callCount} tool calls in this run`}
+          >
+            {callCount}
           </span>
         )}
         <span className="trace-head-text" dir="auto" title={headText}>

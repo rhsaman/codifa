@@ -89,6 +89,7 @@ const READ_OUTLINE_MIN_LINES: usize = 400;
 mod diff;
 mod dispatch;
 mod hints;
+mod op_infer;
 mod outline;
 mod paths;
 mod read;
@@ -109,6 +110,8 @@ use terminal::*;
 
 #[cfg(test)]
 mod diff_tests;
+#[cfg(test)]
+mod op_infer_tests;
 #[cfg(test)]
 mod tests;
 

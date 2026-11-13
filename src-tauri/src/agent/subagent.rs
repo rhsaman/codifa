@@ -954,9 +954,30 @@ pub(super) const STREAK_NUDGE_LATE: usize = 7;
 pub(super) const STREAK_NUDGE_EVERY: usize = 3;
 
 pub(super) fn discovery_streak_hint(mode: &str, streak: usize) -> Option<&'static str> {
-    // Sub-agents have no `explore` of their own and their budget is tiny.
+    // A CHILD gets the same boundaries with the one lever it actually owns.
+    //
+    // This used to return `None` for every child: `explore` is parent-only
+    // (`subagent_schemas`' PARENT_ONLY list), so the parent's wording would have
+    // named a call the child cannot make. Silence was the wrong answer to that —
+    // measured on the current build, a sub-agent ran 36 lone-lookup rounds and
+    // received no hint on 26 of them, and every round of a child re-sends its
+    // whole context too. `batch_search` is the lever a child always keeps (see
+    // `retain_subagent_tools`), so the nudge points at it and at reporting.
     if mode == "subagent" {
-        return None;
+        let on_boundary = streak == STREAK_NUDGE_AT
+            || (streak >= STREAK_NUDGE_LATE
+                && (streak - STREAK_NUDGE_LATE) % STREAK_NUDGE_EVERY == 0);
+        if !on_boundary {
+            return None;
+        }
+        if streak == STREAK_NUDGE_AT {
+            return Some(
+                "[hint] This step is the 3rd round of locating/reading in a row, and every round re-sends this whole conversation. Put EVERY lookup you can still foresee into ONE `batch_search` call as ops:[{tool, args},…] in your next step — or, if the answer is already in hand, stop looking and report it.",
+            );
+        }
+        return Some(
+            "[hint] This step is the 7th round of locating/reading in a row: the search has outgrown targeted checks and each further round re-sends this whole conversation for one lookup. Batch the remaining lookups into ONE `batch_search` now, and if the answer is already in hand, stop looking and write the report.",
+        );
     }
     // The first boundary, then the late one, then a bounded cadence past it.
     if streak == STREAK_NUDGE_AT {
@@ -1427,18 +1448,6 @@ pub(crate) fn strip_stale_hints(messages: &mut [Value]) {
     }
 }
 
-/// Kept as a named constant so the trace field `lone_call_hints` still means
-/// "deliveries of the escalating lone-call lever" — it is only a MEASUREMENT
-/// now, no longer a cap. The cap that used to silence the lever after three
-/// deliveries rested on a false premise: it assumed each delivery rides the
-/// rest of the turn and is re-billed every round, but `strip_stale_hints`
-/// elides every hint except the newest before each request. MEASURED on trace
-/// `mvxsy14e`: the lever hit that cap at step 3 and the turn then ran 14 more
-/// single-call rounds in silence. Do not reintroduce a hard cap here; the
-/// every-third rhythm in the loop is what keeps the text from becoming
-/// wallpaper.
-pub(super) const LONE_CALL_HINT_MAX_PER_TURN: usize = 3;
-
 /// The batching hint for the main agent's lone serial call, escalated by how
 /// many rounds in a row have already been spent this way. A fixed string
 /// repeated every round was measured as wallpaper (16 firings, 0 batches in one
@@ -1494,15 +1503,34 @@ pub(super) enum HintLever {
     Other,
 }
 
+/// Whether the escalating lone-call hint may SPEAK on this round of a run.
+///
+/// `run_len` is the number of consecutive rounds whose hint came from this lever
+/// (delivered or not), so the decision is made on the streak the model is
+/// actually in — not on a delivery count, which a cap freezes while the streak
+/// keeps growing. The shape is the first round of a run, then every
+/// [`LONE_HINT_EVERY`]th, i.e. never more than two silent rounds in a row.
+///
+/// This replaces a hard cap of two deliveries per turn. Measured on the current
+/// build (`mwei4w7j`, 389 rounds): the counter sat at exactly 2 on 108 of the
+/// 118 lone-lookup rounds, so the lesson fired twice near round 40 and the
+/// remaining ~350 rounds ran in silence. The cap assumed a delivery is re-billed
+/// on every later round; [`strip_stale_hints`] elides all but the newest hint
+/// before each request, so a later delivery costs one tool result's tail.
+pub(super) const LONE_HINT_EVERY: usize = 3;
+
+pub(super) fn lone_hint_due(run_len: usize) -> bool {
+    run_len == 1 || run_len.is_multiple_of(LONE_HINT_EVERY)
+}
+
 /// Classify a round's hint by the LEVER that produced it, never by its text.
 ///
 /// The two levers share the phrase "rounds in a row", so the substring test
 /// this replaces (`h.contains("ONE call") || h.contains("rounds in a row")`)
 /// could not tell a streak delivery from a lone-call one. Every streak nudge
-/// therefore spent the lone-call budget, and once
-/// `MAX_LONE_CALL_HINTS_PER_TURN` was spent the gate dropped the streak nudge
-/// too — the lever that bounds an unbounded search was silenced by the budget
-/// of a different lever. Typed, the two budgets stay separate.
+/// therefore spent the lone-call budget, and once that budget was spent the gate
+/// dropped the streak nudge too — the lever that bounds an unbounded search was
+/// silenced by the budget of a different lever. Typed, the two stay separate.
 pub(super) fn hint_lever(mode: &str, streak: usize, text: &str) -> HintLever {
     if discovery_streak_hint(mode, streak).is_some() {
         return HintLever::Streak;

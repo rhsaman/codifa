@@ -647,7 +647,7 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                             .collect()
                     })
                     .unwrap_or_default();
-                match crate::db::delete_chats(&data_root, &ids) {
+                match crate::db::delete_chats(&data_root, &ids, &fallback_user(&data_root)) {
                     Ok(removed) => {
                         // Same cascade as `save_state`'s delete branch:
                         // traces, checkpoints, media, artifacts and plans all

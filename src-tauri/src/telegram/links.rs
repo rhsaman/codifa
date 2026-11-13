@@ -129,22 +129,42 @@ pub fn consume_code(
         .unwrap_or_default()
         .to_string();
     let local = if target.trim().is_empty() {
-        let name = if username.trim().is_empty() {
-            "Telegram"
-        } else {
-            username.trim()
-        };
-        crate::db::add_user(data_root, name, "")
-            .ok()
-            .and_then(|u| u.get("id").and_then(Value::as_str).map(String::from))
-            .unwrap_or_default()
+        // Re-linking the SAME Telegram account must reuse the desk it already
+        // created. Without this lookup every re-link minted a fresh `u-…` id,
+        // so one Telegram account ended up owning several desks.
+        match crate::db::user_by_telegram(data_root, user_id) {
+            Ok(Some(existing)) if !existing.trim().is_empty() => existing,
+            _ => {
+                let name = if username.trim().is_empty() {
+                    "Telegram"
+                } else {
+                    username.trim()
+                };
+                match crate::db::add_user(data_root, name, "") {
+                    Ok(u) => u
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                        .unwrap_or_default(),
+                    Err(e) => {
+                        eprintln!("[telegram] could not create a desk: {e}");
+                        String::new()
+                    }
+                }
+            }
+        }
     } else {
         target
     };
     if local.is_empty() {
         return false;
     }
-    let _ = crate::db::set_user_telegram(data_root, &local, Some(user_id));
+    // A failed bind leaves a link pointing at a desk the users table does not
+    // know about. Stop here instead of claiming the link succeeded.
+    if !matches!(crate::db::set_user_telegram(data_root, &local, Some(user_id)), Ok(true)) {
+        eprintln!("[telegram] could not bind the telegram account to {local}");
+        return false;
+    }
     let mut link = json!({
         "telegram_user_id": user_id,
         "chat_id": chat_id,
@@ -200,14 +220,26 @@ pub fn user_of(data_root: &Path, tg_user_id: i64, username: &str) -> String {
         return existing;
     }
     let name = if username.trim().is_empty() { "Telegram" } else { username.trim() };
-    let created = crate::db::add_user(data_root, name, "")
-        .ok()
-        .and_then(|u| u.get("id").and_then(Value::as_str).map(String::from))
-        .unwrap_or_default();
+    let created = match crate::db::add_user(data_root, name, "") {
+        Ok(u) => u
+            .get("id")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or_default(),
+        Err(e) => {
+            eprintln!("[telegram] could not create a desk for {username}: {e}");
+            String::new()
+        }
+    };
     if created.is_empty() {
         return String::new();
     }
-    let _ = crate::db::set_user_telegram(data_root, &created, Some(tg_user_id));
+    if !matches!(crate::db::set_user_telegram(data_root, &created, Some(tg_user_id)), Ok(true)) {
+        // The bind failed: the desk we just created has no owner, so drop it
+        // instead of leaving an orphaned duplicate behind on the hub.
+        let _ = crate::db::remove_user(data_root, &created);
+        return String::new();
+    }
     let _ = update(data_root, tg_user_id, json!({ "user": created }));
     created
 }

@@ -141,9 +141,14 @@ export function UserHub() {
     setError('')
     try {
       await api.usersRemove(u.id, alsoFiles)
-      // A removed CURRENT desk means nobody is signed in anymore.
+      // A removed CURRENT desk means nobody is signed in anymore. The hub has
+      // to become the whole screen again — leaving it in "picked a desk" mode
+      // kept a dead modal over an app with no active desk, where every store
+      // read falls back to whatever user happens to be first.
       if (deskUser?.id === u.id) {
         useStore.getState().setDeskUser(null)
+        useStore.getState().setHubOpen(true)
+        resetDeskState()
       }
       refresh()
     } finally {

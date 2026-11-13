@@ -49,6 +49,10 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("browser_file_upload", "Attach local files to a file input by `ref` or `selector`. The result carries the page afterwards with fresh refs."),
     ("browser_drag", "Drag from `ref` to `to_ref`. The result carries the page afterwards with fresh refs."),
     ("browser_tabs", "List, open, switch or close tabs."),
+    (
+        "browser_screenshot",
+        "Capture the page as a JPEG picture of your own — the image is attached to the turn, so you SEE the page instead of reading about it. Use it for anything visual: layout, spacing, colors, contrast, a chart, an image, or a screenshot the user asked for. Pass fullPage=true to get the whole scroll height instead of the viewport. Take it AGAIN after a change to check the result with your own eyes.",
+    ),
 ];
 
 /// The action half of a tool name (`browser_navigate` → `navigate`).
@@ -141,6 +145,7 @@ pub(super) fn action_props(action: &str) -> Value {
             "dy": {"type": "integer"}
         }),
         "resize" => json!({"width": {"type": "integer"}, "height": {"type": "integer"}}),
+        "screenshot" => json!({"fullPage": {"type": "boolean"}}),
         "emulate_media" => json!({
             "colorScheme": {"type": "string"},
             "reducedMotion": {"type": "string"},

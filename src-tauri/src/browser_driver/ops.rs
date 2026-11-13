@@ -1299,6 +1299,137 @@ pub(super) fn op_tabs(d: &mut Driver, args: &Value) -> Result<Value, String> {
     Ok(json!({"text": format!("Closed tab {index}")}))
 }
 
+/// Where a capture is written: one uniquely named JPEG under the temp dir, so a
+/// picture can be re-attached by path on a later request.
+pub(super) fn shot_file_path() -> Result<std::path::PathBuf, String> {
+    let dir = std::env::temp_dir().join(SHOT_DIR);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create the screenshot folder: {e}"))?;
+    Ok(dir.join(format!(
+        "page-{}-{}.jpg",
+        std::process::id(),
+        crate::state::now_ms()
+    )))
+}
+
+/// Write one captured frame to disk and return its path.
+pub(super) fn save_shot(b64: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("cannot decode the screenshot: {e}"))?;
+    if bytes.is_empty() {
+        return Err("the browser returned an empty screenshot".to_string());
+    }
+    let path = shot_file_path()?;
+    std::fs::write(&path, &bytes).map_err(|e| format!("cannot save the screenshot: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The text a capture hands back.
+///
+/// It STARTS with `IMAGE_READ_MARK` on purpose: the turn loop matches that
+/// marker as a strict prefix and attaches the file as an image block on the next
+/// request, which is what makes the model actually see the page.
+pub(super) fn shot_note(path: &str, url: &str) -> String {
+    format!(
+        "{} {path}\nJPEG screenshot of {url} — the picture itself is attached to this turn, so look at it directly.",
+        crate::commands::IMAGE_READ_MARK
+    )
+}
+
+/// Capture the tab (viewport or full scroll height) and hand it over as a
+/// picture the model sees.
+///
+/// A capture has to stay a FILE the turn loop can re-attach, so its size is part
+/// of the contract: `IMAGE_READ_MAX_BYTES` silently drops an image past the cap,
+/// which would leave the note promising a picture that never arrives. The quality
+/// therefore steps down once, and a page that is still too big fails with an
+/// instruction instead of a lie.
+pub(super) fn op_screenshot(d: &mut Driver, args: &Value) -> Result<Value, String> {
+    let full_page = args["fullPage"].as_bool().unwrap_or(false);
+    let clip = if full_page {
+        Some(full_page_clip(d)?)
+    } else {
+        None
+    };
+    let mut path = String::new();
+    let mut size = 0usize;
+    for quality in [SHOT_JPEG_QUALITY, SHOT_JPEG_FALLBACK_QUALITY] {
+        let params = match &clip {
+            Some(clip) => json!({
+                "format": "jpeg",
+                "quality": quality,
+                "captureBeyondViewport": true,
+                "clip": clip,
+            }),
+            None => json!({"format": "jpeg", "quality": quality}),
+        };
+        let res = {
+            let conn = &d.conn;
+            conn.call("Page.captureScreenshot", params)?
+        };
+        // A retry replaces the previous attempt: drop the rejected file so a
+        // hopeless capture does not leave temp files behind.
+        let next = save_shot(res["data"].as_str().unwrap_or_default())?;
+        if !path.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        }
+        path = next;
+        size = std::fs::metadata(&path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        if size <= SHOT_MAX_BYTES {
+            break;
+        }
+    }
+    if size > SHOT_MAX_BYTES {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!(
+            "the page is too large to attach even at the lowest quality ({size} bytes): call it \
+             again with fullPage=false, or scroll to the part you need"
+        ));
+    }
+    let note = shot_note(&path, &d.url());
+    Ok(json!({"text": note, "path": path}))
+}
+
+/// The clip box for a full-page capture, scaled down when the page is taller
+/// than a picture can usefully be: a 20_000 px page at 1:1 is a file no vision
+/// encoder reads and no request can carry.
+fn full_page_clip(d: &Driver) -> Result<Value, String> {
+    let layout = {
+        let conn = &d.conn;
+        conn.call("Page.getLayoutMetrics", json!({}))?
+    };
+    // `cssContentSize` is the CSS-pixel box; `contentSize` is the same box in
+    // device pixels on older Chrome. Prefer the CSS one and fall back, so a
+    // full-page clip is never a 1x1 crop.
+    let size = if layout["cssContentSize"]["height"].as_f64().unwrap_or(0.0) > 0.0 {
+        &layout["cssContentSize"]
+    } else {
+        &layout["contentSize"]
+    };
+    Ok(full_page_box(
+        size["width"].as_f64().unwrap_or(0.0),
+        size["height"].as_f64().unwrap_or(0.0),
+    ))
+}
+
+/// Clip geometry for a `width`x`height` page: the whole page at 1:1 while it
+/// fits in `FULL_PAGE_MAX_PX`, uniformly scaled down past that.
+pub(super) fn full_page_box(width: f64, height: f64) -> Value {
+    let w = width.max(1.0);
+    let h = height.max(1.0);
+    let longest = w.max(h);
+    let scale = if longest > FULL_PAGE_MAX_PX as f64 {
+        FULL_PAGE_MAX_PX as f64 / longest
+    } else {
+        1.0
+    };
+    json!({"x": 0.0, "y": 0.0, "width": w, "height": h, "scale": scale})
+}
+
 pub(super) fn op_status(d: &mut Driver) -> Result<Value, String> {
     let url = d.url();
     let title = d.title();
@@ -1363,6 +1494,7 @@ pub fn run(op: &str, args: &Value, chat_id: &str) -> Result<String, String> {
         "file_upload" => op_file_upload(d, args),
         "drag" => op_drag(d, args),
         "tabs" => op_tabs(d, args),
+        "screenshot" => op_screenshot(d, args),
         other => Err(format!("unknown browser action: {other}")),
     })?;
     // A mutating action RETURNS THE PAGE AFTER THE ACTION: the traced pattern

@@ -74,6 +74,9 @@ export const TOOL_LABEL: Record<string, string> = {
   current_time: "Current Time",
   system_stats: "System Stats",
   computer: "Computer",
+  // Native browser tools keep one-word chips: the raw `browser_*` name would
+  // otherwise be the only unlabelled row in a trace.
+  browser_screenshot: "Screenshot",
   search_console: "Search Console",
   // Safety net only: a batch_search card is labelled with the tools it ran
   // (`activityLabel`), so this shows just when no op is known yet.

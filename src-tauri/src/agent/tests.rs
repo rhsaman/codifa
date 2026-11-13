@@ -2847,7 +2847,7 @@
     #[test]
     fn browser_tools_are_bound_only_while_the_switch_is_on() {
         // The composer's Browser switch is the ONLY thing that puts a browser
-        // tool in front of the model. Regression guard: these 22 tools used to
+        // tool in front of the model. Regression guard: these tools used to
         // be injected unconditionally, so a chat could open a Chromium window
         // even with the switch off and nothing in the UI explained why.
         let browser_names = |allow_browser: bool| -> Vec<String> {
@@ -2876,9 +2876,9 @@
         // number silently taxes every turn, so the budget is asserted here.
         //
         // The native browser tools (`browser_driver`) are a deliberate, LARGE
-        // addition: 22 tools, bound only while the composer's Browser switch is
+        // addition: 23 tools, bound only while the composer's Browser switch is
         // on — with it off the model sees no browser tool at all, so no Chromium
-        // can be started by a turn. When bound they measure ~3_500 chars, which
+        // can be started by a turn. When bound they measure ~4_000 chars, which
         // is why "main+browser" budgets more than the base tool set was fitted
         // to: the number is explicit here so the growth stays a decision rather
         // than a drift. Trimming them is not free: every tool corresponds to a
@@ -3042,8 +3042,11 @@
             // `unzip … | sed …` or `pdftotext` in the shell (+~45 chars). The
             // measured tree was already 41 chars over the old ceiling from the
             // `update_plan` multi-step prose, so this step absorbs both.
+            // Raised once for `browser_screenshot`: the one browser action that
+            // hands the model a PICTURE instead of text, so the vision-class
+            // checks (layout, spacing, contrast, a chart) stop being guesses.
             ("main", tool_schemas(false, false), 25_100usize),
-            ("main+browser", tool_schemas(false, true), 31_600),
+            ("main+browser", tool_schemas(false, true), 33_200),
             // Raised when the `plugin` tool learned `scripts`/`run`: a capability
             // addition is exactly what this ceiling exists to make deliberate.
             // Raised again for the `artifact` schema's `files` field: an artifact
@@ -4168,14 +4171,38 @@
             fired_since <= STREAK_NUDGE_EVERY - 1,
             "the streak ended with a silent tail of {fired_since} rounds"
         );
-        // The explore sub-agent has no `explore` of its own and a 3-round
-        // budget, so it must never receive the delegation nudge — at ANY streak.
-        for streak in STREAK_NUDGE_AT..=40 {
-            assert!(
-                discovery_streak_hint("subagent", streak).is_none(),
-                "subagent streak {streak}"
-            );
+        // A CHILD gets the same boundaries with the lever it actually owns: it
+        // cannot delegate (`explore` is parent-only), so the wording names
+        // `batch_search`. It used to get nothing at all, and a traced child ran
+        // 36 lone-lookup rounds with no hint on 26 of them.
+        let mut child_fired = 0;
+        let mut child_silent = 0;
+        let mut child_max_silent = 0;
+        for streak in 1..=40 {
+            match discovery_streak_hint("subagent", streak) {
+                Some(text) => {
+                    assert!(text.contains("`batch_search`"), "streak {streak}: {text}");
+                    // Naming a tool the child was never bound is an instruction it
+                    // cannot obey — the same rule the browser/desktop branches follow.
+                    assert!(!text.contains("explore"), "streak {streak}: {text}");
+                    child_max_silent = child_max_silent.max(child_silent);
+                    child_silent = 0;
+                    child_fired += 1;
+                }
+                None => child_silent += 1,
+            }
         }
+        assert!(child_fired > 0, "a child's long search ran in complete silence");
+        // The first boundary is 3 and the late one 7, so the widest gap is the
+        // three rounds between them; past the late boundary it is the cadence.
+        assert!(
+            child_max_silent <= STREAK_NUDGE_EVERY,
+            "a child waited {child_max_silent} rounds between nudges"
+        );
+        assert!(
+            child_silent <= STREAK_NUDGE_EVERY - 1,
+            "a child's streak ended with a silent tail of {child_silent} rounds"
+        );
     }
 
     #[test]
@@ -4372,10 +4399,43 @@
     }
 
     #[test]
-    fn the_batching_lever_stays_audible_on_a_long_lone_streak() {
+    fn the_lone_call_hint_is_due_on_a_bounded_rhythm() {
+        // MEASURED (trace `mwei4w7j`, the CURRENT build): the old hard cap of two
+        // deliveries per turn left the lever silent on 108 of the 118 lone-lookup
+        // rounds — it fired twice near round 40 and the turn then spent ~350 more
+        // rounds (15.4M input tokens) saying nothing, 107 of those rounds a lone
+        // `read` at ~41K tokens apiece. Silence is what the cap bought: a lone
+        // lookup followed by NO hint was followed by another lone lookup 54 of 71
+        // times, a hinted one only 22 of 40.
+        //
+        // This pins the replacement rhythm over a streak as long as that trace:
+        // it speaks on round 1, never leaves more than two rounds in silence, and
+        // never goes permanently quiet.
+        let mut silent_run = 0;
+        let mut deliveries = 0;
+        for run_len in 1..=400 {
+            if lone_hint_due(run_len) {
+                assert!(
+                    silent_run < LONE_HINT_EVERY,
+                    "{silent_run} silent rounds before round {run_len}"
+                );
+                silent_run = 0;
+                deliveries += 1;
+            } else {
+                silent_run += 1;
+            }
+        }
+        assert!(deliveries > 100, "the rhythm went quiet, only {deliveries} deliveries");
+        // The first round of a run always speaks: the model must learn the shape
+        // once before it is reminded on a cadence.
+        assert!(lone_hint_due(1));
+    }
+
+    #[test]
+    fn a_child_streak_nudge_names_a_tool_the_child_can_call() {
         // MEASURED (trace `mvxsy14e`): the lever used to go PERMANENTLY silent
-        // past `LONE_CALL_HINT_MAX_PER_TURN` deliveries, on the premise that each
-        // delivery rides the rest of the turn and is re-billed every round. That
+        // past three deliveries, on the premise that each delivery rides the rest
+        // of the turn and is re-billed every round. That
         // premise is false — `strip_stale_hints` elides all but the newest hint
         // before each request — so the cap only bought silence: the turn hit it
         // at step 3 and then ran 14 more single-call rounds with nothing said.
@@ -4384,33 +4444,20 @@
         // and the lever still speaks on the escalating rounds.
         let root = env!("CARGO_MANIFEST_DIR");
         let one = vec![("c1".to_string(), "edit_file".to_string(), "{}".to_string())];
-        let mut lone_call_hints: usize = 0;
-        let mut escalating_after_cap = 0;
-        for rounds in 1..=30 {
-            let hints_are_quiet = rounds > 1 && rounds % 3 != 0;
-            let hint = if hints_are_quiet {
-                discovery_streak_hint("agent", 0)
-                    .map(std::borrow::Cow::Borrowed)
-                    .or_else(|| single_call_hint("agent", &one, rounds, root))
-            } else {
-                round_hint("agent", &one, 0, rounds, root)
-            };
-            if let Some(h) = hint.as_deref() {
-                if h.contains("ONE call") || h.contains("rounds in a row") {
-                    lone_call_hints += 1;
-                    if lone_call_hints > LONE_CALL_HINT_MAX_PER_TURN {
-                        escalating_after_cap += 1;
-                    }
+        // A child runs the SAME escalating lever; only its nudge text differs, so
+        // this guard is asserted per mode over a long lone streak.
+        for mode in ["agent", "subagent"] {
+            let mut delivered = 0;
+            for rounds in 1..=30 {
+                if round_hint(mode, &one, 0, rounds, root).is_some() {
+                    delivered += 1;
                 }
             }
+            assert!(delivered > 0, "{mode}: the lever never spoke over 30 lone rounds");
         }
         assert!(
-            lone_call_hints > LONE_CALL_HINT_MAX_PER_TURN,
-            "the lever must keep delivering past the old cap, got {lone_call_hints}"
-        );
-        assert!(
-            escalating_after_cap > 0,
-            "the rounds after the old cap must still carry the batching text"
+            round_hint("agent", &one, 0, 4, root).is_some(),
+            "the escalating text must still arrive on a quiet round"
         );
     }
 
@@ -7298,15 +7345,16 @@ done
     }
 
     #[tokio::test]
-    async fn a_one_call_model_gets_at_most_two_batching_hints_per_turn() {
-        // Scenario 5 — the hint cap: a model that answers with exactly one
-        // tool call per reply (traced 6 Nov: 103 deliveries, zero batching)
-        // gets the lesson TWICE per turn, then silence. Every delivery rode
-        // the tool result and was re-sent on every later round — the cap is
-        // where the pure cost stops. The precise count is asserted on the
-        // hint counter the loop embeds in the trace's llm rows (the event
-        // wire does not carry hint counters), so the turn runs with
-        // CODER_DATA_DIR pointed at a temp store.
+    async fn a_one_call_model_gets_the_batching_lesson_on_a_bounded_rhythm() {
+        // Scenario 5 — the hint rhythm: a model that answers with exactly one
+        // tool call per reply (traced 6 Nov: 103 deliveries, zero batching) used
+        // to get the lesson TWICE per turn and then silence, on the premise that
+        // every delivery is re-billed on each later round. `strip_stale_hints`
+        // elides all but the newest hint before each request, so that premise is
+        // false — and the cap cost far more than it saved: on trace `mwei4w7j`
+        // the counter sat at 2 on 108 of 118 lone-lookup rounds while ~350 rounds
+        // ran in silence. The rhythm delivers on the first lone round and then
+        // every third, which is what this pins end-to-end through a real turn.
         let prev = std::env::var("CODER_DATA_DIR").ok();
         let _lock = crate::memory::tests::DATA_DIR_LOCK.lock();
         let data = std::env::temp_dir().join(format!("codifa-scen-hints-data-{}", std::process::id()));
@@ -7323,6 +7371,7 @@ done
                 finish_frame("tool_calls", 100, 5),
             ]
         };
+        // Six consecutive lone rounds: the rhythm speaks on 1, 3 and 6.
         let mut script = vec![round(), round(), round(), round(), round(), round()];
         script.push(vec![text_frame("done reading"), finish_frame("stop", 200, 8)]);
         let (base, _rx) = spawn_scripted_mock_upstream(script).await;
@@ -7347,28 +7396,36 @@ done
         let ev_c = events.clone();
         let mut emit = move |e: &AgentEvent| ev_c.lock().unwrap().push(e.to_json());
         let res = run_turn(&req, &mut emit, &cancel).await;
-        assert!(res.is_ok(), "{res:?}");
-        // 6 tool rounds + 1 answer = 7 calls; nothing was skipped for the cap.
-        assert_eq!(count_kind(&events.lock().unwrap(), "usage"), 7);
+        // Restore the store BEFORE asserting: a panic with `CODER_DATA_DIR` still
+        // pointed at this temp dir leaves every later test in the same process
+        // reading the wrong free-root set (it poisoned
+        // `the_three_free_roots_never_ask_for_permission` while this test failed).
+        match prev {
+            Some(v) => std::env::set_var("CODER_DATA_DIR", &v),
+            None => std::env::remove_var("CODER_DATA_DIR"),
+        }
+        let res_ok = res.is_ok();
+        let usage_rows = count_kind(&events.lock().unwrap(), "usage");
         let path = data.join("traces").join(format!("{chat}.jsonl"));
         let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
         let llm_hints: Vec<u64> = text
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|r| r["kind"] == "llm")
             .filter_map(|r| r["detail"]["lone_call_hints"].as_u64())
             .collect();
+        assert!(res_ok, "{res:?}");
+        // 6 tool rounds + 1 answer = 7 calls; the rhythm never skips a round.
+        assert_eq!(usage_rows, 7);
         let total = llm_hints.last().copied().unwrap_or(0);
-        assert!(
-            total <= 2,
-            "the cap allows 2 deliveries per turn; last counter = {total} (rows: {llm_hints:?})"
+        // Rounds 1, 3 and 6 speak. More than that would be wallpaper on every
+        // round; fewer would be the silence the old cap bought.
+        assert_eq!(
+            total, 3,
+            "the rhythm must speak on lone rounds 1, 3 and 6; counter = {total} (rows: {llm_hints:?})"
         );
-        match prev {
-            Some(v) => std::env::set_var("CODER_DATA_DIR", &v),
-            None => std::env::remove_var("CODER_DATA_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&data);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

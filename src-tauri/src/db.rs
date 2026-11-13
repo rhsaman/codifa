@@ -318,6 +318,10 @@ pub fn remove_user(data_root: &Path, user_id: &str) -> Result<Vec<String>, Strin
     })
 }
 
+/// Shortest PIN we accept. A desk PIN is the only lock on someone's data, so a
+/// 1-character "PIN" is not a lock.
+const MIN_PIN_LEN: usize = 4;
+
 fn hash_pin(salt: &str, pin: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
@@ -326,9 +330,33 @@ fn hash_pin(salt: &str, pin: &str) -> String {
     out.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Constant-time byte comparison. A plain `==` on the hex hash leaks how many
+/// leading bytes matched, which is enough to recover a short PIN one byte at a
+/// time when the check is reachable in a loop (the hub's unlock prompt).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Set (Some) or clear (None) a user's PIN. An empty PIN clears it.
+///
+/// A PIN guards a whole desk, so a guessable one is a security hole: anything
+/// shorter than `MIN_PIN_LEN` characters is rejected instead of stored.
 pub fn set_pin(data_root: &Path, user_id: &str, pin: Option<&str>) -> Result<bool, String> {
     let pin = pin.map(str::trim).filter(|p| !p.is_empty());
+    if let Some(p) = pin {
+        if p.chars().count() < MIN_PIN_LEN {
+            return Err(format!(
+                "PIN must be at least {MIN_PIN_LEN} characters"
+            ));
+        }
+    }
     with_conn(data_root, |conn| {
         match pin {
             Some(p) => {
@@ -353,6 +381,10 @@ pub fn set_pin(data_root: &Path, user_id: &str, pin: Option<&str>) -> Result<boo
 }
 
 /// Whether `pin` opens `user_id`'s desk (a user without a PIN accepts any).
+///
+/// Fails CLOSED: an unknown user, or a half-written credential row (a hash with
+/// no salt, which can never match), denies access. The comparison runs in
+/// constant time so a wrong PIN cannot be recovered by timing the hash check.
 pub fn verify_pin(data_root: &Path, user_id: &str, pin: &str) -> Result<bool, String> {
     with_conn(data_root, |conn| {
         let row: Option<(Option<String>, Option<String>)> = conn
@@ -363,14 +395,26 @@ pub fn verify_pin(data_root: &Path, user_id: &str, pin: &str) -> Result<bool, St
             )
             .ok();
         match row {
+            // No such desk: nothing to unlock.
             None => Ok(false),
-            Some((None, _)) | Some((Some(_), None)) => Ok(true),
-            Some((Some(hash), Some(salt))) => Ok(hash == hash_pin(&salt, pin)),
+            // No PIN configured: the desk is open by design.
+            Some((None, _)) => Ok(true),
+            // A stored hash with no salt can never be verified — deny instead
+            // of accepting any PIN (the old `Some((Some(_), None)) => Ok(true)`).
+            Some((Some(_), None)) => Ok(false),
+            Some((Some(hash), Some(salt))) => {
+                Ok(ct_eq(hash.as_bytes(), hash_pin(&salt, pin).as_bytes()))
+            }
         }
     })
 }
 
 /// Bind (or unbind with `None`) a Telegram account to a local user.
+///
+/// One Telegram account maps to at most one desk. Creating the desk twice (two
+/// messages racing while a link is being set up) used to leave orphaned
+/// duplicate desks behind; the caller now gets a hard failure when the binding
+/// cannot be stored, so it stops instead of piling up desks.
 pub fn set_user_telegram(
     data_root: &Path,
     user_id: &str,
@@ -588,22 +632,32 @@ fn split_body_struct(body: &Value) -> SplitBody {
 ///
 /// `user_id` is stamped when the body does not carry `userId` (the Telegram
 /// worker stamps its link's user; the renderer's rows carry the active user).
+///
+/// The caller's user is AUTHORITATIVE — a body claiming another desk's
+/// `userId` cannot talk on its behalf. A chat that already belongs to a
+/// different desk is refused instead of overwritten, so one desk can never
+/// steal another's transcript.
 pub fn upsert_chat(data_root: &Path, body: &Value, fallback_user: &str) -> Result<bool, String> {
     let s = split_body_struct(body);
     if s.id.is_empty() {
         return Ok(false);
     }
-    let user = if s.user_id.is_empty() { fallback_user } else { s.user_id.as_str() };
+    let user = if fallback_user.trim().is_empty() { s.user_id.as_str() } else { fallback_user };
     let updated = if s.updated > 0.0 { s.updated } else { now_ms() };
     with_conn(data_root, |conn| {
-        let prev: Option<f64> = conn
+        let prev: Option<(f64, String)> = conn
             .query_row(
-                "SELECT updated_at FROM chats WHERE id = ?1",
+                "SELECT updated_at, user_id FROM chats WHERE id = ?1",
                 rusqlite::params![s.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
-        if prev.map(|p| p > updated).unwrap_or(false) {
+        if let Some((_, owner)) = &prev {
+            if !owner.is_empty() && owner != user {
+                return Ok(false); // another desk owns this chat id
+            }
+        }
+        if prev.map(|(p, _)| p > updated).unwrap_or(false) {
             return Ok(false); // stale snapshot: stored row stays
         }
         let tx = conn.unchecked_transaction()?;
@@ -645,14 +699,22 @@ pub fn update_chat_meta(data_root: &Path, row: &Value, fallback_user: &str) -> R
         return upsert_chat(data_root, row, fallback_user);
     }
     let updated = if s.updated > 0.0 { s.updated } else { now_ms() };
+    // Same ownership rule as `upsert_chat`: a metadata write must not touch a
+    // chat that belongs to another desk.
+    let user = if fallback_user.trim().is_empty() { s.user_id.as_str() } else { fallback_user };
     with_conn(data_root, |conn| {
-        let prev: Option<f64> = conn
+        let prev: Option<(f64, String)> = conn
             .query_row(
-                "SELECT updated_at FROM chats WHERE id = ?1",
+                "SELECT updated_at, user_id FROM chats WHERE id = ?1",
                 rusqlite::params![s.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .ok();
+        if let Some((_, owner)) = &prev {
+            if !owner.is_empty() && owner != user {
+                return Ok(false); // another desk owns this chat id
+            }
+        }
         // Never stored → treat as create-without-body (a row-only chat).
         if prev.is_none() {
             let tx = conn.unchecked_transaction()?;
@@ -662,7 +724,7 @@ pub fn update_chat_meta(data_root: &Path, row: &Value, fallback_user: &str) -> R
                      pinned, draft, extra, created_at, updated_at)
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                 rusqlite::params![
-                    s.id, if s.user_id.is_empty() { fallback_user } else { s.user_id.as_str() },
+                    s.id, user,
                     s.root, s.slug, s.title, s.mode, s.model, s.provider_id,
                     s.pinned as i64, s.draft, s.extra, s.created, updated,
                 ],
@@ -670,7 +732,7 @@ pub fn update_chat_meta(data_root: &Path, row: &Value, fallback_user: &str) -> R
             tx.commit()?;
             return Ok(true);
         }
-        if prev.map(|p| p > updated).unwrap_or(false) {
+        if prev.map(|(p, _)| p > updated).unwrap_or(false) {
             return Ok(false);
         }
         conn.execute(
@@ -680,7 +742,7 @@ pub fn update_chat_meta(data_root: &Path, row: &Value, fallback_user: &str) -> R
                 provider_id = ?8, pinned = ?9, updated_at = ?10
              WHERE id = ?1",
             rusqlite::params![
-                s.id, s.user_id, s.root, s.slug, s.title, s.mode, s.model,
+                s.id, user, s.root, s.slug, s.title, s.mode, s.model,
                 s.provider_id, s.pinned as i64, updated,
             ],
         )?;
@@ -1043,7 +1105,7 @@ pub fn list_chat_bodies(data_root: &Path, user_id: Option<&str>) -> Result<Vec<V
 
 /// Delete chats by id; returns the ids that actually existed so the caller
 /// can run the per-chat filesystem cascade exactly once per chat.
-pub fn delete_chats(data_root: &Path, ids: &[String]) -> Result<Vec<String>, String> {
+pub fn delete_chats(data_root: &Path, ids: &[String], user_id: &str) -> Result<Vec<String>, String> {
     if ids.is_empty() {
         return Ok(vec![]);
     }
@@ -1051,6 +1113,18 @@ pub fn delete_chats(data_root: &Path, ids: &[String]) -> Result<Vec<String>, Str
         let tx = conn.unchecked_transaction()?;
         let mut removed = Vec::with_capacity(ids.len());
         for id in ids {
+            // Scoped delete: a chat id belonging to another desk is skipped
+            // instead of wiping that desk's transcript and message history.
+            let scoped: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM chats WHERE id = ?1 AND user_id = ?2",
+                    rusqlite::params![id, user_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if scoped == 0 {
+                continue;
+            }
             let n = tx.execute("DELETE FROM chats WHERE id = ?1", rusqlite::params![id])?;
             tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![id])?;
             if n > 0 {

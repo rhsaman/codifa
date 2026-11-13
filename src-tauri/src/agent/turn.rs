@@ -1553,9 +1553,13 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // was invisible in the trace: whether it fired had to be inferred from
     // round counts. One counter makes "did the nudge reach the model" a fact.
     let mut nudges: usize = 0;
-    // How many lone-call batching hints ONE turn may deliver. The lesson is
-    // short; the history bill of repeating it is not (see the delivery site).
-    const MAX_LONE_CALL_HINTS_PER_TURN: usize = 2;
+    // Rhythm of the escalating lone-call hint: it speaks on the FIRST lone round
+    // of a run and then on every third one, so it is never silent for more than
+    // two consecutive lone rounds. The predicate and its measurement live in
+    // `subagent::lone_hint_due`; this replaces a HARD cap of two deliveries per
+    // turn, which left `lone_call_hints` at exactly 2 on 108 of 118 lone-lookup
+    // rounds of the traced turn (`mwei4w7j`) — twice near round 40 and then ~350
+    // silent rounds, 107 of them a lone `read` at ~41K tokens each.
     // Consecutive rounds this turn spent ONLY on locating/reading. Traced on the
     // live corpus, the main agent ran 91 discovery streaks, 31 of them 3 rounds
     // or longer, and the 169 rounds past the third cost 1_548_556 uncached
@@ -1566,6 +1570,11 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // way the per-round single-call hint did (423 of 863 rounds carried it and
     // it changed nothing).
     let mut discovery_streak: usize = 0;
+    // Consecutive rounds whose hint came from the lone-call lever, DELIVERED or
+    // not. The delivery rhythm rides on this and not on a delivery count: a count
+    // cannot measure silence (a cap makes it stand still while the streak grows),
+    // so the run length is counted separately.
+    let mut lone_hint_rounds: usize = 0;
     // How many discovery rounds a turn may spend before further greps/globs
     // are rerouted to ONE explore delegation (see the classification gate).
     const DISCOVERY_DELEGATE_THRESHOLD: usize = 4;
@@ -4882,8 +4891,8 @@ call fetch_url again with offset={next} for the rest]",
         // Deliver the escalating form on the first lone round and then every
         // third; on the rounds in between the streak hint still gets its turn.
         //
-        // The old code ALSO went permanently silent past
-        // `LONE_CALL_HINT_MAX_PER_TURN` deliveries, justified by "a delivered
+        // The old code ALSO went permanently silent past three deliveries,
+        // justified by "a delivered
         // hint rides the rest of the turn and is re-billed every round". That
         // premise is false: `strip_stale_hints` elides every hint but the newest
         // before each request, so a delivery costs its own round only. MEASURED
@@ -4933,24 +4942,34 @@ call fetch_url again with offset={next} for the rest]",
         // rose on rounds where the model had in fact batched (traced:
         // `hints_after=24` on a two-call round) and could no longer tell whether
         // the escalating lever had fired at all. `lone_call_hints` counts only
-        // this one — and `MAX_LONE_CALL_HINTS_PER_TURN` gates only this one.
+        // this one — and the `LONE_HINT_EVERY` rhythm gates only this one.
         let lone_hint_str = hint.as_deref().map(str::to_string);
         let hint_lever = lone_hint_str
             .as_deref()
             .map(|h| hint_lever(&req.mode, discovery_streak, h))
             .unwrap_or(HintLever::Other);
         let hint_is_lone = hint_lever == HintLever::LoneCall;
+        // The run of consecutive lone-call rounds, whichever lever spoke.
+        if hint_is_lone {
+            lone_hint_rounds += 1;
+        } else {
+            lone_hint_rounds = 0;
+        }
         if let Some(hint) = hint {
             // The batching hint is a LESSON, not wallpaper: traced 6 Nov, one
             // session on a model that answers with exactly one tool call per
-            // reply delivered it 103 times while batching stayed at zero —
-            // every delivery rode the tool result and was re-sent on every
-            // following round of the turn (pure cost, zero behavior change).
-            // Two deliveries per turn is the whole lesson: the first teaches
-            // the batch forms, the second escalates. A model that batches
-            // after two needs no third; a model that does not, never will —
-            // and every further copy only taxes the history.
-            if !hint_is_lone || lone_call_hints < MAX_LONE_CALL_HINTS_PER_TURN {
+            // reply delivered it 103 times while batching stayed at zero. That
+            // measurement argued for a hard cap of two deliveries per turn, and
+            // the cap then went silent on the rounds that needed it most (see
+            // `subagent::lone_hint_due`).
+            //
+            // The rhythm is the middle path: deliver on the first lone round of
+            // a run and then every third, so at most two rounds pass in silence.
+            // Measured on the current build, a lone lookup followed by NO hint
+            // was followed by another lone lookup 54 of 71 times (76%), while a
+            // hinted one turned into a multi-op round 45% of the time — the
+            // silence, not the text, is what the cap was buying.
+            if !hint_is_lone || lone_hint_due(lone_hint_rounds) {
                 if let Some(last) = messages.last_mut() {
                     if last["role"].as_str() == Some("tool") {
                         if let Some(c) = last["content"].as_str() {

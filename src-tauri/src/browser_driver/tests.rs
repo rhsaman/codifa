@@ -280,9 +280,83 @@
     }
 
     #[test]
+    fn a_screenshot_result_carries_the_image_marker() {
+        // The turn loop attaches a picture to the next request only when the
+        // result STARTS with the image marker (a strict prefix match), so the
+        // note a capture builds must open with it.
+        let note = shot_note("/tmp/page-1.jpg", "https://example.test/");
+        assert!(note.starts_with(crate::commands::IMAGE_READ_MARK), "{note}");
+        assert!(note.contains("/tmp/page-1.jpg"), "{note}");
+        assert!(note.contains("https://example.test/"), "{note}");
+    }
+
+    #[test]
+    fn an_empty_capture_is_an_error_not_a_blank_file() {
+        let err = save_shot("   ").unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn a_tall_page_is_scaled_down_into_one_readable_picture() {
+        // A short page is clipped 1:1 (nothing is lost), a very tall one is scaled
+        // so its longest edge lands on the cap instead of shipping a file no
+        // vision encoder reads.
+        let short = full_page_box(1280.0, 900.0);
+        assert_eq!(short["scale"].as_f64(), Some(1.0), "{short}");
+        assert_eq!(short["height"].as_f64(), Some(900.0), "{short}");
+
+        let tall = full_page_box(1280.0, 20_000.0);
+        let scale = tall["scale"].as_f64().unwrap_or(0.0);
+        assert!(scale > 0.0 && scale < 1.0, "{tall}");
+        assert_eq!(
+            (tall["height"].as_f64().unwrap_or(0.0) * scale).round() as u32,
+            4_000,
+            "{tall}"
+        );
+        // A page that reports no size still yields a usable box, never a 0x0 crop.
+        let empty = full_page_box(0.0, 0.0);
+        assert_eq!(empty["width"].as_f64(), Some(1.0), "{empty}");
+    }
+
+    #[test]
     fn an_unknown_action_is_rejected_by_name() {
         let err = run("teleport", &json!({}), "no-such-chat").unwrap_err();
         assert!(err.contains("unknown browser action"), "{err}");
+    }
+
+    /// End-to-end against a REAL Chromium: capture the page and read the file
+    /// back. Ignored by default because it starts a browser; run with
+    /// `cargo test --bin codifa -- --ignored live_screenshot_hands_back_a_picture`.
+    #[test]
+    #[ignore]
+    fn live_screenshot_hands_back_a_picture() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let chat = format!("live-shot-{}", std::process::id());
+        let page = "data:text/html,<title>Shot</title><body style='background:%23222'>\
+            <h1 style='color:%23fff'>Hello shot</h1></body>";
+        run("navigate", &json!({"url": page}), &chat).expect("navigate");
+
+        for args in [json!({}), json!({"fullPage": true})] {
+            let note = run("screenshot", &args, &chat).expect("screenshot");
+            assert!(
+                note.starts_with(crate::commands::IMAGE_READ_MARK),
+                "the turn loop would never attach this: {note}"
+            );
+            let path = note
+                .strip_prefix(crate::commands::IMAGE_READ_MARK)
+                .and_then(|rest| rest.lines().next())
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .expect("no path in the note");
+            let bytes = std::fs::read(path).expect("the shot file must exist");
+            assert!(
+                bytes.starts_with(&[0xff, 0xd8, 0xff]),
+                "not a JPEG: {path}"
+            );
+            // A blank page still compresses to a few KB; a 1x1 crop would not.
+            assert!(bytes.len() > 2_000, "suspiciously small capture: {path}");
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     /// End-to-end against a REAL Chromium: navigate, snapshot for refs, click a

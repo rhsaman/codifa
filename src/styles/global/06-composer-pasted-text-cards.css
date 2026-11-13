@@ -59,12 +59,15 @@
   color: var(--accent);
 }
 
+/* The quote is CONTEXT, not the message: it sits one tone under the text the
+   user is typing, so the input's own line stays the brightest thing in the
+   composer (user request). */
 .composer-reply-text {
   flex: 1 1 auto;
   min-width: 0;
   font-size: var(--chat-font-size);
   line-height: 1.45;
-  color: var(--text);
+  color: var(--text-dim);
   /* ONE line, quotes included — the bar never grows with the quote length. */
   white-space: nowrap;
   overflow: hidden;

@@ -318,7 +318,11 @@ pub fn save_state(data_root: &Path, body: StateSaveBody) -> Response {
         // again, so the blocked turn's gate is released first (the task and
         // the whole message history it is holding drops instead of parking).
         let ids: Vec<String> = deleted.to_vec();
-        if let Ok(removed) = crate::db::delete_chats(data_root, &ids) {
+        if let Ok(removed) = crate::db::delete_chats(
+            data_root,
+            &ids,
+            &crate::db::default_user_id(data_root).unwrap_or_default(),
+        ) {
             for cid in &removed {
                 crate::agent::forget_chat(cid);
                 cleanup_deleted_chat(data_root, cid);

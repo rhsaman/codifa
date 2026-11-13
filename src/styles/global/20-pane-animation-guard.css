@@ -10,6 +10,13 @@
    `hidden` so no scroll container is created for the animation's duration. */
 body.pane-animating .chat-panel {
   overflow-x: clip;
+  /* Multi-window only: `.chat-windows.multi .chat-window` is its own
+     compositing layer (translateZ(0)), and that layer's size changes every
+     frame of the slide, so the browser re-rasterizes ALL of its content N
+     times per frame. The panel is frozen at a constant size for the slide, so
+     promoting it to its own layer rasterizes it once; the window layer then
+     only repaints its background/outline while it resizes. */
+  will-change: transform;
 }
 
 body.pane-animating .sidebar {

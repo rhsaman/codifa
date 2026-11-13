@@ -3,13 +3,15 @@
  * a layout property, so every frame of the 0.24–0.26s transition reflows the
  * whole shell, and the expensive part is the text of every mounted chat
  * window re-wrapping N_windows × 60 times per second — each frame shifts the
- * flex chain the windows live in. That is where the open/close stutter comes
- * from once more than one window is open.
+ * flex chain the windows live in. The panels are also container-query roots
+ * (`.chat-panel { container-type: inline-size }`), so a changing width means a
+ * container-query re-evaluation per window per frame. That is where the
+ * open/close stutter comes from once more than one window is open.
  *
  * The guard: when a size transition starts on `.sidebar`/`.viewer-group`
  * (caught via transitionrun, so EVERY toggle path is covered without touching
  * any toggle site), the horizontal size of the heavy bodies — each visible
- * chat window's `.chat-scroll`, the `.sidebar-inner`, the `.viewer-content` —
+ * chat window's `.chat-panel`, the `.sidebar-inner`, the `.viewer-content` —
  * is frozen inline for the duration. Frozen frames only reflow a handful of
  * container elements; the text re-wraps exactly once, when the freeze lifts.
  *
@@ -72,9 +74,17 @@ function beginFreeze() {
     return
   }
   let any = false
-  // Chat scrollers freeze at their CURRENT width: the text keeps its present
-  // wrap through the slide and re-wraps exactly once at the end.
-  for (const el of document.querySelectorAll<HTMLElement>(".chat-scroll")) {
+  // Chat panels freeze at their CURRENT width: the text keeps its present
+  // wrap through the slide and re-wraps exactly once at the end. The freeze
+  // sits on `.chat-panel` (not just its `.chat-scroll`) on purpose: the panel
+  // is the `container-type: inline-size` root, so a moving panel width makes
+  // every window re-evaluate its @container rules (and flip the composer/
+  // footer layout across the 620px breakpoint) on EVERY frame — which is what
+  // made the slide stutter only with several windows open (narrow windows
+  // sit near the breakpoint; one wide window never crosses it). The composer
+  // and header live inside the panel, so they are frozen with it; the
+  // `.chat-window` parent already clips with overflow: hidden.
+  for (const el of document.querySelectorAll<HTMLElement>(".chat-panel")) {
     any = freezeAt(el, el.getBoundingClientRect().width) || any
   }
   // The animated containers' own bodies. On OPEN freeze at the committed

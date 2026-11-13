@@ -294,6 +294,53 @@ function initialState(scenario: string | null) {
           }),
         ],
       };
+    case "tool-group":
+      // One OPEN-able tool group (ToolGroupView) with a header caption and three
+      // sub-rows: the header must stay the brightest line in the card and the
+      // sub-row text must read a clear step dimmer than it (user request), so a
+      // group header can never be confused with the single-call headers inside.
+      return {
+        root: "/tmp/codifa-ui-harness",
+        activeChatId: "c1",
+        chats: [
+          chat({
+            messages: [
+              {
+                id: "m1",
+                role: "assistant",
+                createdAt: now,
+                content: "",
+                toolActivity: [
+                  {
+                    tool: "read",
+                    status: "done",
+                    args: { filePath: "src/components/Chat.tsx", offset: 1, limit: 80 },
+                    summary: "120 lines",
+                  },
+                  {
+                    tool: "read",
+                    status: "done",
+                    args: { filePath: "src/lib/store.ts", offset: 40, limit: 60 },
+                    summary: "80 lines",
+                  },
+                  {
+                    tool: "grep",
+                    status: "done",
+                    args: { pattern: "ToolGroupView" },
+                    summary: "3 matches",
+                  },
+                ],
+                segments: [
+                  { kind: "text", text: "Checking the trace rendering" },
+                  { kind: "tool", index: 0 },
+                  { kind: "tool", index: 1 },
+                  { kind: "tool", index: 2 },
+                ],
+              },
+            ],
+          }),
+        ],
+      };
     case "retry":
       // A sub-agent (explore) retry banner mid-turn, plus a completed tool
       // card above it. Drives the "Sub-agent retrying (attempt N/10)" banner

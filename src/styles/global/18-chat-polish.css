@@ -235,9 +235,36 @@
   white-space: nowrap;
 }
 
+/* Total calls the run made, sitting right after the tool it just named
+   ("Search Files ×2 · 19"): the label names ONE call, this number says how
+   many the group holds (user request). Meta, so it stays a step below the
+   tool label — never louder than the header line it annotates. */
+.tool-trace .trace-head-count {
+  flex: 0 0 auto;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* A group's header sits ABOVE its sub-rows, so it must be the brighter line:
+   one step under the name pill, well over the dimmed rows it opens (user
+   request). Mixed toward --text so every theme lifts it together with its
+   own palette. */
+.tool-group > .trace-head .trace-head-tool,
+.tool-group > .trace-head .trace-head-text {
+  color: color-mix(in srgb, var(--text) 82%, var(--text-dim));
+}
+
+.tool-group > .trace-head .trace-head-check {
+  color: color-mix(in srgb, var(--text) 60%, var(--text-dim));
+}
+
 .tool-trace .trace-head-name + .trace-head-text::before,
 .tool-trace .trace-head-name + .trace-head-tool::before,
-.tool-trace .trace-head-tool + .trace-head-text::before {
+.tool-trace .trace-head-name + .trace-head-count::before,
+.tool-trace .trace-head-tool + .trace-head-count::before,
+.tool-trace .trace-head-tool + .trace-head-text::before,
+.tool-trace .trace-head-count + .trace-head-text::before {
   content: "·";
   margin-right: 6px;
   opacity: 0.45;
@@ -301,12 +328,17 @@
   white-space: nowrap;
 }
 
+/* The group's chevron wears the HEADER TEXT's own tone (user request): the
+   disclosure glyph belongs to the header line, so it must not drop to a third,
+   fainter grey that reads as a different (dimmer) element. Mixed exactly like
+   `.trace-head-text`, so chevron and caption always match in every theme. */
 .tool-group > .trace-head .trace-chev {
-  opacity: 0.55;
+  opacity: 1;
+  color: color-mix(in srgb, var(--text) 82%, var(--text-dim));
 }
 
 .tool-group > .trace-head:hover .trace-chev {
-  opacity: 0.9;
+  opacity: 1;
   color: var(--text);
 }
 
@@ -339,6 +371,38 @@
 
 .tool-trace .trace-body .trace-row-head {
   padding: 8px 12px;
+}
+
+/* A call row inside an opened group is a SUB-item, so its text sits one clear
+   step below the group's own header: the header stays the line the eye lands
+   on and a sub-header can never be mistaken for another group (user request).
+   The tone is the theme's dim text mixed toward the page colour, so every
+   built-in theme follows. */
+.tool-group.open > .trace-body .trace-row-head,
+.tool-group.open > .trace-body .trace-row-head > .trace-pill {
+  color: color-mix(in srgb, var(--text-dim) 78%, var(--bg));
+}
+
+/* The base rule dims the detail by opacity; once the label is dim too, that
+   extra fade would swallow the path, so the detail is told by COLOUR only. */
+.tool-group.open > .trace-body .trace-row-head > .trace-row-detail {
+  opacity: 1;
+}
+
+/* The chevron of a sub-row belongs to the SAME line as its label, so it wears
+   that label's tone at full strength instead of the base rule's 0.45 fade
+   (user request): a half-transparent grey arrow read as a third, unrelated
+   colour rather than as part of the row. */
+.tool-group.open > .trace-body .trace-row-head > .trace-row-end > .trace-row-chev {
+  color: color-mix(in srgb, var(--text-dim) 78%, var(--bg));
+  opacity: 1;
+}
+
+/* Hover keeps its accent cue — spelled with the same specificity so the rule
+   above does not swallow it. */
+.tool-group.open > .trace-body .trace-row-head:hover > .trace-row-end > .trace-row-chev {
+  color: var(--accent);
+  opacity: 1;
 }
 
 .tool-trace .trace-body .trace-narration {

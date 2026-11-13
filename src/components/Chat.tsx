@@ -4370,6 +4370,18 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     for (const m of chat.messages) {
       if (m.id === assistantMsg.id) continue;
       if (m.retry) s.updateMessage(m.id, { retry: null });
+      // A superseded failure must not keep its red notice: `retry` was cleared
+      // above but `error`/`errorReason` survived, so every past failure left a
+      // permanent "failed …" row behind and the transcript accumulated a new
+      // one per error — the "two errors stay in the chat" report. The new turn
+      // owns the only notice now.
+      if (m.error || m.errorReason || m.interrupted) {
+        s.updateMessage(m.id, {
+          error: false,
+          errorReason: undefined,
+          interrupted: false,
+        });
+      }
       // A stale streaming flag from a previous turn: close it AND stamp its
       // duration so the finished turn keeps its working time in the footer.
       if (m.streaming) {
@@ -5081,21 +5093,25 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           store.updateMessage(assistantMsg.id, { retry: info });
         } else {
           const cur = findMsg();
-          // Banner retry without `reconnecting` is a user-triggered RESTART
-          // (e.g. a transient retry failed and the user hit the banner
-          // button). Wipe the streamed text AND the tool segments — the new
-          // attempt is going to re-stream its own answer AND re-issue tool
-          // calls, so keeping the old timeline would duplicate everything.
+          // A `retry` event without `reconnecting` is the backend re-attempting
+          // the SAME turn (auto-retry or the user's Retry click). Only the
+          // streamed text is dropped — the new attempt streams its own.
+          // RESUME, not restart: a backend `retry` event means the SAME turn
+          // is being attempted again. Wiping the tool segments and
+          // `toolActivity` here threw away the work this turn had already
+          // completed, so the second attempt re-issued every tool call from
+          // scratch — the "retry redoes everything" report. Keeping the tool
+          // timeline (only streamed text is dropped, since the new attempt
+          // streams its own) preserves that context across the retry.
           const reset = resetStreamForRetry(
             cur?.content ?? "",
             cur?.segments,
-            "restart",
+            "resume",
           );
           store.updateMessage(assistantMsg.id, {
             retry: info,
             content: reset.content,
             segments: reset.segments,
-            toolActivity: [],
           });
         }
       } else if (event.kind === "retry_giveup") {
@@ -5542,22 +5558,19 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // the footer fell back to the generic "The turn failed." and the
           // real provider error (e.g. "ollama returned no content") was lost.
           errorReason,
-          // The failed turn's meter: keep the last PROVIDER-reported usage
-          // when there is one — the RETRY continues the SAME turn from its
-          // checkpoint (restart=false), so its context is still the failed
-          // turn's full size, and dropping the number here made the meter
-          // collapse to the last completed turn right when the user pressed
-          // Retry (user report: "کانتکست کم میشه"). Only an ESTIMATED usage
-          // (no real contextTokens — the image-inflated guess) still resets,
-          // because that number never described the provider's view.
+          // The failed turn's meter: keep the usage exactly as it was. Every
+          // failure used to drop it (`undefined` whenever the number carried no
+          // `contextTokens`), and `computeContextUsed` reads the latest
+          // assistant `usage` — so the context meter collapsed the moment a
+          // turn failed and looked like history was lost. A failed request did
+          // not shrink the conversation: the retry re-sends the same history.
           usage: (() => {
             // Read the LIVE message: the usage events updated the store, not
             // the creation-time snapshot this closure captured.
             const live = useStore.getState();
-            const cur = live.chats
+            return live.chats
               .find((c) => c.id === chat.id)
               ?.messages.find((m) => m.id === assistantMsg.id)?.usage;
-            return (cur?.contextTokens ?? 0) > 0 ? cur : undefined;
           })(),
           // Compact inline line (never the banner) with a one-click resume.
           // retryMessage treats `error` as a failed turn, so the partial
@@ -6161,7 +6174,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       // next turn, so the drain must stand down and let it fire.
       const retryArmed =
         cNow?.messages.some((m) => m.error && m.retry && m.retry.gaveUp !== true) === true;
-      if (cNow && !retryArmed) {
+      // A turn that FAILED must never drain the queue. `retryArmed` only covers
+      // the ladder still counting down; a deterministic error (429 / quota) sets
+      // `gaveUp: true` and returns before arming it, and an exhausted ladder
+      // arms nothing either — so those paths fell straight into the drain and
+      // shipped the queued message into a broken turn. The queue is the user's
+      // next instruction for a healthy agent, not a stand-in for a failed one:
+      // hold it until a turn actually completes.
+      if (cNow && !retryArmed && !sawTurnError) {
         // Drain undelivered steers first (they are real user messages already in
         // the transcript, reused as the next turn), then queued items.
         const pendingSteer = cNow.messages.find(
@@ -11168,7 +11188,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                     <Fragment key={m.id}>
                       <ChatMessageView
                         message={
-                          footerStatus && m.id === lastVisibleId
+                          // A message that already reports its OWN failure keeps
+                          // its own notice. Doubling a chat-level notice onto the
+                          // same bubble rendered the same provider error twice
+                          // (one red row for the turn, one for the chat status),
+                          // which is the "two errors stay in the chat" report.
+                          footerStatus &&
+                          m.id === lastVisibleId &&
+                          !m.retry &&
+                          !m.error &&
+                          !m.interrupted
                             ? { ...m, footerStatus }
                             : m
                         }

@@ -277,10 +277,13 @@ console.log('4) a steer no step could carry is handed back, not erased:')
   )
   // The end-of-turn drain must not clobber an armed error retry: `schedule()`
   // clears the pending timer first, so draining over it would cancel the retry
-  // the user asked for.
+  // the user asked for. It must ALSO stand down for a turn that failed without
+  // arming anything (a deterministic 429 sets `gaveUp`; an exhausted ladder
+  // arms nothing) — otherwise the queue ships into a broken turn.
   check(
     'the drain stands down while an error retry is armed',
-    chatSrc.includes('const retryArmed =') && chatSrc.includes('if (cNow && !retryArmed)'),
+    chatSrc.includes('const retryArmed =') &&
+      chatSrc.includes('if (cNow && !retryArmed && !sawTurnError)'),
   )
 }
 

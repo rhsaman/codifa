@@ -123,23 +123,39 @@ fn meta_only_update_keeps_messages() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Per-user scoping: each user's list carries only their own chats.
+/// Per-user scoping: each user's list carries only their own chats, and the
+/// CALLER's desk wins over a `userId` inside the body (a body that names
+/// another desk must not be able to write on its behalf).
 #[test]
 fn list_chats_scopes_by_user() {
     let root = scratch("scope");
     let a = add_user(&root, "الف", "").unwrap()["id"].as_str().unwrap().to_string();
     let b = add_user(&root, "ب", "").unwrap()["id"].as_str().unwrap().to_string();
     upsert_chat(&root, &body("a-chat", 1.0, msgs(&[("user", "x")])), &a).unwrap();
-    // b's body stamps its own user id in the body itself.
+    // b's chat carries its own user id in the body, and b is the caller.
     let mut bb = body("b-chat", 1.0, msgs(&[("user", "y")]));
     bb.as_object_mut().unwrap().insert("userId".into(), serde_json::json!(b));
-    upsert_chat(&root, &bb, &a).unwrap();
+    upsert_chat(&root, &bb, &b).unwrap();
+    // a's caller tries to plant a chat onto b's desk — it lands on a instead.
+    let mut spoof = body("spoofed", 1.0, msgs(&[("user", "z")]));
+    spoof.as_object_mut().unwrap().insert("userId".into(), serde_json::json!(b));
+    upsert_chat(&root, &spoof, &a).unwrap();
 
-    let only_a = list_chats(&root, Some(&a)).unwrap();
-    let ids: Vec<&str> = only_a.iter().filter_map(|r| r["id"].as_str()).collect();
-    assert_eq!(ids, vec!["a-chat"]);
+    let rows_a = list_chats(&root, Some(&a)).unwrap();
+    let mut only_a: Vec<&str> = rows_a
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    only_a.sort_unstable();
+    assert_eq!(only_a, vec!["a-chat", "spoofed"]);
+    let rows_b = list_chats(&root, Some(&b)).unwrap();
+    let only_b: Vec<&str> = rows_b
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert_eq!(only_b, vec!["b-chat"]);
     let all = list_chats(&root, None).unwrap();
-    assert_eq!(all.len(), 2);
+    assert_eq!(all.len(), 3);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -164,7 +180,7 @@ fn append_replace_delete_round_trip() {
     assert_eq!(full["messages"].as_array().unwrap().len(), 0);
     assert_eq!(full["updatedAt"], serde_json::json!(99.0));
 
-    let removed = delete_chats(&root, &["c".into(), "missing".into()]).unwrap();
+    let removed = delete_chats(&root, &["c".into(), "missing".into()], &uid).unwrap();
     assert_eq!(removed, vec!["c".to_string()]);
     assert!(chat_body(&root, "c", None, None).unwrap().is_none());
     assert!(append_message(&root, "c", "user", "x", None).unwrap().is_none());
@@ -205,6 +221,71 @@ fn pin_set_verify_clear() {
     assert!(!verify_pin(&root, &uid, "9999").unwrap());
     set_pin(&root, &uid, None).unwrap();
     assert!(verify_pin(&root, &uid, "").unwrap(), "no PIN = open desk");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A PIN is the only lock on a desk: a guessable one is refused outright.
+#[test]
+fn pin_rejects_too_short() {
+    let root = scratch("pinshort");
+    let uid = default_user_id(&root).unwrap();
+    assert!(set_pin(&root, &uid, Some("1")).is_err());
+    assert!(set_pin(&root, &uid, Some("  12 ")).is_err());
+    assert!(
+        !list_users(&root).unwrap()[0]["hasPin"].as_bool().unwrap_or(false),
+        "a rejected PIN must not be stored"
+    );
+    assert!(set_pin(&root, &uid, Some("1234")).is_ok());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `verify_pin` fails CLOSED: an unknown desk never opens, and a half-written
+/// credential row (hash without salt) denies instead of accepting any PIN.
+#[test]
+fn verify_pin_fails_closed() {
+    let root = scratch("pinfail");
+    let uid = default_user_id(&root).unwrap();
+    assert!(!verify_pin(&root, "no-such-desk", "1234").unwrap());
+
+    // Corrupt the stored credential the way a partial migration would.
+    with_conn(&root, |conn| {
+        conn.execute(
+            "UPDATE users SET pin_hash = 'deadbeef', pin_salt = NULL WHERE id = ?1",
+            rusqlite::params![uid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(
+        !verify_pin(&root, &uid, "1234").unwrap(),
+        "a hash with no salt must never open the desk"
+    );
+    assert!(!verify_pin(&root, &uid, "").unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One desk must never touch another's chat: a cross-desk upsert is refused and
+/// a cross-desk delete removes nothing.
+#[test]
+fn chats_are_confined_to_their_desk() {
+    let root = scratch("idor");
+    let a = add_user(&root, "الف", "").unwrap()["id"].as_str().unwrap().to_string();
+    let b = add_user(&root, "ب", "").unwrap()["id"].as_str().unwrap().to_string();
+    upsert_chat(&root, &body("b-secret", 1.0, msgs(&[("user", "mine")])), &b).unwrap();
+
+    // Desk A tries to overwrite B's transcript by reusing its id.
+    assert!(!upsert_chat(&root, &body("b-secret", 99.0, msgs(&[("user", "pwned")])), &a).unwrap());
+    let still = chat_body(&root, "b-secret", None, None).unwrap().unwrap();
+    assert_eq!(still["messages"][0]["content"], "mine");
+
+    // Desk A tries to delete B's chat.
+    let removed = delete_chats(&root, &["b-secret".to_string()], &a).unwrap();
+    assert!(removed.is_empty());
+    assert!(chat_body(&root, "b-secret", None, None).unwrap().is_some());
+
+    // The owner can still delete it.
+    let removed = delete_chats(&root, &["b-secret".to_string()], &b).unwrap();
+    assert_eq!(removed, vec!["b-secret".to_string()]);
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -65,6 +65,22 @@ const NO_REPLY_ID: u64 = 0;
 /// fresh refs (see the post-action block in `run`).
 const POST_ACTION_SNAPSHOT_OPS: &[&str] =
     &["click", "type", "select_option", "press_key", "file_upload", "drag"];
+/// Folder (inside the temp dir) that keeps the page captures the model was
+/// shown. The turn loop re-attaches a picture by PATH, so a capture only reaches
+/// the model once it exists as a file it can read back.
+const SHOT_DIR: &str = "codifa-browser";
+/// JPEG quality of a capture: high enough that small UI text stays legible, low
+/// enough that one viewport shot stays a few hundred kilobytes.
+const SHOT_JPEG_QUALITY: u32 = 82;
+/// Retry quality when the first capture is still too big to attach.
+const SHOT_JPEG_FALLBACK_QUALITY: u32 = 45;
+/// Largest capture we keep. Comfortably inside `IMAGE_READ_MAX_BYTES`: the turn
+/// loop refuses a bigger file, and an unreadable file would reach the model as a
+/// note with no picture under it.
+const SHOT_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Longest edge a full-page capture is scaled down to, so a very tall page still
+/// produces a picture a vision encoder can read in one piece.
+const FULL_PAGE_MAX_PX: u32 = 4_000;
 
 // ---------------------------------------------------------------------------
 // Injected page helpers

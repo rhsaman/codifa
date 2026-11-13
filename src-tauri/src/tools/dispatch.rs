@@ -1001,6 +1001,8 @@ ceiling; clamped to {timeout}s (long jobs must use background=true)"
                         "browser tools drive one shared page in order and their next call depends on the previous result — call it directly in your next reply.".to_string()
                     } else if tool.starts_with(crate::mcp::TOOL_PREFIX) {
                         "MCP connector tools are not batchable — call it directly in your next reply.".to_string()
+                    } else if tool.is_empty() {
+                        format!("this op has no `tool` and its args fit more than one — resend ONLY this op as {{\"tool\": \"<name>\", \"args\": {{…}}}}; the other ops in this batch already ran. Batchable: {}", BATCH_TOOLS.join(", "))
                     } else {
                         format!("{tool:?} is not a batch tool. Batchable: {}", BATCH_TOOLS.join(", "))
                     };
@@ -1187,6 +1189,8 @@ pub(crate) fn batch_ops(args: &Value) -> Result<Vec<Value>, String> {
             Value::String(s) => serde_json::from_str::<Value>(s.trim()).unwrap_or(Value::String(s)),
             other => other,
         })
+        // An op without `tool` whose arguments name it (see `op_infer`).
+        .map(super::op_infer::normalize_op)
         .collect();
     if ops.is_empty() || !ops.iter().all(Value::is_object) {
         return Err(batch_ops_error());

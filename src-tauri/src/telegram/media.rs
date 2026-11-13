@@ -108,11 +108,74 @@ pub fn save_photo(data_root: &Path, desk: &str, bytes: &[u8]) -> Result<String, 
     save_upload(data_root, desk, &format!("telegram-photo-{stamp}.jpg"), bytes)
 }
 
+/// A media slot counts as unset when it names neither a primary provider nor a
+/// single fallback — then no ladder can be built from it.
+fn slot_unset(map: &serde_json::Map<String, Value>, id_key: &str, fallbacks_key: &str) -> bool {
+    let no_primary = map
+        .get(id_key)
+        .and_then(Value::as_str)
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true);
+    let no_fallbacks = map
+        .get(fallbacks_key)
+        .and_then(Value::as_array)
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    no_primary && no_fallbacks
+}
+
+/// Fill a desk's EMPTY STT / TTS slot from `owner` (the signed-in desk).
+///
+/// STT and TTS rows are personal settings, stored in the desk's own blob. A
+/// Telegram account is often bound to a desk that was created for it and never
+/// opened in the app, so its blob holds no media slots at all: the ladder came
+/// out empty and a voice note answered "STT not configured" while the app's own
+/// composer transcribed fine. The providers themselves are machine-wide, so
+/// inheriting WHICH one to use leaks nothing; a desk that configured its own
+/// slot keeps it untouched. Each slot is copied whole, never key by key, so a
+/// primary from one desk is never paired with another desk's model or voice.
+fn inherit_media_slots(
+    map: &mut serde_json::Map<String, Value>,
+    owner: &serde_json::Map<String, Value>,
+) {
+    const SLOTS: [(&str, &str, &[&str]); 2] = [
+        (
+            "sttProviderId",
+            "sttFallbacks",
+            &["sttProviderId", "sttModel", "sttFallbacks", "sttLanguage"],
+        ),
+        (
+            "ttsProviderId",
+            "ttsFallbacks",
+            &["ttsProviderId", "ttsModel", "ttsVoice", "ttsFallbacks"],
+        ),
+    ];
+    for (id_key, fb_key, keys) in SLOTS {
+        if !slot_unset(map, id_key, fb_key) || slot_unset(owner, id_key, fb_key) {
+            continue;
+        }
+        for key in keys {
+            if let Some(v) = owner.get(*key) {
+                map.insert((*key).to_string(), v.clone());
+            }
+        }
+    }
+}
+
 fn settings_of(data_root: &Path, desk: &str) -> Value {
     // Merged view (machine keys + the desk's personal STT/TTS provider rows),
     // so a Telegram voice note transcribes with the SAME ladder the composer
     // of that desk uses.
-    let mut doc: Value = Value::Object(crate::store::merged_settings(data_root, Some(desk)));
+    let mut map = crate::store::merged_settings(data_root, Some(desk));
+    // `None` is the signed-in desk — the one whose composer the user actually
+    // configured. Only read when this desk has a slot to fill.
+    if slot_unset(&map, "sttProviderId", "sttFallbacks")
+        || slot_unset(&map, "ttsProviderId", "ttsFallbacks")
+    {
+        let owner = crate::store::merged_settings(data_root, None);
+        inherit_media_slots(&mut map, &owner);
+    }
+    let mut doc: Value = Value::Object(map);
     crate::secrets::decrypt_provider_secrets(&mut doc);
     doc
 }
@@ -222,10 +285,22 @@ pub async fn transcribe(
     let settings = settings_of(data_root, desk);
     let ladder = stt_ladder(&settings);
     if ladder.is_empty() {
-        return Err(
+        // A slot that NAMES a provider but still yields no rung means the id is
+        // not in the provider list or the row has no base URL — a different fix
+        // from "nothing selected", so the message says which one it is.
+        let chosen = settings
+            .get("sttProviderId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        return Err(if chosen.is_empty() {
             "STT تنظیم نشده — در Settings → Media Providers یک سرویس تبدیل گفتار انتخاب کنید."
-                .to_string(),
-        );
+                .to_string()
+        } else {
+            format!(
+                "STT روی «{chosen}» تنظیم شده، اما این پروایدر در لیست پروایدرها نیست یا آدرس (base URL) ندارد."
+            )
+        });
     }
     let lang = settings
         .get("sttLanguage")
@@ -422,6 +497,51 @@ mod tests {
         let ladder = tts_ladder(&settings);
         assert_eq!(ladder.len(), 1);
         assert_eq!(ladder[0].0.base_url, "http://a");
+    }
+
+    fn map_of(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().cloned().expect("object")
+    }
+
+    /// A Telegram desk with no STT/TTS slots of its own must inherit the
+    /// signed-in desk's, otherwise a voice note says "STT not configured" while
+    /// the app's composer transcribes with the very same providers.
+    #[test]
+    fn an_empty_desk_inherits_the_signed_in_desks_media_slots() {
+        let owner = map_of(serde_json::json!({
+            "sttProviderId": "a",
+            "sttModel": "whisper-1",
+            "sttLanguage": "fa",
+            "ttsProviderId": "b",
+            "ttsModel": "tts-1",
+            "ttsVoice": "alloy"
+        }));
+        let mut desk = map_of(serde_json::json!({ "providers": [] }));
+        inherit_media_slots(&mut desk, &owner);
+        assert_eq!(desk["sttProviderId"], "a");
+        assert_eq!(desk["sttModel"], "whisper-1");
+        assert_eq!(desk["sttLanguage"], "fa");
+        assert_eq!(desk["ttsVoice"], "alloy");
+    }
+
+    /// A desk that configured its own slot keeps it whole: its primary is never
+    /// paired with the owner's model, and only the EMPTY slot is filled.
+    #[test]
+    fn a_desk_keeps_a_slot_it_configured_itself() {
+        let owner = map_of(serde_json::json!({
+            "sttProviderId": "a",
+            "sttModel": "owner-model",
+            "ttsProviderId": "b",
+            "ttsVoice": "alloy"
+        }));
+        let mut desk = map_of(serde_json::json!({
+            "sttProviderId": "mine",
+            "sttModel": ""
+        }));
+        inherit_media_slots(&mut desk, &owner);
+        assert_eq!(desk["sttProviderId"], "mine");
+        assert_eq!(desk["sttModel"], "", "the owner's model must not leak into its slot");
+        assert_eq!(desk["ttsProviderId"], "b", "the empty TTS slot is still filled");
     }
 
     /// The request must carry the SNIFFED mime, never a hard-coded `audio/ogg`:

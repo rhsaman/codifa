@@ -241,8 +241,12 @@ const bridge: CoderApi = {
       name: string
       id: number | null
     }>,
-  telegramCreateCode: () =>
-    call('telegram_create_code') as Promise<{ code: string; url: string; username: string }>,
+  telegramCreateCode: (targetUser?: string | null) =>
+    call('telegram_create_code', { targetUser: targetUser ?? null }) as Promise<{
+      code: string
+      url: string
+      username: string
+    }>,
   telegramUnlink: (userId: string) => call('telegram_unlink', { userId }),
   telegramApply: () => call('telegram_apply'),
   // Serve mode has no Tauri event bus; the panel reloads on its own.
@@ -316,6 +320,20 @@ const bridge: CoderApi = {
     webFiles.set(id, file)
     return id
   },
+
+  // Serve mode is single-desk (one token = one user): the hub is a desktop
+  // concept, so these answer one always-signed-in user and the gate skips.
+  usersList: async () => [
+    { id: 'web', name: 'کاربر', color: '', hasPin: false, isCurrent: true },
+  ],
+  usersAdd: async () => null,
+  usersRemove: async () => false, // serve mode has no desk management
+  usersSetPin: async () => false,
+  usersVerifyPin: async () => true,
+  currentUser: async () => ({
+    id: 'web', name: 'کاربر', color: '', hasPin: false, isCurrent: true,
+  }),
+  setCurrentUser: async () => true,
 
   storeGet: <T>(key: string) => call<T | null>('store_get', { key }),
   storeSet: (key, value) => call<boolean>('store_set', { key, value }),

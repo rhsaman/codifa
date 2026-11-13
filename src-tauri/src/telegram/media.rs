@@ -9,8 +9,54 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Uploads folder the composer also writes to.
-fn uploads_dir(data_root: &Path) -> PathBuf {
-    data_root.join("uploads")
+/// Per-desk uploads: `uploads/<desk>/` keeps user A's attachments out of
+/// user B's reach (an empty desk id — legacy callers — lands in `_shared`,
+/// which no desk-scoped listing ever reads).
+fn uploads_dir(data_root: &Path, desk: &str) -> PathBuf {
+    let dir = if desk.trim().is_empty() {
+        "_shared"
+    } else {
+        desk.trim()
+    };
+    data_root.join("uploads").join(dir)
+}
+
+/// The workspace roots ONE desk registered — the clamp for absolute paths in
+/// answers (a reply naming `/etc/passwd` must not become an attachment).
+fn desk_roots(data_root: &Path, desk: &str) -> Vec<PathBuf> {
+    if desk.trim().is_empty() {
+        return vec![];
+    }
+    match crate::db::get_user_doc(data_root, desk.trim()) {
+        Ok(doc) => doc
+            .get("workspaces")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|w| {
+                        for k in ["root", "key"] {
+                            if let Some(s) = w.get(k).and_then(Value::as_str) {
+                                let s = s.trim();
+                                if !s.is_empty() {
+                                    return Some(PathBuf::from(s));
+                                }
+                            }
+                        }
+                        None
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err(_) => vec![],
+    }
+}
+
+/// Whether `p` (already existing) sits inside one of the desk's roots.
+fn inside_roots(p: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(real) = p.canonicalize() else { return false };
+    roots
+        .iter()
+        .any(|r| r.canonicalize().map(|rc| real.starts_with(&rc)).unwrap_or(false))
 }
 
 /// Keep the name but strip anything that could escape the folder.
@@ -25,8 +71,8 @@ fn safe_name(name: &str, fallback: &str) -> String {
 }
 
 /// Save downloaded bytes into `uploads/` and return the absolute path.
-pub fn save_upload(data_root: &Path, filename: &str, bytes: &[u8]) -> Result<String, String> {
-    let dir = uploads_dir(data_root);
+pub fn save_upload(data_root: &Path, desk: &str, filename: &str, bytes: &[u8]) -> Result<String, String> {
+    let dir = uploads_dir(data_root, desk);
     std::fs::create_dir_all(&dir).map_err(|e| format!("uploads dir: {e}"))?;
     let name = safe_name(filename, "telegram-file");
     let mut path = dir.join(&name);
@@ -54,19 +100,19 @@ pub fn save_upload(data_root: &Path, filename: &str, bytes: &[u8]) -> Result<Str
 
 /// A photo arrives as a `file_id` with no extension; write it as an image so
 /// the vision path reads it.
-pub fn save_photo(data_root: &Path, bytes: &[u8]) -> Result<String, String> {
+pub fn save_photo(data_root: &Path, desk: &str, bytes: &[u8]) -> Result<String, String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    save_upload(data_root, &format!("telegram-photo-{stamp}.jpg"), bytes)
+    save_upload(data_root, desk, &format!("telegram-photo-{stamp}.jpg"), bytes)
 }
 
-fn settings_of(data_root: &Path) -> Value {
-    let mut doc: Value = std::fs::read_to_string(data_root.join("settings.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+fn settings_of(data_root: &Path, desk: &str) -> Value {
+    // Merged view (machine keys + the desk's personal STT/TTS provider rows),
+    // so a Telegram voice note transcribes with the SAME ladder the composer
+    // of that desk uses.
+    let mut doc: Value = Value::Object(crate::store::merged_settings(data_root, Some(desk)));
     crate::secrets::decrypt_provider_secrets(&mut doc);
     doc
 }
@@ -169,10 +215,11 @@ async fn transcribe_rung(
 /// them failed, so one broken gateway no longer hides a working provider.
 pub async fn transcribe(
     data_root: &Path,
+    desk: &str,
     bytes: Vec<u8>,
     _filename: &str,
 ) -> Result<String, String> {
-    let settings = settings_of(data_root);
+    let settings = settings_of(data_root, desk);
     let ladder = stt_ladder(&settings);
     if ladder.is_empty() {
         return Err(
@@ -212,8 +259,8 @@ pub async fn transcribe(
 /// This is the diagnosis hook a live test prints when a voice note misbehaves.
 #[doc(hidden)]
 #[cfg(test)]
-pub async fn diagnose_ladder(data_root: &Path, bytes: &[u8]) -> Vec<String> {
-    let settings = settings_of(data_root);
+pub async fn diagnose_ladder(data_root: &Path, desk: &str, bytes: &[u8]) -> Vec<String> {
+    let settings = settings_of(data_root, desk);
     let ladder = stt_ladder(&settings);
     if ladder.is_empty() {
         return vec!["no STT rung configured".to_string()];
@@ -430,7 +477,7 @@ fn refs_of(text: &str) -> Vec<String> {
 /// Candidate on-disk paths for one reference, most specific first: the virtual
 /// media path, this chat's media folder, the uploads folder, then an absolute
 /// or home-relative path the agent spelled out.
-fn resolve_ref(data_root: &Path, chat_id: &str, token: &str) -> Vec<PathBuf> {
+fn resolve_ref(data_root: &Path, desk: &str, chat_id: &str, token: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let root = data_root.to_string_lossy().to_string();
     let rel = token.trim_start_matches("codifa-media://").trim();
@@ -443,15 +490,29 @@ fn resolve_ref(data_root: &Path, chat_id: &str, token: &str) -> Vec<PathBuf> {
             .and_then(|n| n.to_str())
             .unwrap_or(rel);
         out.push(crate::media_gen::chat_media_dir(&root, chat_id).join(base));
-        out.push(data_root.join("uploads").join(base));
+        out.push(uploads_dir(data_root, desk).join(base));
     }
+    // Absolute / home-relative paths an answer spelled out are clamped to the
+    // desk's own workspace roots — a media chat between desks must never
+    // become a file-exfiltration channel through a crafted path.
     let trimmed = token.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            out.push(Path::new(&home).join(rest));
+    let outside: Vec<PathBuf> = if let Some(rest) = trimmed.strip_prefix("~/") {
+        match std::env::var("HOME") {
+            Ok(home) => vec![Path::new(&home).join(rest)],
+            Err(_) => vec![],
         }
     } else if trimmed.starts_with('/') {
-        out.push(PathBuf::from(trimmed));
+        vec![PathBuf::from(trimmed)]
+    } else {
+        vec![]
+    };
+    if !outside.is_empty() {
+        let roots = desk_roots(data_root, desk);
+        for p in outside {
+            if inside_roots(&p, &roots) {
+                out.push(p);
+            }
+        }
     }
     out
 }
@@ -461,10 +522,10 @@ fn resolve_ref(data_root: &Path, chat_id: &str, token: &str) -> Vec<PathBuf> {
 /// Telegram cannot open a `codifa-media://` reference, so a reply that only
 /// named one left the phone with a link that does nothing. These are the files
 /// that get attached beside the text instead.
-pub fn answer_files(data_root: &Path, chat_id: &str, text: &str) -> Vec<PathBuf> {
+pub fn answer_files(data_root: &Path, desk: &str, chat_id: &str, text: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     for token in refs_of(text) {
-        for cand in resolve_ref(data_root, chat_id, &token) {
+        for cand in resolve_ref(data_root, desk, chat_id, &token) {
             if cand.is_file() {
                 if !out.contains(&cand) {
                     out.push(cand);
@@ -610,9 +671,10 @@ fn tts_ladder(settings: &Value) -> Vec<(crate::media_gen::MediaTarget, String)> 
 /// the reply: the last error is reported only when every rung failed.
 pub async fn synthesize(
     data_root: &Path,
+    desk: &str,
     text: &str,
 ) -> Result<(Vec<u8>, String, String), String> {
-    let settings = settings_of(data_root);
+    let settings = settings_of(data_root, desk);
     let ladder = tts_ladder(&settings);
     if ladder.is_empty() {
         return Err(

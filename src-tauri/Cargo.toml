@@ -58,6 +58,12 @@ tokio-stream = "0.1"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 # Scheduler loop: cron math needs civil-time date fields (local time).
 chrono = "0.4"
+# Chat/user store: the per-chat JSON body files moved into ONE SQLite database
+# (codifa.db, WAL mode) — an append is now a row INSERT instead of rewriting a
+# multi-MB JSON file, and the multi-user model (users/chats/messages tables)
+# lives in the same file. `bundled` compiles its own SQLite so no system
+# library is asked of the user.
+rusqlite = { version = "0.32", features = ["bundled"] }
 # Media editing (trim/merge/slideshow/probe via the `edit_video` tool and the
 # manual editor): provisions an ffmpeg+ffprobe binary into the data root on
 # first use (system PATH wins when one exists), so no install step is asked of

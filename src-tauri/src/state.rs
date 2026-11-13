@@ -141,6 +141,12 @@ pub fn move_data_root(
     on_progress: impl Fn(&str, u32),
 ) -> std::io::Result<PathBuf> {
     let src = get_data_root(app);
+    // Close the SQLite connection FIRST: on last close SQLite checkpoints the
+    // WAL back into codifa.db and removes the sidecars, so the copy below
+    // carries ONE self-contained file instead of racing a live WAL writer.
+    // The connection cache is keyed by path, so the reopened handle points at
+    // the new root the moment `set_data_root` swaps it in.
+    crate::db::reset_connection();
     fs::create_dir_all(dest)?;
     let total = count_files(&src);
     let mut done = 0u64;

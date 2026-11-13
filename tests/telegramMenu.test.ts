@@ -26,7 +26,9 @@ const rustSrc = readFileSync(
 const appCommands = [...appSrc.matchAll(/\{\s*name:\s*"([a-z0-9_]+)"/g)].map((m) => m[1])
 
 /** `("help", "…")` rows of the Rust `commands()` table. */
-const menuBlock = /pub fn commands\(\)[\s\S]*?\n\}/.exec(rustSrc)?.[0] ?? ''
+// The table publishes (name, hint) rows; the fn takes data_root, so match
+// through its signature to the FIRST column-0 closing brace (its own end).
+const menuBlock = /pub fn commands\([\s\S]*?\n\}/.exec(rustSrc)?.[0] ?? ''
 const menuCommands = [...menuBlock.matchAll(/\("([a-z0-9_]+)",\s*"/g)].map((m) => m[1])
 
 console.log('1) The palette and the phone menu were both found:')
@@ -55,7 +57,7 @@ const worker = readFileSync(
 )
 check(
   'commands() is rebuilt inside the poll loop',
-  /loop\s*\{[\s\S]*slash::commands\(\)/.test(worker),
+  /loop\s*\{[\s\S]*slash::commands\(/.test(worker),
 )
 check(
   'a changed command list republishes the menu',

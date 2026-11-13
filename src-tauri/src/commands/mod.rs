@@ -273,6 +273,7 @@ mod system;
 mod app;
 mod launch;
 mod updater;
+mod users;
 
 pub use fs::*;
 pub use search::*;
@@ -281,6 +282,7 @@ pub use system::*;
 pub use app::*;
 pub use launch::*;
 pub use updater::*;
+pub use users::*;
 
 pub use fs::{coder_delete, coder_list, coder_read, coder_write, fs_copy, fs_delete, fs_list, fs_read, fs_rename, fs_walk, fs_write, skip_dirs};
 

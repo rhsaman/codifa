@@ -73,10 +73,12 @@ pub async fn execute(
         return Err("اول یک چت انتخاب کنید (/chats)".into());
     }
 
-    let mut settings: Value = std::fs::read_to_string(data_root.join("settings.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_else(|| json!({}));
+    // The merged view: machine keys (providers with their encrypted keys)
+    // from settings.json + the desk's personal keys (model prefs, tool
+    // fallbacks, …) from its DB blob.
+    let desk = str_of(&link, "user");
+    let mut settings: Value =
+        Value::Object(crate::store::merged_settings(&data_root, Some(&desk)));
     crate::secrets::decrypt_provider_secrets(&mut settings);
 
     let doc = chat::load(&data_root, &root, &chat_id).unwrap_or_else(|| json!({}));

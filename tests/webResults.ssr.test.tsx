@@ -97,10 +97,12 @@ console.log('4b) چیپ فایل: بدون آیکن برند — فقط قرص +
   const nameIdx = fileHtml.indexOf('file-chip-name', chipIdx)
   check('نام مسیر داخل file-chip-name است', nameIdx > chipIdx,
     fileHtml.slice(chipIdx, chipIdx + 300))
-  // No brand icon INSIDE the chip anymore: the colored badge before every
-  // inline path was noise in flowing prose. The chip opens with the name.
+  // The ONLY svg inside the chip is the language's brand mark
+  // (file-icon-svg, checked in 4c below). Anything else — the old colored
+  // badge span, a generic link icon — must not come back.
   const iconChunk = fileHtml.slice(chipIdx, nameIdx > 0 ? nameIdx : fileHtml.length)
-  check('بدون آیکن svg داخل چیپ', !iconChunk.includes('<svg'), iconChunk.slice(0, 200))
+  const foreignSvg = /<svg(?![^>]*file-icon-svg)/.test(iconChunk)
+  check('تنها آیکن داخل چیپ نشان برند زبان است', !foreignSvg, iconChunk.slice(0, 200))
   // The visible text is the BASENAME (`foo.ts:12`) — the full path lives in
   // the chip's title attribute, which sits BEFORE `file-chip-name`.
   check('نام فایل بعد از file-chip-name می‌آید',

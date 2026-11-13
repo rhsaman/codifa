@@ -16,6 +16,7 @@ import type {
   TerminalSessionInfo,
   UpdateInfo,
   UpdateProgress,
+  UserInfo,
 } from '../types/coderApi'
 
 /** Tauri commands reject non-identical arg names; snake_case args are passed
@@ -51,11 +52,26 @@ const bridge: CoderApi = {
     invoke<{ ok: boolean; username: string; name: string; id: number | null }>('telegram_test_token', {
       token,
     }),
-  telegramCreateCode: () =>
-    invoke<{ code: string; url: string; username: string }>('telegram_create_code'),
+  telegramCreateCode: (targetUser?: string | null) =>
+    invoke<{ code: string; url: string; username: string }>('telegram_create_code', {
+      targetUser: targetUser ?? null,
+    }),
   telegramUnlink: (userId: string) =>
     invoke<{ ok: boolean; links: TelegramLinkInfo[] }>('telegram_unlink', { userId }),
   telegramApply: () => invoke<TelegramStatusInfo>('telegram_apply'),
+  // Multi-user desks. Explicit nulls: a Tauri command's Option params must be
+  // present in the payload, a missing key is rejected.
+  usersList: () => invoke<UserInfo[]>('users_list'),
+  usersAdd: (name, color) =>
+    invoke<UserInfo | null>('users_add', { name, color: color ?? null }),
+  usersRemove: (userId, deleteFiles) =>
+    invoke<boolean>('users_remove', { userId, deleteFiles: deleteFiles ?? null }),
+  usersSetPin: (userId, pin) =>
+    invoke<boolean>('users_set_pin', { userId, pin: pin ?? null }),
+  usersVerifyPin: (userId, pin) => invoke<boolean>('users_verify_pin', { userId, pin }),
+  currentUser: () => invoke<UserInfo | null>('current_user'),
+  setCurrentUser: (userId, pin) =>
+    invoke<boolean>('set_current_user', { userId, pin: pin ?? null }),
   googleSignIn: (clientId, clientSecret, scope) =>
     invoke('google_sign_in', {
       clientId,

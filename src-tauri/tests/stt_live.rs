@@ -45,7 +45,8 @@ fn clip() -> Vec<u8> {
 #[ignore = "talks to the configured provider"]
 async fn the_ladder_transcribes_with_the_real_configuration() {
     let root = data_root();
-    let out = codifa::telegram::media::transcribe(&root, clip(), "voice.oga").await;
+    let out = // "" = the machine settings view (this live test runs outside any desk).
+    codifa::telegram::media::transcribe(&root, "", clip(), "voice.oga").await;
     match out {
         Ok(text) => println!("TRANSCRIBED: {text:?}"),
         Err(e) => panic!("no STT rung transcribed the clip: {e}"),

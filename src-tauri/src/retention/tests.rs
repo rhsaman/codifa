@@ -170,109 +170,56 @@
         fs::remove_dir_all(&root).ok();
     }
 
-    /// Fixture: settings.json naming two live chats and one dead workspace.
+    /// Fixture: two live chats in codifa.db (the index the janitor reads).
     fn live_index_fixture(root: &std::path::Path) {
         fs::create_dir_all(root).unwrap();
-        fs::write(
-            root.join("settings.json"),
-            r#"{"chats":[
-                {"id":"mv1-live","dir":"chats/ws-live/mv1-live.json"},
-                {"id":"mv2-live","dir":"chats/ws-live/mv2-live.json"}
-            ]}"#,
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn orphan_bodies_removed_but_live_chats_and_fresh_files_kept() {
-        let root = tmp_dir("orphanbodies");
-        live_index_fixture(&root);
-        let chats = root.join("chats");
-        let live = chats.join("ws-live").join("mv1-live.json");
-        // Same id, different dir than the row's `dir` — id match keeps it.
-        let live_rel = chats.join("ws-other").join("mv2-live.json");
-        let orphan = chats.join("ws-old").join("mv-dead.json");
-        for p in [&live, &live_rel, &orphan] {
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, "{}").unwrap();
+        let uid = crate::db::default_user_id(root).unwrap();
+        for id in ["mv1-live", "mv2-live"] {
+            crate::db::upsert_chat(
+                root,
+                &serde_json::json!({
+                    "id": id, "title": id, "root": "/tmp/ws",
+                    "createdAt": 1.0, "updatedAt": 1.0, "messages": [],
+                }),
+                &uid,
+            )
+            .unwrap();
         }
-        backdate(&orphan, 2);
-
-        let idx = read_live_index(&root).expect("index reads");
-        let removed = sweep_orphan_chat_bodies(&root, &idx, Duration::from_secs(24 * 3600));
-        assert_eq!(removed, 1);
-        assert!(live.exists());
-        assert!(live_rel.exists());
-        assert!(!orphan.exists());
-        // The emptied ws-old dir is reclaimed; the live dirs stay.
-        assert!(!chats.join("ws-old").exists());
-        assert!(chats.join("ws-live").exists());
-        fs::remove_dir_all(&root).ok();
     }
 
-    /// A body can be written a beat before its index row lands: a FRESH file
-    /// whose id is not in the index yet must survive the grace window.
+    /// The archived pre-SQLite body tree goes once older than its window; a
+    /// fresh archive (a rollback still worth keeping) stays.
     #[test]
-    fn orphan_sweep_grace_protects_a_fresh_unindexed_body() {
-        let root = tmp_dir("orphangrace");
-        live_index_fixture(&root);
-        let chats = root.join("chats").join("ws-live").join("mv-inflight.json");
-        fs::create_dir_all(chats.parent().unwrap()).unwrap();
-        fs::write(&chats, "{}").unwrap();
+    fn pre_sqlite_archive_swept_after_ttl() {
+        let root = tmp_dir("presqlite");
+        let archive = root.join("chats.pre-sqlite").join("ws");
+        fs::create_dir_all(&archive).unwrap();
+        let body = archive.join("chat.json");
+        fs::write(&body, "{}").unwrap();
 
-        let idx = read_live_index(&root).expect("index reads");
-        let removed = sweep_orphan_chat_bodies(&root, &idx, Duration::from_secs(24 * 3600));
-        assert_eq!(removed, 0);
-        assert!(chats.exists());
+        assert_eq!(sweep_pre_sqlite_chats(&root, Duration::from_secs(7 * 24 * 3600)), 0);
+        assert!(body.exists(), "a fresh archive is kept for rollback");
+        backdate(&body, 8);
+        assert_eq!(sweep_pre_sqlite_chats(&root, Duration::from_secs(7 * 24 * 3600)), 1);
+        assert!(!root.join("chats.pre-sqlite").exists());
         fs::remove_dir_all(&root).ok();
     }
 
-    /// No readable `chats` array: the orphan sweeps must be skipped entirely,
-    /// never treat "unknown index" as "nothing is live".
+    /// No readable chat index (the DB will not open): the orphan sweeps must
+    /// be skipped entirely — "unknown index" must never read as "nothing is
+    /// live" and age out a live chat's media or plans.
     #[test]
     fn orphan_sweeps_skip_on_unreadable_index() {
         let root = tmp_dir("orphanskips");
-        fs::create_dir_all(root.join("chats").join("ws")).unwrap();
-        let body = root.join("chats").join("ws").join("mv1.json");
-        fs::write(&body, "{}").unwrap();
-        // Corrupt document.
-        fs::write(root.join("settings.json"), "{ not json").unwrap();
+        let media = root.join("media").join("mv1").join("img.png");
+        fs::create_dir_all(media.parent().unwrap()).unwrap();
+        fs::write(&media, "x").unwrap();
+        // An UNOPENABLE database: a directory where codifa.db should be.
+        fs::create_dir_all(root.join("codifa.db")).unwrap();
         assert!(read_live_index(&root).is_none());
-        // run_sweep on the same root must not delete the body either.
+        // run_sweep on the same root must not delete the media either.
         let summary = run_sweep(&root);
-        assert!(body.exists(), "corrupt index must not age out bodies: {summary}");
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn orphan_plans_and_chat_dirs_removed_after_grace() {
-        let root = tmp_dir("orphandirs");
-        live_index_fixture(&root);
-        let live_plan = root.join("plan").join("ws-live").join("mv1-live");
-        let dead_plan = root.join("plan").join("ws-old").join("mv-dead");
-        let live_media = root.join("media").join("mv1-live");
-        let dead_media = root.join("media").join("mv-dead");
-        let dead_artifact = root.join("artifacts").join("mv-dead");
-        for p in [&live_plan, &dead_plan, &live_media, &dead_media, &dead_artifact] {
-            fs::create_dir_all(p).unwrap();
-            fs::write(p.join("data.txt"), "x").unwrap();
-        }
-        backdate(&dead_plan.join("data.txt"), 2);
-        backdate(&dead_media.join("data.txt"), 2);
-        backdate(&dead_artifact.join("data.txt"), 2);
-
-        let idx = read_live_index(&root).expect("index reads");
-        let grace = Duration::from_secs(24 * 3600);
-        let plans = sweep_orphan_plans(&root, &idx, grace);
-        let dirs = sweep_orphan_chat_dirs(&root, "media", &idx, grace)
-            + sweep_orphan_chat_dirs(&root, "artifacts", &idx, grace);
-        assert_eq!(plans, 1);
-        assert_eq!(dirs, 2);
-        assert!(live_plan.exists());
-        assert!(!dead_plan.exists());
-        assert!(live_media.exists());
-        assert!(!dead_media.exists());
-        assert!(!dead_artifact.exists());
+        assert!(media.exists(), "unreadable index must not age out chat dirs: {summary}");
         fs::remove_dir_all(&root).ok();
     }
 

@@ -144,7 +144,19 @@ pub fn start(data_root: PathBuf) {
                             if let Some(id) = u.get("update_id").and_then(Value::as_i64) {
                                 offset = id + 1;
                             }
-                            handle_update(&data_root, &api, &cfg, u).await;
+                            // One task per update: with several desks linked,
+                            // one user's long agent turn must not starve the
+                            // other desks' messages and button presses. The
+                            // offset is bumped BEFORE the spawn, so a crash
+                            // mid-turn skips at most that one update (the
+                            // long-poll contract), never re-runs the whole
+                            // backlog.
+                            let task_data_root = data_root.clone();
+                            let task_api = api.clone_handle();
+                            let task_cfg = cfg.clone();
+                            tokio::spawn(async move {
+                                handle_update(&task_data_root, &task_api, &task_cfg, u).await;
+                            });
                         }
                     }
                     Err(e) => {
@@ -252,6 +264,10 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
         return;
     }
 
+    // WHICH desk is this account talking as? Legacy links (pre-user-model)
+    // backfill here: they resolve through the users table's binding or bind to
+    // a new user, so an old link never breaks across the update.
+    let desk = links::user_of(data_root, user_id, &username);
     let link = links::get(data_root, user_id).unwrap_or(Value::Null);
 
     if text.trim_start().starts_with('/') {
@@ -271,13 +287,14 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
                 Value::Null,
                 prompt,
                 link,
+                desk,
             )
             .await;
         }
         return;
     }
 
-    run_message(data_root, api, cfg, user_id, chat_id, msg.clone(), text, link).await;
+    run_message(data_root, api, cfg, user_id, chat_id, msg.clone(), text, link, desk).await;
 }
 
 /// A plain message (text, photo, document or voice) becomes one agent turn.
@@ -294,6 +311,7 @@ async fn run_message(
     msg: Value,
     text: String,
     link: Value,
+    desk: String,
 ) {
     let mut prompt = text.trim().to_string();
     let mut images: Vec<String> = Vec::new();
@@ -306,7 +324,7 @@ async fn run_message(
     if let Some(voice) = msg.get("voice").or_else(|| msg.get("audio")) {
         if let Some(file_id) = voice.get("file_id").and_then(Value::as_str) {
             match api.fetch_file(file_id).await {
-                Ok(bytes) => match media::transcribe(data_root, bytes, "voice.ogg").await {
+                Ok(bytes) => match media::transcribe(data_root, &desk, bytes, "voice.ogg").await {
                     Ok(t) => {
                         prompt = t;
                         spoken = true;
@@ -333,7 +351,7 @@ async fn run_message(
             .and_then(Value::as_str)
         {
             match api.fetch_file(file_id).await {
-                Ok(bytes) => match media::save_photo(data_root, &bytes) {
+                Ok(bytes) => match media::save_photo(data_root, &desk, &bytes) {
                     Ok(path) => images.push(path),
                     Err(e) => eprintln!("[telegram] photo: {e}"),
                 },
@@ -348,7 +366,7 @@ async fn run_message(
                 .and_then(Value::as_str)
                 .unwrap_or("telegram-file");
             match api.fetch_file(file_id).await {
-                Ok(bytes) => match media::save_upload(data_root, name, &bytes) {
+                Ok(bytes) => match media::save_upload(data_root, &desk, name, &bytes) {
                     Ok(path) => attachments.push(path),
                     Err(e) => eprintln!("[telegram] document: {e}"),
                 },
@@ -374,7 +392,7 @@ async fn run_message(
         return;
     }
     if chat_id_field.trim().is_empty() {
-        let doc = chat::create(data_root, &root, &title_of(&prompt), "", "", "build");
+        let doc = chat::create(data_root, &root, &desk, &title_of(&prompt), "", "", "build");
         chat_id_field = doc.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         let _ = links::update(data_root, user_id, json!({ "chat": chat_id_field }));
     }
@@ -435,14 +453,14 @@ async fn run_message(
         // as a clickable chip), but Telegram cannot open that scheme: flatten
         // it for the phone and attach the REAL file underneath, so the reply is
         // the file the user asked for and not a dead link.
-        let files = media::answer_files(data_root, &chat_id_field, &answer);
+        let files = media::answer_files(data_root, &desk, &chat_id_field, &answer);
         send_long(api, chat_id, &media::plain_refs(&answer)).await;
         send_files(api, chat_id, &files).await;
         // Answer in kind: a voice message gets a voice note too. `synthesize`
         // returns Err when no TTS provider is configured, and then the text
         // reply above is the whole answer — never a second error message.
         if spoken {
-            if let Ok((bytes, mime, ext)) = media::synthesize(data_root, &answer).await {
+            if let Ok((bytes, mime, ext)) = media::synthesize(data_root, &desk, &answer).await {
                 let name = format!("answer.{ext}");
                 let _ = api
                     .send_media("sendVoice", "voice", chat_id, &name, &mime, bytes, None)
@@ -623,21 +641,23 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
         }
         Callback::Workspace(idx) => {
             let _ = api.answer_callback_query(cb_id, None).await;
-            let Some(root) = browse::workspace_at(data_root, idx) else {
+            let desk = links::user_of(data_root, user_id, "");
+            let Some(root) = browse::workspace_at(data_root, &desk, idx) else {
                 let _ = api.send_message(chat_id, "این ورک‌اسپیس دیگر باز نیست.", None).await;
                 return;
             };
             // Switching workspace resets the chat: an id only means something
             // inside its own workspace.
             let _ = links::update(data_root, user_id, json!({ "root": root, "chat": "" }));
-            let (text, kb) = browse::chats_view(data_root, &root);
+            let (text, kb) = browse::chats_view(data_root, &root, &desk);
             let _ = api.send_message(chat_id, &text, kb).await;
         }
         Callback::Chat(idx) => {
             let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
             let link = links::get(data_root, user_id).unwrap_or(Value::Null);
             let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
-            let Some(id) = browse::chat_at(data_root, &root, idx) else {
+            let Some(id) = browse::chat_at(data_root, &root, &desk, idx) else {
                 let _ = api.send_message(chat_id, "این چت پیدا نشد.", None).await;
                 return;
             };
@@ -651,13 +671,14 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
         }
         Callback::NewChat => {
             let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
             let link = links::get(data_root, user_id).unwrap_or(Value::Null);
             let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
             if root.trim().is_empty() {
                 let _ = api.send_message(chat_id, "اول یک ورک‌اسپیس انتخاب کنید: /workspaces", None).await;
                 return;
             }
-            let doc = chat::create(data_root, &root, "چت تلگرام", "", "", "build");
+            let doc = chat::create(data_root, &root, &desk, "چت تلگرام", "", "", "build");
             let id = doc.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
             let _ = links::update(data_root, user_id, json!({ "chat": id }));
             let _ = api
@@ -668,6 +689,7 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
             // A sub-menu button IS the typed command: it goes back through the
             // same dispatcher, so a press can never do something typing cannot.
             let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
             let link = links::get(data_root, user_id).unwrap_or(Value::Null);
             let typed = format!("/{cmd} {sub}");
             let reply = slash::handle(data_root, user_id, &link, &typed).await;
@@ -684,6 +706,7 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
                     Value::Null,
                     prompt,
                     link,
+                    desk,
                 )
                 .await;
             }

@@ -1738,8 +1738,37 @@ function SidebarContent({
   // pill, no label: two bare glyphs in the trailing corner, Telegram first.
   // The Telegram glyph turns green while the bridge really polls, so the state
   // needs no extra dot.
+  // The signed-in desk chip: clicking it signs OUT to the hub (the whole
+  // app is replaced by the user picker). Hidden while nobody is signed in —
+  // the hub itself covers the screen then.
+  const deskUser = useStore((s) => s.deskUser)
+  const deskChip = deskUser ? (
+    <button
+      type="button"
+      className="sidebar-foot-icon sidebar-desk-chip"
+      title={`میزکار: ${deskUser.name} — تغییر کاربر`}
+      aria-label={`میزکار ${deskUser.name} — تغییر کاربر`}
+      onClick={() => {
+        // Keep the current desk signed in: the hub shows it as "current" and
+        // its Back button returns here without a re-hydrate. Signing out is
+        // implicit — picking ANOTHER desk switches.
+        useStore.getState().setHubOpen(true)
+      }}
+    >
+      <span
+        className="desk-avatar"
+        style={{ background: deskUser.color || '#2f81c9' }}
+        aria-hidden="true"
+      >
+        {deskUser.name.trim().charAt(0) || 'ک'}
+      </span>
+      <span className="desk-name">{deskUser.name}</span>
+    </button>
+  ) : null
+
   const foot = (
     <div className="sidebar-footer">
+      {deskChip}
       <button
         type="button"
         className="sidebar-foot-icon"

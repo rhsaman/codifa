@@ -1,5 +1,12 @@
-//! JSON file store (mirrors electron/store-db.ts): a single settings.json in
+//! Settings store (mirrors electron/store-db.ts): a single settings.json in
 //! the data root holding key -> value pairs, written atomically.
+//!
+//! CHAT DATA no longer lives here: since schemaVersion 3, chats and messages
+//! are rows in `codifa.db` (see `db.rs`) and the `"chats"` commands below are
+//! thin adapters that keep the renderer's exact API (`store_set("chats", …)`,
+//! `chat_get`, tombstones) working against the database. settings.json keeps
+//! the machine-global keys only — `MACHINE_KEYS` below pins the split; every
+//! other settings key belongs to the signed-in user's blob in the DB.
 //!
 //! All commands are async and run on the blocking pool so a slow disk read
 //! never stalls the webview's main thread (the "chat updates late" lag).
@@ -124,14 +131,7 @@ fn store_path(app: &AppHandle) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// Split chat storage
-//
-// settings.json keeps only an INDEX row per chat (metadata + `dir`), while the
-// message bodies live in `{data_root}/chats/<workspace>/<id>.json`. Before this
-// split the whole chat history (58 MB on a real profile) sat inside the
-// document, so every parse, every clone and every write of that document
-// dragged hundreds of megabytes of message text through RAM — the app's single
-// biggest memory consumer.
+// Chat id helpers
 // ---------------------------------------------------------------------------
 
 /// Root of the per-chat body files.
@@ -167,269 +167,184 @@ pub(crate) fn safe_id(raw: &str) -> String {
     }
 }
 
-/// Absolute path of a chat's body file. An index row carries `dir` (relative to
-/// the data root) once a body exists, so files written by older builds — or by
-/// `appstate::save_state` — keep being updated in place instead of duplicated.
-fn body_path(data_root: &Path, row: &Value) -> PathBuf {
-    if let Some(rel) = row.get("dir").and_then(|v| v.as_str()) {
-        if !rel.is_empty() {
-            return data_root.join(rel);
-        }
-    }
-    let root = row.get("root").and_then(|v| v.as_str()).unwrap_or_default();
-    let ws = if root.trim().is_empty() {
-        "workspace".to_string()
-    } else {
-        crate::plans::workspace_slug_for_root(root)
-    };
-    let id = safe_id(row.get("id").and_then(|v| v.as_str()).unwrap_or("chat"));
-    chats_root(data_root).join(ws).join(format!("{id}.json"))
+/// Machine-global settings keys: they stay in settings.json no matter which
+/// user is signed in. EVERY other key in a settings payload belongs to the
+/// signed-in user's blob in `codifa.db` (their workspaces, active root, theme,
+/// model prefs, …) — the user's answer to "keys shared, rest personal".
+pub const MACHINE_KEYS: &[&str] = &[
+    // Shared provider list with the `enc:v1:` API keys (unioned by id on
+    // write — see the settings branch of `store_set`).
+    "providers",
+    "deleted_providers",
+    // The bot token/config belongs to the machine, not to a user's desk.
+    "telegram",
+    // The data root location itself and the store's own schema version.
+    "dataPath",
+    // Where backups go: the backup is machine-wide (every desk's data), so
+    // its destination is a machine setting, not a per-desk one.
+    "backupPath",
+    "schemaVersion",
+    // Chat tombstones stay machine-level so a stale snapshot can never
+    // resurrect a deleted chat for ANY user.
+    "deleted_chats",
+    // Backend-only knobs read straight from the file with no desk context:
+    // the pty shell binary and the skill-catalog budget.
+    "terminalShell",
+    "skillCatalogMaxChars",
+];
+
+/// Whether a settings key belongs to the machine (settings.json) or to the
+/// signed-in user (their blob in the DB). Unknown keys default to PERSONAL:
+/// future renderer settings are personal until explicitly machine-pinned.
+pub fn is_machine_key(key: &str) -> bool {
+    MACHINE_KEYS.contains(&key)
 }
 
-/// First user message preview: index rows feed the sidebar/tab titles without
-/// loading a single message body.
-fn first_user_preview(body: &Value) -> String {
-    let Some(msgs) = body.get("messages").and_then(|v| v.as_array()) else {
-        return String::new();
-    };
-    for m in msgs {
-        if m.get("role").and_then(|r| r.as_str()) == Some("user") {
-            let c = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            return c.chars().take(48).collect();
-        }
-    }
-    String::new()
-}
+// ---------------------------------------------------------------------------
+// schemaVersion 3: chats → SQLite (db.rs)
+// ---------------------------------------------------------------------------
 
-/// Metadata-only row for settings.json: the chat object minus its messages,
-/// plus the index fields the renderer needs without the body.
-fn index_row(body: &Value, dir: Option<String>) -> Option<Value> {
-    let obj = body.as_object()?;
-    obj.get("id").and_then(|v| v.as_str())?;
-    let mut out = serde_json::Map::with_capacity(obj.len());
-    for (k, v) in obj {
-        if k == "messages" {
-            continue;
-        }
-        out.insert(k.clone(), v.clone());
-    }
-    let count = obj
-        .get("messages")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    out.insert("messageCount".to_string(), Value::from(count as u64));
-    out.insert(
-        "firstUser".to_string(),
-        Value::String(first_user_preview(body)),
-    );
-    if let Some(d) = dir {
-        out.insert("dir".to_string(), Value::String(d));
-    }
-    Some(Value::Object(out))
-}
-
-/// Atomically write one chat body (compact JSON: bodies are machine-only).
-fn write_body(path: &Path, body: &Value) -> bool {
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_extension(format!("json.tmp{}.{}", std::process::id(), unique));
-    let file = match fs::File::create(&tmp) {
-        Ok(f) => f,
-        Err(_) => return false,
-    };
-    let mut writer = BufWriter::new(file);
-    if serde_json::to_writer(&mut writer, body).is_err() || writer.flush().is_err() {
-        let _ = fs::remove_file(&tmp);
-        return false;
-    }
-    fs::rename(&tmp, path).is_ok()
-}
-
-fn upsert_index(
-    order: &mut Vec<String>,
-    rows: &mut std::collections::HashMap<String, Value>,
-    row: Value,
-) {
-    let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from) else {
-        return;
-    };
-    if !rows.contains_key(&id) {
-        order.push(id.clone());
-    }
-    rows.insert(id, row);
-}
-
-/// Merge an incoming chat list into the stored INDEX.
+/// Per chat id: the newest metadata copy and the newest message-carrying body.
 ///
-/// A row that carries `messages` owns the body: it is written to the chat's own
-/// file and only metadata stays in the document. A row without `messages` is a
-/// metadata-only update (rename, pin, model switch on a chat whose body is not
-/// in memory) and keeps the stored `dir`/`messageCount`/`firstUser`.
-fn merge_chat_index(data_root: &Path, stored: &Value, incoming: &Value, dead: &Value) -> Value {
-    let dead_ids: Vec<String> = dead
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+/// Neither source alone is enough at schemaVersion 3: a rename after the last
+/// message leaves the INDEX ROW newer than the body file, while a streamed
+/// body write can leave the FILE newer than its row. The merged body carries
+/// the newest transcript (from whichever copy has `messages`) with the newest
+/// metadata overlaid on top, so no chat and no message is lost either way.
+struct BestOfBoth {
+    meta: Option<Value>,
+    meta_updated: f64,
+    body: Option<Value>,
+    body_updated: f64,
+}
+
+/// Per chat id, merge the settings.json rows (index or full-body legacy) and
+/// the per-chat body files into one body per chat, first-seen order kept.
+fn pick_migration_v3(doc_rows: Vec<Value>, disk: Vec<(PathBuf, Value)>) -> Vec<Value> {
+    let mut best: std::collections::HashMap<String, BestOfBoth> =
+        std::collections::HashMap::new();
     let mut order: Vec<String> = Vec::new();
-    let mut rows: std::collections::HashMap<String, Value> = std::collections::HashMap::new();
-    if let Value::Array(items) = stored {
-        for row in items {
-            upsert_index(&mut order, &mut rows, row.clone());
-        }
+    for row in doc_rows {
+        feed_v3(&mut best, &mut order, row);
     }
-    if let Value::Array(items) = incoming {
-        for row in items {
-            let Some(id) = row.get("id").and_then(|v| v.as_str()).map(String::from) else {
-                continue;
+    for (_, obj) in disk {
+        feed_v3(&mut best, &mut order, obj);
+    }
+    order
+        .into_iter()
+        .filter_map(|id| best.remove(&id))
+        .map(|both| {
+            let meta = both.meta.unwrap_or(Value::Null);
+            let Some(mut body) = both.body else {
+                // Row-only chat (never had a transcript): the metadata row IS
+                // the body, minus the synthetic index fields.
+                let mut obj = meta;
+                if let Some(o) = obj.as_object_mut() {
+                    for k in ["dir", "messageCount", "firstUser"] {
+                        o.remove(k);
+                    }
+                }
+                return obj;
             };
-            if dead_ids.contains(&id) {
-                continue;
-            }
-            let updated = row.get("updatedAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let prev = rows
-                .get(&id)
-                .and_then(|r| r.get("updatedAt"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(-1.0);
-            // An older snapshot never overwrites a newer row (the same
-            // newest-wins rule the whole-chat merge always used).
-            if updated < prev {
-                continue;
-            }
-            if row.get("messages").map(|v| v.is_array()).unwrap_or(false) {
-                let path = body_path(data_root, &row);
-                if !write_body(&path, &row) {
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(data_root)
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
-                if let Some(idx) = index_row(&row, rel) {
-                    upsert_index(&mut order, &mut rows, idx);
-                }
-            } else {
-                let mut idx = row.clone();
-                let carry: Vec<(String, Value)> = match rows.get(&id) {
-                    Some(prev_row) => ["dir", "messageCount", "firstUser"]
-                        .iter()
-                        .filter_map(|k| {
-                            prev_row
-                                .get(*k)
-                                .map(|v| (k.to_string(), v.clone()))
-                        })
-                        .collect(),
-                    None => Vec::new(),
-                };
-                if let Some(obj) = idx.as_object_mut() {
-                    for (k, v) in carry {
-                        if obj.get(&k).is_none() {
-                            obj.insert(k, v);
+            // Newer metadata than the transcript copy: overlay its fields.
+            if both.meta_updated > both.body_updated {
+                if let (Some(src), Some(dst)) = (meta.as_object(), body.as_object_mut()) {
+                    for (k, v) in src {
+                        if !matches!(
+                            k.as_str(),
+                            "messages" | "messageCount" | "firstUser" | "dir" | "bodyStart" | "bodyTotal"
+                        ) {
+                            dst.insert(k.clone(), v.clone());
                         }
                     }
                 }
-                upsert_index(&mut order, &mut rows, idx);
             }
-        }
-    }
-    Value::Array(
-        order
-            .into_iter()
-            .filter_map(|id| rows.remove(&id))
-            .filter(|row| {
-                let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                !dead_ids.iter().any(|d| d == id)
-            })
-            .collect(),
-    )
+            body
+        })
+        .collect()
 }
 
-/// Accumulator for [`pick_migration_bodies`]: newest copy per chat id.
-type BestBodies = std::collections::HashMap<String, (f64, Value, Option<PathBuf>)>;
-
-/// Keep whichever of two copies of a chat is newer (ties → the later source).
-fn take_best(best: &mut BestBodies, order: &mut Vec<String>, obj: Value, file: Option<PathBuf>) {
+fn feed_v3(
+    best: &mut std::collections::HashMap<String, BestOfBoth>,
+    order: &mut Vec<String>,
+    obj: Value,
+) {
     let Some(id) = obj.get("id").and_then(|v| v.as_str()).map(String::from) else {
         return;
     };
     let updated = obj.get("updatedAt").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    match best.get(&id) {
-        Some((prev, _, _)) if *prev > updated => {}
-        _ => {
-            if !best.contains_key(&id) {
-                order.push(id.clone());
-            }
-            best.insert(id, (updated, obj, file));
-        }
+    let entry = best.entry(id.clone()).or_insert_with(|| {
+        order.push(id);
+        BestOfBoth { meta: None, meta_updated: -1.0, body: None, body_updated: -1.0 }
+    });
+    // Metadata: any row carries it; ties go to the later source (disk feeds
+    // after doc rows, so a body file's metadata wins a tie).
+    if updated >= entry.meta_updated {
+        entry.meta_updated = updated;
+        entry.meta = Some(obj.clone());
+    }
+    // Transcript: only copies that actually carry `messages`.
+    if obj.get("messages").map(Value::is_array).unwrap_or(false) && updated >= entry.body_updated {
+        entry.body_updated = updated;
+        entry.body = Some(obj);
     }
 }
 
-/// Pure core of the split-storage migration: per chat id, pick the newest copy
-/// out of the settings.json rows and the legacy per-chat files.
+/// One-shot, idempotent migration into the SQLite layout (guarded by the
+/// `.chats-in-sqlite` marker file, the `migrate.rs` pattern).
 ///
-/// Returns `(body, file it came from)` in first-seen order. Split out of
-/// [`migrate_to_index`] so the "no chat and no message is lost" rule is pinned
-/// by a unit test instead of only being exercised once, on a real data root.
-fn pick_migration_bodies(
-    data_root: &Path,
-    doc_rows: &[Value],
-    disk: Vec<(PathBuf, Value)>,
-) -> Vec<(Value, Option<PathBuf>)> {
-    let mut best = BestBodies::new();
-    let mut order: Vec<String> = Vec::new();
-    for row in doc_rows {
-        // `body_path` prefers the row's own `dir` and otherwise derives the
-        // canonical path, so both shapes of legacy row resolve here.
-        let file = Some(body_path(data_root, row));
-        take_best(&mut best, &mut order, row.clone(), file);
-    }
-    for (path, obj) in disk {
-        take_best(&mut best, &mut order, obj, Some(path));
-    }
-    order
-        .into_iter()
-        .filter_map(|id| best.remove(&id).map(|(_, body, file)| (body, file)))
-        .collect()
-}
-
-/// One-shot, idempotent migration to the split storage layout.
-///
-/// Before this, `settings.json` held the FULL body of every chat and the store
-/// kept that whole document parsed in memory (plus a clone per write), which is
-/// what made the app hold gigabytes. Now the document carries index rows only
-/// and each chat's messages live in their own file under `chats/`.
-///
-/// Both sources are merged with the same "newest `updatedAt` wins" rule the
-/// read path always used, so no chat and no message can be lost: whichever copy
-/// is newer becomes the body file, and only metadata stays in the document.
-pub fn migrate_to_index(app: &AppHandle) {
-    let path = store_path(app);
-    if !path.is_file() {
-        return;
-    }
+/// Moves every chat (settings.json index rows + per-chat body files, merged
+/// with the newest-copy rules above) into `codifa.db`, seeds the FIRST USER
+/// and hands them all pre-existing data, splits the settings payload into
+/// machine keys (settings.json) and the first user's personal blob, then
+/// renames `chats/` aside as `chats.pre-sqlite` (kept one retention cycle for
+/// rollback) and bumps `schemaVersion` to 3.
+pub fn migrate_to_sqlite(app: &AppHandle) {
     let data_root = get_data_root(app);
-    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(Value::Object(mut doc)) = serde_json::from_str::<Value>(&raw) else {
-        return;
-    };
-    if doc.get("schemaVersion").and_then(|v| v.as_u64()).unwrap_or(1) >= 2 {
-        return;
+    if let Err(e) = migrate_core(&data_root) {
+        eprintln!("[store] sqlite migration did not complete: {e}");
     }
+}
 
-    // Legacy per-chat files (written by the removed Python sidecar).
+/// The handle-free core of the v3 migration — everything except the data
+/// root lookup, so a unit test can drive it against a fake data root. Returns
+/// `(migrated, failed)` chat counts; the `.chats-in-sqlite` marker inside
+/// makes it idempotent.
+pub fn migrate_core(data_root: &Path) -> Result<(usize, usize), String> {
+    let marker = data_root.join(".chats-in-sqlite");
+    if marker.is_file() {
+        return Ok((0, 0));
+    }
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+
+    // The DB must exist before anything else reads it; its failure is fatal to
+    // the migration only (the app keeps the JSON paths until the marker lands).
+    let uid = match crate::db::default_user_id(data_root) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("[store] sqlite migration skipped, db unavailable: {e}");
+            return Err(e);
+        }
+    };
+
+    let path = data_root.join("settings.json");
+    let mut doc: serde_json::Map<String, Value> = if path.is_file() {
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+
+    // Gather both sources: index (or full-body legacy) rows from the document
+    // and every body file under `chats/`.
+    let doc_rows: Vec<Value> = doc
+        .get("chats")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     let mut disk: Vec<(PathBuf, Value)> = Vec::new();
     if let Ok(ws_iter) = fs::read_dir(chats_root(&data_root)) {
         for ws in ws_iter.flatten() {
@@ -452,61 +367,81 @@ pub fn migrate_to_index(app: &AppHandle) {
             }
         }
     }
-
-    let doc_rows: Vec<Value> = match doc.get("chats") {
-        Some(Value::Array(rows)) => rows.clone(),
-        _ => Vec::new(),
-    };
-    let picked = pick_migration_bodies(&data_root, &doc_rows, disk);
+    let picked = pick_migration_v3(doc_rows, disk);
 
     let dead = doc.get("deleted_chats").cloned().unwrap_or(Value::Null);
-    let dead_ids: Vec<String> = dead
+    let dead_ids: Vec<&str> = dead
         .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
         .unwrap_or_default();
-    let mut index: Vec<Value> = Vec::with_capacity(picked.len());
-    let mut written = 0usize;
-    for (body, file) in picked {
+
+    let mut migrated = 0usize;
+    let mut failed = 0usize;
+    for body in picked {
         let id = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-        if dead_ids.iter().any(|d| d == id) {
+        if dead_ids.contains(&id) {
             continue;
         }
-        // Write the winning body back to the file it came from (or the path its
-        // index row implies), then keep only metadata in the document.
-        let target = file.unwrap_or_else(|| body_path(&data_root, &body));
-        let rel = target
-            .strip_prefix(&data_root)
-            .ok()
-            .map(|p| p.to_string_lossy().into_owned());
-        if write_body(&target, &body) {
-            written += 1;
-        }
-        if let Some(row) = index_row(&body, rel) {
-            index.push(row);
+        match crate::db::upsert_chat(data_root, &body, &uid) {
+            Ok(true) => migrated += 1,
+            _ => failed += 1,
         }
     }
 
-    // Archive the pre-migration document before shrinking it.
-    let backup = path.with_extension("json.pre-index-migration");
-    let _ = fs::copy(&path, &backup);
-    doc.insert("chats".to_string(), Value::Array(index));
-    doc.insert("schemaVersion".to_string(), Value::from(2u64));
-    let ok = write_document(&path, &doc);
-    {
-        let mut cache = cache_slot().lock().unwrap_or_else(|e| e.into_inner());
-        *cache = Some(DocCache {
-            value: Arc::new(doc),
-            at: Instant::now(),
-        });
+    // Split the settings payload: the store's own sibling keys ("chats" is
+    // superseded by the DB) and machine keys stay; everything else becomes the
+    // first user's personal blob.
+    doc.remove("chats");
+    let mut user_doc = serde_json::Map::new();
+    let keys: Vec<String> = doc.keys().cloned().collect();
+    for k in keys {
+        if is_machine_key(&k) {
+            continue;
+        }
+        if let Some(v) = doc.remove(&k) {
+            user_doc.insert(k, v);
+        }
     }
-    println!(
-        "[store] split storage migration: {written} chat bodies written (schemaVersion 2, doc_ok={ok}), pre-migration copy at {}",
-        backup.display()
-    );
+    if let Err(e) = crate::db::write_user_doc(data_root, &uid, &user_doc) {
+        eprintln!("[store] sqlite migration: user settings split failed: {e}");
+    }
+
+    // Publish the shrunken document (machine keys + tombstones) and archive
+    // the pre-migration copy first — but ONLY when a settings.json existed:
+    // a FRESH install keeps the "no file until the first store_set" contract
+    // the frontend's cold-start defaults rely on.
+    if path.is_file() {
+        let backup = path.with_extension("json.pre-sqlite-migration");
+        let _ = fs::copy(&path, &backup);
+        doc.insert("schemaVersion".to_string(), Value::from(3u64));
+        let ok = write_document(&path, &doc);
+        {
+            let mut cache = cache_slot().lock().unwrap_or_else(|e| e.into_inner());
+            *cache = Some(DocCache {
+                value: Arc::new(doc),
+                at: Instant::now(),
+            });
+        }
+        println!(
+            "[store] sqlite migration: {migrated} chat(s) moved to codifa.db, {failed} failed (schemaVersion 3, doc_ok={ok}, first user {uid})"
+        );
+    } else {
+        println!(
+            "[store] sqlite migration: fresh install, first user {uid} seeded (no settings.json yet)"
+        );
+    }
+
+    // Move the body-file tree aside (kept for rollback, swept by the janitor
+    // after the grace period). The DB now holds every chat, so a rename is
+    // safe and instant.
+    if chats_root(data_root).is_dir() {
+        let _ = fs::rename(chats_root(data_root), data_root.join("chats.pre-sqlite"));
+    }
+
+    // The marker is the LAST step: every failure above leaves the layout
+    // untouched and the next boot retries the whole migration.
+    let _ = fs::write(&marker, "ok");
+    Ok((migrated, failed))
 }
 
 fn read_all(app: &AppHandle) -> Arc<serde_json::Map<String, Value>> {
@@ -577,74 +512,37 @@ fn write_document(path: &Path, value: &serde_json::Map<String, Value>) -> bool {
     fs::rename(&tmp, path).is_ok()
 }
 
-/// Publish ONE chat into the `settings.json` index so the sidebar lists it.
-///
-/// A chat is visible in the app only when its metadata row lives in the index;
-/// the body file alone is not enough. The desktop renderer publishes that row on
-/// every turn, but a backend path that writes a body directly (the Telegram
-/// worker) has no renderer to do it — which is why Telegram-created chats stayed
-/// invisible. This merges the row with the same newest-wins rule the store
-/// already uses, so a concurrent desktop write is never clobbered.
-///
-/// Returns `false` when the document could not be committed.
-///
-/// The app mirrors its handle into `webmode` ONLY in `codifa serve` mode, so a
-/// handle-free caller — the Telegram worker inside the desktop app — used to be
-/// rejected outright and every Telegram chat stayed invisible in the sidebar.
-/// The document is therefore read from the file whenever no handle is available.
-pub fn publish_chat_row(data_root: &Path, body: &Value) -> bool {
-    let Some(id) = body.get("id").and_then(|v| v.as_str()) else {
-        return false;
-    };
-    let path = data_root.join("settings.json");
-    let _guard = write_lock().lock().unwrap();
-    let app = crate::webmode::app().filter(|a| get_data_root(a) == data_root);
-    let mut map = match app {
-        Some(app) => Arc::try_unwrap(read_all(app)).unwrap_or_else(|shared| (*shared).clone()),
-        None => read_document(&path),
-    };
-    // The row points at its body through `dir`, so a later desktop write updates
-    // the same file instead of creating a second copy under a guessed slug.
-    let rel = body_path(data_root, body)
-        .strip_prefix(data_root)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let Some(row) = index_row(body, rel) else {
-        return false;
-    };
-    let stored = map.get("chats").cloned().unwrap_or(Value::Array(Vec::new()));
-    let dead = map.get("deleted_chats").cloned().unwrap_or(Value::Null);
-    let merged = merge_chat_index(data_root, &stored, &Value::Array(vec![row]), &dead);
-    // A tombstoned id must not come back, even when the caller re-publishes it.
-    let ids: Vec<String> = merged
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|r| r.get("id").and_then(|v| v.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    if !ids.iter().any(|x| x == id) {
-        return false;
-    }
-    map.insert("chats".to_string(), merged);
-    if app.is_none() {
-        // Hand the merged document to the debounced writer too: a flush already
-        // queued by the desktop store would otherwise publish a snapshot
-        // without this row and the chat would vanish again a moment later.
-        let mut q = write_queue().pending.lock().unwrap();
-        *q = Some((path.clone(), Arc::new(map.clone())));
-    }
-    write_document(&path, &map)
+/// The desk that owns writes arriving without an explicit `userId` — the
+/// signed-in user (the hub's active desk); an un-signed-in session falls back
+/// to the first user, which keeps pre-multi-user installs working unchanged.
+fn fallback_user(data_root: &Path) -> String {
+    crate::db::current_user_id(data_root)
 }
 
-/// Parse the store document straight from disk — no handle, no cache.
-fn read_document(path: &Path) -> serde_json::Map<String, Value> {
-    fs::read_to_string(path)
+/// The merged settings view for handle-free readers (Telegram worker,
+/// scheduler, pty, skill router): machine keys from settings.json PLUS the
+/// desk's personal blob. `None` picks the signed-in desk (falling back to the
+/// first user), `Some("")` degrades to the machine view only.
+pub fn merged_settings(
+    data_root: &Path,
+    user: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let doc: serde_json::Map<String, Value> = fs::read_to_string(data_root.join("settings.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
         .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let uid = match user {
+        Some(u) if !u.trim().is_empty() => u.to_string(),
+        _ => fallback_user(data_root),
+    };
+    // Same rule as store_get("settings"): the machine keys (from the doc)
+    // win over any stale blob copy of the same key.
+    let mut merged = crate::db::get_user_doc(data_root, &uid).unwrap_or_default();
+    for (k, v) in doc {
+        merged.insert(k, v);
+    }
+    merged
 }
 
 #[tauri::command]
@@ -655,11 +553,16 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
         // sharing it via `Arc`, that copy happens at most once per set.
         let mut map = Arc::try_unwrap(read_all(&app)).unwrap_or_else(|shared| (*shared).clone());
         if key == "settings" {
-            // settings.json is a FLAT document shared with the Python sidecar
-            // and also holds sibling keys written via store_set ("chats", ...).
-            // A settings write must MERGE into the document — replacing it
-            // would wipe "chats" and empty the sidebar on every settings change.
+            // settings.json is a FLAT document holding machine-global keys and
+            // store sibling keys ("deleted_chats", ...). A settings write
+            // SPLITS its payload: machine keys merge into the document,
+            // personal keys merge into the signed-in user's DB blob. Replacing
+            // the document would wipe siblings; ignoring the split would give
+            // every user the same workspaces/theme.
             if let Value::Object(incoming) = value {
+                let data_root = get_data_root(&app);
+                let user = fallback_user(&data_root);
+                let mut personal = serde_json::Map::new();
                 for (k, v) in incoming {
                     // Providers are UNIONED by id instead of replaced. The old
                     // shallow key merge let any settings payload carrying a
@@ -676,8 +579,15 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                         // (a stale renderer snapshot) must not resurrect it.
                         let dead = map.get("deleted_providers").cloned().unwrap_or(Value::Null);
                         map.insert(k, drop_deleted_providers(merged, &dead));
-                    } else {
+                    } else if is_machine_key(&k) {
                         map.insert(k, v);
+                    } else {
+                        personal.insert(k, v);
+                    }
+                }
+                if !personal.is_empty() {
+                    if let Err(e) = crate::db::merge_user_doc(&data_root, &user, &personal) {
+                        eprintln!("[store] personal settings merge failed: {e}");
                     }
                 }
             }
@@ -687,48 +597,71 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                 // same write so the union above can never resurrect them.
                 let stored = map.get("providers").cloned().unwrap_or(Value::Null);
                 map.insert("providers".to_string(), drop_deleted_providers(stored, &value));
+                // The tombstone list itself is stored verbatim so the next
+                // write can consult it.
+                map.insert("deleted_providers".to_string(), value);
             } else if key == "chats" {
-                // A chats write MERGES into the index, never replaces. Rows that
-                // carry `messages` own the body and are written to their own
-                // file; rows without it are metadata-only updates. Merging keeps
-                // unmentioned rows, so the renderer's mid-stream heartbeat
-                // (which sends only the streaming subset) cannot delete chats.
-                let stored = map.get("chats").cloned().unwrap_or(Value::Null);
+                // A chats write merges into the DB, never replaces. Rows that
+                // carry `messages` own the body (full upsert); rows without it
+                // are metadata-only updates. The renderer's mid-stream
+                // heartbeat sends only the streaming subset, so every
+                // unmentioned chat must stay untouched — the per-row upsert
+                // guarantees exactly that.
+                let data_root = get_data_root(&app);
+                let user = fallback_user(&data_root);
                 let dead = map.get("deleted_chats").cloned().unwrap_or(Value::Null);
-                let data_root = get_data_root(&app);
-                map.insert(
-                    "chats".to_string(),
-                    merge_chat_index(&data_root, &stored, &value, &dead),
-                );
-            } else if key == "deleted_chats" {
-                // The tombstone is the explicit delete path: drop the rows AND
-                // their body files, so a deleted chat can never be resurrected
-                // by a stale index row or an orphaned file.
-                let data_root = get_data_root(&app);
-                let stored = map.get("chats").cloned().unwrap_or(Value::Null);
-                if let (Value::Array(rows), Value::Array(dead)) = (&stored, &value) {
+                if let Value::Array(rows) = &value {
                     for row in rows {
-                        let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                        if dead.iter().any(|d| d.as_str() == Some(id)) {
-                            let _ = fs::remove_file(body_path(&data_root, row));
-                            // Same cascade as `save_state`'s delete branch:
-                            // traces, checkpoints, media, artifacts and plans
-                            // all die with the chat, not just the body file.
-                            if !id.is_empty() {
-                                crate::appstate::cleanup_deleted_chat(&data_root, id);
-                            }
+                        let Some(id) = row.get("id").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let tombstoned = dead
+                            .as_array()
+                            .map(|d| d.iter().any(|x| x.as_str() == Some(id)))
+                            .unwrap_or(false);
+                        if tombstoned {
+                            continue;
+                        }
+                        let result = if row.get("messages").map(Value::is_array).unwrap_or(false) {
+                            crate::db::upsert_chat(&data_root, row, &user)
+                        } else {
+                            crate::db::update_chat_meta(&data_root, row, &user)
+                        };
+                        if let Err(e) = result {
+                            eprintln!("[store] chat {id} write failed: {e}");
                         }
                     }
                 }
-                map.insert("chats".to_string(), drop_deleted_rows(stored, &value));
-            }
-            // The tombstone keys themselves are always stored verbatim so the
-            // next write can consult them. `chats`, however, must NOT be
-            // re-inserted raw here: the merge above already produced the
-            // authoritative array, and an unconditional insert re-introduced
-            // the streaming subset, deleting every other chat from
-            // settings.json (the "my recent chats are gone" data loss).
-            if key != "chats" {
+                // NOTE: the document itself never carries the chat list since
+                // schemaVersion 3 — no `map.insert("chats", …)` here.
+            } else if key == "deleted_chats" {
+                // The tombstone is the explicit delete path: drop the rows AND
+                // their per-chat data, so a deleted chat can never be
+                // resurrected by a stale renderer snapshot.
+                let data_root = get_data_root(&app);
+                let ids: Vec<String> = value
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match crate::db::delete_chats(&data_root, &ids) {
+                    Ok(removed) => {
+                        // Same cascade as `save_state`'s delete branch:
+                        // traces, checkpoints, media, artifacts and plans all
+                        // die with the chat, not just its rows.
+                        for id in &removed {
+                            crate::appstate::cleanup_deleted_chat(&data_root, id);
+                        }
+                    }
+                    Err(e) => eprintln!("[store] chat delete failed: {e}"),
+                }
+                map.insert("deleted_chats".to_string(), value);
+            } else {
+                // Tombstone keys and any other store keys are stored verbatim
+                // so the next write can consult them.
                 map.insert(key.clone(), value);
             }
         }
@@ -753,11 +686,11 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
     .unwrap_or(false)
 }
 
-/// Fetch ONE chat's message body (the per-chat file behind its index row).
+/// Fetch ONE chat's body from the DB.
 ///
 /// The renderer keeps the whole chat list in memory as index rows and calls
 /// this when a chat is opened, so a session with hundreds of chats only ever
-/// holds the bodies of the few the user is actually looking at.
+/// loads the transcripts of the few the user is actually looking at.
 #[tauri::command]
 pub async fn chat_get(
     app: AppHandle,
@@ -767,56 +700,7 @@ pub async fn chat_get(
 ) -> Option<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         let data_root = get_data_root(&app);
-        let doc = read_all(&app);
-        let row = doc
-            .get("chats")
-            .and_then(|v| v.as_array())
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|r| r.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
-                    .cloned()
-            })?;
-        let path = body_path(&data_root, &row);
-        let body = fs::read_to_string(&path)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-            .filter(|v| v.is_object());
-        match body {
-            Some(mut b) => {
-                // Paged read: `limit` asks for at most that many messages
-                // ending at `before` (exclusive). No `before` means the tail,
-                // which is what opening a chat needs. The response carries the
-                // absolute start/count so the renderer can page backwards
-                // without ever holding the whole transcript.
-                //
-                // No `limit` keeps the old full-body contract for callers that
-                // genuinely need every message (sending a turn, compaction).
-                if let Some(limit) = limit {
-                    let total = b
-                        .get("messages")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    let end = before.map(|n| n.min(total)).unwrap_or(total);
-                    let start = end.saturating_sub(limit);
-                    let slice = b
-                        .get("messages")
-                        .and_then(|v| v.as_array())
-                        .map(|a| a[start..end].to_vec())
-                        .unwrap_or_default();
-                    if let Some(obj) = b.as_object_mut() {
-                        obj.insert("messages".to_string(), Value::Array(slice));
-                        obj.insert("bodyStart".to_string(), Value::from(start as u64));
-                        obj.insert("bodyTotal".to_string(), Value::from(total as u64));
-                    }
-                }
-                Some(b)
-            }
-            // The index row exists but its body file is gone (an external
-            // delete, a half-copied data root). Report the row so the UI shows
-            // the chat as empty instead of dropping it from the sidebar.
-            None => Some(row),
-        }
+        crate::db::chat_body(&data_root, &id, before, limit).ok().flatten()
     })
     .await
     .ok()
@@ -832,27 +716,43 @@ pub async fn store_get(app: AppHandle, key: String) -> Option<Value> {
             return None;
         }
         // Serve from the shared in-memory document instead of re-reading and
-        // re-parsing the multi-MB settings.json on every keystroke: the write
-        // queue holds the newest state and the short-TTL cache re-reads disk, so
-        // changes made by the Python sidecar still show up.
+        // re-parsing settings.json on every keystroke: the write queue holds
+        // the newest state and the short-TTL cache re-reads disk.
         let doc = read_all(&app);
-        // settings.json IS the settings document: the Python sidecar reads/writes
-        // it flat (state_db.settings_path), and Electron's store-db exposed the
-        // whole file under the "settings" key. Any other key is a plain entry in
-        // the same document.
+        // "settings" is the MERGED view: machine keys from the document,
+        // personal keys from the signed-in user's DB blob. The two sets are
+        // disjoint by construction (store_set splits them on write).
         if key == "settings" {
-            return Some(Value::Object((*doc).clone()));
+            let data_root = get_data_root(&app);
+            let user = fallback_user(&data_root);
+            // The MACHINE keys are authoritative from settings.json: a stale
+            // blob copy of a key that later became machine-level (written
+            // personal before the split) must not shadow the doc forever.
+            let mut merged = match crate::db::get_user_doc(&data_root, &user) {
+                Ok(blob) => blob,
+                Err(e) => {
+                    eprintln!("[store] user settings read failed: {e}");
+                    Default::default()
+                }
+            };
+            for (k, v) in doc.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+            return Some(Value::Object(merged));
         }
         if key == "chats" {
-            // INDEX ONLY. Message bodies live in their own file per chat and are
-            // fetched with `chat_get`, so the sidebar/tab list never needs the
-            // multi-megabyte document in memory (and no longer re-scans every
-            // per-chat file on the hot path).
-            let stored = doc.get("chats").cloned().unwrap_or(Value::Array(Vec::new()));
-            // Never resurrect a chat the user deleted: the tombstone outranks
-            // every index row.
-            let dead = doc.get("deleted_chats").cloned().unwrap_or(Value::Null);
-            return Some(drop_deleted_rows(stored, &dead));
+            // INDEX ONLY, scoped to the signed-in user's desk. Message bodies
+            // are fetched with `chat_get`, so the sidebar/tab list never needs
+            // a single transcript in memory.
+            let data_root = get_data_root(&app);
+            let user = fallback_user(&data_root);
+            return Some(match crate::db::list_chats(&data_root, Some(&user)) {
+                Ok(rows) => Value::Array(rows),
+                Err(e) => {
+                    eprintln!("[store] chat list read failed: {e}");
+                    Value::Array(Vec::new())
+                }
+            });
         }
         doc.get(&key).cloned()
     })
@@ -910,34 +810,9 @@ fn drop_deleted_providers(providers: Value, tombstones: &Value) -> Value {
     )
 }
 
-/// Remove rows whose `id` appears in a tombstone list (`deleted_chats`).
-/// Unlike `drop_deleted_providers` this is generic: chats and providers share
-/// the same `id`-keyed array shape.
-fn drop_deleted_rows(rows: Value, tombstones: &Value) -> Value {
-    let Value::Array(items) = rows else {
-        return rows;
-    };
-    let Value::Array(dead) = tombstones else {
-        return Value::Array(items);
-    };
-    let dead: Vec<&str> = dead.iter().filter_map(|v| v.as_str()).collect();
-    if dead.is_empty() {
-        return Value::Array(items);
-    }
-    Value::Array(
-        items
-            .into_iter()
-            .filter(|row| {
-                let id = row.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                !dead.contains(&id)
-            })
-            .collect(),
-    )
-}
-
 /// Merge chat lists by id: newest `updatedAt` wins, first-seen order kept.
-/// The split-storage read path no longer needs it (the document holds index
-/// rows only), but the rule is the contract the tests pin down.
+/// The DB read path no longer needs it (list order is SQL-side), but the rule
+/// is the contract the tests pin down.
 #[allow(dead_code)]
 fn merge_chat_lists(lists: impl IntoIterator<Item = Value>) -> Value {
     fn upsert(obj: Value, best: &mut serde_json::Map<String, Value>, order: &mut Vec<String>) {

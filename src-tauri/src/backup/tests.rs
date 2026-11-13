@@ -23,6 +23,22 @@
         std::fs::write(root.join("settings.json.bak"), "old").unwrap();
         // A previous backup must never be re-packed into the new archive.
         std::fs::write(root.join("codifa-backup-20260101-000000.zip"), "old zip").unwrap();
+        // SQLite era: sidecars are excluded outright and the pre-SQLite body
+        // archive never rides along.
+        std::fs::write(root.join("codifa.db"), "db").unwrap();
+        std::fs::write(root.join("codifa.db-wal"), "wal").unwrap();
+        std::fs::write(root.join("codifa.db-shm"), "shm").unwrap();
+        std::fs::create_dir_all(root.join("chats.pre-sqlite")).unwrap();
+        std::fs::write(root.join("chats.pre-sqlite").join("old.json"), "{}").unwrap();
+        // USER DATA that must always travel: schedules (tasks + run history),
+        // the plugin bundles (skills/connectors) and the telegram pairing.
+        std::fs::create_dir_all(root.join("schedules").join("runs")).unwrap();
+        std::fs::write(root.join("schedules").join("task1.json"), "{}").unwrap();
+        std::fs::write(root.join("schedules").join("runs").join("run-1.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("plugins").join("my-bundle")).unwrap();
+        std::fs::write(root.join("plugins").join("my-bundle").join("bundle.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("telegram")).unwrap();
+        std::fs::write(root.join("telegram").join("links.json"), "{}").unwrap();
     }
 
     /// Collect on the seeded root, then verify ONLY the packable files came
@@ -38,8 +54,17 @@
         rels.sort();
         assert_eq!(
             rels,
-            vec!["chats/c1.json", "plugins/p.json", "settings.json"],
-            "excluded dirs, logs and sidecars must not be collected: {rels:?}"
+            vec![
+                "chats/c1.json",
+                "codifa.db",
+                "plugins/my-bundle/bundle.json",
+                "plugins/p.json",
+                "schedules/runs/run-1.json",
+                "schedules/task1.json",
+                "settings.json",
+                "telegram/links.json",
+            ],
+            "schedules, plugin bundles and telegram pairing must travel WITH the backup;              excluded dirs, logs, sidecars and the pre-sqlite archive must not: {rels:?}"
         );
         assert!(dirs.contains(&"chats".to_string()));
         assert!(!dirs.iter().any(|d| d == "traces"));
@@ -86,8 +111,16 @@
         })
         .unwrap();
 
-        assert_eq!(res.files, 3, "settings.json + chats/c1.json + plugins/p.json");
-        assert_eq!(res.bytes, 16 + 2 + 5, "the packed byte count is the SOURCE size");
+        assert_eq!(
+            res.files,
+            8,
+            "settings + chats + plugins(x2) + schedules(x2) + telegram + codifa.db"
+        );
+        assert_eq!(
+            res.bytes,
+            16 + 2 + 5 + 2 + 2 + 2 + 2 + 2,
+            "the packed byte count is the SOURCE size"
+        );
         assert!(std::path::Path::new(&res.path).is_file(), "the archive exists: {}", res.path);
 
         let file = std::fs::File::open(&res.path).unwrap();
@@ -95,7 +128,17 @@
         let names: Vec<String> = (0..zip.len())
             .map(|i| zip.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
-        for wanted in ["backup.json", "settings.json", "chats/c1.json", "plugins/p.json"] {
+        for wanted in [
+            "backup.json",
+            "settings.json",
+            "chats/c1.json",
+            "plugins/p.json",
+            "plugins/my-bundle/bundle.json",
+            "schedules/task1.json",
+            "schedules/runs/run-1.json",
+            "telegram/links.json",
+            "codifa.db",
+        ] {
             assert!(names.iter().any(|n| n == wanted), "{wanted} missing from {names:?}");
         }
         for banned in ["traces/", "checkpoints/", "memory/", "cache/", "browser-profile/", "vector-db/", "rust.log", ".DS_Store", "settings.json.bak", "codifa-backup-"] {
@@ -113,13 +156,13 @@
             buf
         };
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(doc["files"], serde_json::json!(3));
+        assert_eq!(doc["files"], serde_json::json!(8));
         assert_eq!(doc["app"], serde_json::json!("codifa"));
         // Progress ends at 100 with the full file count.
         let last = events.last().unwrap();
         assert_eq!(last.1, 100);
-        assert_eq!(last.2, 3);
-        assert_eq!(last.3, 3);
+        assert_eq!(last.2, 8);
+        assert_eq!(last.3, 8);
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&dest);
     }
@@ -173,7 +216,11 @@
             |l, p, d, t| events.push((l.to_string(), p, d, t)),
         )
         .unwrap();
-        assert_eq!(outcome.files, 3, "settings.json + chats/c1.json + plugins/p.json");
+        assert_eq!(
+            outcome.files,
+            8,
+            "every packed file lands: settings + chats + plugins + schedules + telegram + db"
+        );
 
         assert_eq!(
             std::fs::read_to_string(target.join("settings.json")).unwrap(),
@@ -190,9 +237,15 @@
             .collect();
         assert_eq!(
             top.len(),
-            3,
-            "exactly settings.json + chats/ + plugins/ exist — got {top:?}"
+            6,
+            "exactly settings.json + chats/ + plugins/ + schedules/ + telegram/ + codifa.db              exist — got {top:?}"
         );
+        // A restored codifa.db must never meet a STALE wal/shm from the live
+        // root (the mixed pair is the classic SQLite corruption), and a stale
+        // migration marker must not survive an older archive either.
+        assert!(!target.join("codifa.db-wal").exists());
+        assert!(!target.join("codifa.db-shm").exists());
+        assert!(!target.join(".chats-in-sqlite").exists());
         assert!(
             !target.join("traces").exists() && !target.join("rust.log").exists(),
             "excluded data is not resurrected by a restore"

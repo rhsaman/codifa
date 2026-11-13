@@ -73,11 +73,17 @@ fn nanos() -> u64 {
 ///
 /// Only one code is kept at a time: issuing a new one revokes the previous, so a
 /// code the user pasted into a chat by accident cannot be reused later.
-pub fn create_code(data_root: &Path) -> Result<String, String> {
+pub fn create_code(data_root: &Path, target_user: Option<&str>) -> Result<String, String> {
     let mut doc = read_doc(data_root);
     let now = now_secs();
     let code = mint_code();
-    doc["codes"] = json!({ code.clone(): { "created_at": now, "expires_at": now + CODE_TTL_SECS } });
+    doc["codes"] = json!({ code.clone(): {
+        "created_at": now,
+        "expires_at": now + CODE_TTL_SECS,
+        // The desk this code binds to (empty = a NEW user is created for the
+        // account on consume, named after its Telegram username).
+        "user": target_user.unwrap_or_default(),
+    } });
     write_doc(data_root, &doc)?;
     Ok(code)
 }
@@ -113,6 +119,32 @@ pub fn consume_code(
         .and_then(|l| l.get(user_id.to_string()))
         .cloned()
         .unwrap_or(Value::Null);
+    // Resolve the desk this account binds to: the code's target user when the
+    // hub picked one, otherwise a NEW user named after the account. The bind
+    // is two-sided (links.json + the users table's telegram column) so both
+    // lookup directions agree.
+    let target = entry
+        .get("user")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let local = if target.trim().is_empty() {
+        let name = if username.trim().is_empty() {
+            "Telegram"
+        } else {
+            username.trim()
+        };
+        crate::db::add_user(data_root, name, "")
+            .ok()
+            .and_then(|u| u.get("id").and_then(Value::as_str).map(String::from))
+            .unwrap_or_default()
+    } else {
+        target
+    };
+    if local.is_empty() {
+        return false;
+    }
+    let _ = crate::db::set_user_telegram(data_root, &local, Some(user_id));
     let mut link = json!({
         "telegram_user_id": user_id,
         "chat_id": chat_id,
@@ -122,13 +154,15 @@ pub fn consume_code(
         "chat": "",
         "model": "",
         "mode": "",
+        "user": local,
     });
     // A re-link keeps the workspace/chat the user already picked.
-    for key in ["root", "chat", "model", "mode"] {
+    for key in ["root", "chat", "model", "mode", "user"] {
         if let Some(v) = existing.get(key) {
             link[key] = v.clone();
         }
     }
+    link["user"] = json!(local);
     link["chat_id"] = json!(chat_id);
     if !doc.get("links").map(Value::is_object).unwrap_or(false) {
         doc["links"] = json!({});
@@ -145,6 +179,37 @@ pub fn get(data_root: &Path, user_id: i64) -> Option<Value> {
         .get("links")
         .and_then(|l| l.get(user_id.to_string()))
         .cloned()
+}
+
+/// The local desk a Telegram account talks as — with legacy backfill: links
+/// written before the user model carry no `user`; they resolve through the
+/// users table's telegram binding, or bind to a NEW user on first use, so an
+/// old link never breaks after the update.
+pub fn user_of(data_root: &Path, tg_user_id: i64, username: &str) -> String {
+    if let Some(link) = get(data_root, tg_user_id) {
+        if let Some(u) = link
+            .get("user")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return u.to_string();
+        }
+    }
+    if let Ok(Some(existing)) = crate::db::user_by_telegram(data_root, tg_user_id) {
+        let _ = update(data_root, tg_user_id, json!({ "user": existing }));
+        return existing;
+    }
+    let name = if username.trim().is_empty() { "Telegram" } else { username.trim() };
+    let created = crate::db::add_user(data_root, name, "")
+        .ok()
+        .and_then(|u| u.get("id").and_then(Value::as_str).map(String::from))
+        .unwrap_or_default();
+    if created.is_empty() {
+        return String::new();
+    }
+    let _ = crate::db::set_user_telegram(data_root, &created, Some(tg_user_id));
+    let _ = update(data_root, tg_user_id, json!({ "user": created }));
+    created
 }
 
 pub fn is_linked(data_root: &Path, user_id: i64) -> bool {
@@ -183,6 +248,24 @@ pub fn list(data_root: &Path) -> Vec<Value> {
         ub.cmp(&ua)
     });
     out
+}
+
+/// Drop every link bound to a local desk — the desk was deleted, so a
+/// Telegram account pointing at it would wake up on the next message and hit
+/// a user id that no longer exists.
+pub fn remove_for_user(data_root: &Path, user_id: &str) -> Result<(), String> {
+    let mut doc = read_doc(data_root);
+    if let Some(links) = doc.get_mut("links").and_then(Value::as_object_mut) {
+        let bound: Vec<String> = links
+            .iter()
+            .filter(|(_, v)| v.get("user").and_then(Value::as_str) == Some(user_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in bound {
+            links.remove(&k);
+        }
+    }
+    write_doc(data_root, &doc)
 }
 
 /// Revoke one account (or every account when `user_id` is empty).

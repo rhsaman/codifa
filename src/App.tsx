@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, Suspense, lazy } from 'react'
 import { useStore, workspaceKey } from './lib/store'
+import { api } from './lib/fs'
+import { UserHub } from './components/UserHub'
 import { ChatWindows } from './components/ChatWindows'
 
 /** Tab row visible only in single-window mode. Multi-window hides the row:
@@ -315,6 +317,13 @@ export default function App() {
   }, [paneOpen])
   const [searchOpen, setSearchOpen] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
+  // The desk gate: the desktop shell resolves WHO is signed in before any
+  // state loads (every store read is scoped to the signed-in desk backend-
+  // side, so hydrating while nobody is signed in would surface the wrong
+  // user's data). The web bridge answers a single always-signed-in desk, so
+  // the gate resolves immediately there and never opens.
+  const [deskResolved, setDeskResolved] = useState(false)
+  const deskHydratePending = useStore((s) => s.deskHydratePending)
   // PER-PAGE pane width: each page remembers the width the user dragged it to,
   // so widening Review never touches Todos. An unsaved page falls back to the
   // legacy global split width; Todos has its own narrow minimum.
@@ -429,6 +438,24 @@ export default function App() {
     })
   }, [load])
 
+  // Resolve the desk BEFORE hydrating: open the hub when nobody is signed
+  // in (fresh boot after a sign-out), otherwise mirror the signed-in row for
+  // the sidebar chip and let the load run.
+  const hubOpen = useStore((s) => s.hubOpen)
+  useEffect(() => {
+    api
+      .usersList()
+      .then((users) => {
+        useStore.getState().setDeskUser(users.find((u) => u.isCurrent) ?? null)
+        useStore.getState().setHubOpen(!users.some((u) => u.isCurrent))
+        setDeskResolved(true)
+      })
+      .catch(() => {
+        // No user API (web bridge, older backend): single-desk world.
+        setDeskResolved(true)
+      })
+  }, [])
+
   // tmux-style prefix sequence (Ctrl+X then u/r/c/x). The flag lives in a ref
   // so the window listener reads the latest state without re-subscribing.
   const prefixActiveRef = useRef(false)
@@ -461,6 +488,14 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // Hold hydration while the desk gate is unresolved or the hub is showing.
+    // The re-run is further gated on `deskHydratePending`, which ONLY a real
+    // desk switch (or the first boot) raises: pressing Back in the hub must
+    // not re-hydrate, because `load()` replaces the in-memory chat list with
+    // fresh index rows (no transcripts) and every open chat would visually
+    // reset — the exact bug this flag exists to prevent.
+    if (!deskResolved || hubOpen || !deskHydratePending) return
+    useStore.getState().setDeskHydratePending(false)
     let saved = DEFAULT_THEME
     try {
       const t = localStorage.getItem('coder:theme')
@@ -468,7 +503,7 @@ export default function App() {
     } catch {}
     useStore.getState().setTheme(saved)
     runLoad()
-  }, [load, runLoad])
+  }, [deskResolved, hubOpen, deskHydratePending, load, runLoad])
 
   // The main.tsx installer only stamps fields on focus; this effect makes the
   // whole UI consistent as soon as the setting (or the hydrated state) lands,
@@ -1083,6 +1118,10 @@ export default function App() {
 
   if (loadError) {
     return <LoadingScreen error={loadError} onRetry={runLoad} />
+  }
+
+  if (hubOpen) {
+    return <UserHub />
   }
 
   if (!loaded) {

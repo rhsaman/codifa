@@ -1,12 +1,35 @@
-/* Telegram bridge panel (Settings → App → Telegram).
+/* Telegram panel (Settings → App → Telegram, and the user hub's Telegram card).
 
-   The panel reuses the shared `settings-group` / `settings-row` cards every
-   other tab is built from, so only what is SPECIFIC to Telegram lives here:
-   the status pill, the token+button row, the pairing block, the account avatar
-   and the error line. */
+   Two visually different things on purpose:
+   - ONE setup card (`.settings-group`): bot token, on/off, link a phone — what
+     you DO. It reuses the shared `settings-group` / `settings-row` primitives.
+   - A plain list of linked accounts (`.telegram-accounts`) — what you LOOK AT.
+     It is not a card, so "do" and "view" never read as the same kind of block. */
 
 .telegram-panel {
   padding-bottom: 8px;
+}
+
+/* The phone-linking rows are dimmed until a bot token exists. */
+.telegram-locked {
+  opacity: 0.5;
+}
+
+/* Hierarchy inside the card: card title > row title > dim description. */
+.telegram-panel .settings-group-title {
+  font-size: 15px;
+  font-weight: 650;
+}
+.telegram-panel .settings-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.telegram-panel .settings-group-desc,
+.telegram-panel .settings-row-desc {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-dim);
 }
 
 /* The group title wrapper must NOT grow: it shrinks to fit so the status pill
@@ -17,24 +40,14 @@
   min-width: 0;
 }
 
-/* The status pill belongs NEXT TO the title, not floating at the far edge of a
-   wide card. The title wrapper grows, so the pill simply follows it. */
 .telegram-panel .settings-group-head {
   align-items: center;
 }
 
-/* `.settings-group:has(.btn.danger)` tints the whole card red for a Danger-Zone
-   group. Here the danger button is a per-row "Revoke" in a normal card, so that
-   treatment is wrong — keep the neutral surface. */
-.telegram-panel .settings-group:has(.btn.danger) .settings-group-head {
-  background: none;
-  border-bottom-color: var(--border);
-}
-
 /* ---------------------------------------------------------------------------
-   Status pill on the group head
+   Status pill on the card head
    Three states must be readable at a glance: nothing configured, a token saved
-   but the poller stopped, and a worker that really talks to Telegram. */
+   but the bot not running, and a worker that really talks to Telegram. */
 .telegram-status {
   flex: 0 0 auto;
   display: inline-flex;
@@ -115,6 +128,13 @@
   flex: 0 0 auto;
 }
 
+/* The user picker was a tiny sliver; give it a real, tappable size. */
+.telegram-panel .settings-row-control select {
+  min-width: 190px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+
 /* ---------------------------------------------------------------------------
    Pairing block: the code is the one thing the user has to TYPE, so it gets a
    real display face and stays LTR even though the app runs RTL. */
@@ -155,7 +175,83 @@
 }
 
 /* ---------------------------------------------------------------------------
-   Linked-account rows: an initial-letter avatar in place of a favicon. */
+   Linked accounts: a heading + a list of compact rows, outside any card. */
+.telegram-accounts {
+  margin-top: 28px;
+}
+
+.telegram-accounts-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 2px 10px;
+}
+
+.telegram-accounts-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.telegram-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  padding: 1px 8px;
+  border-radius: 999px;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.telegram-account-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.telegram-account {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.telegram-account-info {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.telegram-account-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.telegram-account-sub {
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.telegram-empty {
+  padding: 16px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-align: center;
+  color: var(--text-dim);
+}
+
+/* Initial-letter avatar in place of a favicon. */
 .telegram-avatar {
   flex: 0 0 auto;
   width: 28px;
@@ -167,6 +263,17 @@
   font-weight: 700;
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+/* "Unlink" is destructive but not the main action: outlined, not a loud fill. */
+.telegram-panel .btn.danger {
+  flex: 0 0 auto;
+  background: transparent;
+  color: var(--danger);
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+}
+.telegram-panel .btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
 }
 
 /* Error line: an actual failure (bad token, unreachable Bot API), so it uses

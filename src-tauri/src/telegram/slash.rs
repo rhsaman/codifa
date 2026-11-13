@@ -171,12 +171,15 @@ pub async fn handle(
 
     let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
     let chat_id = link.get("chat").and_then(Value::as_str).unwrap_or_default().to_string();
+    // The desk this link talks as — stamped on the link by `links::user_of`
+    // before the dispatcher runs, so every listing below is desk-scoped.
+    let desk = link.get("user").and_then(Value::as_str).unwrap_or_default().to_string();
 
     match name.as_str() {
         "help" | "start" => Reply::text(HELP),
 
         "workspaces" => {
-            let (text, kb) = browse::workspaces_view(data_root);
+            let (text, kb) = browse::workspaces_view(data_root, &desk);
             Reply { text, keyboard: kb, prompt: None }
         }
 
@@ -184,7 +187,7 @@ pub async fn handle(
             if root.trim().is_empty() {
                 return Reply::text("اول یک ورک‌اسپیس انتخاب کنید: /workspaces");
             }
-            let (text, kb) = browse::chats_view(data_root, &root);
+            let (text, kb) = browse::chats_view(data_root, &root, &desk);
             Reply { text, keyboard: kb, prompt: None }
         }
 
@@ -199,7 +202,7 @@ pub async fn handle(
             else {
                 return Reply::text("شماره‌ی چت را بدهید، مثلا: /use 2");
             };
-            match browse::chat_at(data_root, &root, idx.saturating_sub(1)) {
+            match browse::chat_at(data_root, &root, &desk, idx.saturating_sub(1)) {
                 Some(id) => {
                     let _ = links::update(data_root, user_id, json!({ "chat": id }));
                     let title = chat::load(data_root, &root, &id)
@@ -215,7 +218,7 @@ pub async fn handle(
             if root.trim().is_empty() {
                 return Reply::text("اول یک ورک‌اسپیس انتخاب کنید: /workspaces");
             }
-            let doc = chat::create(data_root, &root, "چت تلگرام", "", "", "build");
+            let doc = chat::create(data_root, &root, &desk, "چت تلگرام", "", "", "build");
             let id = doc.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
             let _ = links::update(data_root, user_id, json!({ "chat": id }));
             Reply::text("✅ چت تازه ساخته شد. پیام بعدی همان‌جا می‌رود.")
@@ -336,7 +339,7 @@ pub async fn handle(
 
         "artifact" => artifact_command(data_root, &chat_id, &rest),
 
-        "schedule" => schedule_command(data_root, &rest),
+        "schedule" => schedule_command(data_root, &desk, &rest),
 
         other => match plugin_command_prompt(data_root, other, &rest) {
             Some(prompt) => Reply {
@@ -475,6 +478,17 @@ fn sub_menu(name: &str, subs: &[(&str, &str)], example: &str) -> Reply {
 
 /// `/plugin` — real backend calls, the same functions the app's palette uses.
 fn plugin_command(data_root: &Path, rest: &str) -> Reply {
+    // Plugin bundles are MACHINE state (one process, one registry). With
+    // several desks on one machine, installing/removing/toggling from a phone
+    // would mutate another desk's runtime — those moves happen in the desktop
+    // UI now; the phone keeps the read-only views.
+    let mut parts0 = rest.splitn(2, char::is_whitespace);
+    let sub0 = parts0.next().unwrap_or_default().to_lowercase();
+    if matches!(sub0.as_str(), "install" | "remove" | "on" | "off") {
+        return Reply::text(
+            "🔒 نصب، حذف و روشن/خاموش‌کردن باندل‌ها فقط از خود برنامه انجام می‌شود (تنظیمات → پلاگین‌ها).",
+        );
+    }
     let mut parts = rest.splitn(2, char::is_whitespace);
     let sub = parts.next().unwrap_or_default().to_lowercase();
     let arg = parts.next().unwrap_or_default().trim().to_string();
@@ -639,7 +653,7 @@ fn artifact_command(data_root: &Path, chat_id: &str, rest: &str) -> Reply {
 }
 
 /// `/schedule` — list, run or remove scheduled tasks.
-fn schedule_command(data_root: &Path, rest: &str) -> Reply {
+fn schedule_command(data_root: &Path, desk: &str, rest: &str) -> Reply {
     let mut parts = rest.splitn(2, char::is_whitespace);
     let sub = parts.next().unwrap_or_default().to_lowercase();
     let arg = parts.next().unwrap_or_default().trim().to_string();
@@ -648,8 +662,14 @@ fn schedule_command(data_root: &Path, rest: &str) -> Reply {
     }
     match sub.as_str() {
         "list" => {
-            let list = crate::appstate::list_schedules(data_root);
-            let rows = list.as_array().cloned().unwrap_or_default();
+            // Only THIS desk's tasks: each user schedules and runs their own.
+            let rows: Vec<Value> = crate::appstate::list_schedules(data_root)
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.get("owner").and_then(Value::as_str).unwrap_or("") == desk)
+                .collect();
             if rows.is_empty() {
                 return Reply::text("تسک زمان‌بندی‌شده‌ای نیست.");
             }
@@ -676,6 +696,9 @@ fn schedule_command(data_root: &Path, rest: &str) -> Reply {
             let Some(task) = crate::appstate::get_schedule(data_root, &arg) else {
                 return Reply::text(format!("تسکی با شناسه <code>{}</code> نیست.", esc(&arg)));
             };
+            if task.get("owner").and_then(Value::as_str).unwrap_or("") != desk {
+                return Reply::text("این تسک متعلق به میزکار شما نیست.");
+            }
             let root = data_root.to_path_buf();
             // The executor runs a whole agent turn, so it must not block the
             // long-poll worker that is answering this message.
@@ -685,15 +708,9 @@ fn schedule_command(data_root: &Path, rest: &str) -> Reply {
             Reply::text(format!("▶️ تسک <code>{}</code> اجرا شد.", esc(&arg)))
         }
         "remove" => {
-            if arg.is_empty() {
-                return Reply::text("شناسه را بدهید: /schedule remove <id>");
-            }
-            let out = crate::appstate::delete_schedule(data_root, &arg);
-            if out.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-                Reply::text(format!("🗑 تسک <code>{}</code> حذف شد.", esc(&arg)))
-            } else {
-                Reply::text(format!("تسکی با شناسه <code>{}</code> پیدا نشد.", esc(&arg)))
-            }
+            // Deleting a task is a machine-level mutation (the cron loop reads
+            // the same files) — the desktop owns it.
+            Reply::text("🔒 حذف تسک‌های زمان‌بندی فقط از خود برنامه انجام می‌شود.")
         }
         other => Reply::text(format!(
             "زیردستور ناشناخته: <code>{}</code>\nبرای فهرست: /schedule",
@@ -705,23 +722,19 @@ fn schedule_command(data_root: &Path, rest: &str) -> Reply {
 /// Rewrite the chat body's `model` field (and the provider half when given a
 /// `providerId/model` pair).
 fn set_model(data_root: &Path, root: &str, chat_id: &str, value: &str) -> Result<(), String> {
-    let path = chat::chat_path(data_root, root, chat_id);
-    let mut doc = chat::load(data_root, root, chat_id)
-        .ok_or_else(|| "چت پیدا نشد".to_string())?;
-    doc["model"] = json!(value.trim());
+    let mut patch = serde_json::Map::new();
+    patch.insert("model".into(), json!(value.trim()));
     if let Some((pid, _)) = value.split_once('/') {
         if !pid.trim().is_empty() {
-            doc["providerId"] = json!(pid.trim());
+            patch.insert("providerId".into(), json!(pid.trim()));
         }
     }
-    let text = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("chat write: {e}"))
+    chat::patch(data_root, root, chat_id, &Value::Object(patch))
 }
 
 /// Clear the chat's goal block. Returns false when there was none.
 fn clear_goal(data_root: &Path, root: &str, chat_id: &str) -> Result<bool, String> {
-    let path = chat::chat_path(data_root, root, chat_id);
-    let mut doc = chat::load(data_root, root, chat_id)
+    let doc = chat::load(data_root, root, chat_id)
         .ok_or_else(|| "چت پیدا نشد".to_string())?;
     let active = doc
         .get("goal")
@@ -731,9 +744,7 @@ fn clear_goal(data_root: &Path, root: &str, chat_id: &str) -> Result<bool, Strin
     if !active {
         return Ok(false);
     }
-    doc["goal"] = json!({ "active": false, "condition": "" });
-    let text = serde_json::to_string(&doc).map_err(|e| e.to_string())?;
-    std::fs::write(&path, text).map_err(|e| format!("chat write: {e}"))?;
+    chat::patch(data_root, root, chat_id, &json!({ "goal": { "active": false, "condition": "" } }))?;
     Ok(true)
 }
 

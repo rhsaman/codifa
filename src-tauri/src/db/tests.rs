@@ -1,0 +1,267 @@
+use super::*;
+
+/// A throwaway data root with its own codifa.db, cleaned so a rerun starts
+/// from nothing. Unique per test: the connection cache is keyed by path.
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "codifa-db-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn body(id: &str, updated: f64, msgs: Value) -> Value {
+    serde_json::json!({
+        "id": id, "title": id, "root": "/tmp/ws", "mode": "build",
+        "model": "m", "providerId": "p",
+        "createdAt": 1.0, "updatedAt": updated,
+        "messages": msgs,
+        "hydrated": true,
+        "customPluginKey": "keep-me",
+    })
+}
+
+fn msgs(pairs: &[(&str, &str)]) -> Value {
+    Value::Array(
+        pairs
+            .iter()
+            .map(|(role, text)| {
+                serde_json::json!({"id": format!("m-{role}-{text}"), "role": role, "content": text, "createdAt": 1.0})
+            })
+            .collect(),
+    )
+}
+
+/// `default_user_id` seeds exactly one user and stays stable across calls.
+#[test]
+fn default_user_is_created_once() {
+    let root = scratch("default-user");
+    let a = default_user_id(&root).unwrap();
+    let b = default_user_id(&root).unwrap();
+    assert_eq!(a, b);
+    assert_eq!(list_users(&root).unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// An upsert stores the transcript and the index row derives
+/// `messageCount`/`firstUser` without carrying the messages themselves.
+#[test]
+fn upsert_then_list_builds_index_rows() {
+    let root = scratch("upsert-list");
+    let uid = default_user_id(&root).unwrap();
+    assert!(upsert_chat(&root, &body("c1", 2.0, msgs(&[("user", "سلام دنیای طولانی"), ("assistant", "جو")])), &uid).unwrap());
+
+    let rows = list_chats(&root, Some(&uid)).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert!(row.get("messages").is_none(), "index row must not carry the transcript");
+    assert_eq!(row["messageCount"], serde_json::json!(2));
+    assert_eq!(row["firstUser"], "سلام دنیای طولانی");
+    assert_eq!(row["pinned"], serde_json::json!(false));
+    assert_eq!(row["userId"], serde_json::json!(uid));
+    assert_eq!(row["customPluginKey"], "keep-me", "unknown keys round-trip through extra");
+    assert_eq!(row["hydrated"], serde_json::json!(true));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A stale snapshot never rolls a chat back: the stored row wins.
+#[test]
+fn upsert_older_snapshot_is_dropped() {
+    let root = scratch("upsert-stale");
+    let uid = default_user_id(&root).unwrap();
+    assert!(upsert_chat(&root, &body("c", 9.0, msgs(&[("user", "newest")])), &uid).unwrap());
+    // The stale snapshot is DROPPED (Ok(false)), not an error.
+    assert!(!upsert_chat(&root, &body("c", 3.0, msgs(&[("user", "stale")])), &uid).unwrap());
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(full["messages"][0]["content"], "newest");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `chat_body` paginates the tail like the file-backed contract: `limit`
+/// without `before` returns the LAST messages, with `bodyStart`/`bodyTotal`.
+#[test]
+fn chat_body_paginates_the_tail() {
+    let root = scratch("paginate");
+    let uid = default_user_id(&root).unwrap();
+    upsert_chat(
+        &root,
+        &body("c", 2.0, msgs(&[("user", "1"), ("assistant", "2"), ("user", "3"), ("assistant", "4")])),
+        &uid,
+    )
+    .unwrap();
+
+    let page = chat_body(&root, "c", None, Some(2)).unwrap().unwrap();
+    let slice = page["messages"].as_array().unwrap();
+    assert_eq!(slice.len(), 2);
+    assert_eq!(slice[0]["content"], "3");
+    assert_eq!(page["bodyStart"], serde_json::json!(2));
+    assert_eq!(page["bodyTotal"], serde_json::json!(4));
+
+    let older = chat_body(&root, "c", Some(2), Some(2)).unwrap().unwrap();
+    assert_eq!(older["messages"][0]["content"], "1");
+    assert_eq!(older["bodyStart"], serde_json::json!(0));
+
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(full["messages"].as_array().unwrap().len(), 4);
+    assert!(full.get("bodyStart").is_none(), "no window fields on a full read");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A metadata-only update (rename) keeps the transcript intact.
+#[test]
+fn meta_only_update_keeps_messages() {
+    let root = scratch("meta-only");
+    let uid = default_user_id(&root).unwrap();
+    upsert_chat(&root, &body("c", 1.0, msgs(&[("user", "keep")])), &uid).unwrap();
+    let rename = serde_json::json!({"id": "c", "title": "renamed", "updatedAt": 5.0});
+    assert!(update_chat_meta(&root, &rename, &uid).unwrap());
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(full["title"], "renamed");
+    assert_eq!(full["messages"][0]["content"], "keep");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Per-user scoping: each user's list carries only their own chats.
+#[test]
+fn list_chats_scopes_by_user() {
+    let root = scratch("scope");
+    let a = add_user(&root, "الف", "").unwrap()["id"].as_str().unwrap().to_string();
+    let b = add_user(&root, "ب", "").unwrap()["id"].as_str().unwrap().to_string();
+    upsert_chat(&root, &body("a-chat", 1.0, msgs(&[("user", "x")])), &a).unwrap();
+    // b's body stamps its own user id in the body itself.
+    let mut bb = body("b-chat", 1.0, msgs(&[("user", "y")]));
+    bb.as_object_mut().unwrap().insert("userId".into(), serde_json::json!(b));
+    upsert_chat(&root, &bb, &a).unwrap();
+
+    let only_a = list_chats(&root, Some(&a)).unwrap();
+    let ids: Vec<&str> = only_a.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids, vec!["a-chat"]);
+    let all = list_chats(&root, None).unwrap();
+    assert_eq!(all.len(), 2);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Append / replace / delete round-trip: the telegram worker's operations.
+#[test]
+fn append_replace_delete_round_trip() {
+    let root = scratch("append");
+    let uid = default_user_id(&root).unwrap();
+    upsert_chat(&root, &body("c", 1.0, msgs(&[("user", "one")])), &uid).unwrap();
+
+    let after = append_message(&root, "c", "assistant", "two", None).unwrap().unwrap();
+    assert_eq!(after["messageCount"], serde_json::json!(2));
+    assert_eq!(after["messages"][1]["content"], "two");
+
+    let tail = read_messages(&root, "c", Some(1)).unwrap();
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0]["content"], "two");
+
+    let cleared: Vec<Value> = vec![];
+    replace_messages(&root, "c", &cleared, 99.0).unwrap();
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(full["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(full["updatedAt"], serde_json::json!(99.0));
+
+    let removed = delete_chats(&root, &["c".into(), "missing".into()]).unwrap();
+    assert_eq!(removed, vec!["c".to_string()]);
+    assert!(chat_body(&root, "c", None, None).unwrap().is_none());
+    assert!(append_message(&root, "c", "user", "x", None).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Meta keys beyond id/role/content/createdAt survive in the message row.
+#[test]
+fn message_meta_round_trips() {
+    let root = scratch("meta-msg");
+    let uid = default_user_id(&root).unwrap();
+    let m = serde_json::json!([
+        {"id": "m1", "role": "assistant", "content": "", "createdAt": 5.0, "compacted": true, "toolCalls": [{"n": 1}]}
+    ]);
+    upsert_chat(&root, &body("c", 2.0, m), &uid).unwrap();
+    let back = read_messages(&root, "c", None).unwrap();
+    assert_eq!(back[0]["compacted"], serde_json::json!(true));
+    assert_eq!(back[0]["toolCalls"][0]["n"], serde_json::json!(1));
+    assert_eq!(back[0]["createdAt"], serde_json::json!(5.0));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// PIN lifecycle: set → verify → wrong pin rejected → clear → open again.
+#[test]
+fn pin_set_verify_clear() {
+    let root = scratch("pin");
+    let uid = default_user_id(&root).unwrap();
+    let no_pin = list_users(&root).unwrap()[0]["hasPin"]
+        .as_bool()
+        .unwrap_or(false);
+    assert!(!no_pin);
+    set_pin(&root, &uid, Some("1234")).unwrap();
+    let pinned = list_users(&root).unwrap()[0]["hasPin"]
+        .as_bool()
+        .unwrap_or(false);
+    assert!(pinned, "the hub reads hasPin from the user row");
+    assert!(verify_pin(&root, &uid, "1234").unwrap());
+    assert!(!verify_pin(&root, &uid, "9999").unwrap());
+    set_pin(&root, &uid, None).unwrap();
+    assert!(verify_pin(&root, &uid, "").unwrap(), "no PIN = open desk");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Removing a user takes their chats, messages and settings blob with them.
+#[test]
+fn remove_user_cascades() {
+    let root = scratch("remove-user");
+    let u = add_user(&root, "موقت", "").unwrap()["id"].as_str().unwrap().to_string();
+    upsert_chat(&root, &body("theirs", 1.0, msgs(&[("user", "x")])), &u).unwrap();
+    merge_user_doc(&root, &u, &serde_json::json!({"root": "/w"}).as_object().unwrap().clone()).unwrap();
+    assert_eq!(remove_user(&root, &u).unwrap(), vec!["theirs".to_string()]);
+    assert!(list_users(&root).unwrap().iter().all(|r| r["id"] != serde_json::json!(u)));
+    assert!(list_chats(&root, None).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Telegram binding: exactly one user holds a given telegram id.
+#[test]
+fn telegram_binding_moves() {
+    let root = scratch("tg-bind");
+    let a = default_user_id(&root).unwrap();
+    let b = add_user(&root, "دوم", "").unwrap()["id"].as_str().unwrap().to_string();
+    assert!(set_user_telegram(&root, &a, Some(777)).unwrap());
+    assert_eq!(user_by_telegram(&root, 777).unwrap().as_deref(), Some(a.as_str()));
+    // Rebinding to b clears a's link (unique index + explicit clear).
+    assert!(set_user_telegram(&root, &b, Some(777)).unwrap());
+    assert_eq!(user_by_telegram(&root, 777).unwrap().as_deref(), Some(b.as_str()));
+    assert!(set_user_telegram(&root, &b, None).unwrap());
+    assert!(user_by_telegram(&root, 777).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Settings blob: merge keeps unlisted keys, replace overwrites everything.
+#[test]
+fn user_doc_merge_and_replace() {
+    let root = scratch("user-doc");
+    let uid = default_user_id(&root).unwrap();
+    merge_user_doc(
+        &root,
+        &uid,
+        &serde_json::json!({"root": "/w1", "fontSize": 14}).as_object().unwrap().clone(),
+    )
+    .unwrap();
+    merge_user_doc(&root, &uid, &serde_json::json!({"root": "/w2"}).as_object().unwrap().clone()).unwrap();
+    let doc = get_user_doc(&root, &uid).unwrap();
+    assert_eq!(doc["root"], "/w2");
+    assert_eq!(doc["fontSize"], serde_json::json!(14));
+
+    let mut replacement = Map::new();
+    replacement.insert("theme".into(), serde_json::json!("dark"));
+    write_user_doc(&root, &uid, &replacement).unwrap();
+    let doc = get_user_doc(&root, &uid).unwrap();
+    assert_eq!(doc.len(), 1);
+    assert_eq!(doc["theme"], "dark");
+
+    let all = all_user_docs(&root).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].0, uid);
+    let _ = std::fs::remove_dir_all(&root);
+}

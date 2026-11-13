@@ -60,40 +60,6 @@
         assert_eq!(same.as_array().unwrap().len(), 1);
     }
 
-    /// The streamed atomic write must round-trip the document and leave no
-    /// temp file behind (the store is the app's single source of truth).
-    /// A mid-stream chat heartbeat writes only the streaming SUBSET; the store
-    /// must merge it by id instead of replacing the whole array, or every other
-    /// chat is deleted from settings.json (the "app closed, recent chats gone"
-    /// data loss).
-    #[test]
-    fn chats_write_merges_subset_without_deleting_rows() {
-        let full = serde_json::json!([
-            {"id": "a", "updatedAt": 1.0, "title": "keep me"},
-            {"id": "b", "updatedAt": 1.0, "title": "streaming"},
-        ]);
-        let subset = serde_json::json!([{"id": "b", "updatedAt": 2.0, "title": "streaming"}]);
-        let merged = merge_chat_lists([full, subset]);
-        let rows = merged.as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0]["title"], "keep me");
-        assert_eq!(rows[1]["updatedAt"], 2.0);
-    }
-
-    /// A deleted chat must stay deleted even though its per-chat file and the
-    /// on-disk copy both still exist.
-    #[test]
-    fn deleted_chats_tombstone_drops_rows() {
-        let rows = serde_json::json!([{"id": "a"}, {"id": "b"}]);
-        let dropped = drop_deleted_rows(rows, &serde_json::json!(["a"]));
-        let out = dropped.as_array().unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0]["id"], "b");
-        // An empty or malformed tombstone is a no-op.
-        let same = drop_deleted_rows(serde_json::json!([{"id": "a"}]), &Value::Null);
-        assert_eq!(same.as_array().unwrap().len(), 1);
-    }
-
     #[test]
     fn write_document_round_trips_and_cleans_up() {
         let dir = std::env::temp_dir().join(format!(
@@ -113,170 +79,166 @@
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// The migration must carry EVERY chat and every message across: the union
-    /// of the settings.json rows and the legacy per-chat files, with the newest
-    /// copy of a chat winning — this is the "no chat and no message is lost"
-    /// contract the whole split-storage change hangs on.
+    /// The FULL v3 migration against a fake schemaVersion-2 data root: index
+    /// rows + body files merge newest-wins, the first user owns everything,
+    /// machine keys stay in settings.json while personal keys move into the
+    /// user's blob, tombstoned chats stay dead, and the old body tree is
+    /// renamed aside. This is the "no chat and no setting is lost" contract.
     #[test]
-    fn migration_keeps_every_chat_and_message() {
+    fn migration_v3_moves_a_v2_root_into_sqlite() {
         let dir = std::env::temp_dir().join(format!(
-            "codifa-store-{}-migrate-keep",
+            "codifa-store-{}-migrate-v3",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let doc_rows = vec![
-            // Same id as a disk file, but older: the file must win.
+        let doc = serde_json::json!({
+            "schemaVersion": 2,
+            "providers": [{"id": "openrouter", "apiKey": "enc:v1:x"}],
+            "telegram": {"enabled": true, "token": "enc:v1:t"},
+            "theme": "latte",
+            "workspaces": [{"root": "/tmp/ws", "label": "ws"}],
+            "chats": [
+                // NEWER metadata row over an OLDER body file (a rename after
+                // the last message) — both dimensions must survive.
+                {"id": "renamed", "title": "renamed", "root": "/tmp/ws", "updatedAt": 10.0,
+                 "messageCount": 1, "firstUser": "synthetic"},
+                // A chat that never had a transcript.
+                {"id": "rowonly", "title": "row only", "root": "/tmp/ws", "updatedAt": 2.0},
+                // A tombstoned chat: its body file exists but must be dropped.
+                {"id": "dead", "title": "gone", "root": "/tmp/ws", "updatedAt": 3.0},
+            ],
+            "deleted_chats": ["dead"],
+        });
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+        let ws_dir = dir.join("chats").join("ws");
+        fs::create_dir_all(&ws_dir).unwrap();
+        fs::write(
+            ws_dir.join("renamed.json"),
             serde_json::json!({
-                "id": "shared", "updatedAt": 1.0,
-                "messages": [{"id": "m1", "role": "user", "content": "stale"}]
-            }),
-            // Only in settings.json.
+                "id": "renamed", "title": "old title", "root": "/tmp/ws", "updatedAt": 5.0,
+                "messages": [{"id": "m1", "role": "user", "content": "kept"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            ws_dir.join("dead.json"),
             serde_json::json!({
-                "id": "doc-only", "updatedAt": 5.0,
-                "messages": [{"id": "m2", "role": "user", "content": "from doc"}]
-            }),
-        ];
-        let disk = vec![
-            (
-                dir.join("chats/ws/shared.json"),
-                serde_json::json!({
-                    "id": "shared", "updatedAt": 9.0,
-                    "messages": [
-                        {"id": "m1", "role": "user", "content": "fresh"},
-                        {"id": "m3", "role": "assistant", "content": "reply"}
-                    ]
-                }),
-            ),
-            // Only on disk.
-            (
-                dir.join("chats/ws/disk-only.json"),
-                serde_json::json!({
-                    "id": "disk-only", "updatedAt": 2.0,
-                    "messages": [{"id": "m4", "role": "user", "content": "from disk"}]
-                }),
-            ),
-        ];
+                "id": "dead", "title": "gone", "root": "/tmp/ws", "updatedAt": 9.0,
+                "messages": [{"id": "m2", "role": "user", "content": "x"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
 
-        let picked = pick_migration_bodies(&dir, &doc_rows, disk);
-        assert_eq!(picked.len(), 3, "every distinct chat survives");
+        let (migrated, failed) = migrate_core(&dir).unwrap();
+        assert_eq!(failed, 0, "no chat may fail to move: {failed}");
 
-        let body_of = |id: &str| -> Value {
-            picked
-                .iter()
-                .find(|(b, _)| b.get("id").and_then(|v| v.as_str()) == Some(id))
-                .map(|(b, _)| b.clone())
-                .unwrap_or(Value::Null)
-        };
-        // The newer copy wins AND both of its messages are intact (an older
-        // copy would only have had one).
-        let shared = body_of("shared");
-        assert_eq!(shared["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(shared["messages"][0]["content"], "fresh");
-        assert_eq!(shared["messages"][1]["content"], "reply");
-        assert_eq!(body_of("doc-only")["messages"][0]["content"], "from doc");
-        assert_eq!(body_of("disk-only")["messages"][0]["content"], "from disk");
+        // The transcript survived AND the newer rename won.
+        let body = crate::db::chat_body(&dir, "renamed", None, None).unwrap().unwrap();
+        assert_eq!(body["title"], "renamed");
+        assert_eq!(body["messages"][0]["content"], "kept");
+        // firstUser is DERIVED on read (the first user message's preview), so
+        // the stale synthetic value from the index row must not survive.
+        assert_eq!(body["firstUser"], "kept");
+        assert!(crate::db::chat_body(&dir, "rowonly", None, None).unwrap().is_some());
+        assert!(
+            crate::db::chat_body(&dir, "dead", None, None).unwrap().is_none(),
+            "a tombstoned chat must not migrate"
+        );
+
+        // The first user owns every migrated chat.
+        let uid = crate::db::default_user_id(&dir).unwrap();
+        assert_eq!(crate::db::list_chats(&dir, Some(&uid)).unwrap().len(), 2);
+
+        // Machine keys stayed in settings.json; personal keys moved to the
+        // blob; schemaVersion bumped; the chats list is gone from the doc.
+        let doc2: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(doc2["schemaVersion"], 3);
+        assert_eq!(doc2["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(doc2["telegram"]["enabled"], true);
+        assert!(doc2.get("theme").is_none());
+        assert!(doc2.get("chats").is_none());
+        let blob = crate::db::get_user_doc(&dir, &uid).unwrap();
+        assert_eq!(blob["theme"], "latte");
+        assert_eq!(blob["workspaces"].as_array().unwrap().len(), 1);
+
+        // The old body tree is archived and the marker makes reruns no-ops.
+        assert!(dir.join("chats.pre-sqlite").is_dir());
+        assert!(dir.join(".chats-in-sqlite").is_file());
+        assert_eq!(migrate_core(&dir).unwrap(), (0, 0));
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Newest-wins works in both directions (the document copy can be the fresher
-    /// one, e.g. when a legacy file was left behind by the old sidecar).
+    /// The v3 (→ SQLite) picker merges BOTH dimensions per chat: the newest
+    /// transcript (whichever copy carries `messages`) with the newest metadata
+    /// overlaid — a rename after the last message must not lose the transcript,
+    /// and a streamed body must not lose the rename.
     #[test]
-    fn migration_prefers_the_newer_copy_either_way() {
-        let dir = std::env::temp_dir().join(format!(
-            "codifa-store-{}-migrate-newer",
-            std::process::id()
-        ));
+    fn migration_v3_merges_metadata_and_transcript() {
+        // Doc row is a NEWER metadata-only rename; disk file is the OLDER body.
         let doc_rows = vec![serde_json::json!({
-            "id": "c", "updatedAt": 10.0,
-            "messages": [{"id": "m", "role": "user", "content": "doc newer"}]
+            "id": "c", "title": "renamed", "updatedAt": 10.0,
+            "messageCount": 1, "firstUser": "synthetic", "dir": "chats/ws/c.json",
         })];
         let disk = vec![(
-            dir.join("chats/ws/c.json"),
+            PathBuf::from("/x/chats/ws/c.json"),
             serde_json::json!({
-                "id": "c", "updatedAt": 3.0,
-                "messages": [{"id": "m", "role": "user", "content": "disk older"}]
+                "id": "c", "title": "old title", "updatedAt": 5.0,
+                "messages": [{"id": "m", "role": "user", "content": "kept"}],
             }),
         )];
-        let picked = pick_migration_bodies(&dir, &doc_rows, disk);
+        let picked = pick_migration_v3(doc_rows, disk);
         assert_eq!(picked.len(), 1);
-        assert_eq!(picked[0].0["messages"][0]["content"], "doc newer");
+        let body = &picked[0];
+        assert_eq!(body["title"], "renamed", "newer metadata wins");
+        assert_eq!(body["messages"][0]["content"], "kept", "older transcript still survives");
+        assert!(body.get("dir").is_none(), "synthetic index fields are dropped");
+        assert!(body.get("firstUser").is_none());
+
+        // Reversed: the disk body is NEWER than its index row — the body's own
+        // metadata (not the stale row's) must survive.
+        let doc_rows = vec![serde_json::json!({"id": "d", "title": "stale", "updatedAt": 1.0})];
+        let disk = vec![(
+            PathBuf::from("/x/chats/ws/d.json"),
+            serde_json::json!({
+                "id": "d", "title": "fresh", "updatedAt": 9.0,
+                "messages": [{"id": "m", "role": "user", "content": "x"}],
+            }),
+        )];
+        let picked = pick_migration_v3(doc_rows, disk);
+        assert_eq!(picked[0]["title"], "fresh");
+        assert_eq!(picked[0]["messages"][0]["content"], "x");
     }
 
-    /// The index row kept in settings.json must never carry the transcript, and
-    /// must still give the renderer what the sidebar needs.
+    /// A chat that never had a transcript (row-only) migrates as-is, minus the
+    /// synthetic index fields.
     #[test]
-    fn index_row_strips_bodies_and_summarizes() {
-        let body = serde_json::json!({
-            "id": "c", "title": "T", "updatedAt": 4.0, "messages": [
-                {"id": "a", "role": "system", "content": "sys"},
-                {"id": "b", "role": "user", "content": "hello there"}
-            ]
-        });
-        let row = index_row(&body, Some("chats/ws/c.json".to_string())).unwrap();
-        assert!(row.get("messages").is_none(), "no transcript in the index");
-        assert_eq!(row["messageCount"], serde_json::json!(2));
-        assert_eq!(row["firstUser"], "hello there");
-        assert_eq!(row["dir"], "chats/ws/c.json");
-        assert_eq!(row["title"], "T");
-    }
-
-    /// A metadata-only update (rename/pin/model switch on a chat whose body is
-    /// not in memory) must keep `dir`/`messageCount` and leave the body file —
-    /// and therefore the transcript — untouched.
-    #[test]
-    fn metadata_only_update_keeps_body_fields() {
-        let dir = std::env::temp_dir().join(format!(
-            "codifa-store-{}-meta-only",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-
-        let full = serde_json::json!([{
-            "id": "c", "title": "old", "updatedAt": 1.0,
-            "messages": [{"id": "m", "role": "user", "content": "hi"}]
-        }]);
-        let stored = merge_chat_index(&dir, &Value::Array(vec![]), &full, &Value::Null);
-        let rel = stored.as_array().unwrap()[0]["dir"].as_str().unwrap().to_string();
-        let body_file = dir.join(&rel);
-        assert!(body_file.is_file(), "body written");
-
-        let rename = serde_json::json!([{ "id": "c", "title": "renamed", "updatedAt": 2.0 }]);
-        let after = merge_chat_index(&dir, &stored, &rename, &Value::Null);
-        let row = after
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["id"] == "c")
-            .unwrap()
-            .clone();
-        assert_eq!(row["title"], "renamed");
-        assert_eq!(row["messageCount"], serde_json::json!(1));
-        assert!(row["dir"].is_string());
-        let back: Value =
-            serde_json::from_str(&fs::read_to_string(&body_file).unwrap()).unwrap();
-        assert_eq!(back["messages"][0]["content"], "hi");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// A tombstoned chat must not be resurrected by the migration.
-    #[test]
-    fn migration_skips_tombstoned_chats() {
-        let dir = std::env::temp_dir().join(format!(
-            "codifa-store-{}-migrate-dead",
-            std::process::id()
-        ));
+    fn migration_v3_carries_row_only_chats() {
         let doc_rows = vec![serde_json::json!({
-            "id": "gone", "updatedAt": 1.0,
-            "messages": [{"id": "m", "role": "user", "content": "x"}]
+            "id": "empty", "title": "T", "updatedAt": 4.0,
+            "messageCount": 0, "firstUser": "", "dir": "chats/ws/empty.json",
         })];
-        let picked = pick_migration_bodies(&dir, &doc_rows, vec![]);
+        let picked = pick_migration_v3(doc_rows, vec![]);
         assert_eq!(picked.len(), 1);
-        let dead = serde_json::json!(["gone"]);
-        let dead_ids: Vec<&str> = dead.as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
-        assert!(dead_ids.contains(&"gone"));
+        let body = &picked[0];
+        assert_eq!(body["title"], "T");
+        assert!(body.get("messages").is_none());
+        assert!(body.get("dir").is_none());
+    }
+
+    /// The tombstoned ids are skipped by the v3 migration (the caller filters,
+    /// but the picker must not invent bodies for dead ids either).
+    #[test]
+    fn migration_v3_skips_chats_without_an_id() {
+        let doc_rows = vec![serde_json::json!({"title": "no id", "updatedAt": 4.0})];
+        assert!(pick_migration_v3(doc_rows, vec![]).is_empty());
     }

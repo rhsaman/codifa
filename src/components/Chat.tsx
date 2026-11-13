@@ -5542,10 +5542,23 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // the footer fell back to the generic "The turn failed." and the
           // real provider error (e.g. "ollama returned no content") was lost.
           errorReason,
-          // A failed turn's usage is the last request before the drop — often
-          // inflated to ~100% (the reason the provider cut the stream). Don't
-          // persist it: the meter must fall back to the last completed turn.
-          usage: undefined,
+          // The failed turn's meter: keep the last PROVIDER-reported usage
+          // when there is one — the RETRY continues the SAME turn from its
+          // checkpoint (restart=false), so its context is still the failed
+          // turn's full size, and dropping the number here made the meter
+          // collapse to the last completed turn right when the user pressed
+          // Retry (user report: "کانتکست کم میشه"). Only an ESTIMATED usage
+          // (no real contextTokens — the image-inflated guess) still resets,
+          // because that number never described the provider's view.
+          usage: (() => {
+            // Read the LIVE message: the usage events updated the store, not
+            // the creation-time snapshot this closure captured.
+            const live = useStore.getState();
+            const cur = live.chats
+              .find((c) => c.id === chat.id)
+              ?.messages.find((m) => m.id === assistantMsg.id)?.usage;
+            return (cur?.contextTokens ?? 0) > 0 ? cur : undefined;
+          })(),
           // Compact inline line (never the banner) with a one-click resume.
           // retryMessage treats `error` as a failed turn, so the partial
           // stream + completed tools are kept instead of truncate-and-restart.

@@ -13,10 +13,17 @@ use super::api::keyboard;
 use super::chat;
 use super::gates::esc;
 
-/// Workspaces the user has open in the app, read from settings.
-pub fn workspaces(data_root: &Path) -> Vec<Value> {
-    let raw = std::fs::read_to_string(data_root.join("settings.json")).unwrap_or_default();
-    let doc: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+/// Workspaces ONE desk registered, read from that user's settings blob — the
+/// core of the Telegram isolation: a linked account browses its own list, never
+/// another desk's folders.
+pub fn workspaces(data_root: &Path, desk: &str) -> Vec<Value> {
+    let doc = if desk.trim().is_empty() {
+        Value::Null
+    } else {
+        crate::db::get_user_doc(data_root, desk)
+            .map(Value::Object)
+            .unwrap_or(Value::Null)
+    };
     let mut out: Vec<Value> = doc
         .get("workspaces")
         .and_then(Value::as_array)
@@ -49,8 +56,8 @@ pub fn workspaces(data_root: &Path) -> Vec<Value> {
 }
 
 /// The `/workspaces` message: one button per workspace.
-pub fn workspaces_view(data_root: &Path) -> (String, Option<Value>) {
-    let list = workspaces(data_root);
+pub fn workspaces_view(data_root: &Path, desk: &str) -> (String, Option<Value>) {
+    let list = workspaces(data_root, desk);
     if list.is_empty() {
         return (
             "هیچ ورک‌اسپيسي در برنامه باز نیست. اول در خود برنامه یک پوشه باز کنید.".into(),
@@ -68,8 +75,8 @@ pub fn workspaces_view(data_root: &Path) -> (String, Option<Value>) {
 }
 
 /// Resolve a workspace button index to its root path.
-pub fn workspace_at(data_root: &Path, idx: usize) -> Option<String> {
-    workspaces(data_root)
+pub fn workspace_at(data_root: &Path, desk: &str, idx: usize) -> Option<String> {
+    workspaces(data_root, desk)
         .get(idx)
         .and_then(|w| w.get("root"))
         .and_then(Value::as_str)
@@ -77,8 +84,8 @@ pub fn workspace_at(data_root: &Path, idx: usize) -> Option<String> {
 }
 
 /// The `/chats` message for one workspace, newest first.
-pub fn chats_view(data_root: &Path, root: &str) -> (String, Option<Value>) {
-    let list = chat::list_for_root(data_root, root);
+pub fn chats_view(data_root: &Path, root: &str, desk: &str) -> (String, Option<Value>) {
+    let list = chat::list_for_root(data_root, root, desk);
     if list.is_empty() {
         return (
             "این ورک‌اسپیس هنوز چتی ندارد — پیام بفرستید تا چت تازه ساخته شود.".into(),
@@ -107,8 +114,8 @@ pub fn chats_view(data_root: &Path, root: &str) -> (String, Option<Value>) {
 }
 
 /// Resolve a chat button index to its id.
-pub fn chat_at(data_root: &Path, root: &str, idx: usize) -> Option<String> {
-    chat::list_for_root(data_root, root)
+pub fn chat_at(data_root: &Path, root: &str, desk: &str, idx: usize) -> Option<String> {
+    chat::list_for_root(data_root, root, desk)
         .get(idx)
         .and_then(|c| c.get("id"))
         .and_then(Value::as_str)

@@ -36,11 +36,25 @@ const EXCLUDED_DIRS: &[&str] = &[
     "cache",
     "browser-profile",
     "vector-db",
+    // The pre-SQLite body archive the v3 migration left for rollback: it dies
+    // with the janitor's TTL anyway, and packing it doubles every backup for
+    // a week for no restore value.
+    "chats.pre-sqlite",
 ];
 
 /// Data-root files never packed: logs (rebuilt on every run), the settings
 /// safety copy (settings.json itself is packed), and macOS sidecars.
-const EXCLUDED_FILES: &[&str] = &["rust.log", "panic.log", "settings.json.bak", ".DS_Store"];
+const EXCLUDED_FILES: &[&str] = &[
+    "rust.log",
+    "panic.log",
+    "settings.json.bak",
+    ".DS_Store",
+    // SQLite sidecars: `build_backup` checkpoints the WAL into codifa.db
+    // before collecting, so the main file is self-contained — a wal/shm
+    // snapshot taken at a different instant would DESYNC the restored pair.
+    "codifa.db-wal",
+    "codifa.db-shm",
+];
 
 /// Recursion cap: a symlinked cycle in the data root must not hang the walk.
 /// Symlinks are skipped outright, so this is pure second-order insurance.
@@ -330,6 +344,10 @@ pub fn build_backup(
     // go through the same cleanup below).
     let part = out.with_extension("zip.part");
 
+    // Checkpoint BEFORE collecting: without it, chats committed since the
+    // last checkpoint live only in codifa.db-wal — which the exclusions above
+    // skip — and the backup would silently miss them.
+    crate::db::checkpoint(src);
     let mut files: Vec<PackFile> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     collect(src, src, "", &mut files, &mut dirs, 0)
@@ -563,6 +581,19 @@ pub fn restore_archive(
     // The staged file count is recomputed from the live moves below; only the
     // install key survives this phase.
     let (_staged_files, install_key) = result.ok().unwrap_or_default();
+
+    // The DB era: a restore must never MIX two database generations. Close
+    // the process's connection (no open handle may survive the swap — it
+    // would keep writing to the replaced inode), then drop the live database
+    // files and the migration marker. If the archive carries a DB
+    // (a post-v3 backup), the swap below lays the restored one in; if it does
+    // NOT (a pre-v3 archive), the next boot re-migrates from the restored
+    // JSON layout exactly like a fresh update. The app restarts after a
+    // restore, so the fresh connection reads the new file.
+    crate::db::reset_connection();
+    for name in ["codifa.db", "codifa.db-wal", "codifa.db-shm", ".chats-in-sqlite"] {
+        let _ = std::fs::remove_file(root.join(name));
+    }
 
     // Phase 2 — move every staged file onto its live path. Renames within the
     // same volume are atomic and fast; the cancel check between entries bounds

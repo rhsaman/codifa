@@ -53,7 +53,7 @@ pub(super) async fn telegram_create_code(State(st): State<AppState>) -> Response
     if username.trim().is_empty() {
         return bad_request("save the bot token first");
     }
-    match crate::telegram::links::create_code(&root) {
+    match crate::telegram::links::create_code(&root, None) {
         Ok(code) => Json(json!({
             "code": code,
             "url": format!("https://t.me/{username}?start={code}"),

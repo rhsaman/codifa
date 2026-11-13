@@ -43,6 +43,7 @@ import type {
   TokenUsage,
   ToolActivity,
   LspStatus,
+  UserInfo,
   Workspace,
 } from '../types'
 import { normalizeRunMode } from '../types'
@@ -1187,6 +1188,19 @@ interface State {
    *  (not persisted); cleared when the user opens the chat (setActiveChat). */
   unreadChats: string[]
   settingsOpen: boolean
+  // The desk gate (multi-user): true while the UserHub replaces the app.
+  hubOpen: boolean
+  setHubOpen: (open: boolean) => void
+  /**
+   * Raised ONLY on a real desk switch (and on boot). App's gated effect
+   * re-hydrates the store when it sees this flag — Back from the hub keeps
+   * it low, so the in-memory chats survive untouched.
+   */
+  deskHydratePending: boolean
+  setDeskHydratePending: (v: boolean) => void
+  /** The signed-in desk row, mirrored for the sidebar chip (null = hub). */
+  deskUser: UserInfo | null
+  setDeskUser: (u: UserInfo | null) => void
   isStreaming: boolean
   isThinking: boolean
   /** Session-scoped "allow outside-workspace" (reset when the root changes). */
@@ -2561,6 +2575,15 @@ export const useStore = create<State>((set, get) => ({
   prefixNotice: null,
   settingsOpen: false,
   settingsTab: 'providers',
+  // The desk gate: true while the hub (UserHub) is shown instead of the app —
+  // at boot when nobody is signed in, after a sign-out, and while switching
+  // desks. `deskUser` mirrors the signed-in row for the sidebar chip.
+  hubOpen: false,
+  setHubOpen: (open: boolean) => set({ hubOpen: open }),
+  deskHydratePending: true,
+  setDeskHydratePending: (v: boolean) => set({ deskHydratePending: v }),
+  deskUser: null as UserInfo | null,
+  setDeskUser: (u: UserInfo | null) => set({ deskUser: u }),
   openSettings: (tab) =>
     // An untargeted open always lands on Providers: `settingsTab` is reactive
     // now, so a stale value would drag a plain "open settings" onto Telegram.
@@ -6251,6 +6274,41 @@ export const useStore = create<State>((set, get) => ({
 export function flushStateNow(): Promise<unknown> {
   clearTimeout(persistTimer)
   return writeStateNow(useStore.getState())
+}
+
+/**
+ * Drop every desk-scoped in-memory state BEFORE re-hydrating under another
+ * user. `load()` deliberately keeps prevChats alive against transient backend
+ * misses (the "workspaces show but chats disappear" guard) — exactly the
+ * opposite of what a desk switch needs: the previous user's chats must not
+ * survive into the next user's sidebar. Also drops per-chat UI crumbs
+ * (windows, tree, abort/busy maps, unread badges) that a fresh desk must not
+ * inherit.
+ */
+export function resetDeskState(): void {
+  useStore.setState((s) => ({
+    chats: [],
+    activeChatId: '',
+    openChatIds: [],
+    visibleChatIds: [],
+    chatWindowSizes: {},
+    chatTree: null,
+    savedChatTree: null,
+    recentlyClosedChatTabs: [],
+    unreadChats: [],
+    chatAborts: {},
+    chatBusy: {},
+    isStreaming: false,
+    isThinking: false,
+    outsideAllowed: false,
+    outsideFolders: [],
+    pinnedChats: [],
+  } as Partial<State>))
+  try {
+    localStorage.removeItem('coder:active-chat')
+    localStorage.removeItem('coder:open-chats')
+    localStorage.removeItem('coder:visible-chats')
+  } catch {}
 }
 
 // Re-fetch state when the sidecar becomes reachable (cold-start refresh) or

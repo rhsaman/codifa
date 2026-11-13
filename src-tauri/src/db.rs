@@ -1,0 +1,1169 @@
+//! SQLite store for chats, messages and users (`codifa.db` in the data root).
+//!
+//! Chats used to live as one JSON file per chat under `chats/<workspace>/` with
+//! an index array inside settings.json. Every appended message rewrote the
+//! whole body file and every read parsed it back — the file-per-chat layout the
+//! split-storage migration introduced was itself the reason the writer thread,
+//! the TTL cache and the coalesced queue exist in `store.rs`. Here a message
+//! append is one row INSERT and pagination is a keyed SELECT, so none of that
+//! machinery is needed for chat data anymore.
+//!
+//! Concurrency: ONE process-global connection, cached per data root and
+//! reopened when Settings → Data path moves the root. All queries run through
+//! `with_conn`, which holds the mutex for the duration of the operation —
+//! queries are millisecond-scale, so serializing them is cheaper and far
+//! simpler than juggling reader/writer connections. WAL + `busy_timeout`
+//! covers the rare cross-process reader (a stray `sqlite3` in a terminal).
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rand::Rng;
+use rusqlite::Connection;
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::plans::workspace_slug_for_root;
+
+/// Process-global connection cache: `(data root it was opened for, conn)`.
+/// Reopened whenever the active data root changes (Settings → Data path move).
+static CONN: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
+
+fn open_fresh(data_root: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(data_root.join("codifa.db"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // WAL persists in the file; the rest are per-connection.
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    ensure_schema(&conn)?;
+    Ok(conn)
+}
+
+/// Run `f` with the cached connection for `data_root`.
+///
+/// Poison-tolerant lock access: a panic inside a previous caller's closure
+/// must not take the whole store down (the same rule `store.rs` follows).
+fn with_conn<T>(
+    data_root: &Path,
+    f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+) -> Result<T, String> {
+    let mut guard = CONN.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = match guard.as_ref() {
+        Some((root, _)) if root == data_root => false,
+        _ => true,
+    };
+    if fresh {
+        // Drop the old connection BEFORE opening the new one, so a moved root
+        // never keeps a file lock on its previous location.
+        *guard = None;
+        let conn = open_fresh(data_root).map_err(|e| format!("db open: {e}"))?;
+        *guard = Some((data_root.to_path_buf(), conn));
+    }
+    let (_, conn) = guard.as_ref().expect("connection was just inserted");
+    f(conn).map_err(|e| format!("db: {e}"))
+}
+
+/// Flush the WAL into the main database file and TRUNCATE it, so a plain
+/// file copy of `codifa.db` (a backup zip, a data-root move) is complete on
+/// its own. Best-effort: a concurrent writer may keep the checkpoint busy —
+/// the copy then snapshots up to the last completed checkpoint, which is
+/// still transactionally consistent.
+pub fn checkpoint(data_root: &Path) {
+    let _ = with_conn(data_root, |conn| {
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+    });
+}
+
+/// Close the cached connection NOW (implicit checkpoint on last close).
+/// Restore and the data-root move call this before touching `codifa.db`, so
+/// no open handle keeps writing to a file the swap is about to replace — an
+/// open handle would keep the OLD inode alive and every write after the swap
+/// would land in an orphaned file instead of the restored one.
+pub fn reset_connection() {
+    if let Ok(mut guard) = CONN.lock() {
+        *guard = None;
+    }
+}
+
+fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS users (
+            id               TEXT PRIMARY KEY,
+            name             TEXT NOT NULL DEFAULT '',
+            color            TEXT NOT NULL DEFAULT '',
+            pin_hash         TEXT,
+            pin_salt         TEXT,
+            telegram_user_id INTEGER,
+            created_at       REAL NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_tg
+            ON users(telegram_user_id) WHERE telegram_user_id IS NOT NULL;
+
+        -- One JSON blob per user holding the PERSONAL settings keys
+        -- (workspaces, active root, theme, model prefs, ...). Machine-global
+        -- keys (providers, telegram, dataPath) stay in settings.json — see
+        -- store.rs MACHINE_KEYS.
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id TEXT PRIMARY KEY,
+            doc     TEXT NOT NULL DEFAULT '{}'
+        );
+
+        CREATE TABLE IF NOT EXISTS chats (
+            id             TEXT PRIMARY KEY,
+            user_id        TEXT NOT NULL DEFAULT '',
+            root           TEXT NOT NULL DEFAULT '',
+            workspace_slug TEXT NOT NULL DEFAULT 'workspace',
+            title          TEXT NOT NULL DEFAULT '',
+            mode           TEXT NOT NULL DEFAULT 'build',
+            model          TEXT NOT NULL DEFAULT '',
+            provider_id    TEXT NOT NULL DEFAULT '',
+            pinned         INTEGER NOT NULL DEFAULT 0,
+            draft          TEXT,
+            extra          TEXT NOT NULL DEFAULT '{}',
+            created_at     REAL NOT NULL DEFAULT 0,
+            updated_at     REAL NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_chats_ws ON chats(workspace_slug);
+
+        -- seq is the message's position in the transcript: pagination, undo
+        -- and compaction all work on ranges of it instead of whole arrays.
+        CREATE TABLE IF NOT EXISTS messages (
+            chat_id    TEXT NOT NULL,
+            seq        INTEGER NOT NULL,
+            id         TEXT NOT NULL DEFAULT '',
+            role       TEXT NOT NULL DEFAULT '',
+            content    TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL DEFAULT 0,
+            meta       TEXT NOT NULL DEFAULT '{}',
+            PRIMARY KEY (chat_id, seq)
+        );
+        "#,
+    )
+}
+
+fn now_ms() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Active user (the signed-in desk)
+// ---------------------------------------------------------------------------
+
+/// The signed-in user's id — the desktop's active desk. `None` = the hub has
+/// not signed anyone in (or the app just booted), and every store command
+/// falls back to the FIRST user, which keeps pre-multi-user installs and the
+/// serve-mode web client (single token, no user context) working unchanged.
+static CURRENT_USER: Mutex<Option<String>> = Mutex::new(None);
+
+/// The active desk, verified against the users table: a stale id (the data
+/// root moved to a different profile) silently falls back to the first user.
+pub fn current_user_id(data_root: &Path) -> String {
+    let chosen = CURRENT_USER
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    with_conn(data_root, |conn| {
+        if let Some(id) = &chosen {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM users WHERE id = ?1",
+                    rusqlite::params![id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if n > 0 {
+                return Ok(id.clone());
+            }
+        }
+        ensure_first_user(conn)
+    })
+    .unwrap_or_else(|_| chosen.unwrap_or_default())
+}
+
+/// Sign a user in (`Some`) or out to the hub (`None`).
+pub fn set_current_user(user_id: Option<String>) {
+    if let Ok(mut g) = CURRENT_USER.lock() {
+        *g = user_id;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Users
+// ---------------------------------------------------------------------------
+
+/// The first user ever created — the default owner of pre-multi-user data and
+/// the fallback when no explicit user is known. Cheap and idempotent.
+pub fn default_user_id(data_root: &Path) -> Result<String, String> {
+    with_conn(data_root, |conn| {
+        ensure_first_user(conn)
+    })
+}
+
+/// The name a desk gets when none was given: the OS username — a desktop
+/// machine has exactly one person behind it, so that reads as the person's
+/// own name instead of a generic placeholder.
+fn default_user_name() -> String {
+    if let Ok(u) = std::env::var("USER") {
+        let u = u.trim();
+        if !u.is_empty() {
+            return u.to_string();
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        if let Some(name) = home.file_name().and_then(|n| n.to_str()) {
+            let name = name.trim();
+            if !name.is_empty() && name != "/" {
+                return name.to_string();
+            }
+        }
+    }
+    "owner".to_string()
+}
+
+fn ensure_first_user(conn: &Connection) -> rusqlite::Result<String> {
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT id FROM users ORDER BY created_at ASC, id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    if let Some(id) = existing {
+        // One-time rename: the very first seed used the generic "کاربر".
+        // A desk named after the OS user reads better everywhere the name
+        // shows (hub card, sidebar chip) — rename it once, in place.
+        let _ = conn.execute(
+            "UPDATE users SET name = ?2 WHERE name = 'کاربر' AND id = ?1",
+            rusqlite::params![id, default_user_name()],
+        );
+        return Ok(id);
+    }
+    let id = format!("u-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let ts = now_ms();
+    conn.execute(
+        "INSERT INTO users (id, name, created_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![id, default_user_name(), ts],
+    )?;
+    Ok(id)
+}
+
+/// Summary rows for the hub screen: no pin material leaves the DB.
+pub fn list_users(data_root: &Path) -> Result<Vec<Value>, String> {
+    with_conn(data_root, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, name, color, pin_hash, telegram_user_id, created_at
+             FROM users ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let pin: Option<String> = r.get(3)?;
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "color": r.get::<_, String>(2)?,
+                    "hasPin": pin.map(|p| !p.is_empty()).unwrap_or(false),
+                    "telegramUserId": r.get::<_, Option<i64>>(4)?,
+                    "createdAt": r.get::<_, f64>(5)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })
+}
+
+/// Create a user; returns its summary row.
+pub fn add_user(data_root: &Path, name: &str, color: &str) -> Result<Value, String> {
+    with_conn(data_root, |conn| {
+        ensure_first_user(conn)?;
+        let id = format!("u-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let trimmed = name.trim();
+        conn.execute(
+            "INSERT INTO users (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![id, if trimmed.is_empty() { default_user_name() } else { trimmed.to_string() }, color, now_ms()],
+        )?;
+        Ok(json!({
+            "id": id,
+            "name": if trimmed.is_empty() { default_user_name() } else { trimmed.to_string() },
+            "color": color,
+            "hasPin": false,
+            "telegramUserId": Value::Null,
+        }))
+    })
+}
+
+/// Delete a user together with their settings blob, chats and messages.
+/// Returns the chat ids that were removed so the caller can run the
+/// filesystem cascade (traces, checkpoints, media, artifacts, plans).
+pub fn remove_user(data_root: &Path, user_id: &str) -> Result<Vec<String>, String> {
+    with_conn(data_root, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        let mut stmt = tx.prepare("SELECT id FROM chats WHERE user_id = ?1")?;
+        let chat_ids: Vec<String> = stmt
+            .query_map(rusqlite::params![user_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+        tx.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE user_id = ?1)", rusqlite::params![user_id])?;
+        tx.execute("DELETE FROM chats WHERE user_id = ?1", rusqlite::params![user_id])?;
+        tx.execute("DELETE FROM user_settings WHERE user_id = ?1", rusqlite::params![user_id])?;
+        tx.execute("DELETE FROM users WHERE id = ?1", rusqlite::params![user_id])?;
+        tx.commit()?;
+        Ok(chat_ids)
+    })
+}
+
+fn hash_pin(salt: &str, pin: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(pin.trim().as_bytes());
+    let out = hasher.finalize();
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Set (Some) or clear (None) a user's PIN. An empty PIN clears it.
+pub fn set_pin(data_root: &Path, user_id: &str, pin: Option<&str>) -> Result<bool, String> {
+    let pin = pin.map(str::trim).filter(|p| !p.is_empty());
+    with_conn(data_root, |conn| {
+        match pin {
+            Some(p) => {
+                let salt: String = (0..16)
+                    .map(|_| format!("{:02x}", rand::thread_rng().gen_range(0..256)))
+                    .collect();
+                let n = conn.execute(
+                    "UPDATE users SET pin_hash = ?2, pin_salt = ?3 WHERE id = ?1",
+                    rusqlite::params![user_id, hash_pin(&salt, p), salt],
+                )?;
+                Ok(n > 0)
+            }
+            None => {
+                let n = conn.execute(
+                    "UPDATE users SET pin_hash = NULL, pin_salt = NULL WHERE id = ?1",
+                    rusqlite::params![user_id],
+                )?;
+                Ok(n > 0)
+            }
+        }
+    })
+}
+
+/// Whether `pin` opens `user_id`'s desk (a user without a PIN accepts any).
+pub fn verify_pin(data_root: &Path, user_id: &str, pin: &str) -> Result<bool, String> {
+    with_conn(data_root, |conn| {
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT pin_hash, pin_salt FROM users WHERE id = ?1",
+                rusqlite::params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        match row {
+            None => Ok(false),
+            Some((None, _)) | Some((Some(_), None)) => Ok(true),
+            Some((Some(hash), Some(salt))) => Ok(hash == hash_pin(&salt, pin)),
+        }
+    })
+}
+
+/// Bind (or unbind with `None`) a Telegram account to a local user.
+pub fn set_user_telegram(
+    data_root: &Path,
+    user_id: &str,
+    telegram_user_id: Option<i64>,
+) -> Result<bool, String> {
+    with_conn(data_root, |conn| {
+        // One Telegram account maps to at most one user: clear any other row
+        // that still points at it before binding.
+        if telegram_user_id.is_some() {
+            conn.execute(
+                "UPDATE users SET telegram_user_id = NULL WHERE telegram_user_id = ?2 AND id != ?1",
+                rusqlite::params![user_id, telegram_user_id],
+            )?;
+        }
+        let n = conn.execute(
+            "UPDATE users SET telegram_user_id = ?2 WHERE id = ?1",
+            rusqlite::params![user_id, telegram_user_id],
+        )?;
+        Ok(n > 0)
+    })
+}
+
+/// The local user a Telegram account is bound to, if any.
+pub fn user_by_telegram(data_root: &Path, telegram_user_id: i64) -> Result<Option<String>, String> {
+    with_conn(data_root, |conn| {
+        let row: Option<String> = conn
+            .query_row(
+                "SELECT id FROM users WHERE telegram_user_id = ?1",
+                rusqlite::params![telegram_user_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(row)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-user settings blob
+// ---------------------------------------------------------------------------
+
+/// The user's personal settings keys as a JSON map (empty when none yet).
+pub fn get_user_doc(data_root: &Path, user_id: &str) -> Result<Map<String, Value>, String> {
+    with_conn(data_root, |conn| {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM user_settings WHERE user_id = ?1",
+                rusqlite::params![user_id],
+                |r| r.get(0),
+            )
+            .ok();
+        Ok(raw
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default())
+    })
+}
+
+/// Merge `incoming` keys into the user's blob (listed keys win, others stay).
+///
+/// NOTE: the current blob is read through the connection in hand — calling the
+/// public getter here would re-enter `with_conn` and deadlock on the global
+/// connection mutex.
+pub fn merge_user_doc(
+    data_root: &Path,
+    user_id: &str,
+    incoming: &Map<String, Value>,
+) -> Result<(), String> {
+    if incoming.is_empty() {
+        return Ok(());
+    }
+    with_conn(data_root, |conn| {
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT doc FROM user_settings WHERE user_id = ?1",
+                rusqlite::params![user_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let mut doc = raw
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        for (k, v) in incoming {
+            doc.insert(k.clone(), v.clone());
+        }
+        let text = Value::Object(doc).to_string();
+        conn.execute(
+            "INSERT INTO user_settings (user_id, doc) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET doc = excluded.doc",
+            rusqlite::params![user_id, text],
+        )?;
+        Ok(())
+    })
+}
+
+/// REPLACE the user's blob wholesale (the v3 migration's one-time split).
+pub fn write_user_doc(data_root: &Path, user_id: &str, doc: &Map<String, Value>) -> Result<(), String> {
+    with_conn(data_root, |conn| {
+        conn.execute(
+            "INSERT INTO user_settings (user_id, doc) VALUES (?1, ?2)
+             ON CONFLICT(user_id) DO UPDATE SET doc = excluded.doc",
+            rusqlite::params![user_id, Value::Object(doc.clone()).to_string()],
+        )?;
+        Ok(())
+    })
+}
+
+/// Every user's blob as `(user_id, parsed doc)` — readers that need to union
+/// personal keys across users (the `/media/file` workspace clamp).
+pub fn all_user_docs(data_root: &Path) -> Result<Vec<(String, Map<String, Value>)>, String> {
+    with_conn(data_root, |conn| {
+        let mut stmt = conn.prepare("SELECT user_id, doc FROM user_settings")?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(uid, raw)| {
+                serde_json::from_str::<Value>(&raw)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .map(|doc| (uid, doc))
+            })
+            .collect())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Chats
+// ---------------------------------------------------------------------------
+
+/// Keys a chat body carries that map to real columns; everything else in the
+/// body object is preserved verbatim in `extra` so a round-trip through the DB
+/// never drops a key the renderer (or a plugin) added.
+const CHAT_COLUMN_KEYS: &[&str] = &[
+    "id", "title", "root", "mode", "model", "providerId", "messages", "messageCount",
+    "createdAt", "updatedAt", "draft", "pinned", "userId", "dir", "firstUser",
+    "bodyStart", "bodyTotal",
+];
+
+fn chat_slug(root: &str) -> String {
+    if root.trim().is_empty() {
+        "workspace".to_string()
+    } else {
+        workspace_slug_for_root(root)
+    }
+}
+
+/// Column values split out of a chat body (everything else lands in `extra`).
+struct SplitBody {
+    id: String,
+    title: String,
+    root: String,
+    slug: String,
+    mode: String,
+    model: String,
+    provider_id: String,
+    user_id: String,
+    pinned: bool,
+    draft: Option<String>,
+    extra: String,
+    created: f64,
+    updated: f64,
+}
+
+fn split_body_struct(body: &Value) -> SplitBody {
+    let obj = body.as_object().cloned().unwrap_or_default();
+    let str_of = |k: &str| -> String {
+        obj.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
+    };
+    let title = str_of("title");
+    let root = str_of("root");
+    let mode = {
+        let m = str_of("mode");
+        if m.trim().is_empty() { "build".to_string() } else { m }
+    };
+    let model = str_of("model");
+    let provider_id = str_of("providerId");
+    let user_id = str_of("userId");
+    let pinned = obj
+        .get("pinned")
+        .map(|v| v.as_bool().unwrap_or_else(|| v.as_f64().unwrap_or(0.0) != 0.0))
+        .unwrap_or(false);
+    let draft = obj.get("draft").filter(|v| v.is_object()).map(|v| v.to_string());
+    let created = obj.get("createdAt").and_then(Value::as_f64).unwrap_or(0.0);
+    let updated = obj.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0);
+    let mut extra = Map::new();
+    for (k, v) in &obj {
+        if !CHAT_COLUMN_KEYS.contains(&k.as_str()) {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
+    let slug = chat_slug(&root);
+    SplitBody {
+        id: str_of("id"),
+        title,
+        root,
+        slug,
+        mode,
+        model,
+        provider_id,
+        user_id,
+        pinned,
+        draft,
+        extra: Value::Object(extra).to_string(),
+        created,
+        updated,
+    }
+}
+
+/// Insert or replace ONE chat with its full message list, newest-`updatedAt`
+/// wins: an incoming snapshot older than the stored row is dropped (the same
+/// rule the JSON merge always used — a stale renderer snapshot must never
+/// roll a chat back mid-stream).
+///
+/// `user_id` is stamped when the body does not carry `userId` (the Telegram
+/// worker stamps its link's user; the renderer's rows carry the active user).
+pub fn upsert_chat(data_root: &Path, body: &Value, fallback_user: &str) -> Result<bool, String> {
+    let s = split_body_struct(body);
+    if s.id.is_empty() {
+        return Ok(false);
+    }
+    let user = if s.user_id.is_empty() { fallback_user } else { s.user_id.as_str() };
+    let updated = if s.updated > 0.0 { s.updated } else { now_ms() };
+    with_conn(data_root, |conn| {
+        let prev: Option<f64> = conn
+            .query_row(
+                "SELECT updated_at FROM chats WHERE id = ?1",
+                rusqlite::params![s.id],
+                |r| r.get(0),
+            )
+            .ok();
+        if prev.map(|p| p > updated).unwrap_or(false) {
+            return Ok(false); // stale snapshot: stored row stays
+        }
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO chats
+                (id, user_id, root, workspace_slug, title, mode, model, provider_id,
+                 pinned, draft, extra, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+             ON CONFLICT(id) DO UPDATE SET
+                user_id = CASE WHEN excluded.user_id = '' THEN chats.user_id ELSE excluded.user_id END,
+                root = excluded.root, workspace_slug = excluded.workspace_slug,
+                title = excluded.title, mode = excluded.mode, model = excluded.model,
+                provider_id = excluded.provider_id, pinned = excluded.pinned,
+                draft = excluded.draft, extra = excluded.extra,
+                created_at = CASE WHEN chats.created_at = 0 THEN excluded.created_at ELSE chats.created_at END,
+                updated_at = excluded.updated_at",
+            rusqlite::params![
+                s.id, user, s.root, s.slug, s.title, s.mode, s.model, s.provider_id,
+                s.pinned as i64, s.draft, s.extra, s.created, updated,
+            ],
+        )?;
+        // The incoming row OWNS the body: replace the stored transcript
+        // wholesale (the renderer always sends the chat's full in-memory list).
+        tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![s.id])?;
+        if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+            insert_messages(&tx, &s.id, msgs)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+/// Metadata-only update (rename / pin / model switch on a chat whose body the
+/// renderer does not hold): the transcript stays untouched.
+pub fn update_chat_meta(data_root: &Path, row: &Value, fallback_user: &str) -> Result<bool, String> {
+    let s = split_body_struct(row);
+    if s.id.is_empty() || row.get("messages").map(Value::is_array).unwrap_or(false) {
+        // A row WITH messages goes through the full-body path.
+        return upsert_chat(data_root, row, fallback_user);
+    }
+    let updated = if s.updated > 0.0 { s.updated } else { now_ms() };
+    with_conn(data_root, |conn| {
+        let prev: Option<f64> = conn
+            .query_row(
+                "SELECT updated_at FROM chats WHERE id = ?1",
+                rusqlite::params![s.id],
+                |r| r.get(0),
+            )
+            .ok();
+        // Never stored → treat as create-without-body (a row-only chat).
+        if prev.is_none() {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "INSERT INTO chats
+                    (id, user_id, root, workspace_slug, title, mode, model, provider_id,
+                     pinned, draft, extra, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+                rusqlite::params![
+                    s.id, if s.user_id.is_empty() { fallback_user } else { s.user_id.as_str() },
+                    s.root, s.slug, s.title, s.mode, s.model, s.provider_id,
+                    s.pinned as i64, s.draft, s.extra, s.created, updated,
+                ],
+            )?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        if prev.map(|p| p > updated).unwrap_or(false) {
+            return Ok(false);
+        }
+        conn.execute(
+            "UPDATE chats SET
+                user_id = CASE WHEN ?2 = '' THEN user_id ELSE ?2 END,
+                root = ?3, workspace_slug = ?4, title = ?5, mode = ?6, model = ?7,
+                provider_id = ?8, pinned = ?9, updated_at = ?10
+             WHERE id = ?1",
+            rusqlite::params![
+                s.id, s.user_id, s.root, s.slug, s.title, s.mode, s.model,
+                s.provider_id, s.pinned as i64, updated,
+            ],
+        )?;
+        Ok(true)
+    })
+}
+
+
+/// Patch ONE chat's metadata: known columns update their column, unknown keys
+/// (the renderer's `goal`, plugin markers, …) merge into `extra`, and
+/// `updated_at` bumps so the newest-wins rule sees the freshest copy.
+pub fn patch_chat(data_root: &Path, id: &str, patch: &Value) -> Result<bool, String> {
+    let Some(obj) = patch.as_object() else {
+        return Ok(false);
+    };
+    let ts = now_ms();
+    with_conn(data_root, |conn| {
+        let exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chats WHERE id = ?1", rusqlite::params![id], |r| r.get(0))
+            .unwrap_or(0);
+        if exists == 0 {
+            return Ok(false);
+        }
+        let mut extra: Map<String, Value> = conn
+            .query_row("SELECT extra FROM chats WHERE id = ?1", rusqlite::params![id], |r| r.get::<_, String>(0))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let get_str = |k: &str| obj.get(k).and_then(Value::as_str).map(String::from);
+        let title = get_str("title");
+        let mode = get_str("mode");
+        let model = get_str("model");
+        let provider_id = get_str("providerId");
+        let root = get_str("root");
+        let pinned = obj
+            .get("pinned")
+            .map(|v| v.as_bool().unwrap_or_else(|| v.as_f64().unwrap_or(0.0) != 0.0));
+        let draft = obj.get("draft").filter(|v| v.is_object()).map(|v| v.to_string());
+        for (k, v) in obj {
+            if !CHAT_COLUMN_KEYS.contains(&k.as_str()) {
+                extra.insert(k.clone(), v.clone());
+            }
+        }
+        // A root change re-derives the workspace slug (Rust-side, since SQL
+        // cannot call workspace_slug_for_root).
+        if let Some(r) = &root {
+            let slug = chat_slug(r);
+            conn.execute(
+                "UPDATE chats SET root = ?2, workspace_slug = ?3 WHERE id = ?1",
+                rusqlite::params![id, r, slug],
+            )?;
+        }
+        conn.execute(
+            "UPDATE chats SET
+                title = COALESCE(?2, title),
+                mode = COALESCE(?3, mode),
+                model = COALESCE(?4, model),
+                provider_id = COALESCE(?5, provider_id),
+                pinned = COALESCE(?6, pinned),
+                draft = COALESCE(?7, draft),
+                extra = ?8,
+                updated_at = ?9
+             WHERE id = ?1",
+            rusqlite::params![
+                id, title, mode, model, provider_id,
+                pinned.map(|p| p as i64), draft,
+                Value::Object(extra).to_string(), ts,
+            ],
+        )?;
+        Ok(true)
+    })
+}
+
+/// Insert `msgs` with fresh `seq` 0..n. Runs INSIDE a transaction.
+fn insert_messages(tx: &Connection, chat_id: &str, msgs: &[Value]) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare(
+        "INSERT INTO messages (chat_id, seq, id, role, content, created_at, meta)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for (seq, m) in msgs.iter().enumerate() {
+        let obj = m.as_object();
+        let id = obj.and_then(|o| o.get("id")).and_then(Value::as_str).unwrap_or_default();
+        let role = obj.and_then(|o| o.get("role")).and_then(Value::as_str).unwrap_or_default();
+        let content = obj
+            .and_then(|o| o.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let created = obj
+            .and_then(|o| o.get("createdAt"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let mut meta = Map::new();
+        if let Some(o) = obj {
+            for (k, v) in o {
+                if !matches!(k.as_str(), "id" | "role" | "content" | "createdAt") {
+                    meta.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        stmt.execute(rusqlite::params![
+            chat_id,
+            seq as i64,
+            id,
+            role,
+            content,
+            created,
+            Value::Object(meta).to_string(),
+        ])?;
+    }
+    Ok(())
+}
+
+/// Build the index-row JSON a list response carries: metadata + derived
+/// `messageCount`/`firstUser`, WITHOUT the transcript. `extra` merges back in.
+fn index_row_from(
+    id: &str,
+    title: &str,
+    root: &str,
+    slug: &str,
+    mode: &str,
+    model: &str,
+    provider_id: &str,
+    pinned: i64,
+    draft: Option<String>,
+    extra: &str,
+    created: f64,
+    updated: f64,
+    user_id: &str,
+    message_count: i64,
+    first_user: Option<String>,
+) -> Value {
+    let mut row = Map::new();
+    row.insert("id".into(), json!(id));
+    row.insert("title".into(), json!(title));
+    row.insert("root".into(), json!(root));
+    row.insert("workspaceSlug".into(), json!(slug));
+    row.insert("mode".into(), json!(mode));
+    row.insert("model".into(), json!(model));
+    row.insert("providerId".into(), json!(provider_id));
+    row.insert("pinned".into(), json!(pinned != 0));
+    row.insert(
+        "draft".into(),
+        draft
+            .and_then(|d| serde_json::from_str::<Value>(&d).ok())
+            .unwrap_or(Value::Null),
+    );
+    row.insert("createdAt".into(), json!(created));
+    row.insert("updatedAt".into(), json!(updated));
+    row.insert("userId".into(), json!(user_id));
+    row.insert("messageCount".into(), json!(message_count));
+    row.insert(
+        "firstUser".into(),
+        json!(first_user
+            .map(|c| c.chars().take(48).collect::<String>())
+            .unwrap_or_default()),
+    );
+    if let Ok(Value::Object(extra)) = serde_json::from_str::<Value>(extra) {
+        for (k, v) in extra {
+            row.entry(k).or_insert(v);
+        }
+    }
+    Value::Object(row)
+}
+
+const CHAT_SELECT: &str = "SELECT c.id, c.title, c.root, c.workspace_slug, c.mode, c.model,
+        c.provider_id, c.pinned, c.draft, c.extra, c.created_at, c.updated_at, c.user_id,
+        (SELECT COUNT(*) FROM messages m WHERE m.chat_id = c.id) AS message_count,
+        (SELECT content FROM messages m WHERE m.chat_id = c.id AND m.role = 'user'
+             ORDER BY m.seq ASC LIMIT 1) AS first_user
+    FROM chats c";
+
+type ChatRow = (
+    String, String, String, String, String, String, String, i64,
+    Option<String>, String, f64, f64, String, i64, Option<String>,
+);
+
+fn read_chat_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatRow> {
+    Ok((
+        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+        row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
+        row.get(12)?, row.get(13)?, row.get(14)?,
+    ))
+}
+
+fn chat_row_parts(r: ChatRow) -> (Value, String, String) {
+    let (
+        id, title, root, slug, mode, model, provider_id, pinned,
+        draft, extra, created, updated, user_id, message_count, first_user,
+    ) = r;
+    (
+        index_row_from(
+            &id, &title, &root, &slug, &mode, &model, &provider_id, pinned,
+            draft.clone(), &extra, created, updated, &user_id, message_count,
+            first_user,
+        ),
+        id,
+        user_id,
+    )
+}
+
+/// Index rows for ONE user (`Some`) or ALL users (`None` — the retention
+/// janitor and the workspace clamp need the full set), oldest-created first.
+pub fn list_chats(data_root: &Path, user_id: Option<&str>) -> Result<Vec<Value>, String> {
+    with_conn(data_root, |conn| {
+        let sql = match user_id {
+            Some(_) => format!("{CHAT_SELECT} WHERE c.user_id = ?1 ORDER BY c.created_at ASC, c.id ASC"),
+            None => format!("{CHAT_SELECT} ORDER BY c.created_at ASC, c.id ASC"),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = match user_id {
+            Some(u) => stmt
+                .query_map(rusqlite::params![u], read_chat_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+            None => stmt
+                .query_map([], read_chat_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows.into_iter().map(|r| chat_row_parts(r).0).collect())
+    })
+}
+
+/// Index rows of ONE chat as a full body (`chat_body`) lives elsewhere; this
+/// is the trimmed `/chats` listing shape for one workspace, newest first —
+/// what the Telegram `/chats` picker renders.
+pub fn list_chats_for_workspace(
+    data_root: &Path,
+    workspace_slug: &str,
+    user_id: Option<&str>,
+) -> Result<Vec<Value>, String> {
+    with_conn(data_root, |conn| {
+        // `user_id` scopes the listing to ONE desk (the Telegram /chats
+        // picker); `None` is the machine-wide view (retention).
+        let sql = match user_id {
+            Some(_) => format!(
+                "{CHAT_SELECT} WHERE c.workspace_slug = ?1 AND c.user_id = ?2 \
+                 ORDER BY c.updated_at DESC, c.id ASC"
+            ),
+            None => format!(
+                "{CHAT_SELECT} WHERE c.workspace_slug = ?1 ORDER BY c.updated_at DESC, c.id ASC"
+            ),
+        };
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = (match user_id {
+            Some(u) => stmt.query_map(rusqlite::params![workspace_slug, u], read_chat_row)?,
+            None => stmt.query_map(rusqlite::params![workspace_slug], read_chat_row)?,
+        })
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+            .into_iter()
+            .map(|r| {
+                let (row, _, _) = chat_row_parts(r);
+                let mut trimmed = Map::new();
+                for k in ["id", "title", "updatedAt", "messageCount", "root"] {
+                    if let Some(v) = row.get(k) {
+                        trimmed.insert(k.to_string(), v.clone());
+                    }
+                }
+                Value::Object(trimmed)
+            })
+            .collect())
+    })
+}
+
+/// The full message list of one chat as body-shaped JSONs (meta merged back).
+fn load_messages(conn: &Connection, chat_id: &str) -> rusqlite::Result<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, role, content, created_at, meta FROM messages
+         WHERE chat_id = ?1 ORDER BY seq ASC",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![chat_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, f64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, role, content, created, meta)| {
+            let mut m = Map::new();
+            m.insert("id".into(), json!(id));
+            m.insert("role".into(), json!(role));
+            m.insert("content".into(), json!(content));
+            m.insert("createdAt".into(), json!(created));
+            if let Ok(Value::Object(meta)) = serde_json::from_str::<Value>(&meta) {
+                for (k, v) in meta {
+                    m.insert(k, v);
+                }
+            }
+            Value::Object(m)
+        })
+        .collect())
+}
+
+/// ONE chat as the full body the renderer's `chat_get` expects — metadata
+/// columns + (when `limit` is set) the tail window of messages with
+/// `bodyStart`/`bodyTotal`, matching the old file-backed contract exactly.
+pub fn chat_body(
+    data_root: &Path,
+    id: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> Result<Option<Value>, String> {
+    with_conn(data_root, |conn| {
+        let sql = format!("{CHAT_SELECT} WHERE c.id = ?1");
+        let mut stmt = conn.prepare(&sql)?;
+        let row = stmt
+            .query_row(rusqlite::params![id], read_chat_row)
+            .ok();
+        let Some(r) = row else { return Ok(None) };
+        let (mut body, _, _) = chat_row_parts(r);
+        let all = load_messages(conn, id)?;
+        let total = all.len();
+        match limit {
+            Some(limit) => {
+                let end = before.map(|n| n.min(total)).unwrap_or(total);
+                let start = end.saturating_sub(limit);
+                let obj = body.as_object_mut().expect("index_row_from builds an object");
+                obj.insert("messages".into(), Value::Array(all[start..end].to_vec()));
+                obj.insert("bodyStart".into(), json!(start));
+                obj.insert("bodyTotal".into(), json!(total));
+            }
+            None => {
+                body.as_object_mut()
+                    .expect("index_row_from builds an object")
+                    .insert("messages".into(), Value::Array(all));
+            }
+        }
+        Ok(Some(body))
+    })
+}
+
+/// Full bodies of every chat (optionally one user's) — the legacy hydrate path
+/// (`GET /app/state`) and nothing else.
+pub fn list_chat_bodies(data_root: &Path, user_id: Option<&str>) -> Result<Vec<Value>, String> {
+    let rows = list_chats(data_root, user_id)?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id = row.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        if id.is_empty() {
+            continue;
+        }
+        if let Ok(Some(mut body)) = chat_body(data_root, &id, None, None) {
+            // The row already computed messageCount; the body carries the
+            // transcript, so re-derive the count from it (a stale count never
+            // survives a hydrate).
+            let count = body.get("messages").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            body.as_object_mut()
+                .map(|o| o.insert("messageCount".into(), json!(count)));
+            out.push(body);
+        }
+    }
+    Ok(out)
+}
+
+/// Delete chats by id; returns the ids that actually existed so the caller
+/// can run the per-chat filesystem cascade exactly once per chat.
+pub fn delete_chats(data_root: &Path, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    with_conn(data_root, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            let n = tx.execute("DELETE FROM chats WHERE id = ?1", rusqlite::params![id])?;
+            tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![id])?;
+            if n > 0 {
+                removed.push(id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    })
+}
+
+/// Append ONE message (the Telegram worker path) and bump the chat's
+/// `updated_at`. Returns the full refreshed body.
+pub fn append_message(
+    data_root: &Path,
+    chat_id: &str,
+    role: &str,
+    content: &str,
+    meta: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let ts = now_ms();
+    let stamp = ts as u64;
+    let msg_id = format!("m{stamp:x}{}", role.chars().next().unwrap_or('x'));
+    with_conn(data_root, |conn| {
+        let exists: i64 = conn
+            .query_row("SELECT COUNT(*) FROM chats WHERE id = ?1", rusqlite::params![chat_id], |r| r.get(0))
+            .unwrap_or(0);
+        if exists == 0 {
+            return Ok(None);
+        }
+        let mut meta_map = Map::new();
+        if let Some(Value::Object(o)) = meta {
+            meta_map = o.clone();
+        }
+        conn.execute(
+            "INSERT INTO messages (chat_id, seq, id, role, content, created_at, meta)
+             VALUES (?1, (SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE chat_id = ?1),
+                     ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![chat_id, msg_id, role, content, ts, Value::Object(meta_map).to_string()],
+        )?;
+        conn.execute(
+            "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![chat_id, ts],
+        )?;
+        chat_body_conn(conn, chat_id, None, None)
+    })
+}
+
+/// Replace the whole transcript (clear / undo / redo / compact paths) and
+/// bump `updated_at` to `ts`. Missing chat → error string.
+pub fn replace_messages(
+    data_root: &Path,
+    chat_id: &str,
+    msgs: &[Value],
+    ts: f64,
+) -> Result<(), String> {
+    with_conn(data_root, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![chat_id])?;
+        insert_messages(&tx, chat_id, msgs)?;
+        tx.execute(
+            "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![chat_id, ts],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
+/// The transcript as body-shaped message JSONs, optionally the last `tail`.
+pub fn read_messages(data_root: &Path, chat_id: &str, tail: Option<usize>) -> Result<Vec<Value>, String> {
+    with_conn(data_root, |conn| {
+        let mut all = load_messages(conn, chat_id)?;
+        if let Some(tail) = tail {
+            let start = all.len().saturating_sub(tail);
+            all = all.split_off(start);
+        }
+        Ok(all)
+    })
+}
+
+/// Connection-bound variant of [`chat_body`] for callers already inside
+/// `with_conn` (append_message refreshes the body without reopening).
+fn chat_body_conn(
+    conn: &Connection,
+    id: &str,
+    before: Option<usize>,
+    limit: Option<usize>,
+) -> rusqlite::Result<Option<Value>> {
+    let sql = format!("{CHAT_SELECT} WHERE c.id = ?1");
+    let mut stmt = conn.prepare(&sql)?;
+    let row = stmt.query_row(rusqlite::params![id], read_chat_row).ok();
+    let Some(r) = row else { return Ok(None) };
+    let (mut body, _, _) = chat_row_parts(r);
+    let all = load_messages(conn, id)?;
+    let total = all.len();
+    match limit {
+        Some(limit) => {
+            let end = before.map(|n| n.min(total)).unwrap_or(total);
+            let start = end.saturating_sub(limit);
+            let obj = body.as_object_mut().expect("index_row_from builds an object");
+            obj.insert("messages".into(), Value::Array(all[start..end].to_vec()));
+            obj.insert("bodyStart".into(), json!(start));
+            obj.insert("bodyTotal".into(), json!(total));
+        }
+        None => {
+            body.as_object_mut()
+                .expect("index_row_from builds an object")
+                .insert("messages".into(), Value::Array(all));
+        }
+    }
+    Ok(Some(body))
+}
+
+#[cfg(test)]
+mod tests;

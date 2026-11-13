@@ -15,6 +15,7 @@ pub mod backup;
 pub mod browser;
 pub mod browser_driver;
 pub mod computer;
+pub mod db;
 pub mod screen;
 pub mod trace;
 pub mod retention;

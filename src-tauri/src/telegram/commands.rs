@@ -42,7 +42,7 @@ pub async fn telegram_test_token(app: AppHandle, token: String) -> Result<Value,
 
 /// Mint a one-time connection code and the `t.me` link that carries it.
 #[tauri::command]
-pub fn telegram_create_code(app: AppHandle) -> Result<Value, String> {
+pub fn telegram_create_code(app: AppHandle, target_user: Option<String>) -> Result<Value, String> {
     let data_root = root(&app);
     let username = super::config(&data_root)
         .get("botUsername")
@@ -52,7 +52,7 @@ pub fn telegram_create_code(app: AppHandle) -> Result<Value, String> {
     if username.trim().is_empty() {
         return Err("اول توکن ربات را ذخیره کنید".into());
     }
-    let code = links::create_code(&data_root)?;
+    let code = links::create_code(&data_root, target_user.as_deref())?;
     Ok(json!({
         "code": code,
         "url": format!("https://t.me/{username}?start={code}"),
@@ -86,12 +86,8 @@ pub fn telegram_apply(app: AppHandle) -> Value {
 /// Start the worker at app startup when the feature was left enabled.
 pub fn boot(app: &AppHandle) {
     let data_root = root(app);
-    // Chats written before the index publish worked live only as body files, so
-    // the sidebar never listed them. Repair them once, before the worker starts.
-    let repaired = super::chat::backfill_index(&data_root);
-    if repaired > 0 {
-        println!("[telegram] re-indexed {repaired} chat(s) into the sidebar");
-    }
+    // (The old body-file backfill is gone with schemaVersion 3: chats are DB
+    // rows now, so there is nothing on disk to re-index.)
     let cfg = super::config(&data_root);
     if cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
         start(data_root);

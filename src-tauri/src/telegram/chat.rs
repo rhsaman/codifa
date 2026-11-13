@@ -1,14 +1,16 @@
 //! Persists Telegram conversations as REAL app chats.
 //!
-//! A message from Telegram must land in the same per-chat body file the desktop
-//! renderer reads (`{data_root}/chats/<workspace>/<id>.json`), so the chat shows
-//! up in the sidebar and reopens with its history instead of living in a
-//! Telegram-only shadow copy.
+//! A message from Telegram must land in the same chat the desktop renderer
+//! reads (a `chats` row in codifa.db), so the chat shows up in the sidebar and
+//! reopens with its history instead of living in a Telegram-only shadow copy.
+//! Since schemaVersion 3 the per-chat JSON body files are gone: every read and
+//! write below goes through the SQLite store (`db.rs`), which is also what
+//! keeps the sidebar's list in step — a chat row IS the index entry.
 
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::plans::{safe_file, workspace_slug_for_root};
+use crate::plans::workspace_slug_for_root;
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -17,39 +19,30 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// `chats/<workspace-slug>/<id>.json` — the same layout `appstate::chat_file`
-/// uses, so the desktop list and this module agree on where a chat lives.
-pub fn chat_path(data_root: &Path, root: &str, id: &str) -> PathBuf {
-    let ws = if root.trim().is_empty() {
-        "workspace".to_string()
+pub fn load(data_root: &Path, _root: &str, id: &str) -> Option<Value> {
+    // `root` is no longer needed to LOCATE a chat (ids are globally unique in
+    // the DB) but stays in the signature so call sites keep reading naturally.
+    crate::db::chat_body(data_root, id, None, None).ok().flatten()
+}
+
+/// Patch a chat's metadata (`/model` pins, goal edits): known columns go to
+/// their column, unknown keys to the chat's `extra`, `updatedAt` bumps.
+pub fn patch(data_root: &Path, root: &str, id: &str, patch: &Value) -> Result<(), String> {
+    let _ = root;
+    if crate::db::patch_chat(data_root, id, patch)? {
+        Ok(())
     } else {
-        workspace_slug_for_root(root)
-    };
-    data_root
-        .join("chats")
-        .join(ws)
-        .join(format!("{}.json", safe_file(id, "chat")))
-}
-
-fn write(path: &Path, doc: &Value) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("chat dir: {e}"))?;
+        Err(format!("chat {id} not found"))
     }
-    let text = serde_json::to_string(doc).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("chat write: {e}"))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("chat commit: {e}"))
 }
 
-pub fn load(data_root: &Path, root: &str, id: &str) -> Option<Value> {
-    let raw = std::fs::read_to_string(chat_path(data_root, root, id)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
-/// Create a fresh chat body for `root` and return it.
+/// Create a fresh chat for `root` and return it. The owning user's id comes
+/// from `user_id` when known (the Telegram link's local user); an empty id
+/// falls back to the first user (single-desk installs).
 pub fn create(
     data_root: &Path,
     root: &str,
+    user_id: &str,
     title: &str,
     model: &str,
     provider_id: &str,
@@ -57,6 +50,11 @@ pub fn create(
 ) -> Value {
     let ts = now_ms();
     let id = format!("tg-{ts:x}-{:04x}", ts % 0xffff);
+    let owner = if user_id.trim().is_empty() {
+        crate::db::default_user_id(data_root).unwrap_or_default()
+    } else {
+        user_id.to_string()
+    };
     let doc = json!({
         "id": id,
         "title": if title.trim().is_empty() { "Telegram" } else { title },
@@ -64,6 +62,7 @@ pub fn create(
         "mode": if mode.trim().is_empty() { "build" } else { mode },
         "model": model,
         "providerId": provider_id,
+        "userId": owner,
         "messages": [],
         "messageCount": 0,
         "createdAt": ts,
@@ -71,9 +70,7 @@ pub fn create(
         "hydrated": true,
         "draft": { "input": "", "images": [], "attachments": [], "pasted": [] },
     });
-    let _ = write(&chat_path(data_root, root, &id), &doc);
-    // A body file alone is invisible to the sidebar: the chat needs its index row.
-    let _ = crate::store::publish_chat_row(data_root, &doc);
+    let _ = crate::db::upsert_chat(data_root, &doc, &owner);
     doc
 }
 
@@ -86,89 +83,26 @@ pub fn append(
     content: &str,
     meta: Option<Value>,
 ) -> Result<Value, String> {
-    let path = chat_path(data_root, root, id);
-    let mut doc = load(data_root, root, id)
-        .ok_or_else(|| format!("chat {id} not found"))?;
-    let ts = now_ms();
-    let msg_id = format!("m{ts:x}{}", role.chars().next().unwrap_or('x'));
-    let mut msg = json!({
-        "id": msg_id,
-        "role": role,
-        "content": content,
-        "createdAt": ts,
-    });
-    if let (Some(dst), Some(src)) = (msg.as_object_mut(), meta.as_ref().and_then(Value::as_object)) {
-        for (k, v) in src {
-            dst.insert(k.clone(), v.clone());
-        }
-    }
-    match doc.get_mut("messages").and_then(Value::as_array_mut) {
-        Some(list) => list.push(msg),
-        None => doc["messages"] = json!([msg]),
-    }
-    let count = doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .map(|a| a.len())
-        .unwrap_or(0);
-    doc["messageCount"] = json!(count);
-    doc["updatedAt"] = json!(ts);
-    write(&path, &doc)?;
-    // Keep the sidebar's index row in step, otherwise the chat keeps showing the
-    // message count and timestamp it had when it was created.
-    let _ = crate::store::publish_chat_row(data_root, &doc);
-    Ok(doc)
-}
-
-/// Publish every Telegram chat that exists only as a body file.
-///
-/// Chats created before the index write worked are on disk but absent from
-/// `settings.json`, so the sidebar never listed them. Running this once when the
-/// worker starts brings them back instead of leaving them orphaned.
-pub fn backfill_index(data_root: &Path) -> usize {
-    let Ok(ws_dirs) = std::fs::read_dir(data_root.join("chats")) else {
-        return 0;
-    };
-    let mut published = 0;
-    for ws in ws_dirs.flatten() {
-        let Ok(files) = std::fs::read_dir(ws.path()) else {
-            continue;
-        };
-        for file in files.flatten() {
-            let path = file.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
+    crate::db::append_message(data_root, id, role, content, meta.as_ref())
+        .transpose()
+        .ok_or_else(|| format!("chat {id} not found"))?
+        .map(|mut doc| {
+            // Keep the derived fields the callers read (`messageCount`, the
+            // workspace root) in step with the old file-backed shape.
+            let count = doc.get("messages").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            if let Some(o) = doc.as_object_mut() {
+                o.insert("messageCount".into(), json!(count));
+                o.insert("root".into(), json!(root));
             }
-            let Ok(raw) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-                continue;
-            };
-            let id = doc.get("id").and_then(Value::as_str).unwrap_or_default();
-            if !id.starts_with("tg-") {
-                continue;
-            }
-            if crate::store::publish_chat_row(data_root, &doc) {
-                published += 1;
-            }
-        }
-    }
-    published
+            doc
+        })
 }
 
 /// Recent turns for the model, oldest first, as `{role, content}` pairs.
 pub fn history(data_root: &Path, root: &str, id: &str, limit: usize) -> Vec<Value> {
-    let Some(doc) = load(data_root, root, id) else {
-        return vec![];
-    };
-    let all = doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let start = all.len().saturating_sub(limit);
-    all[start..]
+    let _ = root;
+    crate::db::read_messages(data_root, id, Some(limit))
+        .unwrap_or_default()
         .iter()
         .filter_map(|m| {
             let role = m.get("role").and_then(Value::as_str)?;
@@ -185,70 +119,34 @@ pub fn history(data_root: &Path, root: &str, id: &str, limit: usize) -> Vec<Valu
         .collect()
 }
 
-/// Every chat body under one workspace root, newest first, trimmed to the
-/// fields the `/chats` listing renders.
-pub fn list_for_root(data_root: &Path, root: &str) -> Vec<Value> {
+/// Every chat under one workspace root, newest first, trimmed to the fields
+/// the `/chats` listing renders.
+pub fn list_for_root(data_root: &Path, root: &str, desk: &str) -> Vec<Value> {
     let ws = if root.trim().is_empty() {
         "workspace".to_string()
     } else {
         workspace_slug_for_root(root)
     };
-    let dir = data_root.join("chats").join(ws);
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    let Ok(rows) = crate::db::list_chats_for_workspace(data_root, &ws, Some(desk)) else {
         return vec![];
     };
-    let mut out: Vec<Value> = Vec::new();
-    for e in entries.flatten() {
-        let p = e.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(raw) = std::fs::read_to_string(&p) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
-        let Some(id) = v.get("id").and_then(Value::as_str) else { continue };
-        out.push(json!({
-            "id": id,
-            "title": v.get("title").and_then(Value::as_str).unwrap_or("بدون عنوان"),
-            "updatedAt": v.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
-            "messageCount": v.get("messageCount").and_then(Value::as_u64).unwrap_or(0),
-            "root": v.get("root").and_then(Value::as_str).unwrap_or(""),
-        }));
-    }
-    out.sort_by(|a, b| {
-        let ua = a.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-        let ub = b.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
-        ub.cmp(&ua)
-    });
-    out
+    rows
 }
 
 /// Wipe a chat's messages but keep the chat (the `/clear` command).
-pub fn clear(data_root: &Path, root: &str, id: &str) -> Result<(), String> {
-    let path = chat_path(data_root, root, id);
-    let mut doc = load(data_root, root, id).ok_or_else(|| format!("chat {id} not found"))?;
-    doc["messages"] = json!([]);
-    doc["messageCount"] = json!(0);
-    doc["updatedAt"] = json!(now_ms());
-    write(&path, &doc)?;
-    let _ = crate::store::publish_chat_row(data_root, &doc);
-    Ok(())
+pub fn clear(data_root: &Path, _root: &str, id: &str) -> Result<(), String> {
+    crate::db::replace_messages(data_root, id, &[], now_ms() as f64)
 }
 
 /// Drop the last user+assistant exchange (`/undo`).
 ///
 /// The removed pair is returned so `/redo` can put it back: a phone has no
 /// open editor to reconcile, so the two commands own a small stack file beside
-/// the chat body instead of relying on the renderer's in-memory history.
+/// the chat row instead of relying on the renderer's in-memory history.
 ///
 /// Returns the number of messages removed (0 when there is nothing to undo).
-pub fn undo(data_root: &Path, root: &str, id: &str) -> Result<usize, String> {
-    let path = chat_path(data_root, root, id);
-    let mut doc = load(data_root, root, id).ok_or_else(|| format!("chat {id} not found"))?;
-    let mut all = doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+pub fn undo(data_root: &Path, _root: &str, id: &str) -> Result<usize, String> {
+    let all = crate::db::read_messages(data_root, id, None)?;
     // Trailing assistant turns (a reply may span several) plus the user turn
     // that produced them — the same unit the composer's undo removes.
     let mut cut = all.len();
@@ -261,37 +159,24 @@ pub fn undo(data_root: &Path, root: &str, id: &str) -> Result<usize, String> {
     if cut == all.len() {
         return Ok(0);
     }
-    let removed: Vec<Value> = all.split_off(cut);
+    let removed: Vec<Value> = all[cut..].to_vec();
+    let kept: Vec<Value> = all[..cut].to_vec();
     push_stack(data_root, id, "redo", removed.clone());
-    doc["messages"] = json!(all);
-    doc["messageCount"] = json!(all.len());
-    doc["updatedAt"] = json!(now_ms());
-    write(&path, &doc)?;
-    let _ = crate::store::publish_chat_row(data_root, &doc);
+    crate::db::replace_messages(data_root, id, &kept, now_ms() as f64)?;
     Ok(removed.len())
 }
 
 /// Put the last undone exchange back (`/redo`).
 ///
 /// Returns how many messages were restored (0 when the stack is empty).
-pub fn redo(data_root: &Path, root: &str, id: &str) -> Result<usize, String> {
+pub fn redo(data_root: &Path, _root: &str, id: &str) -> Result<usize, String> {
     let Some(removed) = pop_stack(data_root, id, "redo") else {
         return Ok(0);
     };
-    let path = chat_path(data_root, root, id);
-    let mut doc = load(data_root, root, id).ok_or_else(|| format!("chat {id} not found"))?;
-    let mut all = doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let mut all = crate::db::read_messages(data_root, id, None)?;
     let restored = removed.len();
     all.extend(removed);
-    doc["messages"] = json!(all);
-    doc["messageCount"] = json!(all.len());
-    doc["updatedAt"] = json!(now_ms());
-    write(&path, &doc)?;
-    let _ = crate::store::publish_chat_row(data_root, &doc);
+    crate::db::replace_messages(data_root, id, &all, now_ms() as f64)?;
     Ok(restored)
 }
 
@@ -307,13 +192,8 @@ pub fn compact(
     summary: &str,
     keep: usize,
 ) -> Result<usize, String> {
-    let path = chat_path(data_root, root, id);
-    let mut doc = load(data_root, root, id).ok_or_else(|| format!("chat {id} not found"))?;
-    let all = doc
-        .get("messages")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let _ = root;
+    let all = crate::db::read_messages(data_root, id, None)?;
     let folded = all.len().saturating_sub(keep);
     if folded == 0 {
         return Ok(0);
@@ -328,46 +208,37 @@ pub fn compact(
         "compacted": true,
     })];
     next.extend(tail);
-    doc["messages"] = json!(next);
-    doc["messageCount"] = json!(next.len());
-    doc["updatedAt"] = json!(ts);
-    write(&path, &doc)?;
-    let _ = crate::store::publish_chat_row(data_root, &doc);
+    crate::db::replace_messages(data_root, id, &next, ts as f64)?;
     Ok(folded)
 }
 
 /// The transcript as `{role, content}` pairs, oldest first — what a summarizer
 /// needs. Unlike `history` it keeps every turn, including the tool ones.
 pub fn transcript(data_root: &Path, root: &str, id: &str) -> Vec<Value> {
-    let Some(doc) = load(data_root, root, id) else {
-        return vec![];
-    };
-    doc.get("messages")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|m| {
-                    let role = m.get("role").and_then(Value::as_str)?;
-                    if role == "tool" {
-                        return None;
-                    }
-                    let content = m.get("content").and_then(Value::as_str).unwrap_or_default();
-                    if content.trim().is_empty() {
-                        return None;
-                    }
-                    Some(json!({ "role": role, "content": content }))
-                })
-                .collect()
-        })
+    let _ = root;
+    crate::db::read_messages(data_root, id, None)
         .unwrap_or_default()
+        .iter()
+        .filter_map(|m| {
+            let role = m.get("role").and_then(Value::as_str)?;
+            if role == "tool" {
+                return None;
+            }
+            let content = m.get("content").and_then(Value::as_str).unwrap_or_default();
+            if content.trim().is_empty() {
+                return None;
+            }
+            Some(json!({ "role": role, "content": content }))
+        })
+        .collect()
 }
 
 /// Per-chat undo/redo stacks, beside the data root so they survive a restart.
-fn stack_path(data_root: &Path, id: &str) -> PathBuf {
+fn stack_path(data_root: &Path, id: &str) -> std::path::PathBuf {
     data_root
         .join("telegram")
         .join("history")
-        .join(format!("{}.json", safe_file(id, "chat")))
+        .join(format!("{}.json", crate::plans::safe_file(id, "chat")))
 }
 
 /// How many undone exchanges a chat remembers — the same cap the renderer uses.
@@ -415,8 +286,10 @@ fn pop_stack(data_root: &Path, id: &str, key: &str) -> Option<Vec<Value>> {
 mod tests {
     use super::*;
 
-    /// A throwaway data root, cleaned so a rerun starts from nothing.
-    fn scratch(tag: &str) -> PathBuf {
+    /// A throwaway data root with its own codifa.db, cleaned so a rerun
+    /// starts from nothing. Unique per test: the DB connection is cached per
+    /// data root.
+    fn scratch(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "codifa-tgchat-{tag}-{}",
             std::process::id()
@@ -427,7 +300,7 @@ mod tests {
     }
 
     fn seed(root: &Path) -> String {
-        let doc = create(root, "/tmp/ws", "t", "", "", "build");
+        let doc = create(root, "/tmp/ws", "", "t", "", "", "build");
         let id = doc
             .get("id")
             .and_then(Value::as_str)
@@ -473,7 +346,7 @@ mod tests {
     #[test]
     fn undo_on_an_empty_history_changes_nothing() {
         let root = scratch("undo-empty");
-        let doc = create(&root, "/tmp/ws", "t", "", "", "build");
+        let doc = create(&root, "/tmp/ws", "", "t", "", "", "build");
         let id = doc.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
         assert_eq!(undo(&root, "/tmp/ws", &id).unwrap(), 0);
         assert_eq!(redo(&root, "/tmp/ws", &id).unwrap(), 0);
@@ -515,5 +388,23 @@ mod tests {
                 .all(|m| m.get("role").and_then(Value::as_str) != Some("tool")),
             "a tool turn must not reach the summarizer"
         );
+    }
+
+    /// A telegram chat is a REAL app chat: it lands in the sidebar index (the
+    /// DB row itself) scoped to its owner, and `list_for_root` finds it.
+    #[test]
+    fn created_chats_are_listed_for_their_workspace() {
+        let root = scratch("list");
+        let doc = create(&root, "/tmp/ws", "", "t", "", "", "build");
+        let id = doc.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let uid = crate::db::default_user_id(&root).unwrap();
+        let listed = list_for_root(&root, "/tmp/ws", &uid);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], serde_json::json!(id));
+        // Owner scoping: the chat is stamped with the first (default) user.
+        let uid = crate::db::default_user_id(&root).unwrap();
+        assert_eq!(doc["userId"], serde_json::json!(uid));
+        let mine = crate::db::list_chats(&root, Some(&uid)).unwrap();
+        assert_eq!(mine.len(), 1);
     }
 }

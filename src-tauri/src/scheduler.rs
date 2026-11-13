@@ -798,9 +798,14 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     // schedule file. A scheduled run is a headless `run_turn`, so without this
     // the Settings → Tools "Schedule" row was written by the UI and read by
     // nobody: every run silently took the task's provider defaults instead.
-    let mut settings = read_json(&data_root.join("settings.json")).unwrap_or(json!({}));
+    // The per-slot model/reasoning choices are the SCHEDULE OWNER's personal
+    // settings (multi-user), not the machine file's: merge the owner's blob
+    // over the machine keys. A legacy task without an owner resolves to the
+    // first desk.
+    let owner = task.get("owner").and_then(Value::as_str).unwrap_or("");
+    let mut settings = Value::Object(crate::store::merged_settings(data_root, Some(owner)));
     // The renderer encrypts provider keys at rest; decrypt before any of them
-    // can be used as a bearer token (a headless run reads this file directly).
+    // can be used as a bearer token (a headless run reads this view directly).
     crate::secrets::decrypt_provider_secrets(&mut settings);
     let subagent_models = string_map(&settings, "subagentModels");
     let subagent_thinking = string_map(&settings, "subagentThinking");

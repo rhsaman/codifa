@@ -1,0 +1,335 @@
+/* UserHub — the user gate shown while nobody is signed in, plus the sidebar's
+   signed-in-user chip. Reads the app's theme variables (--text, --bg-panel,
+   --accent, --on-accent …) so it follows every theme, light or dark.
+   Text on an accent-colored surface ALWAYS uses --on-accent: some themes have a
+   near-white accent, where a hard-coded white label is invisible. */
+
+.user-hub {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 24px;
+  padding: 48px 24px;
+  overflow-y: auto;
+  background: var(--bg, #101014);
+  color: var(--text, #e8e8ee);
+  z-index: 200;
+}
+
+.user-hub-card {
+  width: min(560px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.user-hub-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.user-hub-back {
+  border: 1px solid var(--border, #2a2a33);
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  cursor: pointer;
+  margin-bottom: 10px;
+}
+.user-hub-back:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+
+.user-hub-head h1 {
+  margin: 0 0 4px;
+  font-size: 20px;
+}
+
+.user-hub-head p {
+  margin: 0;
+  color: var(--text-dim, inherit);
+  font-size: 12.5px;
+}
+
+.user-hub-add {
+  border: 1px solid var(--border, #2a2a33);
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 12.5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.user-hub-add:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+
+.user-hub-error {
+  border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 40%, transparent);
+  background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+  color: var(--danger, #ff8f93);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+}
+
+.user-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 12px;
+}
+
+.user-desk {
+  position: relative;
+  display: flex;
+}
+
+.user-desk-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 18px 12px 14px;
+  border: 1px solid var(--border, #2a2a33);
+  border-radius: 12px;
+  background: var(--bg-panel, rgba(255, 255, 255, 0.03));
+  color: inherit;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+.user-desk-main:hover:not(:disabled) {
+  border-color: var(--accent, #2f81c9);
+  transform: translateY(-1px);
+}
+.user-desk.is-current .user-desk-main {
+  border-color: var(--accent, #2f81c9);
+}
+
+.user-desk-avatar {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 18px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.user-desk-name {
+  font-size: 13px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-desk-pin {
+  font-size: 10px;
+  opacity: 0.7;
+  position: absolute;
+  top: 8px;
+  right: 10px;
+}
+
+/* "Active" badge: accent background, --on-accent label (readable on any theme). */
+.user-desk-current {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--accent, #2f81c9);
+  color: var(--on-accent, #fff);
+  position: absolute;
+  top: -8px;
+  left: 10px;
+}
+
+.user-desk-remove {
+  position: absolute;
+  top: -8px;
+  right: -6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--border, #2a2a33);
+  background: var(--bg-panel, #17171d);
+  color: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.12s ease;
+}
+.user-desk:hover .user-desk-remove,
+.user-desk-remove:focus-visible {
+  opacity: 1;
+}
+.user-desk-remove:hover:not(:disabled) {
+  border-color: var(--danger, #e5484d);
+  color: var(--danger, #ff8f93);
+}
+
+/* Popup sheets: PIN entry, add-user form, remove confirmation. They float
+   centered over a dimmed backdrop instead of appearing below the grid where
+   they could land off-screen. Clicking the backdrop closes them. */
+.user-hub-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  background: rgba(0, 0, 0, 0.5);
+}
+.user-hub-sheet {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  width: min(380px, calc(100vw - 32px));
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+  border: 1px solid var(--border, #2a2a33);
+  border-radius: 12px;
+  background: var(--bg-panel, #17171d);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.user-hub-sheet h2 {
+  margin: 0;
+  font-size: 14px;
+}
+.user-hub-sheet .user-hub-warn {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim, inherit);
+  line-height: 1.6;
+}
+.user-hub-sheet input {
+  background: var(--bg-input, rgba(255, 255, 255, 0.05));
+  border: 1px solid var(--border, #2a2a33);
+  border-radius: 8px;
+  color: inherit;
+  padding: 9px 12px;
+  font-size: 13px;
+  outline: none;
+}
+.user-hub-sheet input:focus {
+  border-color: var(--accent, #2f81c9);
+}
+
+.user-hub-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+  line-height: 1.5;
+}
+.user-hub-check input {
+  margin-top: 2px;
+  accent-color: #e5484d;
+}
+.user-hub-danger {
+  margin: 0;
+  font-size: 12px;
+  color: #ff8f93;
+  border: 1px solid rgba(229, 72, 77, 0.4);
+  background: rgba(229, 72, 77, 0.12);
+  border-radius: 8px;
+  padding: 8px 12px;
+}
+
+.user-hub-sheet-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.user-hub-sheet-actions button {
+  border: 1px solid var(--border, #2a2a33);
+  background: transparent;
+  color: inherit;
+  border-radius: 8px;
+  padding: 7px 14px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.user-hub-sheet-actions button.primary {
+  background: var(--accent, #2f81c9);
+  border-color: transparent;
+  color: var(--on-accent, #fff);
+  font-weight: 600;
+}
+.user-hub-sheet-actions button.danger {
+  background: var(--danger, #e5484d);
+  border-color: transparent;
+  color: #fff;
+  font-weight: 600;
+}
+.user-hub-sheet-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.user-hub-colors {
+  display: flex;
+  gap: 8px;
+}
+.user-hub-color {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  cursor: pointer;
+  padding: 0;
+}
+.user-hub-color.picked {
+  border-color: var(--text, #fff);
+}
+
+/* The machine-level Telegram card under the user grid. */
+/* Sidebar footer chip for the signed-in user: pinned to the LEFT corner of
+   the footer (the Telegram/settings glyphs keep their trailing corner), so
+   the user and the machine actions read as two separate groups. */
+.sidebar-desk-chip {
+  margin-right: auto;
+  width: auto;
+  height: auto;
+  padding: 4px 12px 4px 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 999px;
+}
+.sidebar-desk-chip .desk-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #fff;
+  flex: 0 0 auto;
+}
+.sidebar-desk-chip .desk-name {
+  font-size: 12px;
+  opacity: 0.85;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+}
+.sidebar-desk-chip:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}

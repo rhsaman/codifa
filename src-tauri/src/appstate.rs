@@ -9,7 +9,6 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use crate::plans::workspace_slug_for_root;
 
@@ -20,32 +19,48 @@ fn read_json(path: &Path) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// The workspace roots the app itself knows (settings.json `workspaces[].root`
-/// / `key`). The `/media/file` route clamps its caller-supplied `root` query
-/// to this list: that route is unauthenticated in desktop mode (loopback + a
-/// permissive CORS), so a caller-chosen root like `/` must not widen the
-/// workspace sandbox to the whole filesystem.
+/// The workspace roots the app itself knows. Since schemaVersion 3 a
+/// workspace list is PERSONAL (each user registers their own folders in their
+/// settings blob), so the clamp unions every user's list — plus any legacy
+/// `workspaces` array still in settings.json — so `/media/file` can never be
+/// widened to an arbitrary root: that route is unauthenticated in desktop
+/// mode (loopback + a permissive CORS), so a caller-chosen root like `/` must
+/// not widen the workspace sandbox to the whole filesystem.
 pub fn known_workspace_roots(data_root: &Path) -> Vec<String> {
-    let settings = match read_json(&data_root.join("settings.json")) {
-        Some(v) if v.is_object() => v,
-        _ => return Vec::new(),
-    };
-    let Some(list) = settings.get("workspaces").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    list.iter()
-        .filter_map(|w| {
-            for k in ["root", "key"] {
-                if let Some(s) = w.get(k).and_then(Value::as_str) {
-                    let s = s.trim();
-                    if !s.is_empty() {
-                        return Some(s.to_string());
+    let mut roots: Vec<String> = Vec::new();
+    if let Ok(docs) = crate::db::all_user_docs(data_root) {
+        for (_, doc) in docs {
+            if let Some(Value::Array(list)) = doc.get("workspaces") {
+                for w in list {
+                    for k in ["root", "key"] {
+                        if let Some(s) = w.get(k).and_then(Value::as_str) {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                roots.push(s.to_string());
+                            }
+                        }
                     }
                 }
             }
-            None
-        })
-        .collect()
+        }
+    }
+    // Legacy shape (a pre-migration doc, or the janitor running before the DB
+    // exists): the machine-level array, when present.
+    if let Some(v) = read_json(&data_root.join("settings.json")).filter(|v| v.is_object()) {
+        if let Some(Value::Array(list)) = v.get("workspaces") {
+            for w in list {
+                for k in ["root", "key"] {
+                    if let Some(s) = w.get(k).and_then(Value::as_str) {
+                        let s = s.trim();
+                        if !s.is_empty() {
+                            roots.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roots
 }
 
 fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
@@ -179,59 +194,39 @@ fn looks_like_default_skeleton(settings: &Value) -> bool {
     true
 }
 
-/// Every chat object on disk (chats/<workspace>/<id>.json), deduped by id with
-/// the newest updatedAt winning — mirrors state_db._iter_chat_files.
+/// Every chat body in the DB (ALL users — the legacy hydrate path has no user
+/// context), oldest updatedAt first — mirrors state_db._iter_chat_files.
 fn iter_chats(data_root: &Path) -> Vec<Value> {
-    let base = data_root.join("chats");
-    let mut best: BTreeMap<String, (f64, Value)> = BTreeMap::new();
-    let Ok(ws_dirs) = std::fs::read_dir(&base) else { return vec![] };
-    let mut ws_names: Vec<PathBuf> = ws_dirs
-        .flatten()
-        .filter(|e| e.path().is_dir())
-        .map(|e| e.path())
-        .collect();
-    ws_names.sort();
-    for ws in ws_names {
-        let Ok(files) = std::fs::read_dir(&ws) else { continue };
-        let mut paths: Vec<PathBuf> = files
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
-            .collect();
-        paths.sort();
-        for p in paths {
-            let Some(obj) = read_json(&p).filter(|v| v.is_object()) else { continue };
-            let Some(cid) = obj.get("id").and_then(Value::as_str).map(String::from) else { continue };
-            let mtime = std::fs::metadata(&p)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs_f64())
-                .unwrap_or(0.0);
-            let updated = obj
-                .get("updatedAt")
-                .and_then(Value::as_f64)
-                .filter(|u| *u != 0.0)
-                .unwrap_or(mtime);
-            match best.get(&cid) {
-                Some((u, _)) if *u > updated => {}
-                _ => {
-                    best.insert(cid, (updated, obj));
-                }
-            }
+    let mut chats = match crate::db::list_chat_bodies(data_root, None) {
+        Ok(list) => list,
+        Err(e) => {
+            eprintln!("[appstate] chat list read failed: {e}");
+            return vec![];
         }
-    }
-    best.into_values().map(|(_, v)| v).collect()
-}
-
-pub fn get_state(data_root: &Path) -> Value {
-    let settings = read_json(&data_root.join("settings.json")).filter(|v| v.is_object());
-    let mut chats = iter_chats(data_root);
+    };
     chats.sort_by(|a, b| {
         let ua = a.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0);
         let ub = b.get("updatedAt").and_then(Value::as_f64).unwrap_or(0.0);
         ua.partial_cmp(&ub).unwrap_or(std::cmp::Ordering::Equal)
     });
+    chats
+}
+
+pub fn get_state(data_root: &Path) -> Value {
+    // The merged settings view: machine keys from settings.json, personal keys
+    // from the default user's blob (this legacy endpoint has no user context).
+    let mut settings = read_json(&data_root.join("settings.json")).filter(|v| v.is_object());
+    if let Ok(uid) = crate::db::default_user_id(data_root) {
+        if let Ok(blob) = crate::db::get_user_doc(data_root, &uid) {
+            let obj = settings.get_or_insert_with(|| json!({}));
+            if let Some(o) = obj.as_object_mut() {
+                for (k, v) in blob {
+                    o.insert(k, v);
+                }
+            }
+        }
+    }
+    let chats = iter_chats(data_root);
     json!({ "settings": settings, "chats": chats })
 }
 
@@ -245,30 +240,6 @@ pub struct StateSaveBody {
     pub deleted_chats: Option<Vec<String>>,
     #[serde(default)]
     pub deleted_workspaces: Option<Vec<String>>,
-}
-
-fn chat_file(data_root: &Path, chat: &Value) -> PathBuf {
-    let root = chat.get("root").and_then(Value::as_str).unwrap_or_default();
-    let ws = if root.trim().is_empty() {
-        "workspace".to_string()
-    } else {
-        workspace_slug_for_root(root)
-    };
-    let cid = safe_file(chat.get("id").and_then(Value::as_str).unwrap_or("chat"), "chat");
-    data_root.join("chats").join(ws).join(format!("{cid}.json"))
-}
-
-fn delete_chat_file_by_id(data_root: &Path, cid: &str) -> bool {
-    let base = data_root.join("chats");
-    let target = format!("{cid}.json");
-    let Ok(ws_dirs) = std::fs::read_dir(&base) else { return false };
-    for ws in ws_dirs.flatten() {
-        let p = ws.path().join(&target);
-        if p.is_file() {
-            return std::fs::remove_file(&p).is_ok();
-        }
-    }
-    false
 }
 
 /// Best-effort cleanup when a chat is deleted: its trace log, checkpoints,
@@ -311,39 +282,53 @@ pub fn save_state(data_root: &Path, body: StateSaveBody) -> Response {
                     );
                 }
                 other => {
-                    // settings.json is ONE flat document that also holds sibling
-                    // keys the store writes directly ("chats", "deleted_chats",
-                    // tombstones). Replacing the whole file with just the
-                    // `settings` object silently deleted every sibling key —
-                    // including the entire chat list. Merge instead: listed keys
-                    // win, everything else survives.
+                    // settings.json is ONE flat document that also holds store
+                    // sibling keys ("deleted_chats", tombstones). A settings
+                    // payload SPLITS like store_set: machine keys merge into
+                    // the document — replacing the whole file with just the
+                    // `settings` object silently deleted sibling keys,
+                    // including the tombstones — and personal keys merge into
+                    // the default user's blob (this legacy endpoint has no
+                    // user context).
                     let mut doc = other
                         .and_then(|v| v.as_object().cloned())
                         .unwrap_or_default();
+                    let mut personal = Map::new();
                     if let Value::Object(incoming) = settings {
                         for (k, v) in incoming {
-                            doc.insert(k.clone(), v.clone());
+                            if crate::store::is_machine_key(k) {
+                                doc.insert(k.clone(), v.clone());
+                            } else {
+                                personal.insert(k.clone(), v.clone());
+                            }
                         }
                     }
                     let _ = atomic_write_json(&path, &Value::Object(doc));
+                    if !personal.is_empty() {
+                        if let Ok(uid) = crate::db::default_user_id(data_root) {
+                            let _ = crate::db::merge_user_doc(data_root, &uid, &personal);
+                        }
+                    }
                 }
             }
         }
     }
     if let Some(deleted) = &body.deleted_chats {
-        for cid in deleted {
-            // A deleted chat can never answer its popups again: release the
-            // blocked turn's gate so the task (and the whole message history it
-            // is holding) drops instead of parking for the session.
-            crate::agent::forget_chat(cid);
-            delete_chat_file_by_id(data_root, cid);
-            cleanup_deleted_chat(data_root, cid);
+        // The DB rows die here; a deleted chat can never answer its popups
+        // again, so the blocked turn's gate is released first (the task and
+        // the whole message history it is holding drops instead of parking).
+        let ids: Vec<String> = deleted.to_vec();
+        if let Ok(removed) = crate::db::delete_chats(data_root, &ids) {
+            for cid in &removed {
+                crate::agent::forget_chat(cid);
+                cleanup_deleted_chat(data_root, cid);
+            }
         }
     }
     if let Some(chats) = &body.chats {
+        let uid = crate::db::default_user_id(data_root).unwrap_or_default();
         for c in chats {
-            let path = chat_file(data_root, c);
-            let _ = atomic_write_json(&path, c);
+            let _ = crate::db::upsert_chat(data_root, c, &uid);
         }
     }
     if let Some(workspaces) = &body.deleted_workspaces {
@@ -580,6 +565,12 @@ pub fn save_schedule(data_root: &Path, mut task: Value) -> Result<Value, String>
     obj.entry("enabled".to_string()).or_insert(json!(true));
     obj.entry("mode".to_string()).or_insert(json!("build"));
     obj.entry("run_count".to_string()).or_insert(json!(0));
+    // Tasks belong to the desk that created them (multi-user): the scheduler
+    // still runs everything, but listings and Telegram runs scope by owner.
+    // The scheduler's own refresh re-saves existing files — `entry` keeps the
+    // stored owner in that path.
+    obj.entry("owner".to_string())
+        .or_insert(json!(crate::db::current_user_id(data_root)));
     // Stale next_run in the past would make the panel show a past clock and
     // the loop burst — drop it (mirror of state_db.save_schedule).
     if let Some(nxt) = obj.get("next_run").and_then(Value::as_f64) {
@@ -1057,7 +1048,19 @@ pub async fn checkpoints_restore(
 }
 
 pub async fn schedules_list(State(st): State<crate::backend_light::AppState>) -> Response {
-    Json(json!({ "schedules": list_schedules(&st.root()) })).into_response()
+    let root = st.root();
+    let desk = crate::db::current_user_id(&root);
+    // Desk-scoped: a user's panel lists THEIR tasks. Legacy tasks written
+    // before the owner field existed belong to the FIRST user's desk.
+    let first = crate::db::default_user_id(&root).unwrap_or_default();
+    let mut list = list_schedules(&root);
+    if let Value::Array(rows) = &mut list {
+        rows.retain(|t| {
+            let owner = t.get("owner").and_then(Value::as_str).unwrap_or("");
+            owner == desk || (owner.is_empty() && desk == first)
+        });
+    }
+    Json(json!({ "schedules": list })).into_response()
 }
 
 pub async fn schedules_upsert(

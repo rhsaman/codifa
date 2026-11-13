@@ -55,6 +55,19 @@ export const api = {
   }> => window.coder.computerPermissions(),
   requestScreenRecording: (): Promise<boolean> => window.coder.requestScreenRecording(),
   getPathForFile: (file: File): string => window.coder.getPathForFile(file),
+  // Multi-user desks (desktop only — the web bridge answers a single desk).
+  usersList: () => window.coder.usersList?.() ?? Promise.resolve([]),
+  usersAdd: (name: string, color?: string) =>
+    window.coder.usersAdd?.(name, color) ?? Promise.resolve(null),
+  usersRemove: (userId: string, deleteFiles?: boolean) =>
+    window.coder.usersRemove?.(userId, deleteFiles) ?? Promise.resolve(false),
+  usersSetPin: (userId: string, pin: string | null) =>
+    window.coder.usersSetPin?.(userId, pin) ?? Promise.resolve(false),
+  usersVerifyPin: (userId: string, pin: string) =>
+    window.coder.usersVerifyPin?.(userId, pin) ?? Promise.resolve(true),
+  currentUser: () => window.coder.currentUser?.() ?? Promise.resolve(null),
+  setCurrentUser: (userId: string | null, pin?: string | null) =>
+    window.coder.setCurrentUser?.(userId, pin) ?? Promise.resolve(true),
   storeGet: <T>(key: string): Promise<T | null> => window.coder.storeGet<T>(key),
   storeSet: (key: string, value: unknown): Promise<boolean> => window.coder.storeSet(key, value),
   chatGet: <T>(id: string, opts?: { before?: number; limit?: number }): Promise<T | null> =>

@@ -23,6 +23,9 @@ const SCHEDULE_RUN_TTL_DAYS: u64 = 30;
 /// A marketplace index cache outlives its usefulness when the marketplace is
 /// no longer browsed; the 30-min freshness TTL only marks it stale.
 const MARKETPLACE_TTL_DAYS: u64 = 30;
+/// The `chats.pre-sqlite/` archive the schemaVersion 3 migration leaves for
+/// rollback. A week on the DB layout means the rollback path is dead weight.
+const PRE_SQLITE_TTL_DAYS: u64 = 7;
 /// Crash litter: the atomic writers (`store::write_document`,
 /// `plans::atomic_write`, …) leave a `*.tmp<pid>…` file behind only when the
 /// process dies mid-write, so anything older than a day is debris.
@@ -355,7 +358,6 @@ fn sweep_stale_tmp_files(root: &Path, ttl: Duration) -> usize {
 /// the index rows name directly.
 struct LiveIndex {
     ids: std::collections::HashSet<String>,
-    dirs: std::collections::HashSet<String>,
 }
 
 impl LiveIndex {
@@ -364,19 +366,16 @@ impl LiveIndex {
     }
 }
 
-/// Read the live index straight from settings.json. The janitor thread has no
-/// app handle, and the debounced writer keeps the file within a beat of truth.
+/// Read the live chat ids straight from the DB (ALL users — the janitor
+/// thread has no user context, and orphan sweeps must see every live id).
 ///
-/// A missing or unreadable `chats` array returns `None` and the caller skips
-/// the orphan sweeps entirely: an unknown index must never read as "no chats
-/// live", or one corrupt document would age out every chat on disk.
+/// A DB failure returns `None` and the caller skips the orphan sweeps
+/// entirely: an unknown index must never read as "no chats live", or one
+/// unreadable database would age out every chat's media/plans on disk.
 fn read_live_index(data_root: &Path) -> Option<LiveIndex> {
-    let raw = std::fs::read_to_string(data_root.join("settings.json")).ok()?;
-    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let rows = doc.get("chats")?.as_array()?;
+    let rows = crate::db::list_chats(data_root, None).ok()?;
     let mut idx = LiveIndex {
         ids: std::collections::HashSet::new(),
-        dirs: std::collections::HashSet::new(),
     };
     for row in rows {
         if let Some(id) = row.get("id").and_then(|v| v.as_str()) {
@@ -384,64 +383,28 @@ fn read_live_index(data_root: &Path) -> Option<LiveIndex> {
             idx.ids.insert(crate::plans::safe_file(id, "chat"));
             idx.ids.insert(crate::store::safe_id(id));
         }
-        if let Some(dir) = row.get("dir").and_then(|v| v.as_str()) {
-            let dir = dir.trim().trim_start_matches("./");
-            if !dir.is_empty() {
-                idx.dirs.insert(dir.to_string());
-            }
-        }
     }
     Some(idx)
-}
-
-fn older_than(path: &Path, ttl: Duration) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .map(|m| now().duration_since(m).map(|age| age > ttl).unwrap_or(false))
-        .unwrap_or(false)
 }
 
 fn dir_is_empty(dir: &Path) -> bool {
     std::fs::read_dir(dir).map(|mut d| d.next().is_none()).unwrap_or(false)
 }
 
-/// Chat body files whose index row is gone (the tombstone path removes the
-/// body but the renderer can also drop rows) — removed after the grace, and
-/// an emptied workspace dir is always reclaimable (a live workspace's dir is
-/// re-created lazily on the next write).
-fn sweep_orphan_chat_bodies(root: &Path, live: &LiveIndex, grace: Duration) -> usize {
-    let mut removed = 0;
-    let chats = root.join("chats");
-    let Ok(ws_dirs) = std::fs::read_dir(&chats) else {
+/// The archived body-file tree of the pre-SQLite layout
+/// (`chats.pre-sqlite/`, left behind by the schemaVersion 3 migration for
+/// rollback). Once it has aged past the grace it can never be rolled back to
+/// anyway — the user has been running on the DB for a week — so the whole
+/// tree goes.
+fn sweep_pre_sqlite_chats(root: &Path, ttl: Duration) -> usize {
+    let dir = root.join("chats.pre-sqlite");
+    if !dir.is_dir() {
         return 0;
-    };
-    for ws in ws_dirs.flatten() {
-        let ws_dir = ws.path();
-        if !ws_dir.is_dir() {
-            continue;
-        }
-        if let Ok(files) = std::fs::read_dir(&ws_dir) {
-            for f in files.flatten() {
-                let path = f.path();
-                if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                let rel = format!("chats/{}/{}", ws.file_name().to_string_lossy(), f.file_name().to_string_lossy());
-                if live.knows(stem) || live.dirs.contains(&rel) {
-                    continue;
-                }
-                if older_than(&path, grace) && std::fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                }
-            }
-        }
-        if dir_is_empty(&ws_dir) {
-            let _ = std::fs::remove_dir(&ws_dir);
-        }
     }
-    removed
+    let stale = newest_mtime(&dir)
+        .map(|m| now().duration_since(m).map(|age| age > ttl).unwrap_or(false))
+        .unwrap_or(false);
+    usize::from(stale && std::fs::remove_dir_all(&dir).is_ok())
 }
 
 /// Plan folders (`plan/<workspace>/<chat>/`) whose chat id no longer exists.
@@ -589,16 +552,19 @@ pub fn run_sweep(data_root: &Path) -> String {
     let market = sweep_files(&data_root.join("cache"), cache_ttl);
     let browsers = sweep_old_browsers(data_root, browser_grace);
     let dead = sweep_dead_dirs(data_root);
-    // Orphan sweeps only run when the chat index is actually readable: an
+    // The archived pre-SQLite body tree goes once it is older than its own
+    // window (the DB has held every chat for that long by then).
+    let pre_sqlite_ttl = Duration::from_secs(PRE_SQLITE_TTL_DAYS * 24 * 3600);
+    let pre_sqlite = sweep_pre_sqlite_chats(data_root, pre_sqlite_ttl);
+    // Orphan sweeps only run when the live chat index is actually readable: an
     // unknown index must never read as "no chats live".
-    let (chat_bodies, plans, chat_dirs) = match read_live_index(data_root) {
+    let (plans, chat_dirs) = match read_live_index(data_root) {
         Some(live) => (
-            sweep_orphan_chat_bodies(data_root, &live, grace),
             sweep_orphan_plans(data_root, &live, grace),
             sweep_orphan_chat_dirs(data_root, "media", &live, grace)
                 + sweep_orphan_chat_dirs(data_root, "artifacts", &live, grace),
         ),
-        None => (0, 0, 0),
+        None => (0, 0),
     };
 
     format!(
@@ -606,7 +572,7 @@ pub fn run_sweep(data_root: &Path) -> String {
 {capped} capped checkpoints ({} MB freed), {uploads} uploads, {tmp} temp debris, \
 {term_logs} terminal logs, {runs} schedule runs, {market} marketplace caches, \
 {browsers} old browsers, {dead} dead dirs, \
-{chat_bodies} orphan chat bodies, {plans} orphan plans, {chat_dirs} orphan chat dirs removed",
+{pre_sqlite} pre-sqlite archives, {plans} orphan plans, {chat_dirs} orphan chat dirs removed",
         freed / (1024 * 1024)
     )
 }

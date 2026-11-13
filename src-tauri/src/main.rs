@@ -12,6 +12,7 @@ mod backup;
 mod browser;
 mod browser_driver;
 mod computer;
+mod db;
 mod screen;
 mod trace;
 mod retention;
@@ -278,6 +279,14 @@ fn main() {
             commands::flush_persist_done,
             // updater
             commands::check_for_updates,
+            // Multi-user: the hub screen's desk management.
+            commands::users_list,
+            commands::users_add,
+            commands::users_remove,
+            commands::users_set_pin,
+            commands::users_verify_pin,
+            commands::current_user,
+            commands::set_current_user,
             commands::start_update,
             commands::install_update,
             // window controls
@@ -295,12 +304,13 @@ fn main() {
             pty::terminal_kill,
         ])
         .setup(|app| {
-            // One-shot storage migration (idempotent, guarded by schemaVersion):
-            // move every chat body out of settings.json into its own file and
-            // leave only an index row behind. Must run BEFORE any route or
-            // command serves the store, and before the window loads, so the
-            // renderer only ever sees the split layout.
-            store::migrate_to_index(app.handle());
+            // One-shot storage migration (idempotent, marker-guarded): chats
+            // and messages move into codifa.db (SQLite) — from the old
+            // full-body-in-document layout AND from the intermediate
+            // body-file layout — and the first user is seeded. Must run
+            // BEFORE any route or command serves the store, and before the
+            // window loads, so the renderer only ever sees the DB layout.
+            store::migrate_to_sqlite(app.handle());
             // Catch the quit routes Tauri does not drive (SIGTERM/SIGHUP), so a
             // `kill` or a logout cannot strand the Chromium tree.
             #[cfg(unix)]

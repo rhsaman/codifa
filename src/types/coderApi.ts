@@ -91,13 +91,38 @@ export interface GoogleSignInResult {
   expiresIn: number
 }
 
+/** One desk in the multi-user model (hub card / sidebar chip). */
+export interface UserInfo {
+  id: string
+  name: string
+  color: string
+  hasPin: boolean
+  telegramUserId?: number | null
+  createdAt?: number
+  /** Set by the backend for the signed-in desk (boot check + after switches). */
+  isCurrent?: boolean
+}
+
 export interface CoderApi {
   getSidecarUrl(): Promise<string | null>
+  /** Multi-user desks (the hub). Optional: only the desktop shell has them —
+   *  the web bridge answers a single always-signed-in desk instead. */
+  usersList?(): Promise<UserInfo[]>
+  usersAdd?(name: string, color?: string): Promise<UserInfo | null>
+  /** `deleteFiles` (opt-in, the hub asks with an unchecked checkbox) also
+   *  deletes the registered workspace FOLDERS from disk. */
+  usersRemove?(userId: string, deleteFiles?: boolean): Promise<boolean>
+  usersSetPin?(userId: string, pin: string | null): Promise<boolean>
+  usersVerifyPin?(userId: string, pin: string): Promise<boolean>
+  currentUser?(): Promise<UserInfo | null>
+  setCurrentUser?(userId: string | null, pin?: string | null): Promise<boolean>
   probeSidecar(): Promise<boolean>
   secretsGetKey(): Promise<string>
   telegramStatus(): Promise<TelegramStatusInfo>
   telegramTestToken(token: string): Promise<{ ok: boolean; username: string; name: string; id: number | null }>
-  telegramCreateCode(): Promise<{ code: string; url: string; username: string }>
+  /** `targetUser` binds the code to ONE desk; omitted, the account gets a
+   *  brand-new desk named after its Telegram username. */
+  telegramCreateCode(targetUser?: string | null): Promise<{ code: string; url: string; username: string }>
   telegramUnlink(userId: string): Promise<{ ok: boolean; links: TelegramLinkInfo[] }>
   telegramApply(): Promise<TelegramStatusInfo>
   getEnv(key: string): Promise<string | null>

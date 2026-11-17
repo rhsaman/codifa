@@ -504,3 +504,49 @@
         assert!(line.contains("via openrouter"));
         assert!(line.contains("VERBATIM"));
     }
+
+    /// A virtual-shaped path (`media/<file>`) the DATA root does not hold must
+    /// fall through to the workspace leg: the agent saved the file with ITS
+    /// workspace as cwd, and the old hard error broke the chip on both the
+    /// desktop renderer and the phone.
+    #[test]
+    fn media_prefixed_paths_fall_through_to_the_workspace() {
+        let root = std::env::temp_dir().join(format!("mediagen-fallthrough-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_root = root.join("data");
+        let ws = root.join("ws");
+        std::fs::create_dir_all(data_root.join("media")).unwrap();
+        std::fs::create_dir_all(ws.join("media")).unwrap();
+        std::fs::write(ws.join("media").join("screenshot.png"), b"png").unwrap();
+
+        // The virtual leg misses (no such file under the data root)…
+        assert!(resolve_media_virtual(
+            &data_root.to_string_lossy(),
+            "media/screenshot.png",
+        )
+        .map(|p| p.exists())
+        .unwrap_or(false)
+            == false);
+
+        // …and the input resolver lands on the workspace copy, containment-checked.
+        let got = resolve_media_input(
+            &ws.to_string_lossy(),
+            &data_root.to_string_lossy(),
+            "",
+            "media/screenshot.png",
+        )
+        .expect("the workspace copy must resolve");
+        // /var vs /private/var: macOS symlinks the temp dir, so compare by tail.
+        assert!(got.is_file());
+        assert!(got.ends_with("ws/media/screenshot.png"), "got {got:?}");
+
+        // The virtual sandbox leg itself never lets `..` climb out of media/ —
+        // (the workspace leg delegates to tools::resolve_safe, whose own
+        // temp-dir allowance is documented there and out of scope here).
+        assert!(resolve_media_virtual(
+            &data_root.to_string_lossy(),
+            "media/../../secret.txt",
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }

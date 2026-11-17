@@ -37,10 +37,6 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Viewport a fresh tab starts with (mirrors browser_session.DEFAULT_VIEWPORT).
 const DEFAULT_VIEWPORT: (u32, u32) = (1280, 800);
-/// JPEG quality for the panel's frames. 60 was visibly soft on text even before
-/// the Retina upscale; 80 costs ~35% more bytes over loopback and removes most
-/// of the ringing that made the page look out of focus.
-const SCREENSHOT_QUALITY: u32 = 80;
 /// Screencast frames are captured at the browser's forced device scale (2x,
 /// see `launch_args`), capped to this many physical pixels. 5120 covers a
 /// 2560pt pane at 2x — the common full-width case on a Retina display — while
@@ -118,6 +114,16 @@ struct Popup {
 /// events (instant teardown), and read on every panel poll/input by
 /// `with_visible_popup`.
 static POPUPS: Mutex<Vec<Popup>> = Mutex::new(Vec::new());
+
+/// Every page target a chat has ever used as ITS tab: `(chat, target_id)`.
+///
+/// `TABS` only remembers the chat's CURRENT tab, so a target the agent left
+/// behind (`browser_tabs new` / `select`) fell out of the registry and became
+/// "somebody's unclaimed page": another chat's blank tab then ADOPTED it, and
+/// `browser_tabs list` showed every chat's pages to every chat. This ledger is
+/// what keeps each chat's browser private: tab listing, selecting, closing and
+/// adoption all consult it.
+static OWNED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 // ---------------------------------------------------------------------------
 // Paths and process discovery
@@ -219,6 +225,7 @@ where
 
 
 mod actions;
+pub(crate) mod capture;
 mod cdp;
 mod cookies;
 mod discover;

@@ -1,4 +1,4 @@
-import { isAtBottom, distanceFromBottom, classifyScrollEvent, popupRowScrollTop, scrollPopupRowIntoView } from "../src/lib/scroll";
+import { isAtBottom, distanceFromBottom, classifyScrollEvent, popupRowScrollTop, scrollPopupRowIntoView, planScrollReveal } from "../src/lib/scroll";
 
 let failed = 0;
 function check(name: string, cond: boolean, extra?: unknown) {
@@ -103,6 +103,40 @@ check(
     return ok === false && (container as { scrollTop: number }).scrollTop === 0;
   })(),
 );
+
+console.log("planScrollReveal (بازیابی ویوپورت بعد از مخفی‌شدن پنجره — باگ maximize/restore):");
+{
+  const scrolledUp = { id: "m7", offset: -24, atBottom: false };
+  const atBottom = { id: "", offset: 0, atBottom: true };
+
+  // پین به پایین حین مخفی‌شدن → فقط دوباره پین، چیزی برای بازیابی نیست:
+  const pinned = planScrollReveal({ hiddenPinned: true, hiddenPos: scrolledUp, storePos: scrolledUp });
+  check("پین حین مخفی‌شدن → pinBack بدون هدف", pinned.pinBack === true && pinned.target === null, pinned);
+
+  // اسکرول‌شده به بالا → عکسِ لحظهٔ مخفی‌شدن مقدَّم بر استور است:
+  const live = planScrollReveal({
+    hiddenPinned: false,
+    hiddenPos: scrolledUp,
+    storePos: { id: "OLD", offset: -99, atBottom: false },
+  });
+  check(
+    "لنگر عکس مخفی‌شدن بر لنگر قدیمی استور مقدَّم است",
+    !live.pinBack && live.target === scrolledUp,
+    live,
+  );
+
+  // پنل مخفی به دنیا آمده (restart با تمامصفحهٔ ماندگار) → لنگر استور:
+  const fromStore = planScrollReveal({ hiddenPinned: false, hiddenPos: null, storePos: scrolledUp });
+  check("بدون عکسِ مخفی‌شدن → لنگر استور (restart)", !fromStore.pinBack && fromStore.target === scrolledUp, fromStore);
+
+  // بدون هیچ لنگری → هدف null؛ مسیر بازیابی استاندارد به newest می‌رسد:
+  const none = planScrollReveal({ hiddenPinned: false, hiddenPos: null, storePos: null });
+  check("بدون هیچ لنگری → هدف null (پین به پایین)", !none.pinBack && none.target === null, none);
+
+  // عکسِ مخفی‌شدنِ «در پایین» (کاربر موقع مخفی‌شدن در پایین ولی پین نبود) → هدف null:
+  const bottomSnap = planScrollReveal({ hiddenPinned: false, hiddenPos: atBottom, storePos: null });
+  check("عکس atBottom → هدف null (پین به پایین)", !bottomSnap.pinBack && bottomSnap.target === null, bottomSnap);
+}
 
 if (failed > 0) {
   console.error(`\n❌ ${failed} تست ناموفق`);

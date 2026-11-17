@@ -234,20 +234,27 @@ const bridge: CoderApi = {
   },
   secretsGetKey: () => call<string>('secrets_get_key'),
   telegramStatus: () => call('telegram_status'),
-  telegramTestToken: (token: string) =>
-    call('telegram_test_token', { token }) as Promise<{
+  telegramTestToken: (token: string, platform?: 'telegram' | 'bale', apiBase?: string) =>
+    call('telegram_test_token', { token, platform: platform ?? null, apiBase: apiBase ?? null }) as Promise<{
       ok: boolean
       username: string
       name: string
       id: number | null
     }>,
-  telegramCreateCode: (targetUser?: string | null) =>
-    call('telegram_create_code', { targetUser: targetUser ?? null }) as Promise<{
+  telegramCreateCode: (targetUser?: string | null, platform?: 'telegram' | 'bale') =>
+    call('telegram_create_code', { targetUser: targetUser ?? null, platform: platform ?? null }) as Promise<{
       code: string
       url: string
       username: string
     }>,
   telegramUnlink: (userId: string) => call('telegram_unlink', { userId }),
+  socialStatus: () =>
+    call('social_status') as Promise<{
+      enabled: boolean
+      bots: { id: string; name: string; platform: string; enabled: boolean }[]
+      running: boolean
+      checkedAt: number
+    }>,
   telegramApply: () => call('telegram_apply'),
   // Serve mode has no Tauri event bus; the panel reloads on its own.
   onTelegramChat: () => () => {},

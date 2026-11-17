@@ -1,35 +1,52 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useStore } from '../../lib/store'
-import type { TelegramLinkInfo, TelegramStatusInfo } from '../../types'
+import type { TelegramBotEntry, TelegramLinkInfo, TelegramStatusInfo } from '../../types'
+import { AccountList, type DeskRef } from './telegram/AccountList'
+import { BotRow } from './telegram/BotRow'
+import { PairSteps } from './telegram/PairSteps'
+import { fmtCountdown } from './telegram/format'
+import { PLATFORM_LABEL, type Platform } from './telegram/platform'
+import { useCodeExpiry } from './telegram/useCodeExpiry'
+import { usePairingWatch } from './telegram/usePairingWatch'
 
-/** Telegram panel: ONE setup card (bot token + on/off + link a phone) and, below
- *  it, a plain list of the accounts that are already linked.
+/** Personal bots panel: ONE worker per bot, both platforms can be live at
+ *  once — a Telegram token and a Bale token run side by side and their chats
+ *  land in the SAME desk (this is the owner's remote control).
  *
- *  The setup card is the thing you DO (token → code); the list is the thing you
- *  LOOK AT and occasionally prune, so it deliberately does not share the card
- *  look — two identical cards made "do" and "view" read as the same kind of
- *  thing.
+ *  Two zones, deliberately different on purpose: the bots card is the thing
+ *  you DO (add a token, toggle a bot, link a phone); the linked-accounts list
+ *  below is the thing you LOOK AT and occasionally prune, so it does not share
+ *  the card look.
+ *
+ *  The card always says what to do next (setup steps), shows each bot's own
+ *  state, counts down the pairing code and confirms the link the moment the
+ *  bot receives it. Destructive actions (Remove, Unlink) need a second click.
  *
  *  Built from the same `settings-group` / `settings-row` primitives every other
- *  Settings tab uses, so it inherits their surface and separators. Copy is
- *  English, like the rest of Settings.
- *
- *  The token field is a plain flex row of its own (`.telegram-field-row`), NOT a
- *  `settings-row-control`: that one is `flex-shrink: 0`, which collapsed the box
- *  to its intrinsic width and left an 85px sliver beside the button. */
+ *  Settings tab uses. Copy is English, like the rest of Settings. */
 export function TelegramPanel() {
   const telegram = useStore((s) => s.telegram)
   const setTelegram = useStore((s) => s.setTelegram)
   const [status, setStatus] = useState<TelegramStatusInfo | null>(null)
-  const [tokenInput, setTokenInput] = useState('')
-  const [busy, setBusy] = useState<'' | 'test' | 'code' | 'apply'>('')
+  const [busy, setBusy] = useState<'' | 'test' | 'save' | 'code' | 'apply'>('')
   const [error, setError] = useState('')
   const [code, setCode] = useState<{ code: string; url: string } | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [codeAt, setCodeAt] = useState<number | null>(null)
+  const [copied, setCopied] = useState<'' | 'code' | 'link'>('')
+  const [linkedNotice, setLinkedNotice] = useState('')
+  // The "add bot" flow: platform picked first, then the token field appears.
+  // TWO STEPS: the token is verified FIRST (the bot's identity comes back),
+  // and only then does the Save button appear — a typo never reaches settings.
+  const [adding, setAdding] = useState<Platform | null>(null)
+  const [tokenInput, setTokenInput] = useState('')
+  const [showToken, setShowToken] = useState(false)
+  const [tested, setTested] = useState<{ platform: Platform; username: string; name: string } | null>(null)
   // WHICH desk the next code binds to: an existing user, or '' = a brand-new
-  // desk named after the Telegram account.
+  // desk named after the bot account.
   const [pairTarget, setPairTarget] = useState('')
-  const [desks, setDesks] = useState<{ id: string; name: string }[]>([])
+  // Which bot the pairing code is for (matters once both platforms are set up).
+  const [codeBotId, setCodeBotId] = useState('')
+  const [desks, setDesks] = useState<DeskRef[]>([])
 
   const refresh = useCallback(async () => {
     try {
@@ -43,17 +60,111 @@ export function TelegramPanel() {
     void refresh()
   }, [refresh])
 
-  const saveToken = async () => {
+  // The bots list; an install saved by an OLD build keeps its flat token, so
+  // surface it as the one legacy Telegram bot until the first save rewrites
+  // the list shape (the backend migrates the same way on its side).
+  const bots: TelegramBotEntry[] =
+    telegram.bots && telegram.bots.length > 0
+      ? telegram.bots
+      : telegram.token
+        ? [
+            {
+              id: 'main',
+              platform: 'telegram',
+              token: telegram.token,
+              enabled: telegram.enabled,
+              username: telegram.botUsername || undefined,
+            },
+          ]
+        : []
+
+  const patchBots = (next: TelegramBotEntry[]) => {
+    setTelegram({ bots: next, token: '', enabled: next.some((b) => b.enabled) })
+  }
+
+  const cancelAdd = () => {
+    setAdding(null)
+    setTokenInput('')
+    setShowToken(false)
+    setTested(null)
+    setError('')
+  }
+
+  // STEP 1: verify the token against its platform — nothing is saved yet.
+  const testToken = async () => {
     const token = tokenInput.trim()
-    if (!token) return
+    const platform = adding
+    if (!token || !platform) return
     setBusy('test')
     setError('')
+    setTested(null)
     try {
-      const me = await window.coder.telegramTestToken(token)
-      // The renderer owns settings.json, so it persists the token (encrypted by
-      // persist()) and only then asks the worker to pick the change up.
-      setTelegram({ token, botUsername: me.username, enabled: true })
+      const me = await window.coder.telegramTestToken(token, platform)
+      setTested({ platform, username: me.username || '', name: me.name || '' })
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  // STEP 2 (only reachable after a successful check): persist the bot — the
+  // renderer owns settings.json, so it saves the token (encrypted by
+  // persist()) and then asks the worker to pick the change up. A legacy
+  // migrated bot ('main') of the SAME platform is replaced, not duplicated;
+  // re-saving the SAME bot (same @username) replaces its entry instead of
+  // duplicating it — two enabled entries on one token fight over the same
+  // long poll (Telegram 409) and neither works.
+  const saveToken = async () => {
+    const token = tokenInput.trim()
+    const platform = adding
+    if (!token || !platform || !tested) return
+    setBusy('save')
+    setError('')
+    try {
+      const legacy = bots.length === 1 && bots[0].id === 'main' ? bots[0] : null
+      patchBots([
+        ...bots.filter(
+          (b) =>
+            !(
+              (legacy && legacy.platform === platform && b.id === legacy.id) ||
+              (b.username && tested.username && b.username === tested.username)
+            ),
+        ),
+        {
+          id: `bot-${Date.now().toString(36)}`,
+          platform,
+          token,
+          enabled: true,
+          username: tested.username || undefined,
+        },
+      ])
+      setAdding(null)
       setTokenInput('')
+      setShowToken(false)
+      setTested(null)
+      // Flush the debounced persist BEFORE apply: the worker must read the
+      // new token from settings.json or the code would go to a bot nobody
+      // polls yet.
+      await useStore.getState().persist()
+      await window.coder.telegramApply()
+      await refresh()
+      // Straight into the phone link — the code is the point; "save" alone
+      // must never read as done.
+      setBusy('code')
+      setCode(await window.coder.telegramCreateCode(pairTarget || null, platform))
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const toggleBot = async (id: string, next: boolean) => {
+    setBusy('apply')
+    setError('')
+    try {
+      patchBots(bots.map((b) => (b.id === id ? { ...b, enabled: next } : b)))
       await window.coder.telegramApply()
       await refresh()
     } catch (e) {
@@ -63,25 +174,32 @@ export function TelegramPanel() {
     }
   }
 
-  const toggle = async (next: boolean) => {
-    setBusy('apply')
+  const removeBot = async (id: string) => {
     setError('')
     try {
-      setTelegram({ enabled: next })
+      patchBots(bots.filter((b) => b.id !== id))
       await window.coder.telegramApply()
       await refresh()
     } catch (e) {
       setError(String(e))
-    } finally {
-      setBusy('')
     }
   }
+
+  // The pairing code is delivered on the bot's OWN platform: a Bale code must
+  // open in Bale, a Telegram code in Telegram.
+  const codeBot =
+    bots.find((b) => b.id === codeBotId) ??
+    bots.find((b) => b.enabled) ??
+    bots[0] ??
+    null
 
   const makeCode = async () => {
     setBusy('code')
     setError('')
+    setLinkedNotice('')
     try {
-      setCode(await window.coder.telegramCreateCode(pairTarget || null))
+      setCode(await window.coder.telegramCreateCode(pairTarget || null, codeBot?.platform))
+      setCodeAt(Date.now())
     } catch (e) {
       setError(String(e))
     } finally {
@@ -94,21 +212,53 @@ export function TelegramPanel() {
   useEffect(() => {
     window.coder
       .usersList?.()
-      .then((rows) =>
-        setDesks(rows.map((u) => ({ id: u.id, name: u.name }))),
-      )
+      .then(async (rows) => {
+        setDesks(
+          rows.map((u) => ({
+            id: u.id,
+            name: u.name,
+            telegramUserId: u.telegramUserId ?? null,
+          })),
+        )
+        // Preselect the SIGNED-IN desk: chats pair to the desk they belong to,
+        // and the sidebar only lists the signed-in desk's chats — so a code
+        // aimed at the current desk is what puts bot conversations where the
+        // user actually sees them. The web bridge stubs a fake 'web' user that
+        // no backend users row matches, and there pairing must keep creating
+        // its own desk, so only a real row is ever preselected.
+        try {
+          const me = await window.coder.currentUser?.()
+          if (me?.id && me.id !== 'web' && rows.some((r) => r.id === me.id)) {
+            setPairTarget((t) => (t === '' ? me.id : t))
+          }
+        } catch {
+          /* keep the explicit "+ New user" default */
+        }
+      })
       .catch(() => setDesks([]))
   }, [])
 
+  // The CODE is what gets copied — the LINK opens instead (it must be
+  // clicked on the phone/desktop where Telegram or Bale lives).
   const copyCode = async () => {
     if (!code) return
     try {
-      await navigator.clipboard.writeText(code.url)
-      setCopied(true)
-      setTimeout(() => setCopied(false), 1500)
+      await navigator.clipboard.writeText(code.code)
     } catch {
-      /* clipboard may be blocked; the URL is on screen anyway */
+      try {
+        await window.coder.copyText(code.code)
+      } catch {
+        return // clipboard blocked; the code is on screen anyway
+      }
     }
+    setCopied('code')
+    setTimeout(() => setCopied(''), 1500)
+  }
+
+  // The deep link OPENS: t.me / ble.ir hands the chat to the right app.
+  const openPairLink = () => {
+    if (!code) return
+    void Promise.resolve(window.coder.openExternal(code.url)).catch(() => {})
   }
 
   const unlink = async (userId: string) => {
@@ -122,24 +272,40 @@ export function TelegramPanel() {
 
   const connected = Boolean(status?.running)
   const links = status?.links ?? []
-  const hasToken = Boolean(telegram.token)
+  const hasBot = bots.length > 0
+  const { left, expired } = useCodeExpiry(code ? codeAt : null)
+
+  // The code was used: swap the code block for a confirmation.
+  const onLinked = useCallback((l: TelegramLinkInfo) => {
+    setCode(null)
+    setCodeAt(null)
+    setLinkedNotice(l.username ? `@${l.username}` : 'The account')
+  }, [])
+  usePairingWatch(Boolean(code) && !expired, links, refresh, onLinked)
+  useEffect(() => {
+    if (!linkedNotice) return
+    const t = setTimeout(() => setLinkedNotice(''), 8000)
+    return () => clearTimeout(t)
+  }, [linkedNotice])
+
   // Three states a glance must tell apart: nothing configured, a token saved but
-  // the worker not running, and a poller that is really talking to Telegram.
-  const state: 'off' | 'idle' | 'live' = !hasToken ? 'off' : connected ? 'live' : 'idle'
+  // the worker not running, and a poller that is really talking to a platform.
+  const state: 'off' | 'idle' | 'live' = !hasBot ? 'off' : connected ? 'live' : 'idle'
   const stateLabel =
     state === 'live'
       ? 'Connected'
       : state === 'off'
         ? 'Not set up'
-        : telegram.enabled
+        : bots.some((b) => b.enabled)
           ? 'Connecting…'
           : 'Turned off'
-  // The phone-linking rows need a bot to talk to: dim them until a token exists.
-  const lock = hasToken ? '' : ' telegram-locked'
+  // The phone-linking rows need a bot to talk to: dim them until one exists.
+  const lock = hasBot ? '' : ' telegram-locked'
+  const enabledCount = bots.filter((b) => b.enabled).length
 
   return (
     <div className="telegram-panel">
-      {/* ===== Setup: bot + phone in ONE card ===== */}
+      {/* ===== Bots: ONE card — add, toggle, and link phones ===== */}
       <div className="settings-group">
         <div className="settings-group-head">
           <span className="settings-group-icon">
@@ -149,10 +315,11 @@ export function TelegramPanel() {
             </svg>
           </span>
           <div className="settings-group-title-wrap">
-            <div className="settings-group-title">
-              {telegram.botUsername ? `@${telegram.botUsername}` : 'Telegram bot'}
+            <div className="settings-group-title">Personal bots</div>
+            <div className="settings-group-desc">
+              Remote-control Codifa from Telegram or Bale. Both can run at once; every chat lands
+              in this user's sidebar.
             </div>
-            <div className="settings-group-desc">Message Codifa from your phone.</div>
           </div>
           <span className={`telegram-status ${state}`}>
             <span className="telegram-status-dot" />
@@ -160,80 +327,161 @@ export function TelegramPanel() {
           </span>
         </div>
 
-        <div className="settings-row settings-row-stack">
-          <div className="settings-row-label">
-            <div className="settings-row-title">Bot token</div>
-            <div className="settings-row-desc">
-              In Telegram open <b>@BotFather</b>, send <b>/newbot</b>, and copy the token it gives
-              you. It is stored encrypted.
-            </div>
-          </div>
-          <div className="telegram-field-row">
-            <input
-              type="password"
-              dir="ltr"
-              value={tokenInput}
-              placeholder={
-                hasToken ? 'Saved — enter a new token to replace it' : '123456789:ABC-DEF…'
-              }
-              onChange={(e) => setTokenInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void saveToken()
-              }}
-              spellCheck={false}
-              aria-label="Telegram bot token"
-            />
-            <button
-              className="btn"
-              disabled={!tokenInput.trim() || busy === 'test'}
-              onClick={() => void saveToken()}
-            >
-              {busy === 'test' ? 'Checking…' : hasToken ? 'Replace' : 'Save & test'}
-            </button>
-          </div>
-        </div>
+        {/* Setup path: only until the first account is linked. */}
+        {links.length === 0 && <PairSteps hasBot={hasBot} hasCode={Boolean(code)} />}
 
-        <div className="settings-row">
-          <div className="settings-row-label">
-            <div className="settings-row-title">Bot is on</div>
-            <div className="settings-row-desc">
-              {hasToken
-                ? 'Turn off to pause the bot without removing the token.'
-                : 'Available after you save a token.'}
+        {linkedNotice && (
+          <div className="telegram-success" role="status">
+            <span aria-hidden="true">✓</span>
+            <span dir="auto">{linkedNotice} is linked — its chats now appear in the sidebar.</span>
+          </div>
+        )}
+
+        {/* --- The bots already configured --- */}
+        {bots.map((b) => (
+          <BotRow
+            key={b.id}
+            bot={b}
+            running={connected}
+            busy={busy === 'apply'}
+            onToggle={(next) => void toggleBot(b.id, next)}
+            onRemove={() => void removeBot(b.id)}
+          />
+        ))}
+
+        {/* --- Add flow: platform first, then the token --- */}
+        {!adding && (
+          <div className="settings-row">
+            <div className="settings-row-label">
+              <div className="settings-row-title">Add a bot</div>
+              <div className="settings-row-desc">
+                {bots.length === 0
+                  ? 'Create a bot with @BotFather (Telegram) or Bale’s bot father and paste its token.'
+                  : `Running: ${enabledCount}. Add the other platform whenever you like.`}
+              </div>
+            </div>
+            <div className="settings-row-control">
+              <button className="btn" onClick={() => { setError(''); setAdding('telegram') }}>
+                + Telegram
+              </button>
+              <button className="btn" onClick={() => { setError(''); setAdding('bale') }}>
+                + Bale
+              </button>
             </div>
           </div>
-          <div className="settings-row-control">
-            <label
-              className="plugin-switch"
-              title={telegram.enabled ? 'Turn the bot off' : 'Turn the bot on'}
-            >
+        )}
+        {adding && (
+          <div className="settings-row settings-row-stack">
+            <div className="settings-row-label">
+              <div className="settings-row-title">{PLATFORM_LABEL[adding]} bot token</div>
+              <div className="settings-row-desc">
+                {adding === 'telegram' ? (
+                  <>
+                    In Telegram open <b>@BotFather</b>, send <b>/newbot</b>, and copy the token it
+                    gives you.
+                  </>
+                ) : (
+                  <>
+                    In Bale open its <b>Bot Father</b>, create a bot, and copy the token. The token
+                    is stored encrypted.
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="telegram-field-row">
               <input
-                type="checkbox"
-                checked={telegram.enabled}
-                disabled={!hasToken || busy === 'apply'}
-                onChange={(e) => void toggle(e.target.checked)}
-                aria-label="Turn the Telegram bot on or off"
+                type={showToken ? 'text' : 'password'}
+                dir="ltr"
+                autoFocus
+                value={tokenInput}
+                placeholder="123456789:ABC-DEF…"
+                onChange={(e) => {
+                  setTokenInput(e.target.value)
+                  setTested(null) // a new token must be re-checked
+                  if (error) setError('')
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    if (tested) void saveToken()
+                    else void testToken()
+                  }
+                  if (e.key === 'Escape') cancelAdd()
+                }}
+                spellCheck={false}
+                aria-label={`${PLATFORM_LABEL[adding]} bot token`}
+                aria-invalid={error ? true : undefined}
               />
-              <span className="plugin-switch-track" />
-            </label>
+              <button
+                type="button"
+                className="telegram-token-toggle"
+                onClick={() => setShowToken((v) => !v)}
+                aria-pressed={showToken}
+                title={showToken ? 'Hide the token' : 'Show the token'}
+              >
+                {showToken ? 'Hide' : 'Show'}
+              </button>
+              {!tested ? (
+                <button
+                  className="btn"
+                  disabled={!tokenInput.trim() || busy === 'test'}
+                  onClick={() => void testToken()}
+                >
+                  {busy === 'test' ? 'Checking…' : 'Check token'}
+                </button>
+              ) : (
+                <button className="btn" disabled={busy === 'save'} onClick={() => void saveToken()}>
+                  {busy === 'save' ? 'Preparing…' : 'Create pairing code →'}
+                </button>
+              )}
+              <button className="btn secondary" onClick={cancelAdd}>
+                Cancel
+              </button>
+            </div>
+            {tested && (
+              <div className="telegram-tested" dir="ltr" role="status">
+                <span aria-hidden="true">✓</span>
+                <span>
+                  Identified: {tested.name || tested.username || 'bot'}
+                  {tested.username ? ` (@${tested.username})` : ''} — continue to get the pairing
+                  code.
+                </span>
+              </div>
+            )}
           </div>
-        </div>
+        )}
 
+        {/* --- Phone linking: code on the bot's own platform --- */}
+        {bots.length > 1 && (
+          <div className={`settings-row${lock}`}>
+            <div className="settings-row-label">
+              <div className="settings-row-title">Bot for the code</div>
+              <div className="settings-row-desc">Which bot should deliver the connection code.</div>
+            </div>
+            <div className="settings-row-control">
+              <select value={codeBot?.id ?? ''} onChange={(e) => setCodeBotId(e.target.value)}>
+                {bots.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {PLATFORM_LABEL[b.platform] ?? b.platform}
+                    {b.username ? ` (@${b.username})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+
+        {(adding || bots.length > 0) && (
         <div className={`settings-row${lock}`}>
           <div className="settings-row-label">
             <div className="settings-row-title">Link to user</div>
             <div className="settings-row-desc">
               {desks.length > 0
-                ? 'Which Codifa user this Telegram account will work as.'
-                : 'A new user is created for this Telegram account.'}
+                ? 'Which Codifa user this bot account will work as — its chats appear in that user\'s sidebar. Re-linking to a different user moves the existing bot chats over.'
+                : 'A new user is created for this bot account.'}
             </div>
           </div>
           <div className="settings-row-control">
-            <select
-              value={pairTarget}
-              onChange={(e) => setPairTarget(e.target.value)}
-              disabled={!hasToken}
-            >
+            <select value={pairTarget} onChange={(e) => setPairTarget(e.target.value)}>
               <option value="">+ New user</option>
               {desks.map((d) => (
                 <option key={d.id} value={d.id}>
@@ -243,49 +491,78 @@ export function TelegramPanel() {
             </select>
           </div>
         </div>
+        )}
 
-        {code ? (
+        {/* The code lives HERE only after the bot is saved — never side by
+            side with the add form, which would show two CTAs for one thing. */}
+        {!adding && code && (
           <div className="settings-row settings-row-stack">
             <div className="settings-row-label">
               <div className="settings-row-title">Send this code to your bot</div>
               <div className="settings-row-desc">
-                {telegram.botUsername
-                  ? `Open @${telegram.botUsername} in Telegram`
-                  : 'Open your bot in Telegram'}{' '}
+                {codeBot?.username
+                  ? `Open @${codeBot.username} in ${PLATFORM_LABEL[codeBot.platform] ?? 'the app'}`
+                  : 'Open your bot'}{' '}
                 and send the code, or open the link on your phone. One use, valid for 15 minutes.
               </div>
             </div>
             <div className="telegram-pair">
-              <div className="telegram-pair-code" dir="ltr">
+              <div className={`telegram-pair-code${expired ? ' expired' : ''}`} dir="ltr">
                 {code.code}
               </div>
+              <div className={`telegram-pair-expiry${expired ? ' expired' : ''}`} role="status">
+                {expired
+                  ? 'Expired — create a new code'
+                  : `Waiting for the bot · expires in ${fmtCountdown(left)}`}
+              </div>
               <div className="telegram-pair-hint">
-                Link: <span dir="ltr">{code.url}</span>
+                Link:{' '}
+                <span
+                  dir="ltr"
+                  className="telegram-pair-link"
+                  role="link"
+                  tabIndex={0}
+                  onClick={openPairLink}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') openPairLink()
+                  }}
+                  title="Open in Telegram / Bale"
+                >
+                  {code.url}
+                </span>
               </div>
               <div className="telegram-pair-actions">
-                <button className="btn" onClick={() => void copyCode()}>
-                  {copied ? 'Copied ✓' : 'Copy link'}
+                <button className="btn" disabled={expired} onClick={() => void copyCode()}>
+                  {copied === 'code' ? 'Copied ✓' : 'Copy code'}
                 </button>
-                <button className="btn secondary" onClick={() => void makeCode()}>
+                <button className="btn secondary" disabled={expired} onClick={openPairLink}>
+                  Open in app
+                </button>
+                <button
+                  className={`btn${expired ? '' : ' secondary'}`}
+                  disabled={busy === 'code'}
+                  onClick={() => void makeCode()}
+                >
                   New code
                 </button>
               </div>
             </div>
           </div>
-        ) : (
+        )}
+        {bots.length > 0 && !adding && !code && (
           <div className={`settings-row${lock}`}>
             <div className="settings-row-label">
               <div className="settings-row-title">Get a code</div>
               <div className="settings-row-desc">
-                {hasToken
-                  ? 'Create a code, then send it to your bot in Telegram.'
-                  : 'Save a bot token first.'}
+                {hasBot
+                  ? 'Create a code (step 2), then send it to your bot.'
+                  : 'Save the bot first (step 1) — the code is minted by the app and consumed by the saved bot.'}
               </div>
             </div>
             <div className="settings-row-control">
               <button
                 className="btn"
-                disabled={!hasToken || busy === 'code'}
+                disabled={!hasBot || busy === 'code'}
                 onClick={() => void makeCode()}
               >
                 {busy === 'code' ? 'Creating…' : 'Create code'}
@@ -295,47 +572,18 @@ export function TelegramPanel() {
         )}
       </div>
 
+      {/* Errors sit right under the card whose action failed, not below the
+          accounts list where they used to be out of sight. */}
+      {error && (
+        <p className="telegram-error" role="alert">
+          {error}
+        </p>
+      )}
+
       {/* ===== Linked accounts: a plain list, NOT a second card ===== */}
-      <section className="telegram-accounts" aria-label="Linked accounts">
-        <div className="telegram-accounts-head">
-          <h3>Linked accounts</h3>
-          <span className="telegram-count">{links.length}</span>
-        </div>
-
-        {links.length > 0 ? (
-          <ul className="telegram-account-list">
-            {links.map((l: TelegramLinkInfo) => (
-              <li className="telegram-account" key={l.telegram_user_id}>
-                <span className="telegram-avatar" aria-hidden="true">
-                  {(l.username || String(l.telegram_user_id)).slice(0, 1).toUpperCase()}
-                </span>
-                <div className="telegram-account-info">
-                  <div className="telegram-account-name">
-                    {l.username ? `@${l.username}` : `User ${l.telegram_user_id}`}
-                  </div>
-                  <div className="telegram-account-sub">
-                    {l.root
-                      ? `Workspace: ${l.root.split('/').pop()}`
-                      : 'No workspace chosen yet'}
-                  </div>
-                </div>
-                <button
-                  className="btn danger"
-                  onClick={() => void unlink(String(l.telegram_user_id))}
-                >
-                  Unlink
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <div className="telegram-empty">
-            No accounts linked yet. Create a code above and send it to your bot.
-          </div>
-        )}
-      </section>
-
-      {error && <p className="telegram-error">{error}</p>}
+      {!adding && (
+        <AccountList links={links} desks={desks} onUnlink={(id) => void unlink(id)} />
+      )}
     </div>
   )
 }

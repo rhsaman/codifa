@@ -12,6 +12,8 @@ import {
   forgetCommands,
   SUBCOMMANDS,
   MARKETPLACE_SUBCOMMANDS,
+  argOffersValues,
+  valueKindAt,
   slashBody,
   commandFlags,
   slashFlagAt,
@@ -235,6 +237,37 @@ console.log("14) SUBCOMMANDS table drives the menu and help:")
   check("standalone skill command is gone", SUBCOMMANDS.skill === undefined)
   check("standalone mcp command is gone", SUBCOMMANDS.mcp === undefined)
   check("install takes a repo then free text", (SUBCOMMANDS.plugin ?? []).find((s) => s.name === "install")?.arg === "url" && (SUBCOMMANDS.plugin ?? []).find((s) => s.name === "install")?.rest === "free")
+
+// The palette offers a value list for EVERY third word that names something
+// real, instead of a per-command branch: `name` (a record), `repo` and `url`
+// (both an install source) all suggest; `free` prose and a missing kind never.
+check("every third word that names a value offers a list", argOffersValues("name") && argOffersValues("repo") && argOffersValues("url"))
+check("free prose and an absent kind offer nothing", !argOffersValues("free") && !argOffersValues(undefined))
+// `valueKindAt` is the ONE lookup behind every value level, so a sub-command
+// that declares an `arg`/`rest` inherits the popup with no composer branch.
+check(
+  "the third word reads its sub-command's arg",
+  valueKindAt(["plugin", "install"], 2) === "url" &&
+    valueKindAt(["schedule", "update"], 2) === "name" &&
+    valueKindAt(["artifact", "remove"], 2) === "name",
+)
+check(
+  "a deeper word reads the declared rest",
+  valueKindAt(["plugin", "install"], 3) === "free" &&
+    valueKindAt(["plugin", "install"], 2) !== valueKindAt(["plugin", "install"], 3),
+)
+check(
+  "a nested group's own word is one level deeper",
+  valueKindAt(["plugin", "marketplace", "add"], 3) === "url" &&
+    // The word right after the GROUP (index 2) is the nested verb itself, not a
+    // value, so it must never be treated as one.
+    !argOffersValues(valueKindAt(["plugin", "marketplace"], 2)),
+)
+check(
+  "an unknown command or sub-command has no value kind",
+  valueKindAt(["nope", "list"], 2) === undefined &&
+    valueKindAt(["plugin", "nope"], 2) === undefined,
+)
   check("install does not complete path/ref with repo names", (SUBCOMMANDS.plugin ?? []).find((s) => s.name === "install")?.rest === "free")
   check("create is free text", (SUBCOMMANDS.plugin ?? []).find((s) => s.name === "create")?.arg === "free")
   const market = (SUBCOMMANDS.plugin ?? []).find((s) => s.name === "marketplace")

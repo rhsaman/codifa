@@ -165,7 +165,11 @@ pub fn traces_dir() -> Option<PathBuf> {
     Some(root.join("traces"))
 }
 
-fn sanitize(chat_id: &str) -> String {
+/// The trace file's stem for one chat id. Also used by the chat-delete
+/// cascade, which must remove the file under the SAME spelling the writer
+/// used (`_` for exotic characters — deliberately different from
+/// `safe_file`'s `-`).
+pub(crate) fn sanitize(chat_id: &str) -> String {
     chat_id
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })

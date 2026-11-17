@@ -5,6 +5,20 @@ import { trimPersistImageValue, trimToolActivity } from './sanitize'
 
 export const QUEUED_SENT_GRACE_MS = 10 * 60 * 1000
 
+/** Telegram-originated chat: the bridge mints `tg-…` ids (see
+ *  `telegram/chat.rs` in src-tauri) and that prefix is the only source marker
+ *  a chat row carries — the sidebar and tabs use it to show the Social badge. */
+export function isTelegramChat(id: string): boolean {
+  return id.startsWith("tg-")
+}
+
+/** Any bot-created chat: the personal bridge (`tg-…` Telegram, `bl-…` Bale)
+ *  or a Social support thread (`soc-…`). All of them wear the Social badge —
+ *  the conversation was born outside this window. */
+export function isSocialChat(id: string): boolean {
+  return id.startsWith("tg-") || id.startsWith("bl-") || id.startsWith("soc-")
+}
+
 /** Drop queue entries that have already been handed to the agent.
  *
  *  A queued message is a PENDING send: once `markQueuedSent` flipped `sent` the

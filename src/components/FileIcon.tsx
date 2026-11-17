@@ -626,8 +626,10 @@ export function FileChip({
       // the same path is idempotent (an in-place refresh).
       onClick={handle}
     >
-      {/* No file-type icon in flowing prose (a colored badge before every
-          path chip is noise, user request) — only result lists opt in. */}
+      {/* File-type icon IS shown in flowing prose now: every path chip in a
+          message carries its type icon (a later user request reversed the
+          earlier no-icon-in-prose rule). Result lists opt in the same way —
+          callers that truly want a bare chip omit `icon`. */}
       {icon && <FileIcon path={path} size={16} />}
       <span className="file-chip-name" dir="ltr">
         {label}

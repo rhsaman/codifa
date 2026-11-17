@@ -61,19 +61,41 @@ export function forkSeedLine(m: ChatMessage): string {
  * same tick, so the seed cannot depend on an async summarizer. The first user
  * message of the fork can still grow the context normally from there.
  */
+/** Digest lines for a message list, walking BACKWARDS: the newest turns matter
+ *  most when the budget runs out. */
+function seedDigestLines(messages: ChatMessage[], budget: number): string[] {
+  const lines: string[] = []
+  let left = budget
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const line = forkSeedLine(messages[i])
+    if (line.length > left) break
+    left -= line.length + 1
+    lines.unshift(line)
+  }
+  return lines
+}
+
 export function forkSeedMessage(src: Chat, forkIndex: number): ChatMessage {
+  const upto = src.messages.slice(0, forkIndex + 1)
   // Only what the model would actually have seen: compacted messages are the
   // ones an earlier summarizer already folded away, so quoting them again (on
   // top of the summary that replaced them) would double-count old context.
-  const upto = src.messages.slice(0, forkIndex + 1).filter((m) => !m.compacted && !m.modeSwitch)
-  const lines: string[] = []
-  let budget = FORK_SEED_MAX_CHARS
-  // Walk BACKWARDS: the newest turns matter most when the budget runs out.
-  for (let i = upto.length - 1; i >= 0; i--) {
-    const line = forkSeedLine(upto[i])
-    if (line.length > budget) break
-    budget -= line.length + 1
-    lines.unshift(line)
+  let lines = seedDigestLines(
+    upto.filter((m) => !m.compacted && !m.modeSwitch),
+    FORK_SEED_MAX_CHARS,
+  )
+  // Forking from INSIDE folded history: the fork point sits among compacted
+  // messages and the summary that replaced them is appended AFTER the fork
+  // point (compaction always appends at the end of the chat), so the filter
+  // above empties the digest and the seed would claim "(no earlier context)"
+  // while the whole task context is locked away. Fall back to the raw folded
+  // turns — the only context that exists BEFORE the fork point, with no
+  // summary in range to double-count against.
+  if (lines.length === 0) {
+    lines = seedDigestLines(
+      upto.filter((m) => !m.modeSwitch),
+      FORK_SEED_MAX_CHARS,
+    )
   }
   const body = lines.join('\n')
   const header = src.title && src.title !== 'New chat' ? src.title : 'Forked conversation'

@@ -631,6 +631,106 @@ select:focus-visible {
   align-content: start;
 }
 
+/* ── Customer questions waiting on the business OWNER ─────────────────────
+   The Inbox is the owner's notification surface: these cards sit above the
+   schedule grid (outside its scroll area, so a pending question is never
+   scrolled away) and one click jumps to that customer's chat. */
+.owner-questions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline, rgba(255, 255, 255, 0.12));
+  background: var(--bg-panel, #1a1a1a);
+}
+
+.owner-questions-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.owner-questions-title {
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+  text-transform: uppercase;
+}
+
+.owner-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 10px 13px;
+  text-align: start;
+  color: var(--text, #e8eaed);
+  background: var(--bg-alt);
+  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.12));
+  border-inline-start: 3px solid var(--accent, #4c8dff);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, transform 0.12s ease;
+}
+
+.owner-question-card:hover {
+  border-color: color-mix(in srgb, var(--accent, #4c8dff) 55%, transparent);
+  border-inline-start-color: var(--accent, #4c8dff);
+  transform: translateY(-1px);
+}
+
+.owner-question-top {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.owner-question-who {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: start;
+  text-overflow: ellipsis;
+  unicode-bidi: plaintext;
+  white-space: nowrap;
+}
+
+.owner-question-at {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.owner-question-text {
+  font-size: 13px;
+  line-height: 1.45;
+  word-break: break-word;
+  /* Each question resolves its OWN direction (the `dir="auto"` counterpart):
+     a Persian question reads right-to-left while its English punctuation stays
+     put, exactly like a transcript bubble. */
+  text-align: start;
+  unicode-bidi: plaintext;
+}
+
+.owner-question-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.owner-question-platform {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .schedule-grid-card {
   display: flex;
   flex-direction: column;
@@ -715,6 +815,11 @@ select:focus-visible {
 .schedule-grid-status.error {
   background: color-mix(in srgb, #ff7b72 16%, transparent);
   color: #ff9d95;
+}
+
+.schedule-grid-status.partial {
+  background: color-mix(in srgb, #d9a514 16%, transparent);
+  color: #eac54f;
 }
 
 .schedule-grid-status.running {

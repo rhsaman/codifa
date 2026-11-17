@@ -149,10 +149,11 @@ console.log('6) آیکن پیام کاربر → Regenerate (نه Retry):')
   check('دیگر title=Retry ندارد', !html.includes('title="Retry"'), html)
 }
 
-console.log('7) ریترای ساب‌ایجنت → مدل + تول‌ها، ارور فقط در تول‌کارت:')
+console.log('7) ریترای ساب‌ایجنتِ زنده → هیچ جزئیاتی در فوتر نیست، فقط Working:')
 {
   const msg = assistant({
     streaming: true,
+    workingStartedAt: Date.now() - 5_000,
     retry: {
       attempt: 1,
       maxAttempts: 10,
@@ -179,14 +180,16 @@ console.log('7) ریترای ساب‌ایجنت → مدل + تول‌ها، ا
     ],
   })
   const html = renderToString(<ChatMessageView message={msg as never} />)
-  check('اسم مدل ساب‌ایجنت رندر شد', html.includes('glm-4.6'), html)
-  check('ردیف تول‌ها رندر شد', html.includes('msg-retry-inline-tools'), html)
-  check('شمارش ×2 برای Read File هست', html.includes('×2'), html)
-  // خطا در خط جمع‌شده نمایش داده نمی‌شود (درخواست کاربر) اما از طریق
-  // کارت hover در دسترس است — وگرنه هیچ‌جا دیده نمی‌شد.
-  check('ردیف ارور رندر نشد', !html.includes('msg-retry-inline-reason'), html)
+  // The child's own details (model id, tool tally) stay on its delegation card
+  // in the transcript; the footer is a plain wait, never a status readout.
+  check('اسم مدل ساب‌ایجنت در فوتر نیست', !html.includes('glm-4.6'), html)
+  check('ردیف تول‌های ساب‌ایجنت در فوتر نیست', !html.includes('msg-retry-inline-tools'), html)
+  check('شمارش تول‌ها رندر نشد', !html.includes('×2'), html)
+  check('خط ارور رندر نشد', !html.includes('msg-retry-inline-reason'), html)
   check('عبارت switched model نیست', !html.includes('switched model'), html)
-  check('تول‌کارت full-error هست (خطا با hover دیده می‌شود)', html.includes('data-full-error'), html)
+  // A wait must still SAY it is working — the pill replaces the retry row.
+  check('فوتر پیل Working را نشان می‌دهد', html.includes('msg-thinking'), html)
+  check('متن پیل دقیقاً Working است', html.includes('>Working<'), html)
 }
 
 console.log('8) تسلیم ساب‌ایجنت (gaveUp) → ارور ترمینال می‌ماند:')
@@ -213,10 +216,11 @@ console.log('8) تسلیم ساب‌ایجنت (gaveUp) → ارور ترمین�
   check('ارور ترمینال دیده می‌شود', html.includes('error sending request'), html)
 }
 
-console.log('9) سوییچ مدل قبل از اولین تول (تالی خالی) → خطا فقط در تول‌کارت:')
+console.log('9) سوییچ مدل قبل از اولین تول (تالی خالی) → فوتر فقط Working:')
 {
   const msg = assistant({
     streaming: true,
+    workingStartedAt: Date.now() - 3_000,
     retry: {
       attempt: 1,
       maxAttempts: 10,
@@ -230,16 +234,31 @@ console.log('9) سوییچ مدل قبل از اولین تول (تالی خال
       inline: true,
     },
     // The sub-agent's FIRST LLM call failed: the run exists but has called no
-    // tools yet — the exact screenshot case where the error used to leak.
+    // tools yet — the exact screenshot case where the details used to leak.
     toolActivity: [{ tool: 'explore', status: 'running', children: [] }],
   })
   const html = renderToString(<ChatMessageView message={msg as never} />)
-  check('اسم مدل رندر شد', html.includes('cbai/deepseek-v4.1-flash'), html)
+  check('اسم مدل در فوتر نیست', !html.includes('cbai/deepseek-v4.1-flash'), html)
   check('ردیف ارور اصلاً رندر نشد', !html.includes('msg-retry-inline-reason'), html)
   check('ردیف تول‌های خالی رندر نشد', !html.includes('msg-retry-inline-tools'), html)
-  // خطا در خط دیده نمی‌شود ولی از طریق کارت hover در دسترس است — با این حال
-  // یک لبهٔ نردبانِ بدون هیچ اطلاعاتی دیگر، کاملاً بی‌صدا نیست.
-  check('تول‌کارت full-error هست (خطا فقط با hover)', html.includes('data-full-error'), html)
+  check('فوتر پیل Working را نشان می‌دهد', html.includes('msg-thinking'), html)
+  check('متن پیل دقیقاً Working است', html.includes('>Working<'), html)
+}
+
+console.log('10) پروگرس کامپکت روی پیامِ خطادار جلو می‌افتد (باگ «گاهی نیست»):')
+{
+  const msg = assistant({
+    error: true,
+    errorReason: 'provider rejected the request',
+    footerStatus: { kind: 'compact', text: 'summarizing', percent: 37 },
+  })
+  const html = renderToString(
+    <ChatMessageView message={msg as never} onResume={() => {}} />,
+  )
+  check('درصد ۳۷٪ دیده می‌شود', html.includes('37%'), html)
+  check('progressbar دارد', html.includes('progressbar'), html)
+  check('خطای پیام جای پروگرس را نگرفته', !html.includes('provider rejected'), html)
+  check('دکمهٔ Retry ندارد', !html.includes('msg-retry-inline-btn'), html)
 }
 
 if (failed > 0) {

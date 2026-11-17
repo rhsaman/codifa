@@ -174,6 +174,22 @@
     }
 
     #[test]
+    fn fs_read_opens_a_file_with_non_utf8_bytes() {
+        // A single invalid byte used to make `read_to_string` reject the WHOLE
+        // file, so the viewer showed "stream did not contain valid UTF-8"
+        // instead of the text. The bad byte must degrade to U+FFFD, not fail.
+        let root = temp_root("readlatin");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("latin.txt"), b"caf\xe9 latin-1 comment\nok\n").unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let got = fs_read(root_s.clone(), "latin.txt".into()).unwrap().unwrap();
+        let content = got["content"].as_str().expect("content must be a string");
+        assert!(content.contains("latin-1 comment"), "{content}");
+        assert!(content.contains("\u{fffd}"), "the bad byte must decode to U+FFFD: {content}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn image_data_url_is_cached_and_re_reads_a_changed_file() {
         let root = temp_root("imgcache");
         let src = root.join("a.png");

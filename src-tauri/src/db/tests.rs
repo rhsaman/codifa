@@ -346,3 +346,105 @@ fn user_doc_merge_and_replace() {
     assert_eq!(all[0].0, uid);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A FRAGMENT never deletes stored messages: a paged window, an unhydrated chat
+/// and a metadata-only row all leave the transcript exactly as it was.
+#[test]
+fn fragment_upsert_keeps_the_stored_transcript() {
+    let root = scratch("upsert-fragment");
+    let uid = default_user_id(&root).unwrap();
+    assert!(upsert_chat(&root, &body("c", 2.0, msgs(&[("user", "one"), ("assistant", "two")])), &uid)
+        .unwrap());
+
+    // The tail window the renderer holds after opening a chat (`bodyStart > 0`).
+    let mut window = body("c", 3.0, msgs(&[("assistant", "two")]));
+    window["bodyStart"] = serde_json::json!(1);
+    window["bodyTotal"] = serde_json::json!(2);
+    assert!(upsert_chat(&root, &window, &uid).unwrap());
+
+    // An index row: no `messages` key at all.
+    let mut index_row = body("c", 4.0, msgs(&[]));
+    index_row.as_object_mut().unwrap().remove("messages");
+    assert!(upsert_chat(&root, &index_row, &uid).unwrap());
+
+    // A row flagged unhydrated still carrying a stale partial list.
+    let mut unhydrated = body("c", 5.0, msgs(&[("user", "one")]));
+    unhydrated["hydrated"] = serde_json::json!(false);
+    assert!(upsert_chat(&root, &unhydrated, &uid).unwrap());
+
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    let contents: Vec<&str> = full["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["content"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(contents, vec!["one", "two"], "a fragment must never shrink the transcript");
+    assert_eq!(full["updatedAt"], serde_json::json!(5.0), "metadata still updates");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The full-body path still replaces the transcript, including a deliberate
+/// clear (`messages: []`).
+#[test]
+fn full_body_upsert_replaces_and_clears() {
+    let root = scratch("upsert-full");
+    let uid = default_user_id(&root).unwrap();
+    assert!(upsert_chat(&root, &body("c", 2.0, msgs(&[("user", "old")])), &uid).unwrap());
+    assert!(upsert_chat(&root, &body("c", 3.0, msgs(&[("user", "new")])), &uid).unwrap());
+
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(full["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(full["messages"][0]["content"], "new");
+
+    assert!(upsert_chat(&root, &body("c", 4.0, msgs(&[])), &uid).unwrap());
+    let cleared = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(cleared["messages"].as_array().unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A full body whose `bodyTotal` is stale (larger than the list it carries)
+/// still writes: the renderer caps compacted messages on the persisted copy, so
+/// comparing the total against the length would freeze the transcript forever.
+#[test]
+fn stale_body_total_still_writes() {
+    let root = scratch("upsert-stale-total");
+    let uid = default_user_id(&root).unwrap();
+    let mut row = body("c", 2.0, msgs(&[("user", "kept")]));
+    row["bodyTotal"] = serde_json::json!(9);
+    assert!(upsert_chat(&root, &row, &uid).unwrap());
+
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(full["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(full["messages"][0]["content"], "kept");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same person writing from two platforms is ONE customer, so their second
+/// thread is folded into the first: the transcript survives in order (no `seq`
+/// collision) and the emptied chat row is gone instead of lingering as an empty
+/// duplicate in the sidebar.
+#[test]
+fn merging_threads_keeps_both_transcripts_in_order() {
+    let root = scratch("merge-chats");
+    let uid = default_user_id(&root).unwrap();
+    assert!(upsert_chat(&root, &body("keep", 1.0, msgs(&[("user", "first")])), &uid).unwrap());
+    assert!(upsert_chat(&root, &body("drop", 2.0, msgs(&[("user", "second")])), &uid).unwrap());
+    append_message(&root, "drop", "assistant", "third", None).unwrap();
+
+    assert!(merge_chats(&root, "drop", "keep").unwrap());
+
+    let kept = chat_body(&root, "keep", None, None).unwrap().unwrap();
+    let texts: Vec<&str> = kept["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(texts, ["first", "second", "third"]);
+    assert!(chat_body(&root, "drop", None, None).unwrap().is_none());
+    // Merging a chat into itself, or one that is already gone, changes nothing.
+    assert!(!merge_chats(&root, "keep", "keep").unwrap());
+    assert!(!merge_chats(&root, "drop", "keep").unwrap());
+    let _ = std::fs::remove_dir_all(&root);
+}

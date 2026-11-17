@@ -1,9 +1,11 @@
-//! Telegram bridge: a background long-poll worker that turns Telegram messages
-//! into real agent turns.
+//! Bot bridge: a background long-poll worker per bot that turns messaging-app
+//! messages into real agent turns. Telegram and Bale (the Bot-API-compatible
+//! clone) are both personal remote-control bots; the customer-support bots
+//! (Social) share the same supervisor.
 //!
-//! The worker mirrors `scheduler::start_loop`: its own thread, its own Tokio
-//! runtime, and a config re-read on every iteration so enabling, disabling or
-//! rotating the token takes effect without restarting the app.
+//! The supervisor mirrors `scheduler::start_loop`: its own thread, its own
+//! Tokio runtime, and a reconcile pass every few seconds so enabling,
+//! disabling or rotating a bot takes effect without restarting the app.
 //!
 //! Security is deliberate: a Telegram account can only act after presenting a
 //! one-time code from Settings (see `links`), and every gate the agent raises is
@@ -16,10 +18,14 @@ pub mod commands;
 pub mod gates;
 pub mod links;
 pub mod media;
+pub mod platform;
 pub mod slash;
 pub mod turn;
 
+use platform::Platform;
+
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::Emitter;
@@ -28,10 +34,10 @@ use api::Api;
 use gates::Callback;
 
 /// Long-poll hold, in seconds. Telegram caps this at 50.
-const POLL_TIMEOUT_SECS: u32 = 30;
+pub(crate) const POLL_TIMEOUT_SECS: u32 = 30;
 
 /// Set once at startup; flipping it stops the worker without a restart.
-static STOP: AtomicBool = AtomicBool::new(false);
+pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 
 /// The settings block the worker reads. Every field is optional so a partial
 /// `telegram` object in settings.json can never break the loop.
@@ -41,10 +47,6 @@ pub fn config(data_root: &Path) -> Value {
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or(Value::Null);
     doc.get("telegram").cloned().unwrap_or(Value::Null)
-}
-
-fn enabled(cfg: &Value) -> bool {
-    cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The decrypted bot token, or empty when unset.
@@ -72,7 +74,7 @@ fn now_secs() -> u64 {
 }
 
 /// Start the bridge. Safe to call once at app startup; a second call is a no-op
-/// while the first worker is alive.
+/// while the first supervisor is alive.
 pub fn start(data_root: PathBuf) {
     STOP.store(false, Ordering::Relaxed);
     std::thread::spawn(move || {
@@ -80,93 +82,309 @@ pub fn start(data_root: PathBuf) {
             .worker_threads(2)
             .enable_all()
             .build()
-            .expect("telegram runtime");
+            .expect("bot bridge runtime");
         rt.block_on(async move {
-            // Offset lives only in memory: on restart Telegram replays the last
-            // day of updates, and re-answering an old message is worse than
-            // skipping one. `get_updates` is asked to drop the backlog first.
-            let mut offset: i64 = 0;
-            let mut first_pass = true;
-            // Token whose `/` menu was already published: Telegram keeps the
-            // list server-side, so re-sending it every poll would be pure noise.
-            // The key includes the COMMAND LIST too: an update that adds a
-            // command must publish it, otherwise the phone's `/` menu stays on
-            // the old set forever because the token never changed.
-            let mut registered_for = String::new();
+            // One long-poll task per ENABLED bot; the supervisor reconciles
+            // every few seconds, so a bot added, disabled or re-tokened in
+            // Settings applies without an app restart. The task map is keyed
+            // by platform+id+token-hash: a swapped token is a NEW key, so the
+            // stale poller is aborted and a fresh one takes the credential.
+            let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
             loop {
                 if STOP.load(Ordering::Relaxed) {
+                    for (_, h) in running.drain() {
+                        h.abort();
+                    }
                     return;
                 }
-                let cfg = config(&data_root);
-                let token = token_of(&cfg);
-                if !enabled(&cfg) || token.is_empty() {
+                // Single poller per bot token, across EVERY app instance: the
+                // desktop app and `codifa serve` are the same binary sharing
+                // one data root, and Telegram serves getUpdates to ONE
+                // consumer — two pollers conflict-fight forever ("terminated
+                // by other getUpdates request" every few seconds, measured on
+                // 16 Nov with the serve instance running beside the desktop
+                // app). Only the background OWNER (scheduler.rs's lock) may
+                // poll; a spectator drops its pollers and re-checks each
+                // reconcile pass, taking over when the owner's heartbeat goes
+                // stale (it died or froze).
+                if crate::scheduler::try_acquire_background_ownership(&data_root).is_some() {
+                    if !running.is_empty() {
+                        eprintln!(
+                            "[telegram] background ownership is another instance's — \
+                             stopping {} poller(s)",
+                            running.len()
+                        );
+                        for (_, h) in running.drain() {
+                            h.abort();
+                        }
+                    }
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     continue;
                 }
-                let api = Api::new(&token, &api_base(&cfg));
-                // Publish the `/` menu for this token. Without it Telegram has
-                // no command list and typing `/` shows nothing at all, even
-                // though every command already works. A failure retries on the
-                // next poll instead of blocking the loop.
-                //
-                // Both the table and its key are rebuilt per iteration: an
-                // install that starts with an empty list (or a bot whose menu
-                // was cleared from another client) must heal itself without an
-                // app restart, which is what a mount-time snapshot prevented.
-                let linked = linked_chat_ids(&data_root);
-                let mut menu_key = slash::commands(&data_root)
-                    .iter()
-                    .map(|(name, _)| name.clone())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                // A phone linked while the app runs needs its own scope
-                // published, so the linked chat ids belong in the key too.
-                for id in &linked {
-                    menu_key.push_str(&format!("|{id}"));
-                }
-                if registered_for != format!("{token}|{menu_key}") {
-                    if publish_menu(&api, &data_root, &linked).await.is_ok() {
-                        registered_for = format!("{token}|{menu_key}");
+                let cfg = config(&data_root);
+                let mut desired: HashMap<String, Value> = HashMap::new();
+                for bot in personal_bots(&cfg) {
+                    let token = bot
+                        .get("token")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    let enabled = bot
+                        .get("enabled")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if !enabled || token.is_empty() {
+                        continue;
                     }
+                    desired.insert(bot_key(&bot, &token), bot);
                 }
-                if first_pass {
-                    // Drop whatever queued up while the app was closed.
-                    if let Ok(pending) = api.get_updates(-1, 0).await {
-                        if let Some(last) = pending.last().and_then(|u| u.get("update_id")).and_then(Value::as_i64) {
-                            offset = last + 1;
+                // The Social support bots join the same reconciliation: one
+                // long-poll task per enabled bot, keyed `social:…` so the two
+                // kinds route to their own handlers below. The master switch
+                // (Settings → Social) pauses ALL of them at once — the stale
+                // pollers are aborted by the diff below.
+                if crate::social::enabled(&data_root) {
+                    for bot in crate::social::support_bots(&data_root) {
+                        let token = bot
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        let enabled = bot
+                            .get("enabled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !enabled || token.is_empty() {
+                            continue;
                         }
+                        let key = format!("social:{}", bot_key(&bot, &token));
+                        desired.insert(key, bot);
                     }
-                    first_pass = false;
                 }
-                match api.get_updates(offset, POLL_TIMEOUT_SECS).await {
-                    Ok(updates) => {
-                        for u in updates {
-                            if let Some(id) = u.get("update_id").and_then(Value::as_i64) {
-                                offset = id + 1;
-                            }
-                            // One task per update: with several desks linked,
-                            // one user's long agent turn must not starve the
-                            // other desks' messages and button presses. The
-                            // offset is bumped BEFORE the spawn, so a crash
-                            // mid-turn skips at most that one update (the
-                            // long-poll contract), never re-runs the whole
-                            // backlog.
-                            let task_data_root = data_root.clone();
-                            let task_api = api.clone_handle();
-                            let task_cfg = cfg.clone();
+                // Spawn the missing, abort the gone.
+                for (key, bot) in desired.iter() {
+                    if !running.contains_key(key) {
+                        let dr = data_root.clone();
+                        let b = bot.clone();
+                        let is_support = key.starts_with("social:");
+                        running.insert(
+                            key.clone(),
                             tokio::spawn(async move {
-                                handle_update(&task_data_root, &task_api, &task_cfg, u).await;
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[telegram] poll: {e}");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                if is_support {
+                                    crate::social::run_support_bot(dr, b).await;
+                                } else {
+                                    run_personal_bot(dr, b).await;
+                                }
+                            }),
+                        );
                     }
                 }
+                let stale: Vec<String> = running
+                    .keys()
+                    .filter(|k| !desired.contains_key(*k))
+                    .cloned()
+                    .collect();
+                for k in stale {
+                    if let Some(h) = running.remove(&k) {
+                        h.abort();
+                        // A support bot that vanished from the settings takes its
+                        // BUSINESS with it once no bot serves that business any
+                        // more: knowledge + customers + their notes die in one
+                        // transaction, so "remove business" really erases it.
+                        if let Some(bot_id) = k.strip_prefix("social:").and_then(|rest| {
+                            let mut parts = rest.split(':');
+                            let _platform = parts.next()?;
+                            parts.next()
+                        }) {
+                            if let Err(e) = crate::memory_store::unbind_bot(&data_root, bot_id) {
+                                eprintln!("[memory] unbind {bot_id}: {e}");
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             }
         });
     });
+}
+
+/// The identity a poll task runs under: platform + entry id + token hash.
+/// The hash makes a token rotation a NEW key even though the id is unchanged —
+/// the old poller dies holding the old credential instead of humming along.
+fn bot_key(bot: &Value, token: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut h);
+    format!(
+        "{}:{}:{:016x}",
+        bot.get("platform")
+            .and_then(Value::as_str)
+            .unwrap_or("telegram"),
+        bot.get("id").and_then(Value::as_str).unwrap_or("main"),
+        h.finish()
+    )
+}
+
+/// The personal bots list, migrating the flat pre-multi-bot block on the fly:
+/// `{enabled, token, …}` becomes one Telegram entry, so an existing install
+/// keeps working untouched and the first Settings save rewrites it in the
+/// list shape.
+pub(crate) fn personal_bots(cfg: &Value) -> Vec<Value> {
+    if let Some(list) = cfg.get("bots").and_then(Value::as_array) {
+        // Tokens arrive ENCRYPTED (the renderer encrypts every credential it
+        // persists): decrypt here, exactly like `social::support_bots`. Using
+        // the stored string verbatim sent `enc:v1:…` as a bot token — Telegram
+        // answered 404 Not Found on every poll and the bot sat silent.
+        let mut seen: Vec<String> = Vec::new();
+        let mut out: Vec<Value> = Vec::new();
+        for b in list {
+            let mut b = b.clone();
+            let enc = b
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let plain = crate::secrets::decrypt_at_rest(&enc);
+            // Two saved entries on ONE bot (a double save) would both long-poll
+            // the same token — Telegram serves getUpdates to ONE consumer, so
+            // the duplicates 409-fight and updates vanish. Keep the first.
+            if !plain.trim().is_empty() && seen.iter().any(|t| t == &plain) {
+                continue;
+            }
+            if !plain.trim().is_empty() {
+                seen.push(plain.clone());
+            }
+            if let Some(o) = b.as_object_mut() {
+                o.insert("token".into(), json!(plain));
+            }
+            out.push(b);
+        }
+        return out;
+    }
+    let token = cfg
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if token.trim().is_empty() {
+        return vec![];
+    }
+    vec![json!({
+        "id": "main",
+        "platform": "telegram",
+        // The legacy flat token is encrypted at rest like every credential.
+        "token": crate::secrets::decrypt_at_rest(token),
+        "enabled": cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+        "apiBase": cfg.get("apiBase").cloned().unwrap_or(Value::Null),
+    })]
+}
+
+/// The endpoint ONE bot entry talks to: its explicit override, else the
+/// platform default (Telegram's api.telegram.org / Bale's tapi.bale.ai).
+pub(crate) fn bot_api_base(bot: &Value) -> String {
+    bot.get("apiBase")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            Platform::parse(bot.get("platform").and_then(Value::as_str).unwrap_or(""))
+                .default_api_base()
+                .to_string()
+        })
+}
+
+/// One personal bot's long-poll loop — the former single-worker body,
+/// parameterized by its own token/endpoint. A personal bot is the owner's
+/// REMOTE CONTROL: it behaves exactly like a desktop turn and its chats land
+/// in the owner's own workspace.
+async fn run_personal_bot(data_root: PathBuf, bot: Value) {
+    let token = bot
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if token.trim().is_empty() {
+        return;
+    }
+    let api = Api::new(&token, &bot_api_base(&bot));
+    // Offset lives only in memory: on restart the platform replays the last
+    // day of updates, and re-answering an old message is worse than skipping
+    // one. `get_updates` is asked to drop the backlog first.
+    let mut offset: i64 = 0;
+    let mut first_pass = true;
+    // Token whose `/` menu was already published: the platform keeps the list
+    // server-side, so re-sending it every poll would be pure noise. The key
+    // includes the COMMAND LIST too: an update that adds a command must
+    // publish it, otherwise the phone's `/` menu stays on the old set forever
+    // because the token never changed.
+    let mut registered_for = String::new();
+    loop {
+        if STOP.load(Ordering::Relaxed) {
+            return;
+        }
+        let cfg = config(&data_root);
+        // Publish the `/` menu for this token. Without it the platform has no
+        // command list and typing `/` shows nothing at all, even though every
+        // command already works. A failure retries on the next poll instead
+        // of blocking the loop.
+        //
+        // Both the table and its key are rebuilt per iteration: an install
+        // that starts with an empty list (or a bot whose menu was cleared from
+        // another client) must heal itself without an app restart, which is
+        // what a mount-time snapshot prevented.
+        let linked = linked_chat_ids(&data_root);
+        let mut menu_key = slash::commands(&data_root)
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>()
+            .join(",");
+        // A phone linked while the app runs needs its own scope published, so
+        // the linked chat ids belong in the key too.
+        for id in &linked {
+            menu_key.push_str(&format!("|{id}"));
+        }
+        if registered_for != format!("{token}|{menu_key}") {
+            if publish_menu(&api, &data_root, &linked).await.is_ok() {
+                registered_for = format!("{token}|{menu_key}");
+            }
+        }
+        if first_pass {
+            // Drop whatever queued up while the app was closed.
+            if let Ok(pending) = api.get_updates(-1, 0).await {
+                if let Some(last) = pending.last().and_then(|u| u.get("update_id")).and_then(Value::as_i64) {
+                    offset = last + 1;
+                }
+            }
+            first_pass = false;
+        }
+        match api.get_updates(offset, POLL_TIMEOUT_SECS).await {
+            Ok(updates) => {
+                for u in updates {
+                    if let Some(id) = u.get("update_id").and_then(Value::as_i64) {
+                        offset = id + 1;
+                    }
+                    // One task per update: with several desks linked, one
+                    // user's long agent turn must not starve the other desks'
+                    // messages and button presses. The offset is bumped BEFORE
+                    // the spawn, so a crash mid-turn skips at most that one
+                    // update (the long-poll contract), never re-runs the whole
+                    // backlog.
+                    let task_data_root = data_root.clone();
+                    let task_api = api.clone_handle();
+                    let task_cfg = cfg.clone();
+                    tokio::spawn(async move {
+                        handle_update(&task_data_root, &task_api, &task_cfg, u).await;
+                    });
+                }
+            }
+            Err(e) => {
+                eprintln!("[bot] poll: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        }
+    }
 }
 
 /// Ask a running worker to stop (Settings → Telegram toggle off).
@@ -174,7 +392,7 @@ pub fn stop() {
     STOP.store(true, Ordering::Relaxed);
 }
 
-fn is_running() -> bool {
+pub(crate) fn is_running() -> bool {
     !STOP.load(Ordering::Relaxed)
 }
 
@@ -277,6 +495,8 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
             .await;
         // A plugin's own `/<slug>` command carries a prompt: run it as a real
         // turn so the bundle actually does its job instead of only greeting.
+        // A `/<plugin-slug>` entry also carries its bundle: the turn attaches
+        // the plugin's skills and connectors exactly like the desktop send.
         if let Some(prompt) = reply.prompt {
             run_message(
                 data_root,
@@ -288,13 +508,28 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
                 prompt,
                 link,
                 desk,
+                reply.skills,
+                reply.plugins,
             )
             .await;
         }
         return;
     }
 
-    run_message(data_root, api, cfg, user_id, chat_id, msg.clone(), text, link, desk).await;
+    run_message(
+        data_root,
+        api,
+        cfg,
+        user_id,
+        chat_id,
+        msg.clone(),
+        text,
+        link,
+        desk,
+        Vec::new(),
+        Vec::new(),
+    )
+    .await;
 }
 
 /// A plain message (text, photo, document or voice) becomes one agent turn.
@@ -312,6 +547,10 @@ async fn run_message(
     text: String,
     link: Value,
     desk: String,
+    // A `/<plugin-slug>` command attaches its bundle to the turn; a plain
+    // message carries none.
+    skills: Vec<String>,
+    plugins: Vec<String>,
 ) {
     let mut prompt = text.trim().to_string();
     let mut images: Vec<String> = Vec::new();
@@ -319,6 +558,7 @@ async fn run_message(
     // A spoken message is answered with a spoken reply: the medium the user
     // chose is the medium they get back. Nothing to configure.
     let mut spoken = false;
+
 
     // A voice note is transcribed with the SAME STT provider the composer uses.
     if let Some(voice) = msg.get("voice").or_else(|| msg.get("audio")) {
@@ -330,12 +570,20 @@ async fn run_message(
                         spoken = true;
                     }
                     Err(e) => {
-                        let _ = api.send_message(chat_id, &format!("🎙 {e}"), None).await;
+                        // The gateway's wording goes to the log; the person who
+                        // spoke sees a sentence they can act on.
+                        eprintln!("[telegram] stt: {e}");
+                        let _ = api
+                            .send_message(chat_id, crate::social::STT_NOT_HEARD, None)
+                            .await;
                         return;
                     }
                 },
                 Err(e) => {
-                    let _ = api.send_message(chat_id, &format!("🎙 دانلود ویس نشد: {e}"), None).await;
+                    eprintln!("[telegram] voice download: {e}");
+                    let _ = api
+                        .send_message(chat_id, crate::social::STT_NOT_HEARD, None)
+                        .await;
                     return;
                 }
             }
@@ -380,6 +628,99 @@ async fn run_message(
             .send_message(chat_id, "پیام خالی بود. متن، عکس، فایل یا ویس بفرستید.", None)
             .await;
         return;
+    }
+
+    // The owner answering an ESCALATED question from their personal bot (they
+    // tapped "answer here" on the notification): EVERY message — text, voice
+    // (transcribed above) or photo — goes straight to THAT customer thread:
+    // appended to the transcript, relayed to the customer, and accumulated in
+    // the link's draft. The mode stays open (long technical answers span many
+    // messages + screenshots) until the owner taps "پایان پاسخ" — which
+    // teaches the business — or "لغو", or types any slash command. The app
+    // path does the same for a reply typed there, so both surfaces match.
+    if let Some(target) = link
+        .get("answerFor")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| s.starts_with("soc-"))
+        .map(String::from)
+    {
+        eprintln!("[bot] owner answer → {target}: {prompt}");
+        if prompt.starts_with('/') {
+            // A slash command is the owner talking to THEIR bot again — bail
+            // out of answer mode and let the normal flow handle it.
+            let _ = links::update(data_root, user_id, json!({ "answerFor": "" }));
+        } else if crate::social::thread_mode(data_root, &target) == "auto" {
+            // AUTO: the owner's message INSTRUCTS the agent, and the AGENT's
+            // answer is what reaches the customer — identical to the app's
+            // Auto mode. (This branch used to relay the raw text, so an owner
+            // using Auto from their phone talked straight past their agent.)
+            // The photo / file / voice they attached travels WITH the
+            // instruction now: telling them to go re-send it in the app left
+            // the customer waiting for an answer to a message nobody saw.
+            if !prompt.is_empty() || !images.is_empty() || !attachments.is_empty() {
+                crate::social::owner_support_answer_with(
+                    data_root,
+                    &target,
+                    &prompt,
+                    images,
+                    attachments,
+                    spoken,
+                )
+                .await;
+            }
+            let _ = links::update(
+                data_root,
+                user_id,
+                json!({ "answerFor": target, "answerDraft": "" }),
+            );
+            return;
+        } else {
+            let mut draft = link
+                .get("answerDraft")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let first_part = draft.trim().is_empty();
+            if !prompt.is_empty() {
+                let _ = chat::append(data_root, "", &target, "user", &prompt, None);
+                crate::social::relay_to_customer(data_root, &target, &prompt).await;
+                if !draft.is_empty() {
+                    draft.push_str("\n");
+                }
+                draft.push_str(&prompt);
+            }
+            for path in images.iter().chain(attachments.iter()) {
+                if crate::social::relay_file_to_customer(
+                    data_root,
+                    &target,
+                    std::path::Path::new(path),
+                )
+                .await
+                {
+                    let _ = chat::append(
+                        data_root,
+                        "",
+                        &target,
+                        "user",
+                        "[پیوست ارسال شد به مشتری]",
+                        None,
+                    );
+                }
+            }
+            crate::social::emit_chat_changed(&target);
+            let _ = links::update(data_root, user_id, json!({ "answerFor": target, "answerDraft": draft }));
+            if first_part {
+                let _ = api
+                    .send_message(
+                        chat_id,
+                        &crate::social::answer_mode_prompt(data_root, &target),
+                        Some(crate::social::mode_keyboard(&target)),
+                    )
+                    .await;
+            }
+            return;
+        }
     }
 
     // The chat must exist before the turn writes to it.
@@ -437,6 +778,8 @@ async fn run_message(
         prompt.clone(),
         images,
         attachments,
+        skills,
+        plugins,
         tx,
     )
     .await;
@@ -449,11 +792,21 @@ async fn run_message(
     if !answer.trim().is_empty() {
         let _ = chat::append(data_root, &root, &chat_id_field, "assistant", &answer, None);
         emit_chat_changed(&root, &chat_id_field);
+        // Title the chat like the desktop would (shared ladder) — a phone-born
+        // chat must not stay "چت تلگرام" forever. Fire-and-forget: the reply
+        // goes out first, the title lands a moment later. Owned values move
+        // into the task — the borrow cannot outlive this function.
+        let t_root = data_root.to_path_buf();
+        let t_desk = desk.clone();
+        let t_ws = root.clone();
+        let t_chat = chat_id_field.clone();
+        let t_prompt = prompt.clone();
+        tokio::spawn(title_bot_chat(t_root, t_desk, t_ws, t_chat, t_prompt));
         // The stored transcript keeps `codifa-media://` (the desktop renders it
         // as a clickable chip), but Telegram cannot open that scheme: flatten
         // it for the phone and attach the REAL file underneath, so the reply is
         // the file the user asked for and not a dead link.
-        let files = media::answer_files(data_root, &desk, &chat_id_field, &answer);
+        let files = media::answer_files(data_root, &desk, &chat_id_field, &root, &answer);
         send_long(api, chat_id, &media::plain_refs(&answer)).await;
         send_files(api, chat_id, &files).await;
         // Answer in kind: a voice message gets a voice note too. `synthesize`
@@ -475,7 +828,7 @@ async fn run_message(
 /// A path in the text is useless on a phone, so the bytes themselves are sent.
 /// Anything over the Bot API's 50 MB cap, or a photo Telegram refuses, is
 /// reported by name instead of being dropped without a word.
-async fn send_files(api: &Api, chat_id: i64, files: &[std::path::PathBuf]) {
+pub(crate) async fn send_files(api: &Api, chat_id: i64, files: &[std::path::PathBuf]) {
     for path in files {
         let name = path
             .file_name()
@@ -522,10 +875,12 @@ async fn send_files(api: &Api, chat_id: i64, files: &[std::path::PathBuf]) {
 
 /// Notify the renderer that a chat body changed outside its own turn, so an
 /// open window refreshes that chat instead of showing a stale transcript.
-/// Web mode has no `AppHandle`, and the web panel reloads on its own, so this
-/// is a no-op there.
+/// Uses the handle mirrored at setup (`webmode::ui_app`), so this works on the
+/// DESKTOP too — a chat the bot created must appear in the sidebar live, not
+/// after a restart. Serve mode has no window and the web panel reloads on its
+/// own, so emitting there is harmless.
 fn emit_chat_changed(root: &str, chat_id: &str) {
-    if let Some(app) = crate::webmode::app() {
+    if let Some(app) = crate::webmode::ui_app() {
         let _ = app.emit(
             "telegram:chat",
             json!({ "root": root, "chatId": chat_id }),
@@ -546,7 +901,7 @@ fn title_of(prompt: &str) -> String {
 
 /// Telegram rejects a message longer than 4096 characters, so a long answer is
 /// split on paragraph boundaries.
-async fn send_long(api: &Api, chat_id: i64, text: &str) {
+pub(crate) async fn send_long(api: &Api, chat_id: i64, text: &str) {
     const LIMIT: usize = 3800;
     let escaped = gates::esc(text);
     if escaped.chars().count() <= LIMIT {
@@ -571,6 +926,116 @@ async fn send_long(api: &Api, chat_id: i64, text: &str) {
     }
 }
 
+/// Relay an agent answer produced on the DESKTOP (an app turn in a `tg-…`
+/// chat) back to the Telegram conversation it belongs to, so the phone sees
+/// the reply the same way it sees the bot's own. Best-effort: a bot that is
+/// disabled, unlinked, or unreachable simply skips the relay — the answer
+/// already lives in the chat row either way. The transcript itself is NOT
+/// touched here: the renderer persists app turns into the same DB the next
+/// Telegram turn reads its history from.
+pub async fn relay_app_answer(data_root: &Path, app_chat_id: &str, text: &str) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    // A Social support chat answers the CUSTOMER through its own bot; the
+    // personal path below answers the owner's linked phone.
+    if app_chat_id.starts_with("soc-") {
+        crate::social::relay_to_customer(data_root, app_chat_id, text).await;
+        // An app reply is ONE message: teach + clear the banner right away
+        // (the Telegram path accumulates parts and teaches on "پایان پاسخ").
+        crate::social::finish_owner_answer(data_root, app_chat_id, text);
+        return;
+    }
+    let Some(tg_chat) = links::telegram_chat_of(data_root, app_chat_id) else {
+        return;
+    };
+    let cfg = config(data_root);
+    let token = token_of(&cfg);
+    if token.is_empty() {
+        return;
+    }
+    let api = Api::new(&token, &api_base(&cfg));
+    send_long(&api, tg_chat, text).await;
+}
+
+/// Title a bot-created chat the way the desktop does: the SAME shared ladder
+/// (`appstate::generate_chat_title` behind `/chats/title`), resolved from the
+/// desk's settings instead of a renderer body. Runs once after the first
+/// exchange — best-effort, any failure keeps the initial title.
+pub(crate) async fn title_bot_chat(
+    data_root: std::path::PathBuf,
+    desk: String,
+    root: String,
+    chat_id: String,
+    first_message: String,
+) {
+    let Some(doc) = chat::load(&data_root, &root, &chat_id) else {
+        return;
+    };
+    // Only a FRESH chat (user + assistant = 2): an older conversation has its
+    // title, and one the owner renamed must never be overwritten.
+    let count = doc.get("messageCount").and_then(Value::as_u64).unwrap_or(0);
+    if count > 2 {
+        return;
+    }
+    let settings = crate::store::merged_desk_settings(&data_root, &desk);
+    let Ok(base) = turn::base_target(&settings, &doc) else {
+        return;
+    };
+    let body = crate::appstate::TitleBody {
+        provider: base.kind.clone(),
+        provider_id: base.provider_id.clone(),
+        api_keys: base.keys.clone(),
+        base_url: base.base_url.clone(),
+        model: base.model.clone(),
+        subagent_models: turn::settings_str_map(&settings, "subagentModels"),
+        subagent_thinking: turn::settings_str_map(&settings, "subagentThinking"),
+        tool_fallbacks: turn::settings_fallbacks(&settings),
+        providers: turn::providers_map(&settings),
+        model_reasoning: false,
+        text: first_message.chars().take(400).collect(),
+    };
+    let (title, _usage, _err) = crate::appstate::generate_chat_title(&body).await;
+    let Some(title) = title.filter(|t| !t.trim().is_empty()) else {
+        return;
+    };
+    if crate::db::patch_chat(&data_root, &chat_id, &json!({ "title": title })).unwrap_or(false) {
+        emit_chat_changed(&root, &chat_id);
+    }
+}
+
+/// Enter answer mode for one customer thread in the mode the owner picked:
+/// persist it on both surfaces (the link drives the relay, `social` drives the
+/// app's Auto/Manual chip) and reply with the keyboard plus the prompt that
+/// matches it, so the owner always knows what their next message will do.
+async fn enter_answer_mode(
+    data_root: &Path,
+    api: &Api,
+    user_id: i64,
+    chat_id: i64,
+    cb_id: &str,
+    soc_chat: &str,
+    mode: &str,
+) {
+    crate::social::set_thread_mode(data_root, soc_chat, mode);
+    let _ = links::update(
+        data_root,
+        user_id,
+        json!({ "answerFor": soc_chat, "answerDraft": "", "answerMode": mode }),
+    );
+    let _ = api
+        .answer_callback_query(cb_id, Some(if mode == "manual" { "حالت دستی" } else { "حالت خودکار" }))
+        .await;
+    let _ = api
+        .send_message(
+            chat_id,
+            &crate::social::answer_mode_prompt(data_root, soc_chat),
+            Some(crate::social::mode_keyboard(soc_chat)),
+        )
+        .await;
+}
+
 /// A button press: resolve a gate, or pick a workspace/chat.
 async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
     let Some(cb_id) = cb.get("id").and_then(Value::as_str) else {
@@ -592,12 +1057,71 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
         .and_then(Value::as_i64)
         .unwrap_or(chat_id);
 
+    eprintln!("[bot] callback from {user_id}: {data}");
     if !links::is_linked(data_root, user_id) {
+        eprintln!("[bot] callback dropped: {user_id} not linked");
         let _ = api.answer_callback_query(cb_id, Some("این حساب وصل نیست")).await;
         return;
     }
 
     match gates::parse_callback(data) {
+        // Aim THIS account's personal bot at a customer thread: the next
+        // message the owner types becomes the escalated question's answer —
+        // relayed to the customer, taught to the business, banner cleared.
+        Callback::AnswerSoc(soc_chat) => {
+            eprintln!("[bot] answer mode ON → {soc_chat}");
+            let _ = links::update(
+                data_root,
+                user_id,
+                json!({ "answerFor": soc_chat, "answerDraft": "" }),
+            );
+            let _ = api.answer_callback_query(cb_id, Some("حالا پاسخ را بنویسید")).await;
+            let _ = api
+                .send_message(
+                    chat_id,
+                    &crate::social::answer_mode_prompt(data_root, &soc_chat),
+                    Some(crate::social::mode_keyboard(&soc_chat)),
+                )
+                .await;
+        }
+        // AUTO: what the owner types next INSTRUCTS the agent, and the agent's
+        // own answer is what reaches the customer — the same semantics the
+        // app's per-thread `social.mode = auto` has.
+        Callback::AnswerSocAuto(soc_chat) => {
+            enter_answer_mode(data_root, api, user_id, chat_id, cb_id, &soc_chat, "auto").await;
+        }
+        // MANUAL: the owner's text IS the answer and goes out as-is.
+        Callback::AnswerSocManual(soc_chat) => {
+            enter_answer_mode(data_root, api, user_id, chat_id, cb_id, &soc_chat, "manual").await;
+        }
+        Callback::AnswerSocEnd(soc_chat) => {
+            let draft = links::get(data_root, user_id)
+                .and_then(|l| l.get("answerDraft").and_then(Value::as_str).map(String::from))
+                .unwrap_or_default();
+            crate::social::finish_owner_answer(data_root, &soc_chat, &draft);
+            let _ = links::update(
+                data_root,
+                user_id,
+                json!({ "answerFor": "", "answerDraft": "" }),
+            );
+            let _ = api.answer_callback_query(cb_id, Some("ثبت شد")).await;
+            let _ = api
+                .edit_message_text(chat_id, message_id, "✅ پاسخ ثبت شد — کسب‌وکار یاد گرفت.", None)
+                .await;
+        }
+        Callback::AnswerSocCancel(_soc_chat) => {
+            // Nothing to undo on the thread itself — the parts that already
+            // went out stay; only the answer mode (and its draft) is dropped.
+            let _ = links::update(
+                data_root,
+                user_id,
+                json!({ "answerFor": "", "answerDraft": "" }),
+            );
+            let _ = api.answer_callback_query(cb_id, Some("لغو شد")).await;
+            let _ = api
+                .edit_message_text(chat_id, message_id, "✖️ حالت پاسخ لغو شد.", None)
+                .await;
+        }
         Callback::Allow(gate) => {
             let ok = crate::agent::deliver_answer(&gate, gates::permission_answer(true));
             let _ = api
@@ -669,6 +1193,67 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
                 .send_message(chat_id, &format!("✅ چت فعال شد: <b>{}</b>", gates::esc(&title)), None)
                 .await;
         }
+        Callback::ModelHome => {
+            let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
+            let link = links::get(data_root, user_id).unwrap_or(Value::Null);
+            let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
+            let app_chat = link.get("chat").and_then(Value::as_str).unwrap_or_default().to_string();
+            let current = chat::load(data_root, &root, &app_chat)
+                .and_then(|d| d.get("model").and_then(Value::as_str).map(String::from))
+                .unwrap_or_default();
+            let (text, kb) = slash::model_home_view(data_root, &desk, &current);
+            let _ = api.edit_message_text(chat_id, message_id, &text, Some(kb)).await;
+        }
+        Callback::ModelPage(pidx, page) => {
+            let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
+            let link = links::get(data_root, user_id).unwrap_or(Value::Null);
+            let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
+            let app_chat = link.get("chat").and_then(Value::as_str).unwrap_or_default().to_string();
+            let current = chat::load(data_root, &root, &app_chat)
+                .and_then(|d| d.get("model").and_then(Value::as_str).map(String::from))
+                .unwrap_or_default();
+            let Some((text, kb)) = slash::model_page_view(data_root, &desk, pidx, page, &current)
+            else {
+                // The provider list changed between open and tap.
+                let _ = api
+                    .answer_callback_query(cb_id, Some("این لیست منقضی شده — /model را دوباره بزنید"))
+                    .await;
+                return;
+            };
+            let _ = api.edit_message_text(chat_id, message_id, &text, Some(kb)).await;
+        }
+        Callback::ModelRecent(idx) => {
+            let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
+            match slash::model_recent_at(data_root, &desk, idx) {
+                Some((pid, model)) => {
+                    pin_model_choice(data_root, api, chat_id, user_id, format!("{pid}/{model}"))
+                        .await;
+                }
+                None => {
+                    let _ = api
+                        .send_message(chat_id, "این لیست منقضی شده — /model را دوباره بزنید.", None)
+                        .await;
+                }
+            }
+        }
+        Callback::Model(pidx, midx) => {
+            let _ = api.answer_callback_query(cb_id, None).await;
+            let desk = links::user_of(data_root, user_id, "");
+            match slash::model_pick_at(data_root, &desk, pidx, midx) {
+                Some((pid, model)) => {
+                    pin_model_choice(data_root, api, chat_id, user_id, format!("{pid}/{model}"))
+                        .await;
+                }
+                None => {
+                    let _ = api
+                        .send_message(chat_id, "این لیست منقضی شده — /model را دوباره بزنید.", None)
+                        .await;
+                }
+            }
+        }
         Callback::NewChat => {
             let _ = api.answer_callback_query(cb_id, None).await;
             let desk = links::user_of(data_root, user_id, "");
@@ -678,7 +1263,7 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
                 let _ = api.send_message(chat_id, "اول یک ورک‌اسپیس انتخاب کنید: /workspaces", None).await;
                 return;
             }
-            let doc = chat::create(data_root, &root, &desk, "چت تلگرام", "", "", "build");
+            let doc = slash::create_chat_with_recent_default(data_root, &root, &desk);
             let id = doc.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
             let _ = links::update(data_root, user_id, json!({ "chat": id }));
             let _ = api
@@ -707,6 +1292,8 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
                     prompt,
                     link,
                     desk,
+                    reply.skills,
+                    reply.plugins,
                 )
                 .await;
             }
@@ -715,6 +1302,32 @@ async fn handle_callback(data_root: &Path, api: &Api, cb: &Value) {
             let _ = api.answer_callback_query(cb_id, None).await;
         }
     }
+}
+
+/// Pin a model chosen from a `/model` button: the chat's model when a chat is
+/// selected (the same fields the typed `/model <name>` writes), plus the pick
+/// remembered on the link so a fresh `/new` can start there.
+async fn pin_model_choice(
+    data_root: &Path,
+    api: &Api,
+    chat_id: i64,
+    user_id: i64,
+    pair: String,
+) {
+    let link = links::get(data_root, user_id).unwrap_or(Value::Null);
+    let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
+    let app_chat = link.get("chat").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !root.trim().is_empty() && !app_chat.trim().is_empty() {
+        let _ = slash::set_model(data_root, &root, &app_chat, &pair);
+    }
+    let _ = links::update(data_root, user_id, json!({ "model": pair }));
+    let _ = api
+        .send_message(
+            chat_id,
+            &format!("✅ مدل این چت شد: <code>{}</code>", gates::esc(&pair)),
+            None,
+        )
+        .await;
 }
 
 /// Pull option `idx` out of an ask card rendered by `gates::ask_text`
@@ -733,13 +1346,31 @@ fn pick_option(body: &str, idx: usize) -> String {
 /// Live status for the Settings panel.
 pub fn status(data_root: &Path) -> Value {
     let cfg = config(data_root);
-    let has_token = !token_of(&cfg).is_empty();
+    let bots: Vec<Value> = personal_bots(&cfg)
+        .iter()
+        .map(|b| {
+            json!({
+                "id": b.get("id").and_then(Value::as_str).unwrap_or("main"),
+                "platform": b.get("platform").and_then(Value::as_str).unwrap_or("telegram"),
+                "enabled": b.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect();
+    let any_live = personal_bots(&cfg).iter().any(|b| {
+        b.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+            && !b.get("token")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+    });
     json!({
-        "enabled": enabled(&cfg),
-        "hasToken": has_token,
-        "running": is_running() && enabled(&cfg) && has_token,
+        "enabled": any_live,
+        "hasToken": !token_of(&cfg).is_empty() || any_live,
+        "running": is_running() && any_live,
         "botUsername": cfg.get("botUsername").and_then(Value::as_str).unwrap_or(""),
         "links": links::list(data_root),
+        "bots": bots,
         "checkedAt": now_secs(),
     })
 }
@@ -785,7 +1416,7 @@ pub async fn save_token(
 
 impl Api {
     /// A cheap handle clone for the gate-forwarding task.
-    fn clone_handle(&self) -> Api {
+    pub(crate) fn clone_handle(&self) -> Api {
         Api::new(self.token(), self.base())
     }
 }

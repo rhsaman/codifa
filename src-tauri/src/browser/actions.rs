@@ -203,11 +203,13 @@ pub fn screenshot(chat_id: &str) -> Value {
             // synchronously before the capture).
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
+        // The panel only ever wants the current viewport, so no clip: the
+        // request itself is the shared one (see `capture`).
         let res = cdp_calls(
             &tab_for_call,
             vec![(
                 "Page.captureScreenshot",
-                json!({"format": "jpeg", "quality": SCREENSHOT_QUALITY}),
+                capture::capture_params(None, capture::CAPTURE_JPEG_QUALITY),
             )],
         )?;
         Ok(res
@@ -454,6 +456,10 @@ pub fn set_viewport(width: u32, height: u32, chat_id: &str) -> Value {
     ) {
         Ok(_) => {
             store_viewport(&chat, (w, h));
+            // A frame cached at the OLD size would be served next and drawn at
+            // the new one (a half-filled, black-edged page). Drop it so the
+            // panel's next poll seeds a fresh capture at the new size.
+            drop_frame(&tab.target_id);
             json!({"ok": true, "width": w, "height": h})
         }
         Err(e) => json!({"ok": false, "error": e}),
@@ -586,6 +592,18 @@ pub(crate) mod driver_hooks {
         super::ua_override(&version).map(|ua| (ua, super::consistency_js()))
     }
 
+    /// Whether `target` is one of THIS chat's pages (its tabs and their
+    /// popups). `browser_tabs` uses it so a chat never sees, selects or closes
+    /// another chat's tabs in the shared browser.
+    pub(crate) fn owns(chat: &str, target: &str) -> bool {
+        super::owns(chat, target)
+    }
+
+    /// The emulated viewport the panel shows for this chat's tab.
+    pub(crate) fn viewport(chat: &str) -> Option<(u32, u32)> {
+        super::existing_tab(chat).map(|t| t.viewport)
+    }
+
     /// Normalized chat key.
     pub(crate) fn chat_key(chat: &str) -> String {
         super::normalize_chat(chat)
@@ -611,6 +629,7 @@ pub(crate) mod driver_hooks {
     /// Point the chat's registered tab at `target` (the panel and the driver
     /// must never disagree about which page the chat is on).
     pub(crate) fn set_target(chat: &str, target: &str) {
+        super::claim(chat, target);
         if let Ok(mut tabs) = super::TABS.lock() {
             if let Some((_, tab)) = tabs.iter_mut().find(|(k, _)| k == chat) {
                 tab.target_id = target.to_string();

@@ -64,7 +64,7 @@ export function DocFileChips({ paths }: { paths: string[] }) {
   return (
     <div className="msg-attachments" dir="ltr">
       {paths.map((p) => (
-        <FileChip key={p} path={p} display={attachmentBasename(p)} />
+        <FileChip key={p} icon path={p} display={attachmentBasename(p)} />
       ))}
     </div>
   );

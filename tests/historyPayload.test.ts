@@ -87,8 +87,8 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
   const results = act.results as Array<{ content?: string }>
   check('results trimmed to the 2 rows the recap reads', results.length === 2)
   check(
-    'each result content capped at 400',
-    results.every((r) => (r.content ?? '').length === 400),
+    'each result content capped at 1000 (RECAP_RESULT_ROW_CHARS)',
+    results.every((r) => (r.content ?? '').length === 1_000),
   )
   check('resultText capped at 8000', (act.resultText as string).length === 8_000)
   const args = act.args as Record<string, string>

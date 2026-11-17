@@ -47,6 +47,278 @@ pub(crate) const MAX_AGENTS: usize = 16;
 /// model carries on every round, not a document library.
 pub(crate) const MAX_PROMPT_CHARS: usize = 8000;
 
+/// Ids Codifa itself owns: `browser`/`computer` are driven by the browser and
+/// desktop sub-agents, `explore` is the builtin research agent. A user row may
+/// never take one — the delegation table would carry two tools of the same name
+/// and providers reject the request.
+const RESERVED_AGENT_IDS: [&str; 3] = ["browser", "computer", "explore"];
+
+/// The personal settings key the user's own rows live under.
+const CUSTOM_AGENTS_KEY: &str = "customSubagents";
+
+/// The rows of the user's own list — the ones the Settings form and
+/// `manage_subagent` both edit. A fresh read from disk on every call, because
+/// the list is shared with an open Settings panel.
+pub fn custom_rows(data_root: &Path) -> Vec<Value> {
+    crate::store::merged_settings(data_root, None)
+        .get(CUSTOM_AGENTS_KEY)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn row_text(row: &Value, key: &str) -> String {
+    row.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn row_id(row: &Value) -> String {
+    let id = row_text(row, "id");
+    if id.is_empty() {
+        agent_slug(&row_text(row, "name"))
+    } else {
+        id
+    }
+}
+
+/// `tools` arrives either as a real array or as the comma list the model wrote
+/// out of habit — both mean the same narrowing.
+fn row_tools(args: &Value) -> Vec<String> {
+    let split = |raw: &str| -> Vec<String> {
+        raw.split([',', '،'])
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    match args.get("tools") {
+        Some(Value::Array(items)) => split(
+            &items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<&str>>()
+                .join(","),
+        ),
+        Some(Value::String(raw)) => split(raw),
+        _ => Vec::new(),
+    }
+}
+
+/// A row runs on the research tool set unless the caller names one of the two
+/// driven kinds — a row cannot invent a third.
+fn row_kind(args: &Value) -> &'static str {
+    match args.get("kind").and_then(Value::as_str).unwrap_or("") {
+        "browser" => "browser",
+        "computer" => "computer",
+        _ => "research",
+    }
+}
+
+/// Every rule a row must satisfy. `self_index` is the row being edited, so an
+/// update may keep its own id.
+fn validate_row(rows: &[Value], row: &Value, self_index: Option<usize>) -> Result<(), String> {
+    let name = row_text(row, "name");
+    if name.is_empty() {
+        return Err("a sub-agent needs a name — give it one (`name`).".into());
+    }
+    let prompt = row_text(row, "prompt");
+    if prompt.is_empty() {
+        return Err(format!(
+            "`{name}` needs a prompt: the standing role it plays every round."
+        ));
+    }
+    if prompt.chars().count() > MAX_PROMPT_CHARS {
+        return Err(format!(
+            "that prompt is longer than {MAX_PROMPT_CHARS} characters — it rides on \
+             every round, so shorten it."
+        ));
+    }
+    let id = row_id(row);
+    if id.is_empty() {
+        return Err("that name has no usable characters for an id — use letters or digits.".into());
+    }
+    if RESERVED_AGENT_IDS.contains(&id.as_str()) {
+        return Err(format!(
+            "`{id}` is reserved: it belongs to a built-in sub-agent ({}). Pick another name.",
+            RESERVED_AGENT_IDS.join(", ")
+        ));
+    }
+    if rows
+        .iter()
+        .enumerate()
+        .any(|(i, r)| Some(i) != self_index && row_id(r) == id)
+    {
+        return Err(format!(
+            "a sub-agent with the id `{id}` already exists — use `action: update` to change it."
+        ));
+    }
+    Ok(())
+}
+
+/// Index of the row an update/delete names, by id and — as a fallback — by name.
+fn locate_row(rows: &[Value], id: &str, name: &str) -> Result<usize, String> {
+    let wanted = agent_slug(if id.is_empty() { name } else { id });
+    if wanted.is_empty() {
+        return Err("say which sub-agent: pass its `id` (or its name).".into());
+    }
+    rows.iter()
+        .position(|r| row_id(r) == wanted || agent_slug(&row_text(r, "name")) == wanted)
+        .ok_or_else(|| {
+            let known: Vec<String> = rows.iter().map(|r| format!("`{}`", row_id(r))).collect();
+            let known = if known.is_empty() {
+                "none".to_string()
+            } else {
+                known.join(", ")
+            };
+            format!("no sub-agent matches `{wanted}`. Known ids: {known}.")
+        })
+}
+
+/// Pure half of `manage_subagent`: the next rows for one action, or the reason
+/// it cannot happen. No disk, no store — which is what makes the caps and the
+/// reserved ids testable.
+pub fn apply_admin(action: &str, args: &Value, mut rows: Vec<Value>) -> Result<Vec<Value>, String> {
+    let action = action.trim().to_ascii_lowercase();
+    let id = row_text(args, "id");
+    let name = row_text(args, "name");
+    match action.as_str() {
+        "list" => Ok(rows),
+        "create" | "add" => {
+            if rows.len() >= MAX_AGENTS {
+                return Err(format!(
+                    "there are already {MAX_AGENTS} sub-agents — delete one before creating another."
+                ));
+            }
+            let slug = agent_slug(if id.is_empty() { &name } else { &id });
+            let row = json!({
+                "id": slug,
+                "name": name,
+                "description": row_text(args, "description"),
+                "prompt": row_text(args, "prompt"),
+                "tools": row_tools(args),
+                "plugins": [],
+                "kind": row_kind(args),
+            });
+            validate_row(&rows, &row, None)?;
+            rows.push(row);
+            Ok(rows)
+        }
+        "update" | "edit" => {
+            let index = locate_row(&rows, &id, &name)?;
+            if RESERVED_AGENT_IDS.contains(&row_id(&rows[index]).as_str()) {
+                return Err(format!(
+                    "`{}` is a built-in sub-agent — it cannot be edited.",
+                    row_id(&rows[index])
+                ));
+            }
+            let mut row = rows[index].clone();
+            let patch = args.as_object().cloned().unwrap_or_default();
+            for (key, value) in patch {
+                match key.as_str() {
+                    // The id is the delegation tool name: an update never renames
+                    // it, or a chat that already called `agent__<id>` breaks.
+                    "id" | "action" => {}
+                    "tools" => row["tools"] = json!(row_tools(args)),
+                    "kind" => row["kind"] = json!(row_kind(args)),
+                    "name" | "description" | "prompt" => {
+                        if let Some(v) = value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                            row[key.as_str()] = json!(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            validate_row(&rows, &row, Some(index))?;
+            rows[index] = row;
+            Ok(rows)
+        }
+        "delete" | "remove" => {
+            let index = locate_row(&rows, &id, &name)?;
+            if RESERVED_AGENT_IDS.contains(&row_id(&rows[index]).as_str()) {
+                return Err(format!(
+                    "`{}` is a built-in sub-agent — it cannot be deleted.",
+                    row_id(&rows[index])
+                ));
+            }
+            rows.remove(index);
+            Ok(rows)
+        }
+        other => Err(format!(
+            "unknown action `{other}` — use list, create, update or delete."
+        )),
+    }
+}
+
+/// The list as the model (or the chat transcript) reads it.
+pub fn describe_rows(rows: &[Value]) -> String {
+    if rows.is_empty() {
+        return "No sub-agents are defined yet.".into();
+    }
+    let lines: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let id = row_id(r);
+            let reserved = if RESERVED_AGENT_IDS.contains(&id.as_str()) {
+                " (builtin)"
+            } else {
+                ""
+            };
+            let when = row_text(r, "description");
+            if when.is_empty() {
+                format!("- `{id}`{reserved} — {}", row_text(r, "name"))
+            } else {
+                format!("- `{id}`{reserved} — {}: {when}", row_text(r, "name"))
+            }
+        })
+        .collect();
+    format!(
+        "{}\n\n{}/{MAX_AGENTS} used.",
+        lines.join("\n"),
+        rows.len()
+    )
+}
+
+fn persist_rows(data_root: &Path, rows: &[Value]) -> Result<(), String> {
+    let user = crate::db::default_user_id(data_root)?;
+    let mut incoming = serde_json::Map::new();
+    incoming.insert(CUSTOM_AGENTS_KEY.to_string(), Value::Array(rows.to_vec()));
+    crate::db::merge_user_doc(data_root, &user, &incoming)
+}
+
+/// One `manage_subagent` call: read, validate, persist, and hand back the rows
+/// so the renderer can replace its list without a reload.
+pub fn manage(data_root: &Path, action: &str, args: &Value) -> Result<(Value, String), String> {
+    let action = action.trim().to_ascii_lowercase();
+    let current = custom_rows(data_root);
+    if action.is_empty() || action == "list" {
+        return Ok((
+            Value::Array(current.clone()),
+            describe_rows(&current),
+        ));
+    }
+    let id_text = row_text(args, "id");
+    let name_text = row_text(args, "name");
+    let target = agent_slug(if id_text.is_empty() { &name_text } else { &id_text });
+    let next = apply_admin(&action, args, current)?;
+    persist_rows(data_root, &next)?;
+    let done = match action.as_str() {
+        "create" | "add" => {
+            let row = next.last().cloned().unwrap_or(Value::Null);
+            let id = row_id(&row);
+            format!(
+                "Created `{id}` ({}). It is delegable as `agent__{id}` from the next message on.",
+                row_text(&row, "name")
+            )
+        }
+        "update" | "edit" => format!("Updated the sub-agent `{target}`."),
+        _ => format!("Deleted `{target}`. {} sub-agent(s) left.", next.len()),
+    };
+    Ok((Value::Array(next.clone()), format!("{done}\n\n{}", describe_rows(&next))))
+}
+
+
 /// Split `---…---` frontmatter from the body. Returns `(yaml, body)`.
 fn split_frontmatter(raw: &str) -> (String, String) {
     let Some(rest) = raw.strip_prefix("---") else {

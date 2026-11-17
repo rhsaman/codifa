@@ -26,8 +26,34 @@ pub fn edit_file(
         return Err("old_string and new_string are identical".into());
     }
     let target = resolve_safe(root, path, true, permit)?;
+    // An empty old_string is the CREATE form: on a missing file it writes
+    // new_string as the whole content; on an existing file it is refused.
+    // Traced (mvxsy14e): the model tried to create fold_tests.rs by editing it
+    // and hit a bare "file not found" / "os error 2" that said nothing about
+    // either the rule or the alternative, so a round went to re-guessing.
+    if old_string.is_empty() {
+        if target.exists() {
+            return Err(format!(
+                "old_string is empty but {path} already exists — an empty old_string only \
+                 CREATES a missing file; send the exact text to replace, or use write_file \
+                 to overwrite it"
+            ));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("cannot create parent dir: {e}"))?;
+        }
+        fs::write(&target, new_string).map_err(|e| format!("cannot write file: {e}"))?;
+        return Ok(format!(
+            "Successfully created {path} ({} bytes).",
+            new_string.len()
+        ));
+    }
     if !target.exists() {
-        return Err("file not found".into());
+        return Err(format!(
+            "cannot edit {path}: the file does not exist. Create it first — `write_file` \
+             with the whole content, or ONE edit_file whose old_string is \"\" and \
+             new_string is the whole content."
+        ));
     }
     if target.is_dir() {
         return Err("path is a directory".into());
@@ -46,6 +72,17 @@ pub fn edit_file(
         ));
     }
     if occurrences > 1 && !replace_all {
+        if old_string.trim().is_empty() {
+            // A blank-line anchor cannot be disambiguated by more blank lines
+            // (traced: `"\n\n"` matched 466 spots in a 10,787-line test file);
+            // the site windows below still show where the blanks sit.
+            return Err(format!(
+                "old_string is whitespace-only and matches {occurrences} blank-line spots — \
+                 adding more blank lines cannot make it unique; include the adjacent \
+                 NON-blank line(s) in old_string, or pass replace_all=true{}",
+                ambiguous_hint(&content, old_string)
+            ));
+        }
         return Err(format!(
             "old_string appears {occurrences} times — include more surrounding lines to make it unique, or pass replace_all=true{}",
             ambiguous_hint(&content, old_string)

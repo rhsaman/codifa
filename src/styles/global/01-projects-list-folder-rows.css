@@ -730,6 +730,36 @@ body.coder-resizing .terminal-panel {
   white-space: nowrap;
 }
 
+/* Social (Telegram) chip for chats the bot minted (`tg-…` ids): sits right
+   after the title so a Telegram conversation is recognizable at a glance —
+   same trailing-badge slot as the streaming/unread dots. */
+.chat-item-src {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-inline-start: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  line-height: 1.7;
+  letter-spacing: 0.02em;
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 14%, transparent);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.chat-item-src svg {
+  flex: 0 0 auto;
+}
+
+.chat-item-src-label {
+  /* The row stays LTR (see the title-row comment): the label keeps one
+     fixed reading order for both Persian and English titles. */
+  direction: ltr;
+}
+
 /* Live streaming dot for chats whose agent is working in the background. */
 .chat-item-streaming {
   width: 8px;
@@ -2721,4 +2751,40 @@ body.coder-resizing .terminal-panel {
   align-items: center;
   flex: 0 0 auto;
   -webkit-app-region: no-drag;
+}
+/* Social business bucket in the workspace list: the chip after the label so
+   a business named like a folder never reads as one. */
+.sidebar-group-social {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9px;
+  letter-spacing: 0.02em;
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 14%, transparent);
+  white-space: nowrap;
+  user-select: none;
+}
+
+/* Businesses section (below the workspaces): a labelled divider + the
+   people-icon rows. Business rows keep the folder-row layout but read in
+   the Social (link) color, never the folder accent. */
+.sidebar-biz-section {
+  margin-top: 10px;
+}
+
+.sidebar-biz-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px 6px;
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  user-select: none;
+}
+
+.sidebar-biz-folder .sidebar-group-icon {
+  opacity: 0.9;
 }

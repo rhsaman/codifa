@@ -30,6 +30,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:app": "bash scripts/dev-app.sh",
     "dev:web": "vite --mode webonly",
     "dev:agent": "vite --mode webonly --port 5174 --strictPort",
     "typecheck": "tsc --noEmit -p tsconfig.json",
@@ -42,6 +43,8 @@
     "clean": "node -e \"import('fs').then(f=>f.rmSync('src-tauri/target',{recursive:true,force:true}))\"",
     "signing:export": "bash scripts/export-signing-cert.sh",
     "dist": "npm run tauri build",
+    "vendor:ffmpeg": "node scripts/fetch-ffmpeg.mjs",
+    "pretauri": "node scripts/fetch-ffmpeg.mjs",
     "dist:mac": "npm run tauri build -- --target aarch64-apple-darwin",
     "dist:win": "npm run tauri build -- --target x86_64-pc-windows-msvc",
     "dist:linux": "npm run tauri build",

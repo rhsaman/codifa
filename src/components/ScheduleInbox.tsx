@@ -13,6 +13,7 @@ import { ChatBubble } from "./ChatBubble";
 import { SelectionToolbar, useFloatingSelection } from "./SelectionToolbar";
 import { requestReplyQuote } from "../lib/chatQuote";
 import { formatNextRunFa, runStatusFa } from "./SchedulePanel";
+import { OwnerQuestions } from "./OwnerQuestions";
 import type { ScheduleRun, ScheduledTask } from "../types";
 
 /** مجموع توکن یک ران از روی usage ثبت‌شده (input+output)؛ ۰ یعنی بدون مصرف ثبت‌شده. */
@@ -211,6 +212,9 @@ function GridCard({
         )}
         {unseen === 0 && lastRun && lastRun.status === "error" && (
           <span className="schedule-grid-status error">{runStatusFa(lastRun.status)}</span>
+        )}
+        {unseen === 0 && lastRun && lastRun.status === "partial" && (
+          <span className="schedule-grid-status partial">{runStatusFa(lastRun.status)}</span>
         )}
         {tokens > 0 && (
           <span className="schedule-grid-count" title={`${tokens} tokens`}>
@@ -676,14 +680,24 @@ export function ScheduleInbox() {
         </div>
         <div ref={pageRef} className="schedule-inbox-page" onScroll={onChatScroll}>
           {!detail ? (
-            // GRID: کارت هر تسک + کارت اجراهای حذف‌شده‌ها
-            schedules.length === 0 && orphanRuns.length === 0 ? (
-              <div className="schedule-runs-empty">No scheduled tasks yet</div>
-            ) : (
-              <div className="schedule-inbox-grid">
-                {gridItems.map((it) => it.el)}
-              </div>
-            )
+            // GRID: سؤال‌های منتظرِ صاحب کسب‌وکار + کارت هر تسک + کارت
+            // اجراهای حذف‌شده‌ها.
+            <>
+              {/* The owner's notification surface lives INSIDE the grid arm
+                  rather than beside it: a pending question belongs to a CUSTOMER
+                  chat, so it must never sit above a task's own run thread
+                  (`detail`) — those two lists are unrelated. Keeping it in the
+                  same branch as the grid makes that impossible by construction,
+                  instead of relying on a sibling condition staying in sync. */}
+              <OwnerQuestions />
+              {schedules.length === 0 && orphanRuns.length === 0 ? (
+                <div className="schedule-runs-empty">No scheduled tasks yet</div>
+              ) : (
+                <div className="schedule-inbox-grid">
+                  {gridItems.map((it) => it.el)}
+                </div>
+              )}
+            </>
           ) : orphanView ? (
             // DETAIL: اجراهای تسک‌های حذف‌شده
             <div className="schedule-inbox-runs">

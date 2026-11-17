@@ -354,8 +354,14 @@ fn list_screens() -> Result<Outcome, String> {
                 text.push_str(&format!("  …and {} more\n", windows.len() - MAX_LISTED_WINDOWS));
             }
         }
-        Ok(_) => text.push_str("\nNo visible windows found.\n"),
-        Err(e) => text.push_str(&format!("\nWindow list unavailable: {e}\n")),
+        Ok(_) => {
+            text.push_str("\nNo visible windows found.\n");
+            text.push_str(&screen::window_diagnostics());
+        }
+        Err(e) => {
+            text.push_str(&format!("\nWindow list unavailable: {e}\n"));
+            text.push_str(&screen::window_diagnostics());
+        }
     }
     Ok(Outcome { text, shots: Vec::new() })
 }
@@ -397,7 +403,8 @@ fn screenshot(args: &Value) -> Result<Outcome, String> {
             })
             .ok_or_else(|| {
                 format!(
-                    "no visible window matches {needle:?}; call list_screens to see what is open"
+                    "no visible window matches {needle:?}; call list_screens to see what is open\n{}",
+                    screen::window_diagnostics()
                 )
             })?;
         // Raise first: a window behind another one is captured as covered.

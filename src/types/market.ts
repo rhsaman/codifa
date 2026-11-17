@@ -122,7 +122,9 @@ export interface ScheduledTask {
 export interface ScheduleRun {
   id: string
   schedule_id: string
-  status: 'running' | 'done' | 'error'
+  /** `partial`: کار واقعی انجام شده ولی مدل خودش اعلام کرده یک مرحله شکست
+   *  یا تأییدنشده مانده (قرارداد RUN-STATUS بک‌اند). */
+  status: 'running' | 'done' | 'error' | 'partial'
   output?: string
   error?: string
   started_at: number

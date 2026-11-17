@@ -468,7 +468,14 @@ fn bench_codifa(task: &Task, model: &str) -> Result<RunMetrics, String> {
         // The bench IS a headless caller (no SSE client) — same shape as the
         // scheduler's requests.
         headless: true,
+        headless_banner: None,
+        chat_only: false,
+        max_tokens: None,
+        // A bench turn has no renderer message id to checkpoint under.
+        turn_id: String::new(),
         history: vec![],
+        // The bench always starts a cold turn: no interrupted run to resume.
+        restart: true,
         system_prompt: String::new(),
         system_suffix: String::new(),
         skills: vec![],
@@ -501,6 +508,8 @@ fn bench_codifa(task: &Task, model: &str) -> Result<RunMetrics, String> {
         video_model: String::new(),
         video_fallbacks: vec![],
         subagent_tools: vec![],
+        // The bench runs the builtin research set only — never user profiles.
+        allow_subagents: false,
         compact_at_percent: 0,
         fallback_provider: String::new(),
         fallback_model: String::new(),

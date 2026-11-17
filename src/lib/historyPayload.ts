@@ -13,9 +13,10 @@
 //
 // The caps below MIRROR `history_recap`, so the model's input stays
 // byte-identical: the recap truncates `args` to the first 200 chars of its
-// serialization and each results[].content to 400, so sending more than that
-// could never reach the model anyway. Cutting a string's TAIL cannot change
-// those first 200 chars, which is why this projection is lossless.
+// serialization and each results[].content to RECAP_RESULT_ROW_CHARS, so
+// sending more than that could never reach the model anyway. Cutting a string's
+// TAIL cannot change those first 200 chars, which is why this projection is
+// lossless.
 
 import type { ChatMessage, ToolActivity } from '../types'
 
@@ -24,10 +25,11 @@ import type { ChatMessage, ToolActivity } from '../types'
 const ARG_STRING_CAP = 400
 /** `history_recap` reads at most the first 2 result rows... */
 const RESULT_ROWS = 2
-/** ...and at most 400 chars of each row's `content`. */
-const RESULT_CONTENT_CAP = 400
+/** ...and at most RECAP_RESULT_ROW_CHARS (1000) of each row's `content`. */
+const RESULT_CONTENT_CAP = 1_000
 /** `history_recap` caps resultText at RECAP_EXPLORE_CHARS (8000) for
- *  explore/task and 400 for every other tool; 8000 keeps both cases exact. */
+ *  explore/task and RECAP_RESULT_CHARS (4000) for every other tool; 8000 keeps
+ *  both cases exact. */
 const RESULT_TEXT_CAP = 8_000
 
 export interface HistoryToolEntry {

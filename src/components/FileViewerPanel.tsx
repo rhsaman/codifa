@@ -55,10 +55,6 @@ function PdfViewer({ base64, title }: { base64: string; title?: string }) {
   );
 }
 
-/** Never paint more than this many characters of ONE file: a multi-megabyte
- *  log would freeze the tab. Copy keeps the FULL text. */
-const FILE_RENDER_CAP = 400_000;
-
 /** "Open in" destinations. `inapp` keeps the file here (a terminal tab in the
  *  right pane, no other app involved); VS Code keeps its own path and
  *  `default` goes to the OS handler. */
@@ -106,11 +102,6 @@ const GRID_EXTS = new Set(["xlsx", "xlsm", "xls", "csv"]);
 /** Extensions read as plain text via /doc/read (no styled HTML available).
  *  PPTX has no HTML renderer either — its slides come back as plain text. */
 const DOC_TEXT_EXTS = new Set(["doc", "pptx", "md"]);
-/** Viewer reads bypass the agent's 24k context cap — a repo README outgrows
- *  it and the panel shows the text to the user, not to a model. 2M chars is
- *  far past any real document while still sparing the markdown renderer. */
-const VIEWER_DOC_CHARS = 2_000_000;
-
 /** Strip HTML tags for search matching (row HTML -> plain text). */
 function stripSheetTags(html: string): string {
   return html.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"');
@@ -711,12 +702,12 @@ export function FileViewerPanel({
             DOC_TEXT_EXTS.has(ext) ? "text" : "html",
             {
               ...(SHEET_EXTS.has(ext) && sheet.trim() ? { sheet: sheet.trim() } : {}),
-              maxChars: VIEWER_DOC_CHARS,
+              maxChars: 0,
             },
           );
           if (!alive) return;
           if (doc.error && ext === "csv") {
-            const fallback = await readDocumentText(root || "", absPath, "text", { maxChars: VIEWER_DOC_CHARS });
+            const fallback = await readDocumentText(root || "", absPath, "text", { maxChars: 0 });
             if (!alive) return;
             if (fallback.content != null) {
               setState({ loading: false, content: fallback.content });
@@ -798,42 +789,17 @@ export function FileViewerPanel({
 
   const content = state.content ?? "";
   const binary = content.includes("\u0000");
-  const capped = content.length > FILE_RENDER_CAP;
-  const shown = capped ? content.slice(0, FILE_RENDER_CAP) : content;
+  const shown = content;
   const lines = useMemo(() => (binary ? [] : shown.split("\n")), [shown, binary]);
   const highlighted = useMemo(
     () => (binary ? [] : getHighlightedLines(shown, ext)),
     [shown, ext, binary],
   );
-  // Virtualized text grid: only a window around the scroll position paints,
-  // so a 400k-char log never mounts thousands of rows. No timers — the
-  // window follows the body's own scroll event, and docRev drives refetch.
-  const ROW_H = 20;
-  const WINDOW_ROWS = 250;
-  const [viewTop, setViewTop] = useState(0);
   // Reset scroll only when switching files — live content refreshes must
   // preserve the user's scroll position instead of jumping back to the top.
   useEffect(() => {
-    setViewTop(0);
     bodyRef.current?.scrollTo?.(0, 0);
   }, [absPath]);
-  const totalRows = lines.length;
-  // Small/medium files render fully so text selection never loses its
-  // anchor nodes to virtualization (unmounting collapses the selection
-  // and makes the highlight look like it jumps to the whole line).
-  const useVirtual = totalRows > 1000;
-  const startRow = useVirtual ? Math.max(0, Math.floor(viewTop / ROW_H) - 20) : 0;
-  const endRow = useVirtual ? Math.min(totalRows, startRow + WINDOW_ROWS) : totalRows;
-  const topPad = useVirtual ? startRow * ROW_H : 0;
-  const bottomPad = useVirtual ? Math.max(0, (totalRows - endRow) * ROW_H) : 0;
-  // Deep-linked line must be inside the mounted window, otherwise the
-  // scroll-to-line query below finds nothing (virtualized rows don't exist).
-  useEffect(() => {
-    if (fileLine && fileLine > 0 && totalRows > 0) {
-      const targetTop = Math.max(0, (fileLine - 60) * ROW_H);
-      setViewTop((prev) => (Math.abs(prev - targetTop) > ROW_H ? targetTop : prev));
-    }
-  }, [fileLine, totalRows]);
 
   // Scroll to (and flash) the requested line once the body has painted.
   useEffect(() => {
@@ -948,8 +914,7 @@ export function FileViewerPanel({
   useEffect(() => {
     if (!isGridSearch && activeTextLine != null) {
       const el = bodyRef.current?.querySelector<HTMLElement>(`[data-line="${activeTextLine}"]`);
-      if (!el) setViewTop(Math.max(0, (activeTextLine - 60) * ROW_H));
-      else el.scrollIntoView({ block: "center" });
+      el?.scrollIntoView({ block: "center" });
     }
   }, [activeTextLine, isGridSearch]);
   const stepMatch = (dir: 1 | -1) => {
@@ -1300,12 +1265,6 @@ export function FileViewerPanel({
       )}
       {extNote && <div className="file-viewer-note">⚠ {extNote}</div>}
       {binary && <div className="file-viewer-note">Binary file — no text preview.</div>}
-      {capped && (
-        <div className="file-viewer-note">
-          Showing the first {FILE_RENDER_CAP.toLocaleString()} characters — the
-          full file is {content.length.toLocaleString()} characters.
-        </div>
-      )}
       {state.imageData && (
         <div className="file-viewer-image">
           <img src={state.imageData} alt={fileBasename(filePath)} />
@@ -1363,11 +1322,9 @@ export function FileViewerPanel({
             </div>
           </div>
         ) : (
-        <div className="file-viewer-body" ref={bodyRef} dir="ltr" style={{ direction: "ltr" }} onScroll={(e) => setViewTop(e.currentTarget.scrollTop)}>
+        <div className="file-viewer-body" ref={bodyRef} dir="ltr" style={{ direction: "ltr" }}>
           <pre className="file-viewer-pre hljs">
-            {topPad > 0 && <span className="fv-pad" aria-hidden="true" style={{ height: topPad }} />}
-            {lines.slice(startRow, endRow).map((_, k) => {
-              const i = startRow + k;
+            {lines.map((_, i) => {
               const n = i + 1;
               const isSearchCurrent = activeTextLine === n;
               // Frozen-range tint: the native Selection moves into the popup
@@ -1393,13 +1350,7 @@ export function FileViewerPanel({
                 </span>
               );
             })}
-            {bottomPad > 0 && <span className="fv-pad" aria-hidden="true" style={{ height: bottomPad }} />}
           </pre>
-          {useVirtual && (
-            <div className="file-viewer-note">
-              Virtualized: showing rows {startRow + 1}–{endRow} of {totalRows} — scroll to load more.
-            </div>
-          )}
         </div>
         )
       )}

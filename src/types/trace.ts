@@ -79,7 +79,7 @@ export interface LspStatus {
 }
 
 export interface SidecarEvent {
-  kind: 'text' | 'thinking' | 'tool' | 'tool_result' | 'tool_output' | 'diff' | 'turn_diff' | 'error' | 'done' | 'usage' | 'retry' | 'retry_giveup' | 'compact' | 'compact_start' | 'compact_progress' | 'compact_failed' | 'plan' | 'plan_card' | 'artifact' | 'edit_target' | 'mode_changed' | 'ctx_parts' | 'permission' | 'ask' | 'skill' | 'mcp' | 'mcp_loaded' | 'steer_applied' | 'steer_interrupt' | 'steer_dropped' | 'status' | 'keepalive'
+  kind: 'text' | 'thinking' | 'tool' | 'tool_result' | 'tool_output' | 'diff' | 'turn_diff' | 'error' | 'done' | 'usage' | 'retry' | 'retry_giveup' | 'compact' | 'compact_start' | 'compact_progress' | 'compact_failed' | 'plan' | 'plan_card' | 'artifact' | 'edit_target' | 'mode_changed' | 'ctx_parts' | 'permission' | 'ask' | 'skill' | 'mcp' | 'mcp_loaded' | 'subagents' | 'steer_applied' | 'steer_interrupt' | 'steer_dropped' | 'status' | 'keepalive'
   /** Status stage (e.g. 'lsp' for language-server install/update progress). */
   stage?: string
   /** edit_target: what an update session pins on the composer badge (the
@@ -96,6 +96,9 @@ export interface SidecarEvent {
   status?: 'error' | 'done' | 'denied'
   /** Per-call correlation id pairing a 'tool' event with its 'tool_result'. */
   call_id?: number
+  /** 1-based model round (turn step) the tool call was issued in. Lets the
+   *  trace header say how many steps a run spanned. */
+  step?: number
   /** Number of recent turns the backend preserved verbatim on a 'compact'
    *  event, so the frontend folds exactly the same older turns. */
   keep?: number

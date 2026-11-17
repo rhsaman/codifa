@@ -123,6 +123,7 @@
             ]}),
             None,
             None,
+            None,
         )
         .unwrap();
         assert!(out.contains("[1/2] update_plan"), "{out}");
@@ -215,7 +216,7 @@
                 {"tool": "shell", "args": {"command": "echo second-alias"}}
             ]
         });
-        let out = dispatch_bounded(base, "batch_search", &args, None, None).unwrap();
+        let out = dispatch_bounded(base, "batch_search", &args, None, None, None).unwrap();
         assert!(!out.contains("is not a batch tool"), "both names must resolve: {out}");
         assert!(out.contains("hello-alias"), "the resolved command really ran: {out}");
         assert!(out.contains("second-alias"), "and so did the second one: {out}");
@@ -239,7 +240,7 @@
             {"tool": "read", "args": {"filePath": "missing-string-ops.txt"}}
         ])
         .to_string();
-        let out = dispatch_bounded(base, "batch_search", &json!({"ops": inner}), None, None).unwrap();
+        let out = dispatch_bounded(base, "batch_search", &json!({"ops": inner}), None, None, None).unwrap();
         assert!(!out.contains("ops must be"), "the string form is parsed, not refused: {out}");
         assert!(out.contains("from-string-ops"), "the op really ran: {out}");
         assert!(out.contains("[1/2]") && out.contains("[2/2]"), "both ops kept: {out}");
@@ -1760,6 +1761,101 @@ token mid 3
         });
         let err = dispatch(root, "edit_file", &args, None).unwrap_err();
         assert!(err.contains("no edit applied"), "{err}");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// An empty old_string CREATES a missing file; on an existing file it is
+    /// refused with the reason. Traced (mvxsy14e): the model wanted
+    /// `#[path = "fold_tests.rs"] mod fold_tests;` plus the new file itself and
+    /// sent `old_string:""` — the batch died on a bare "No such file or
+    /// directory (os error 2)" and more rounds went to re-guessing the shape.
+    #[test]
+    fn edit_file_with_empty_old_string_creates_a_missing_file() {
+        let tmp = std::env::temp_dir().join(format!("codifa-edit-create-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = tmp.to_str().unwrap();
+
+        // Single form: empty old_string + missing file = creation, parents included.
+        let msg = edit_file(root, "new_dir/nested/g.txt", "", "hello\n", false, None).unwrap();
+        assert!(msg.contains("Successfully created"), "{msg}");
+        assert_eq!(
+            fs::read_to_string(tmp.join("new_dir/nested/g.txt")).unwrap(),
+            "hello\n"
+        );
+
+        // Empty old_string on an EXISTING file names the conflict instead of
+        // the old "appears N times" nonsense on an empty needle.
+        let err = edit_file(root, "new_dir/nested/g.txt", "", "x", false, None).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+
+        // Batch form: the missing file is created by the empty-old entry; a
+        // follow-up text edit in the same batch cannot match and says why.
+        let args = json!({
+            "edits": [
+                { "path": "fresh.txt", "old_string": "", "new_string": "body\n" },
+                { "path": "fresh.txt", "old_string": "body", "new_string": "BODY" }
+            ]
+        });
+        let msg = dispatch(root, "edit_file", &args, None).unwrap();
+        assert!(msg.contains("PARTIAL creation"), "{msg}");
+        assert!(msg.contains("CREATED by an earlier empty-old_string entry"), "{msg}");
+        assert_eq!(fs::read_to_string(tmp.join("fresh.txt")).unwrap(), "body\n");
+
+        // A missing file with NO creation entry refuses in words, not with the
+        // raw OS error the old fs::metadata path surfaced.
+        let err = dispatch(
+            root,
+            "edit_file",
+            &json!({ "path": "ghost.txt", "edits": [{ "old_string": "x", "new_string": "y" }] }),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(err.contains("write_file"), "{err}");
+        assert!(!err.contains("os error"), "{err}");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A whitespace-only old_string on an existing file must say WHY it can
+    /// never be unique — blank lines disambiguate nothing. Traced
+    /// (mvxsy14e): `old_string:"\n\n"` matched 466 blank-line spots in a
+    /// 10,787-line test file and burned every entry of its batch.
+    #[test]
+    fn whitespace_only_old_string_names_the_real_problem() {
+        let tmp = std::env::temp_dir().join(format!("codifa-edit-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = tmp.to_str().unwrap();
+        fs::write(tmp.join("ws.txt"), "a\n\n\n\nb\n").unwrap();
+
+        // Batch path.
+        let args = json!({
+            "path": "ws.txt",
+            "edits": [{ "old_string": "\n\n", "new_string": "\n" }]
+        });
+        let err = dispatch(root, "edit_file", &args, None).unwrap_err();
+        assert!(err.contains("whitespace-only"), "{err}");
+        assert!(err.contains("NON-blank"), "{err}");
+        assert!(err.contains("2 blank-line spots"), "{err}");
+
+        // Single-file path.
+        let err = edit_file(root, "ws.txt", "\n\n", "\n", false, None).unwrap_err();
+        assert!(err.contains("whitespace-only"), "{err}");
+        assert!(err.contains("NON-blank"), "{err}");
+
+        // The traced two-file shape itself: one real file failing, one missing
+        // file — each refusal names its own fix, no "os error 2" anywhere.
+        let args = json!({
+            "edits": [
+                { "path": "ws.txt", "old_string": "\n\n", "new_string": "\n" },
+                { "path": "ghost.txt", "old_string": "x", "new_string": "y" }
+            ]
+        });
+        let err = dispatch(root, "edit_file", &args, None).unwrap_err();
+        assert!(err.contains("no edit applied to any file"), "{err}");
+        assert!(err.contains("ghost.txt: cannot edit ghost.txt: the file does not exist"), "{err}");
+        assert!(!err.contains("os error"), "{err}");
         fs::remove_dir_all(&tmp).ok();
     }
 

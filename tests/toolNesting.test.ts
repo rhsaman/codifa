@@ -4,6 +4,7 @@ import type { SidecarEvent, ToolActivity } from '../src/types.ts'
 import {
   appendBranchNarration,
   applyToolEvent,
+  hasRunningSubagent,
   latestNarrationLine,
   resolveToolResult,
 } from '../src/lib/toolActivity.ts'
@@ -181,6 +182,29 @@ const resultEvent = (over: Partial<SidecarEvent>): SidecarEvent =>
   // A re-emit must not wipe the log.
   acts = applyToolEvent(acts, toolEvent({ tool: 'agent__browser', branch: 3, call_id: 30 }))
   check('re-emit preserves narration', acts[0].narration?.startsWith('Opening the profile…') === true, acts[0].narration)
+}
+
+// 12) The footer's Working pill must read a plain "Working" while a sub-agent
+//     runs: its own tool details belong to its card, never to the pill. The
+//     predicate must know every delegation name (custom `agent__<id>` too), so
+//     a bare "explore" check would leak them back into the footer.
+{
+  let acts: ToolActivity[] = []
+  acts = applyToolEvent(acts, toolEvent({ tool: 'explore', branch: 0, call_id: 40 }))
+  check('running explore counts as a running sub-agent', hasRunningSubagent(acts))
+  acts = resolveToolResult(
+    acts,
+    resultEvent({ tool: 'explore', branch: 0, call_id: 40, status: 'done' }),
+  )
+  check('a finished sub-agent stops the flag', !hasRunningSubagent(acts))
+
+  const custom = applyToolEvent([], toolEvent({ tool: 'agent__browser', branch: 1, call_id: 41 }))
+  check('a running custom sub-agent counts too', hasRunningSubagent(custom))
+
+  const plain = applyToolEvent([], toolEvent({ tool: 'read', call_id: 42 }))
+  check('a plain running tool is not a sub-agent', !hasRunningSubagent(plain))
+  check('no activity list is not a sub-agent', !hasRunningSubagent(undefined))
+  check('an empty list is not a sub-agent', !hasRunningSubagent([]))
 }
 
 if (failed > 0) {

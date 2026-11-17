@@ -63,22 +63,14 @@ pub async fn users_add(app: AppHandle, name: String, color: Option<String>) -> O
 /// - schedules owned by this desk, with their run history
 /// - vector-db indexes for every workspace this desk registered
 ///
-/// `delete_files` (OPT-IN, the hub asks with an unchecked checkbox) ALSO
-/// deletes the registered workspace FOLDERS from disk. Guards: a folder
-/// still registered by ANOTHER user is skipped (shared projects survive), as
-/// are the home directory (and anything containing it) and the data root —
-/// deleting one user must never be able to nuke the machine.
+/// The registered workspace FOLDERS on disk are NEVER touched: deleting a
+/// desk is an app-data operation, and the user's actual project code must
+/// survive no matter what was checked or asked.
 /// The FILESYSTEM side of a desk deletion — everything the per-chat cascade
 /// does not cover: the desk's uploads, its Telegram link, the schedules it
-/// owned (with run history), the vector-db indexes of its workspaces and —
-/// OPT-IN — the registered project folders themselves. Called AFTER the DB
-/// rows are gone, so `all_user_docs` already excludes the deleted desk.
-pub(crate) fn delete_user_files(
-    data_root: &std::path::Path,
-    user_id: &str,
-    ws_roots: &[String],
-    delete_files: bool,
-) {
+/// owned (with run history) and the vector-db indexes of its workspaces —
+/// ALL inside the data root. Called AFTER the DB rows are gone.
+pub(crate) fn delete_user_files(data_root: &std::path::Path, user_id: &str, ws_roots: &[String]) {
     // App-generated per-desk files: the Telegram attachments' uploads dir.
     let _ = std::fs::remove_dir_all(data_root.join("uploads").join(user_id.trim()));
 
@@ -98,7 +90,8 @@ pub(crate) fn delete_user_files(
     }
 
     // Vector-db indexes for this desk's workspaces (same cleanup the
-    // workspace-delete route runs).
+    // workspace-delete route runs). The workspace folders themselves are
+    // deliberately NOT touched — they are the user's real project code.
     let vdb = data_root.join("vector-db");
     for r in ws_roots {
         let slug = crate::plans::workspace_slug_for_root(r);
@@ -115,53 +108,10 @@ pub(crate) fn delete_user_files(
             }
         }
     }
-
-    // OPT-IN: the registered project folders themselves.
-    if delete_files {
-        // A folder another user still registers must survive.
-        let shared: Vec<String> = crate::db::all_user_docs(data_root)
-            .unwrap_or_default()
-            .into_iter()
-            .flat_map(|(_, doc)| {
-                doc.get("workspaces")
-                    .and_then(Value::as_array)
-                    .map(|list| {
-                        list.iter()
-                            .filter_map(|w| {
-                                w.get("root").and_then(Value::as_str).map(str::trim)
-                            })
-                            .filter(|s| !s.is_empty())
-                            .map(String::from)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-        let home = dirs::home_dir();
-        for r in ws_roots {
-            let p = std::path::Path::new(r);
-            if shared.iter().any(|s| s == r) {
-                continue;
-            }
-            if let Some(h) = &home {
-                // The user's home, or any ancestor of it (/, /Users, …):
-                // deleting those would take the machine with them.
-                if p == h || h.starts_with(p) {
-                    continue;
-                }
-            }
-            if p == data_root || data_root.starts_with(p) {
-                continue;
-            }
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(p);
-            }
-        }
-    }
 }
 
 #[tauri::command]
-pub async fn users_remove(app: AppHandle, user_id: String, delete_files: Option<bool>) -> bool {
+pub async fn users_remove(app: AppHandle, user_id: String) -> bool {
     let data_root = root(&app);
     tauri::async_runtime::spawn_blocking(move || {
         // Snapshot the desk's registered workspace roots BEFORE anything is
@@ -182,6 +132,18 @@ pub async fn users_remove(app: AppHandle, user_id: String, delete_files: Option<
             })
             .unwrap_or_default();
 
+        // The uploads/media files the desk's transcripts reference must be
+        // snapshotted BEFORE remove_user drops the rows — the cascade runs
+        // afterwards, when the DB no longer remembers the chats.
+        let doomed = crate::db::user_chat_ids(&data_root, &user_id);
+        let refs = crate::db::chat_file_refs(&data_root, &doomed);
+        // A customer thread keeps its notes under the CUSTOMER's key, not under
+        // the workspace root, so the workspace purge inside `remove_user` cannot
+        // see them. This runs BEFORE the rows die: forget_chat resolves the
+        // thread's bot and customer to find the right notes.
+        for cid in &doomed {
+            let _ = crate::memory_store::forget_chat(&data_root, cid);
+        }
         let removed = match crate::db::remove_user(&data_root, &user_id) {
             Ok(ids) => ids,
             Err(_) => return false,
@@ -189,7 +151,8 @@ pub async fn users_remove(app: AppHandle, user_id: String, delete_files: Option<
         for cid in &removed {
             crate::appstate::cleanup_deleted_chat(&data_root, cid);
         }
-        delete_user_files(&data_root, &user_id, &ws_roots, delete_files.unwrap_or(false));
+        crate::appstate::delete_chat_refs_from_disk(&data_root, &refs);
+        delete_user_files(&data_root, &user_id, &ws_roots);
 
         // If the signed-in desk was just deleted, fall back to the hub.
         if crate::db::current_user_id(&data_root) == user_id {
@@ -216,9 +179,9 @@ mod tests {
     }
 
     /// The filesystem cascade: uploads, the bound Telegram link, owned
-    /// schedules, vector-db indexes and (opt-in) the workspace folders all
-    /// die with the desk — while another user's link, schedule, uploads and
-    /// folder survive untouched.
+    /// schedules and vector-db indexes die with the desk — while another
+    /// user's link, schedule and uploads survive untouched. The registered
+    /// workspace FOLDER (the user's real project code) is never deleted.
     #[test]
     fn delete_user_files_removes_everything_the_desk_owned() {
         let root = scratch("cascade");
@@ -286,7 +249,7 @@ mod tests {
 
         let mut roots = Vec::new();
         roots.push(ws_root.to_string_lossy().into_owned());
-        delete_user_files(&root, &uid, &roots, true);
+        delete_user_files(&root, &uid, &roots);
 
         assert!(!up.exists(), "the desk's uploads die with it");
         assert!(up_other.exists(), "another desk's uploads survive");
@@ -304,7 +267,12 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert!(vdb_left.is_empty(), "the desk's index died: {vdb_left:?}");
-        assert!(!ws_root.exists(), "the opt-in workspace folder is deleted");
+        assert!(
+            ws_root.exists(),
+            "the workspace folder is the user's real project code — NEVER deleted"
+        );
+        std::fs::write(ws_root.join("code.rs"), "fn main() {}").unwrap();
+        assert!(ws_root.join("code.rs").exists());
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&ws_root);

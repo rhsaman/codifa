@@ -45,7 +45,7 @@ fn open_fresh(data_root: &Path) -> rusqlite::Result<Connection> {
 ///
 /// Poison-tolerant lock access: a panic inside a previous caller's closure
 /// must not take the whole store down (the same rule `store.rs` follows).
-fn with_conn<T>(
+pub(crate) fn with_conn<T>(
     data_root: &Path,
     f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
 ) -> Result<T, String> {
@@ -141,6 +141,94 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             meta       TEXT NOT NULL DEFAULT '{}',
             PRIMARY KEY (chat_id, seq)
         );
+
+        -- A BUSINESS outlives its bot: replacing a token, adding a second
+        -- channel or renaming the shop must never orphan its knowledge or its
+        -- customers. The bots in settings.json point at it; the rows here own
+        -- the data.
+        CREATE TABLE IF NOT EXISTS businesses (
+            id         TEXT PRIMARY KEY,
+            name       TEXT NOT NULL DEFAULT '',
+            created_at REAL NOT NULL DEFAULT 0
+        );
+
+        -- bot id (settings.json) -> business. One bot serves exactly one
+        -- business; a business may have several bots (Telegram + Bale).
+        CREATE TABLE IF NOT EXISTS business_bots (
+            bot_id      TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE
+        );
+
+        -- One row per real person per business, keyed by the PHONE they share
+        -- from the platform. Two channels (Telegram and Bale) reach the same
+        -- customer; a customer is never identified by a channel id alone.
+        CREATE TABLE IF NOT EXISTS customers (
+            id          TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+            phone       TEXT NOT NULL DEFAULT '',
+            name        TEXT NOT NULL DEFAULT '',
+            created_at  REAL NOT NULL DEFAULT 0
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_customers_phone
+            ON customers(business_id, phone) WHERE phone <> '';
+
+        -- A channel account (platform + its own id) resolved to a customer,
+        -- scoped to the business: the same Telegram id may be a customer of
+        -- two shops and must not leak between them.
+        CREATE TABLE IF NOT EXISTS customer_channels (
+            business_id TEXT NOT NULL,
+            platform    TEXT NOT NULL,
+            platform_id TEXT NOT NULL,
+            customer_id TEXT NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+            PRIMARY KEY (business_id, platform, platform_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_customer_channels_customer
+            ON customer_channels(customer_id);
+
+        -- The knowledge base AND the business memory in one store: what the
+        -- owner confirmed about the BUSINESS (prices, policies, tone). Never a
+        -- customer fact — those live in `memories` under that customer.
+        -- No TTL and no eviction: confirmed knowledge is not a scratch note.
+        CREATE TABLE IF NOT EXISTS business_knowledge (
+            id          TEXT PRIMARY KEY,
+            business_id TEXT NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
+            kind        TEXT NOT NULL DEFAULT 'fact'
+                        CHECK (kind IN ('policy', 'qa', 'fact')),
+            content     TEXT NOT NULL,
+            source      TEXT NOT NULL DEFAULT 'manual',
+            embed_model TEXT NOT NULL DEFAULT '',
+            vector      TEXT NOT NULL DEFAULT '',
+            created_at  REAL NOT NULL DEFAULT 0,
+            updated_at  REAL NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_knowledge_business
+            ON business_knowledge(business_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_unembedded
+            ON business_knowledge(business_id, created_at) WHERE vector = '';
+
+        -- Scoped memory has only private customer/workspace owners; shared
+        -- business knowledge is stored separately and has no eviction cap.
+        CREATE TABLE IF NOT EXISTS memories (
+            id               TEXT PRIMARY KEY,
+            scope            TEXT NOT NULL CHECK (scope IN ('customer', 'workspace')),
+            owner_id         TEXT NOT NULL CHECK (length(trim(owner_id)) > 0),
+            business_id      TEXT NOT NULL DEFAULT '',
+            memory_type      TEXT NOT NULL DEFAULT 'long_term',
+            content          TEXT NOT NULL,
+            source           TEXT NOT NULL DEFAULT 'agent',
+            source_id        TEXT NOT NULL DEFAULT '',
+            confidence       REAL NOT NULL DEFAULT 1.0,
+            embed_model      TEXT NOT NULL DEFAULT '',
+            vector           TEXT NOT NULL DEFAULT '',
+            created_at       REAL NOT NULL DEFAULT 0,
+            updated_at       REAL NOT NULL DEFAULT 0,
+            last_accessed_at REAL NOT NULL DEFAULT 0,
+            expires_at       REAL,
+            CHECK ((scope = 'customer' AND business_id <> '') OR (scope = 'workspace' AND business_id = ''))
+        );
+        CREATE INDEX IF NOT EXISTS idx_memories_scope
+            ON memories(scope, business_id, owner_id, updated_at DESC);
+
         "#,
     )
 }
@@ -312,6 +400,13 @@ pub fn remove_user(data_root: &Path, user_id: &str) -> Result<Vec<String>, Strin
         tx.execute("DELETE FROM messages WHERE chat_id IN (SELECT id FROM chats WHERE user_id = ?1)", rusqlite::params![user_id])?;
         tx.execute("DELETE FROM chats WHERE user_id = ?1", rusqlite::params![user_id])?;
         tx.execute("DELETE FROM user_settings WHERE user_id = ?1", rusqlite::params![user_id])?;
+        // The desk's memories go with it: workspace notes carry the workspace
+        // root as their owner, so every root this desk had chats in dies too.
+        tx.execute(
+            "DELETE FROM memories WHERE scope = 'workspace' AND owner_id IN (\
+                  SELECT DISTINCT root FROM chats WHERE user_id = ?1)",
+            rusqlite::params![user_id],
+        )?;
         tx.execute("DELETE FROM users WHERE id = ?1", rusqlite::params![user_id])?;
         tx.commit()?;
         Ok(chat_ids)
@@ -448,6 +543,25 @@ pub fn user_by_telegram(data_root: &Path, telegram_user_id: i64) -> Result<Optio
             )
             .ok();
         Ok(row)
+    })
+}
+
+/// Move every chat owned by `from_user` to `to_user` (a Telegram re-link that
+/// switched desks must carry its chats over, or the whole conversation history
+/// becomes invisible from the desk the account now works as — the sidebar is
+/// scoped to the signed-in desk's chats). Returns the moved count. The old
+/// desk row itself stays: it may still hold personal settings, and removing
+/// users is the UserHub's explicit job.
+pub fn reassign_chats(data_root: &Path, from_user: &str, to_user: &str) -> Result<usize, String> {
+    if from_user.trim().is_empty() || from_user == to_user {
+        return Ok(0);
+    }
+    with_conn(data_root, |conn| {
+        let n = conn.execute(
+            "UPDATE chats SET user_id = ?2 WHERE user_id = ?1",
+            rusqlite::params![from_user, to_user],
+        )?;
+        Ok(n)
     })
 }
 
@@ -625,6 +739,28 @@ fn split_body_struct(body: &Value) -> SplitBody {
     }
 }
 
+/// True when `body` OWNS the chat's whole transcript, so the stored messages
+/// may be replaced wholesale.
+///
+/// A paged window (`bodyStart > 0`), an unhydrated chat, or a row with no
+/// `messages` key at all is a FRAGMENT: treating one as the full body deletes
+/// rows the caller never saw and silently truncates the stored history.
+///
+/// `bodyTotal` is deliberately NOT compared against the array length — the
+/// renderer caps compacted messages on the persisted copy, so a legitimate full
+/// body may carry fewer messages than its total. The full-body writer strips
+/// `bodyStart`/`bodyTotal` outright, so their presence with a non-zero start is
+/// the only paging signal that matters.
+fn body_owns_transcript(body: &Value) -> bool {
+    if body.get("messages").and_then(Value::as_array).is_none() {
+        return false;
+    }
+    if body.get("hydrated").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    body.get("bodyStart").and_then(Value::as_u64).unwrap_or(0) == 0
+}
+
 /// Insert or replace ONE chat with its full message list, newest-`updatedAt`
 /// wins: an incoming snapshot older than the stored row is dropped (the same
 /// rule the JSON merge always used — a stale renderer snapshot must never
@@ -679,11 +815,15 @@ pub fn upsert_chat(data_root: &Path, body: &Value, fallback_user: &str) -> Resul
                 s.pinned as i64, s.draft, s.extra, s.created, updated,
             ],
         )?;
-        // The incoming row OWNS the body: replace the stored transcript
-        // wholesale (the renderer always sends the chat's full in-memory list).
-        tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![s.id])?;
-        if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
-            insert_messages(&tx, &s.id, msgs)?;
+        // Only a body that owns the WHOLE transcript may replace it. A paged
+        // window, an unhydrated chat or a metadata-only row is a fragment:
+        // deleting every stored message for one would drop the part of the
+        // history the caller never held (see `body_owns_transcript`).
+        if body_owns_transcript(body) {
+            tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![s.id])?;
+            if let Some(msgs) = body.get("messages").and_then(Value::as_array) {
+                insert_messages(&tx, &s.id, msgs)?;
+            }
         }
         tx.commit()?;
         Ok(true)
@@ -993,8 +1133,12 @@ pub fn list_chats_for_workspace(
         .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows
             .into_iter()
-            .map(|r| {
-                let (row, _, _) = chat_row_parts(r);
+            .map(|r| chat_row_parts(r).0)
+            // A customer-support thread carries a `social` tag: it belongs to
+            // its BUSINESS bucket, so a workspace listing (this `/chats` picker
+            // included) must never offer it next to the folder's own chats.
+            .filter(|row| row.get("social").is_none())
+            .map(|row| {
                 let mut trimmed = Map::new();
                 for k in ["id", "title", "updatedAt", "messageCount", "root"] {
                     if let Some(v) = row.get(k) {
@@ -1136,6 +1280,192 @@ pub fn delete_chats(data_root: &Path, ids: &[String], user_id: &str) -> Result<V
     })
 }
 
+/// Does any transcript still mention `name`? The chat-delete cascade uses
+/// this to keep an uploads/media file that a surviving chat shares.
+/// `instr` (not LIKE) so filename `_` and `%` are matched literally.
+pub fn file_name_referenced(data_root: &Path, name: &str) -> bool {
+    with_conn(data_root, |conn| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE instr(meta, ?1) > 0 OR instr(content, ?1) > 0)",
+            rusqlite::params![name],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+    })
+    .unwrap_or(false)
+}
+
+/// The ids of one desk's chats — the desk-delete cascade snapshots the disk
+/// references while the transcript rows still exist (`remove_user` drops them).
+pub fn user_chat_ids(data_root: &Path, user_id: &str) -> Vec<String> {
+    with_conn(data_root, |conn| {
+        let mut stmt = conn.prepare("SELECT id FROM chats WHERE user_id = ?1")?;
+        let ids = stmt
+            .query_map(rusqlite::params![user_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    })
+    .unwrap_or_default()
+}
+
+/// Union of file names — direct children of `uploads/` and `media/` — whose
+/// name appears in ANY of the given chats' transcripts. Collected BEFORE the
+/// chat rows die: the cascade runs afterwards, when the DB no longer remembers
+/// the chat. A chat's own `media/<slug>/` folder needs no listing (the cascade
+/// removes it whole), and only names with an extension qualify — attribution
+/// is by bare name inside the transcript text, and a dotless name could be
+/// prose rather than a file.
+pub fn chat_file_refs(data_root: &Path, ids: &[String]) -> Vec<String> {
+    if ids.is_empty() {
+        return vec![];
+    }
+    let mut hay = String::new();
+    let _ = with_conn(data_root, |conn| {
+        for id in ids {
+            // Collect INSIDE the prepare scope: the mapped rows borrow the
+            // statement, so they must own their strings before it drops.
+            let rows = conn
+                .prepare("SELECT meta, content FROM messages WHERE chat_id = ?1")
+                .and_then(|mut stmt| {
+                    let owned: Vec<(String, String)> = stmt
+                        .query_map(rusqlite::params![id], |r| {
+                            Ok((
+                                r.get::<_, String>(0).unwrap_or_default(),
+                                r.get::<_, String>(1).unwrap_or_default(),
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(owned)
+                });
+            if let Ok(rows) = rows {
+                for (meta, content) in rows {
+                    hay.push_str(&meta);
+                    hay.push(' ');
+                    hay.push_str(&content);
+                    hay.push(' ');
+                }
+            }
+        }
+        Ok(())
+    });
+    let mut out: Vec<String> = Vec::new();
+    for base in ["uploads", "media"] {
+        let Ok(rd) = std::fs::read_dir(data_root.join(base)) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if !entry.path().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains('.') {
+                continue;
+            }
+            if hay.contains(&name) && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Desk-unscoped variant of `delete_chats`: the workspace-delete cascade must
+/// reach chats under a deleted root no matter which desk owns the row (the
+/// root is gone — the chat belongs to nothing). Returns the ids that actually
+/// existed, mirroring `delete_chats`.
+pub fn delete_chats_unscoped(data_root: &Path, ids: &[String]) -> Result<Vec<String>, String> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    with_conn(data_root, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            let n = tx.execute("DELETE FROM chats WHERE id = ?1", rusqlite::params![id])?;
+            tx.execute("DELETE FROM messages WHERE chat_id = ?1", rusqlite::params![id])?;
+            if n > 0 {
+                removed.push(id.clone());
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    })
+}
+
+/// Fold one chat's transcript into another and drop the emptied chat.
+///
+/// Two threads can belong to the SAME person: they messaged the business from
+/// Telegram and later from Bale, or shared their phone only on the second
+/// visit. The phone is the identity, so the duplicate's messages move into the
+/// live thread instead of being lost, and the emptied chat row goes.
+///
+/// `messages` is UNIQUE on `(chat_id, seq)` and SQLite checks that key per ROW,
+/// so a single `seq + n` shift collides with the source rows it has not reached
+/// yet. The move therefore parks the source rows on NEGATIVE seqs first (no
+/// target row can hold one), and maps them onto `target_max + 1 ..` in a second
+/// statement whose new values are always above the parked ones.
+pub fn merge_chats(data_root: &Path, from: &str, into: &str) -> Result<bool, String> {
+    if from == into {
+        return Ok(false);
+    }
+    with_conn(data_root, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        let exists = |id: &str| -> i64 {
+            tx.query_row("SELECT COUNT(*) FROM chats WHERE id = ?1", rusqlite::params![id], |r| r.get(0))
+                .unwrap_or(0)
+        };
+        if exists(from) == 0 || exists(into) == 0 {
+            return Ok(false);
+        }
+        let into_max: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE chat_id = ?1",
+                rusqlite::params![into],
+                |r| r.get(0),
+            )
+            .unwrap_or(-1);
+        // Park: `seq` becomes `-seq - 1`, which keeps the rows distinct while
+        // staying outside the target's non-negative range.
+        tx.execute(
+            "UPDATE messages SET seq = -seq - 1 WHERE chat_id = ?1",
+            rusqlite::params![from],
+        )?;
+        tx.execute(
+            "UPDATE messages SET chat_id = ?2 WHERE chat_id = ?1",
+            rusqlite::params![from, into],
+        )?;
+        // Unpark: parked `p` was `-s - 1`, so `into_max - p` is `into_max + 1 + s`
+        // — the source's original order, right after the target's last message.
+        tx.execute(
+            "UPDATE messages SET seq = ?2 - seq WHERE chat_id = ?1 AND seq < 0",
+            rusqlite::params![into, into_max],
+        )?;
+        tx.execute("DELETE FROM chats WHERE id = ?1", rusqlite::params![from])?;
+        tx.execute(
+            "UPDATE chats SET updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![into, now_ms()],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    })
+}
+
+/// The chat ids whose `root` matches — the workspace-delete cascade's doomed
+/// set before the tombstone filter is applied.
+pub fn chat_ids_by_roots(data_root: &Path, root: &str) -> Vec<String> {
+    if root.trim().is_empty() {
+        return vec![];
+    }
+    with_conn(data_root, |conn| {
+        let mut stmt = conn.prepare("SELECT id FROM chats WHERE root = ?1")?;
+        let ids = stmt
+            .query_map(rusqlite::params![root], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    })
+    .unwrap_or_default()
+}
+
 /// Append ONE message (the Telegram worker path) and bump the chat's
 /// `updated_at`. Returns the full refreshed body.
 pub fn append_message(
@@ -1237,6 +1567,80 @@ fn chat_body_conn(
         }
     }
     Ok(Some(body))
+}
+
+/// Keyword search across ONE desk's customer-support chats: message excerpts
+/// with the chat + customer identity, newest first. Powers the owner agent's
+/// `search_customers` tool ("what was that customer's phone number?", "who
+/// are the potential leads?", …). Plain LIKE matching — the volume is small
+/// and the caller is an agent that can refine its query.
+pub fn search_customer_messages(
+    data_root: &Path,
+    desk: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    if query.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    with_conn(data_root, |conn| {
+        let like = format!("%{}%", query.trim().replace('%', ""));
+        let mut stmt = conn.prepare(
+            "SELECT m.chat_id, c.title, c.extra, m.role, m.content, m.created_at
+             FROM messages m JOIN chats c ON c.id = m.chat_id
+             WHERE c.id LIKE 'soc-%' AND c.user_id = ?1 AND m.content LIKE ?2
+             ORDER BY m.created_at DESC LIMIT ?3",
+        )?;
+        let mut out: Vec<Value> = Vec::new();
+        let rows = stmt.query_map(
+            rusqlite::params![desk, like, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, f64>(5)?,
+                ))
+            },
+        )?;
+        let now = now_ms() as f64;
+        for row in rows {
+            let (chat_id, title, extra, role, content, at) = row?;
+            // The customer's name rides the chat's social tag; the row title
+            // is the fallback (it IS the customer name unless renamed).
+            let customer = serde_json::from_str::<Value>(&extra)
+                .ok()
+                .and_then(|e| {
+                    e.get("social")
+                        .and_then(|s0| s0.get("customerName").cloned())
+                        .or_else(|| e.get("social").and_then(|s0| s0.get("username")).cloned())
+                })
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or(title);
+            // A char-boundary-safe excerpt centred on the first match.
+            let lower_c = content.to_lowercase();
+            let lower_q = query.trim().to_lowercase();
+            let idx = lower_c.find(&lower_q).unwrap_or(0);
+            let mut start = idx.saturating_sub(60);
+            while start > 0 && !content.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (idx + lower_q.len() + 140).min(content.len());
+            while end > start && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.push(json!({
+                "chatId": chat_id,
+                "customer": customer,
+                "role": role,
+                "excerpt": format!("…{}…", &content[start..end]),
+                "ageSeconds": ((now - at).max(0.0)) as i64,
+            }));
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(test)]

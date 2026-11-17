@@ -29,6 +29,7 @@ pub(crate) fn test_set_turn_running(chat_id: &str, running: bool) {
 }
 
 mod caps;
+mod checkpoint;
 mod context;
 mod events;
 mod fold;

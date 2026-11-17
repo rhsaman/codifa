@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useStore } from "../lib/store";
 import { prepareContent } from "../lib/bidi";
+import { pendingOwnerQuestions } from "../lib/ownerQuestions";
 import {
   barFlowSign,
   captureDragSlots,
@@ -667,6 +668,15 @@ export function ViewerDockBar() {
   const liveRuns = useScheduleRunsLive((s) => s.runs);
   const runsSeen = useStore((s) => s.scheduleRunsSeen);
   const inboxUnseen = unseenRunCount(liveRuns, runsSeen);
+  // Customer threads waiting on the OWNER count toward the same Inbox badge:
+  // an unanswered escalation is the more urgent of the two, and the inbox page
+  // is where both are listed.
+  const chatsForInbox = useStore((s) => s.chats);
+  const questionsSeen = useStore((s) => s.ownerQuestionsSeen);
+  const ownerPending = useMemo(
+    () => pendingOwnerQuestions(chatsForInbox, questionsSeen).length,
+    [chatsForInbox, questionsSeen],
+  );
   // The git dock icon carries the changed-files count for this workspace.
   const dockRoot = useStore(
     (s) => s.chats.find((c) => c.id === s.activeChatId)?.root ?? s.root,
@@ -680,7 +690,7 @@ export function ViewerDockBar() {
       : []),
     { kind: "artifacts", title: "Artifacts", icon: <ArtifactsIcon />, onPress: () => vt().openArtifacts() },
     { kind: "schedule", title: "Schedule", icon: <ScheduleIcon />, onPress: () => vt().openSchedule() },
-    { kind: "inbox", title: "Inbox", icon: <InboxIcon />, badge: inboxUnseen, onPress: () => vt().openInbox() },
+    { kind: "inbox", title: "Inbox", icon: <InboxIcon />, badge: inboxUnseen + ownerPending, onPress: () => vt().openInbox() },
     { kind: "terminal", title: "Terminal", icon: <TerminalIcon />, onPress: openTerminalTab },
   ];
   return (

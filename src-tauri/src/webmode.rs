@@ -34,6 +34,11 @@ pub struct ServeConfig {
 static SERVE: OnceLock<ServeConfig> = OnceLock::new();
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static TOKEN: OnceLock<String> = OnceLock::new();
+/// The desktop window's handle, mirrored unconditionally at setup — handle-free
+/// threads (the bot workers) use it to emit events to the renderer. Separate
+/// from `APP` on purpose: `APP` stays serve-only so every `webmode::app()`
+/// check keeps meaning "the web command dispatcher may run".
+static UI_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 /// Set when the exit was EXPLICIT — `restart_app` (code RESTART_EXIT_CODE).
 /// The only situation where the parked main thread below may let the process
 /// end: the new process is already spawned at that point.
@@ -118,6 +123,16 @@ pub fn set_app(app: tauri::AppHandle) {
 
 pub fn app() -> Option<&'static tauri::AppHandle> {
     APP.get()
+}
+
+/// Mirror the handle for UI-event emitters (called from `setup`, every mode).
+pub fn set_ui_app(app: tauri::AppHandle) {
+    let _ = UI_APP.set(app);
+}
+
+/// The handle UI events should be emitted to, or `None` before setup ran.
+pub fn ui_app() -> Option<&'static tauri::AppHandle> {
+    UI_APP.get()
 }
 
 /// The web access token.

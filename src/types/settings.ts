@@ -1,7 +1,7 @@
 import type { Chat } from './chat.ts'
 import type { MarketplaceSource } from './market.ts'
 import type { McpServerConfig, SearchConsoleConfig, SearchPluginConfig } from './mcp.ts'
-import type { TelegramSettings } from './coderApi'
+import type { SocialSettings, TelegramSettings } from './coderApi'
 import type { AgentModeDef, CustomSubagent, MediaFallback, ProviderConfig, RecentModel, RunMode, SttFallback, ThinkingLevel, ToolFallback, TtsFallback } from './providers.ts'
 
 
@@ -88,6 +88,8 @@ export interface Settings {
   liveProviderId?: string
   /** Telegram bridge: bot token, bot name and the on/off switch. */
   telegram?: TelegramSettings
+  /** Social support bots (Settings → Social): one entry per business. */
+  social?: SocialSettings
   /** Live voice (realtime speech-to-speech) model id (e.g. gpt-realtime). */
   liveModel?: string
   /** Live voice id used for the realtime session (e.g. alloy). */
@@ -178,6 +180,10 @@ export interface Settings {
   /** Schedule run ids already seen in the inbox (badge state). Persisted so
    *  read runs stay read across restarts. */
   scheduleRunsSeen?: string[]
+  /** Owner-question keys (`<chatId>:<at>`) already read in the inbox. A question
+   *  the owner has opened is no longer a notification, so this is what removes
+   *  its card and drops it from the badge. Persisted like `scheduleRunsSeen`. */
+  ownerQuestionsSeen?: string[]
   /** Persisted hard switch for desktop control (the `computer` tool). Like an
    *  MCP connector: when false the backend never binds the tool — the agent
    *  cannot touch the desktop even if the prompt asks for it. When true the

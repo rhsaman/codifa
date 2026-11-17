@@ -23,6 +23,11 @@ pub const FFMPEG_TIMEOUT_SECS: u64 = 600;
 
 /// Where the provisioned binaries live, under the data root the caller passes.
 pub const BIN_SUBDIR: &str = "bin";
+/// Where `npm run vendor:ffmpeg` drops the converter in the source tree. A
+/// `tauri dev` build runs from `target/debug`, so the packaged location is
+/// searched through [`bin_dirs_for`] and this one covers development.
+#[cfg(debug_assertions)]
+const DEV_BIN_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/bin");
 
 #[derive(Debug, Clone)]
 pub struct FfmpegBin {
@@ -49,42 +54,154 @@ fn exe_name(base: &str) -> String {
     }
 }
 
-/// Locate (or provision) the ffmpeg pair. Order: `<data_root>/bin`, then the
-/// system PATH (a user who already installed ffmpeg keeps using their own —
-/// the download only happens when NEITHER exists). Blocks while downloading
-/// (~80MB, once); callers run it inside `spawn_blocking`.
-pub fn ensure_ffmpeg(data_root: &str) -> Result<FfmpegBin, String> {
+/// Directories where the app carries its OWN `ffmpeg`, searched before
+/// anything the machine happens to have installed.
+///
+/// The Windows/Linux bundle keeps binaries next to the executable; a macOS
+/// `.app` keeps them under `Contents/Resources`. Both are derived from
+/// `current_exe`, so the lookup works on a thread with no Tauri handle.
+fn bundled_bin_dirs() -> Vec<PathBuf> {
+    match std::env::current_exe() {
+        Ok(exe) => bin_dirs_for(&exe),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// [`bundled_bin_dirs`] for an explicit executable path, so the bundle layout
+/// can be tested without one.
+fn bin_dirs_for(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    // Development first: `tauri dev` runs the bare binary from `target/debug`,
+    // which carries no resources.
+    #[cfg(debug_assertions)]
+    dirs.push(PathBuf::from(DEV_BIN_DIR));
+    if let Some(dir) = exe.parent() {
+        dirs.push(dir.join(BIN_SUBDIR));
+        if let Some(resources) = dir.parent().map(|p| p.join("Resources")) {
+            dirs.push(resources.join(BIN_SUBDIR));
+        }
+    }
+    dirs
+}
+
+/// The app's own `ffmpeg`, when the build shipped one.
+fn bundled_ffmpeg() -> Option<PathBuf> {
+    bundled_bin_dirs()
+        .into_iter()
+        .map(|dir| dir.join(exe_name("ffmpeg")))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Locate the ffmpeg PAIR without downloading: the app's OWN copy first, then
+/// `<data_root>/bin`, then whatever PATH this process has. `None` means all
+/// missed.
+///
+/// Editing needs `ffprobe` as well, so this stays the strict lookup; STT only
+/// decodes and encodes and uses [`locate_ffmpeg_binary`].
+pub fn locate_ffmpeg(data_root: &str) -> Option<FfmpegBin> {
+    if let Some(ffmpeg) = bundled_ffmpeg() {
+        // `ffprobe` sits next to it; when the shipped build is ffmpeg-only the
+        // pair is incomplete and the caller falls through to provisioning.
+        let ffprobe = ffmpeg.with_file_name(exe_name("ffprobe"));
+        if ffprobe.is_file() {
+            return Some(FfmpegBin { ffmpeg, ffprobe });
+        }
+    }
     let bin_dir = Path::new(data_root).join(BIN_SUBDIR);
     let local = FfmpegBin {
         ffmpeg: bin_dir.join(exe_name("ffmpeg")),
         ffprobe: bin_dir.join(exe_name("ffprobe")),
     };
     if local.ffmpeg.is_file() && local.ffprobe.is_file() {
-        return Ok(local);
+        return Some(local);
     }
     if binary_runs("ffmpeg") && binary_runs("ffprobe") {
-        return Ok(FfmpegBin {
+        return Some(FfmpegBin {
             ffmpeg: PathBuf::from("ffmpeg"),
             ffprobe: PathBuf::from("ffprobe"),
         });
     }
-    // Neither local nor system: download into the data root so the operation
-    // is one-shot and survives app updates (the bundle directory does not).
-    std::fs::create_dir_all(&bin_dir).map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
+    None
+}
+
+/// Locate only the `ffmpeg` executable, without downloading.
+///
+/// Transcription decodes the phone's container and writes PCM WAV — no probe
+/// pass — and the macOS build the project's own downloader fetches ships
+/// `ffmpeg` alone. Requiring `ffprobe` here made the whole STT normalizer give
+/// up on a half-empty install and forward the original OGG untouched.
+pub fn locate_ffmpeg_binary(data_root: &str) -> Option<PathBuf> {
+    if let Some(found) = bundled_ffmpeg() {
+        return Some(found);
+    }
+    let local = Path::new(data_root)
+        .join(BIN_SUBDIR)
+        .join(exe_name("ffmpeg"));
+    if local.is_file() {
+        return Some(local);
+    }
+    binary_runs("ffmpeg").then(|| PathBuf::from("ffmpeg"))
+}
+
+/// Download the platform build into `data_root/bin` (one-shot, ~50-80 MB).
+///
+/// The raw archive is unpacked as-is: which binaries it carries is the
+/// platform's business, and the callers decide what they require.
+fn provision_ffmpeg(data_root: &str) -> Result<PathBuf, String> {
+    let bin_dir = Path::new(data_root).join(BIN_SUBDIR);
+    std::fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("cannot create {}: {e}", bin_dir.display()))?;
     let url = ffmpeg_sidecar::download::ffmpeg_download_url()
         .map_err(|e| format!("ffmpeg download url unavailable: {e}"))?;
     let archive = ffmpeg_sidecar::download::download_ffmpeg_package(url, &bin_dir)
         .map_err(|e| format!("ffmpeg download failed: {e}"))?;
     ffmpeg_sidecar::download::unpack_ffmpeg(&archive, &bin_dir)
         .map_err(|e| format!("ffmpeg unpack failed: {e}"))?;
-    if !local.ffmpeg.is_file() || !local.ffprobe.is_file() {
-        return Err("ffmpeg download completed but the binaries are missing".to_string());
+    Ok(bin_dir)
+}
+
+/// Locate (or provision) the ffmpeg PAIR: `locate_ffmpeg` first, then a one-shot
+/// download into the data root so the capability survives app updates (the
+/// bundle directory does not). Blocks while downloading; callers run it inside
+/// `spawn_blocking`.
+pub fn ensure_ffmpeg(data_root: &str) -> Result<FfmpegBin, String> {
+    if let Some(found) = locate_ffmpeg(data_root) {
+        return Ok(found);
+    }
+    let bin_dir = provision_ffmpeg(data_root)?;
+    let local = FfmpegBin {
+        ffmpeg: bin_dir.join(exe_name("ffmpeg")),
+        ffprobe: bin_dir.join(exe_name("ffprobe")),
+    };
+    if !local.ffmpeg.is_file() {
+        return Err("ffmpeg download completed but the binary is missing".to_string());
+    }
+    if !local.ffprobe.is_file() {
+        return Err(format!(
+            "{} was unpacked but ffprobe is missing; media editing needs it",
+            local.ffmpeg.display()
+        ));
     }
     Ok(local)
 }
 
-/// True when `name -version` exits 0 — the download check must not trust a
-/// broken shim that merely exists on PATH.
+/// Locate (or provision) ONLY the `ffmpeg` executable — what transcription and
+/// every encode/decode job needs. See [`locate_ffmpeg_binary`] for why a
+/// `ffprobe`-less install must still count as usable.
+pub fn ensure_ffmpeg_binary(data_root: &str) -> Result<PathBuf, String> {
+    if let Some(found) = locate_ffmpeg_binary(data_root) {
+        return Ok(found);
+    }
+    let bin_dir = provision_ffmpeg(data_root)?;
+    let binary = bin_dir.join(exe_name("ffmpeg"));
+    if !binary.is_file() {
+        return Err("ffmpeg download completed but the binary is missing".to_string());
+    }
+    Ok(binary)
+}
+
+/// True when `<bin> -version` exits 0 — the check must not trust a broken shim
+/// that merely exists on PATH.
 fn binary_runs(name: &str) -> bool {
     Command::new(name)
         .arg("-version")
@@ -98,7 +215,7 @@ fn binary_runs(name: &str) -> bool {
 /// actual cause). stderr goes to a temp FILE, not a pipe: ffmpeg's progress
 /// output can fill a pipe buffer and deadlock a child nobody is reading while
 /// we poll `try_wait`.
-fn run_ffmpeg(bin: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
+pub(crate) fn run_ffmpeg(bin: &Path, args: &[String], timeout: Duration) -> Result<(), String> {
     let err_file = std::env::temp_dir().join(format!("codifa-ffmpeg-{}.log", uuid::Uuid::new_v4()));
     let stderr = std::fs::File::create(&err_file).map_err(|e| format!("ffmpeg log create failed: {e}"))?;
     let mut child = Command::new(bin)

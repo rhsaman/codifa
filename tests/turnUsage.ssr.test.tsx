@@ -273,6 +273,22 @@ console.log("6) skillOwner + usagePlugins map names back to plugins:");
   check("skill owner is included", owners.includes("Dev Kit"), owners)
   check("connector owner is included", owners.includes("Git Tools"), owners)
   check("an unowned connector adds nothing", owners.length === 2, owners)
+
+  // An open plugin session re-attaches its skills and connectors on every
+  // send. Attached-but-untouched ones must NOT list their plugin: that is how
+  // an earlier turn's plugin reappeared on a turn that never used it.
+  const idle = usagePlugins(
+    {
+      skills: [{ name: "Ponytail", used: false }],
+      mcp: [{ name: "github", used: false }],
+      plugins: [],
+    },
+    catalog,
+    plugins,
+  )
+  check("an unused skill's plugin is not listed", !idle.includes("Dev Kit"), idle)
+  check("an unused connector's plugin is not listed", !idle.includes("Git Tools"), idle)
+  check("nothing used → no plugins", idle.length === 0, idle)
 }
 
 console.log("6b) a loaded plugin is usage even without a skill/connector row:");

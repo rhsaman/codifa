@@ -20,6 +20,10 @@ export const COMMANDS: Array<{ name: string; hint: string }> = [
     name: "schedule",
     hint: "Create, edit, run or delete a scheduled task (e.g. /schedule create every day at 9am …)",
   },
+  {
+    name: "subagent",
+    hint: "Create, edit or delete a sub-agent — the ONLY way the agent may touch them (e.g. /subagent create a reviewer …)",
+  },
   { name: "goal", hint: "Set a persistent goal (e.g. /goal all tests pass); /goal clear clears it" },
 ];
 

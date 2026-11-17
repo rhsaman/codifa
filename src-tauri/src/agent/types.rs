@@ -31,8 +31,23 @@ pub struct AgentRequest {
     pub run_mode: String,
     #[serde(default)]
     pub prompt: String,
+    /// Stable identity of this turn, from the renderer's user-message id.
+    ///
+    /// The interrupted-turn checkpoint is keyed by it (see `checkpoint.rs`).
+    /// It must NOT be derived from `prompt`: a retry re-sends the same user
+    /// message with a freshly built checklist note appended, so a prompt-keyed
+    /// snapshot was dropped on every retry and the turn restarted from the flat
+    /// `history` projection — the context visibly shrank each time a turn failed
+    /// or was interrupted. Empty (an older client) falls back to the prompt.
+    #[serde(default)]
+    pub turn_id: String,
     #[serde(default)]
     pub history: Vec<Value>,
+    /// "Do it again from scratch": throw away the interrupted-turn checkpoint
+    /// instead of resuming it. Set by the retry icon that restarts a user
+    /// message; every other retry (auto ladder, inline Retry) resumes.
+    #[serde(default)]
+    pub restart: bool,
     #[serde(default)]
     pub system_prompt: String,
     /// Extra instruction APPENDED to the assembled system prompt for this turn
@@ -75,6 +90,11 @@ pub struct AgentRequest {
     /// (e.g. {"explore": "providerId/model"}); empty = the parent model.
     #[serde(default)]
     pub subagent_models: std::collections::HashMap<String, String>,
+    /// `/subagent` granted the authoring actions of `manage_subagent`. ONLY that
+    /// command (and a turn it starts) sets it: an ordinary message never does,
+    /// so the agent cannot create, edit or delete a sub-agent on its own.
+    #[serde(default)]
+    pub allow_subagents: bool,
     /// User-created sub-agent profiles from settings (`customSubagents`). Same
     /// role as a plugin profile — prompt, optional tool narrowing, `kind` — but
     /// stored in settings.json instead of a bundle. Carried on every request so
@@ -269,6 +289,26 @@ pub struct AgentRequest {
     /// caller saw a "successful" turn whose text was just the narration so far.
     #[serde(default)]
     pub headless: bool,
+    /// Customer chat-only turn (the Social support worker): the surface is
+    /// chat + the agent's own memory notes, NOTHING else — the plugin
+    /// mechanism (`load_plugin`), media generation (image/video tools) and
+    /// the skill catalog are withheld, so a customer can never spend the
+    /// owner's credit or reach any machine surface. Pair with
+    /// `cap: Some(ToolCaps)` all-false (files/terminal/web off).
+    #[serde(default)]
+    pub chat_only: bool,
+    /// Say the headless banner? `None` follows `headless`. The support worker
+    /// runs headless (nobody can answer a gate mid-turn) but its turns DO talk
+    /// to a customer — the scheduler banner ("there is NO user here") must not
+    /// leak into the business's own system prompt.
+    #[serde(default)]
+    pub headless_banner: Option<bool>,
+    /// Hard cap on the reply's tokens for THIS turn. `None` = uncapped (the
+    /// chat default). Customer-support turns cap it: a customer reply is a
+    /// few paragraphs, and a smaller request fits low-credit providers that
+    /// reject the uncapped size (OpenRouter's "can only afford N tokens").
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 }
 
 pub(super) fn default_mode() -> String {
@@ -307,6 +347,11 @@ pub struct ToolCaps {
     pub run_terminal: bool,
     /// `web_search` and `fetch_url`.
     pub web: bool,
+    /// The agent's OWN notes (`save_memory`/`search_memory`/`delete_memory`).
+    /// Deliberately NOT `read_files`: the notes are the agent's notebook, not
+    /// workspace access — a chat-only customer turn keeps its memory while
+    /// every machine surface stays closed.
+    pub memory: bool,
 }
 
 impl Default for ToolCaps {
@@ -318,6 +363,7 @@ impl Default for ToolCaps {
             write_files: true,
             run_terminal: true,
             web: true,
+            memory: true,
         }
     }
 }
@@ -362,6 +408,9 @@ pub fn caps_for_mode(mode: &str) -> ToolCaps {
 /// narrowed to `read` has no `grep` to switch to, so a delegation gate stands
 /// down for it exactly like it does at the top level. A child that DOES
 /// advertise the native alternative has no excuse, so the gate bites there too.
+/// `claims` are the turn's terminal-work ownership: a category a sub-agent
+/// owns is refused here as well, with the same stand-downs as the top-level
+/// gate (never for a child, never for a chat-only turn, never without claims).
 pub(super) fn batch_op_refusal(
     caps: &ToolCaps,
     name: &str,
@@ -370,6 +419,7 @@ pub(super) fn batch_op_refusal(
     root: &str,
     can_search: bool,
     can_read: bool,
+    claims: &schemas::TerminalClaims,
 ) -> Option<String> {
     match name {
         "write_file" | "edit_file" if !caps.write_files => Some(
@@ -387,17 +437,65 @@ pub(super) fn batch_op_refusal(
                         .to_string(),
                 );
             }
-            if (mode != "subagent" || can_search) && is_file_search_command(cmd, root) {
+            if (mode != "subagent" || can_search)
+                && terminal_commands(args).any(|c| is_file_search_command(c, root))
+            {
                 return Some(
                     "the terminal does not locate files. Use `grep` (one token, with path= and include=), `glob` (file names), or `find_symbol` (a symbol's definition AND every usage in ONE call) as another op of this batch."
                         .to_string(),
                 );
             }
-            if (mode != "subagent" || can_read) && workspace_file_read(cmd, root) {
+            if (mode != "subagent" || can_read) && terminal_commands(args).any(|c| workspace_file_read(c, root)) {
                 return Some(
                     "the terminal does not read workspace files. Use `read` with ranges=[{path,offset,limit}] as another op of this batch — it takes SEVERAL files and windows in ONE call."
                         .to_string(),
                 );
+            }
+            // Same shield one level down: a page dump must not hide in a batch
+            // (`curl … | python3 -c` was exactly the traced batch shape). Only
+            // a turn that owns `fetch_url` is held to it — a child without the
+            // web cap keeps curl as its only reader, like at the top level.
+            if caps.web
+                && [cmd]
+                    .into_iter()
+                    .chain(
+                        args["commands"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    )
+                    .any(web_page_read)
+            {
+                return Some(
+                    "the terminal does not read web pages. Use `fetch_url` as another op of this batch — it takes SEVERAL URLs in ONE call as urls:[…]. `curl` stays for downloads (-o), status/header probes and authenticated/API requests."
+                        .to_string(),
+                );
+            }
+            // Same shield for terminal-work ownership: `cargo test` must not
+            // ride a batch past the gate that refuses it as a solo call.
+            if mode != "subagent" && claims.any() {
+                if let Some((category, tool)) = [cmd]
+                    .into_iter()
+                    .chain(
+                        args["commands"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str),
+                    )
+                    .find_map(|c| {
+                        terminal_work_category(c).and_then(|category| {
+                            claims.owner_of(category).map(|tool| (category, tool.clone()))
+                        })
+                    })
+                {
+                    return Some(format!(
+                        "the terminal does not run {category} work — it belongs to the \
+`{tool}` sub-agent this turn: delegate that piece to it as its own call; the rest of \
+this batch still runs."
+                    ));
+                }
             }
             None
         }
@@ -420,19 +518,22 @@ pub(super) fn denied_by_caps(caps: &ToolCaps, name: &str) -> Option<String> {
         // `write_files` is off, so no call can aim a write at a project file.
         "generate_image" | "edit_image" | "generate_video" | "edit_video" => (true, ""),
         "run_terminal" => (caps.run_terminal, "run commands"),
-        // The memory tools are a read of the project's own notes (and the
-        // matching write to the same store), so they ride the read capability
-        // like the locator tools: a turn that may not read the workspace must
-        // not reach the saved notes either.
+        // The memory tools are the agent's OWN notebook — not workspace
+        // access — so they follow their own capability (`memory`), never
+        // `read_files`. A chat-only customer turn keeps its memory while every
+        // machine surface stays closed; that is the whole point of the flag.
         "search_memory" | "save_memory" | "delete_memory" => {
-            (caps.read_files, "read or write project memory")
+            (caps.memory, "read or write project memory")
         }
         // Read/search follows the mode's own read capability, not `web`: a mode
         // that may not read the workspace must not reach it through `grep`.
         // The locator tools read the workspace as well (`find_symbol` answers
-        // with file bodies), so they ride the same capability.
+        // with file bodies), so they ride the same capability. The customer
+        // tools read the SUPPORT DB — the same privacy line: a customer must
+        // never read other customers' threads.
         "read" | "grep" | "glob" | "find_symbol" | "lsp_symbols" | "lsp_definition"
-        | "lsp_references" | "lsp_hover" | "lsp_diagnostics" => {
+        | "lsp_references" | "lsp_hover" | "lsp_diagnostics" | "search_customers"
+        | "read_customer_chat" => {
             (caps.read_files, "read or search the workspace")
         }
         // The batch executor rides the READ capability at the NAME level (its
@@ -731,8 +832,13 @@ impl AgentRequest {
             mode: self.mode.clone(),
             run_mode: self.run_mode.clone(),
             prompt: self.prompt.clone(),
+            // Never inherited: a sub-agent is always a fresh conversation, and
+            // `run_turn` skips the checkpoint for `mode == "subagent"` anyway.
+            turn_id: String::new(),
             // Never inherited — see the doc comment above.
             history: Vec::new(),
+            // A sub-agent is always a fresh conversation.
+            restart: true,
             system_prompt: self.system_prompt.clone(),
             // Live-voice reply shaping belongs to the turn the user HEARS.
             // A sub-agent's output is folded into the parent's answer, so
@@ -745,6 +851,8 @@ impl AgentRequest {
             mcp_servers: self.mcp_servers.clone(),
             mcp_active: self.mcp_active.clone(),
             subagent_models: self.subagent_models.clone(),
+            // Never inherited: a sub-agent must not author further sub-agents.
+            allow_subagents: false,
             providers: self.providers.clone(),
             data_root: self.data_root.clone(),
             allow_computer: self.allow_computer,
@@ -809,6 +917,11 @@ impl AgentRequest {
             // A headless parent (the scheduler) keeps a headless sub-agent: a
             // mid-turn stream error must surface to the ladder as Err there too.
             headless: self.headless,
+            headless_banner: self.headless_banner,
+            // Media tooling is the parent's decision; a support parent strips
+            // it for the whole tree.
+            chat_only: self.chat_only,
+            max_tokens: self.max_tokens,
         }
     }
 }

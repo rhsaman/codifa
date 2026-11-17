@@ -3,7 +3,7 @@ import type { ReviewSource } from './reviewPanel'
 import type { TraceTab } from './tracePanel'
 import { runTargetKey } from './nvimEdit'
 import { DEFAULT_TERMINAL_SHELL, shellLabel } from './nvimTerminals'
-import { registerChatDeleteHook, useStore, workspaceKey } from './store'
+import { chatWorkspaceKey, registerChatDeleteHook, useStore, workspaceKey } from './store'
 import { useSidebarView } from './sidebarView'
 import type { ChatDropPos, ChatTreeNode } from './chatTree'
 import { appendChat as appendViewerLeaf, buildFromList as buildViewerTree, collectChatIds as collectViewerTabIds, containsChat as viewerTreeContains, dropOnto as dropViewerOnto, leafCount as viewerLeafCount, normalizeTree as normalizeViewerTreeRaw, removeChat as removeViewerLeaf, replaceChat as replaceViewerLeafTab, resizePair as resizeViewerPairRaw, setNodeSize as setViewerNodeSizeRaw } from './chatTree'
@@ -76,8 +76,9 @@ export interface ViewerScope {
  *  chat is unknown or carries no root of its own. */
 export function workspaceKeyForChat(chatId?: string): string {
   const st = useStore.getState()
-  const root = (chatId ? st.chats.find((c) => c.id === chatId)?.root : undefined) ?? st.root ?? ''
-  return workspaceKey(root)
+  const chat = chatId ? st.chats.find((c) => c.id === chatId) : undefined
+  if (chat) return chatWorkspaceKey(chat)
+  return workspaceKey(st.root ?? '')
 }
 
 /** Scope of a chat (defaults to the focused one) for the store actions. */
@@ -90,11 +91,17 @@ export function viewerScopeForChat(chatId?: string): ViewerScope {
  *  a root change) re-renders every consumer. */
 export function useViewerScope(): ViewerScope {
   const chatId = useStore((s) => s.activeChatId) ?? ''
-  const chatRoot = useStore((s) => s.chats.find((c) => c.id === s.activeChatId)?.root)
+  // The chat's OWN bucket: `chatWorkspaceKey` is the single truth the sidebar
+  // and the chat tab strip use, so a customer thread scopes to its BUSINESS
+  // here too instead of to the project it happened to be opened from.
+  const chatKey = useStore((s) => {
+    const c = s.chats.find((x) => x.id === s.activeChatId)
+    return c ? chatWorkspaceKey(c) : null
+  })
   const appRoot = useStore((s) => s.root)
-  // A chat WITHOUT a root lands in the same "__none__" bucket the sidebar
-  // uses, never silently inheriting the app root.
-  return { wsKey: workspaceKey(chatRoot ?? appRoot ?? ''), chatId }
+  // No chat at all: fall back to the app root. A chat that exists but carries
+  // no root lands in the same "__none__" bucket the sidebar uses.
+  return { wsKey: chatKey ?? workspaceKey(appRoot ?? ''), chatId }
 }
 
 /** Every kind the store may rehydrate. An unknown kind (an older/newer build,
@@ -1911,8 +1918,9 @@ function migrateTabScopes(): void {
   scopesMigrated = true
   unsubScopeMigration?.()
   const keyFor = (chatId?: string) => {
-    const root = (chatId ? st.chats.find((c) => c.id === chatId)?.root : undefined) ?? st.root ?? ''
-    return workspaceKey(root)
+    const chat = chatId ? st.chats.find((c) => c.id === chatId) : undefined
+    if (chat) return chatWorkspaceKey(chat)
+    return workspaceKey(st.root ?? '')
   }
   const vt = useViewerTabs.getState()
   let changed = false

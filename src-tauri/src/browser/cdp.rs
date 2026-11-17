@@ -3,11 +3,12 @@ use super::*;
 /// Params for `Page.startScreencast` (JPEG at the emulated size). The browser
 /// runs with `--force-device-scale-factor=2`, so Chromium captures at 2x the
 /// CSS viewport; `maxWidth`/`maxHeight` bound that physical size instead of
-/// silently capping it at 1x.
+/// silently capping it at 1x. The JPEG quality is the shared capture policy, so
+/// the panel's live frames and a still picture never disagree about it.
 fn screencast_params() -> Value {
     json!({
         "format": "jpeg",
-        "quality": SCREENSHOT_QUALITY,
+        "quality": capture::CAPTURE_JPEG_QUALITY,
         "maxWidth": SCREENCAST_MAX,
         "maxHeight": SCREENCAST_MAX,
         "everyNthFrame": 1,

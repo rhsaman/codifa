@@ -235,24 +235,55 @@
   white-space: nowrap;
 }
 
-/* Total calls the run made, sitting right after the tool it just named
-   ("Search Files ×2 · 19"): the label names ONE call, this number says how
-   many the group holds (user request). Meta, so it stays a step below the
-   tool label — never louder than the header line it annotates. */
-.tool-trace .trace-head-count {
+/* How many model rounds (steps) the run spanned, sitting right after the tool
+   it just named ("Search Files · 2 · 34.9s"). The call count itself stays out
+   of the header (user request) — the opened body lists every call. Meta, so it
+   stays a step below the tool label — never louder than the header line it
+   annotates. The staircase glyph names the number so it cannot be misread. */
+.tool-trace .trace-head-steps {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
+.tool-trace .trace-head-steps svg {
+  flex: 0 0 auto;
+  opacity: 0.75;
+}
+
+/* The main agent's mark at the head of its own trace group: the ✱ identifies
+   the line as the MAIN agent's run (a delegation card carries the sub-agent's
+   name pill instead). Sized down from the icon's own 14px so it sits inside
+   the 13px header line without lifting it. */
+.tool-trace .trace-head-agent {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 11px;
+  height: 11px;
+  color: color-mix(in srgb, var(--text) 62%, var(--text-dim));
+}
+
 /* A group's header sits ABOVE its sub-rows, so it must be the brighter line:
    one step under the name pill, well over the dimmed rows it opens (user
    request). Mixed toward --text so every theme lifts it together with its
-   own palette. */
-.tool-group > .trace-head .trace-head-tool,
-.tool-group > .trace-head .trace-head-text {
+   own palette.
+   The two COUNTERS are deliberately NOT in this list: they annotate the
+   header rather than being part of its sentence, so they keep the dim base
+   tone and stay a visible step below the caption they follow. */
+.tool-group > .trace-head .trace-head-tool {
   color: color-mix(in srgb, var(--text) 82%, var(--text-dim));
+}
+
+/* The narration is the model TALKING, not the run's own label, so it sits a
+   clear step below the tool name it follows (user request: narration in the
+   group head reads dimmer). Hover and the running pulse lift it back to the
+   tool name's own tone. */
+.tool-group > .trace-head .trace-head-text {
+  color: var(--text-dim);
 }
 
 .tool-group > .trace-head .trace-head-check {
@@ -261,10 +292,10 @@
 
 .tool-trace .trace-head-name + .trace-head-text::before,
 .tool-trace .trace-head-name + .trace-head-tool::before,
-.tool-trace .trace-head-name + .trace-head-count::before,
-.tool-trace .trace-head-tool + .trace-head-count::before,
+.tool-trace .trace-head-name + .trace-head-steps::before,
+.tool-trace .trace-head-tool + .trace-head-steps::before,
 .tool-trace .trace-head-tool + .trace-head-text::before,
-.tool-trace .trace-head-count + .trace-head-text::before {
+.tool-trace .trace-head-steps + .trace-head-text::before {
   content: "·";
   margin-right: 6px;
   opacity: 0.45;
@@ -301,9 +332,12 @@
   transition: color 0.15s ease;
 }
 
-.tool-group > .trace-head:hover .trace-head-text,
-.tool-group.running > .trace-head .trace-head-text {
+.tool-group > .trace-head:hover .trace-head-text {
   color: var(--text);
+}
+
+.tool-group.running > .trace-head .trace-head-text {
+  color: color-mix(in srgb, var(--text) 82%, var(--text-dim));
 }
 
 .tool-group.running > .trace-head .trace-head-text {
@@ -703,4 +737,80 @@
   .tool-group.running > .trace-head .trace-head-text {
     animation: none;
   }
+}
+
+/* Social support thread toggle (composer footer, next to the mode select):
+   AUTO = the agent answers the customer, MANUAL = the owner answers by hand.
+   Amber when manual, so "a human is on the line" reads at a glance. */
+.social-mode-toggle {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--success);
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  border: none;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.social-mode-toggle.manual {
+  color: var(--thinking);
+  background: color-mix(in srgb, var(--thinking) 16%, transparent);
+}
+
+/* Escalated customer question (Social support): an INLINE card at the end of
+   the transcript, next to the ask/permission cards. It carries the question,
+   the thread's reply mode and the "reply to this customer" action — the old
+   amber strip above the composer hid the real semantics (its ✓ only vanished). */
+.social-owner-question-mode {
+  flex: 0 0 auto;
+  margin-inline-start: auto;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.social-owner-question-mode.manual {
+  color: var(--thinking);
+  background: color-mix(in srgb, var(--thinking) 18%, transparent);
+}
+
+.social-owner-question-hint {
+  margin: 6px 0 2px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+
+.social-owner-question-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* The dismiss action is a plain secondary button INSIDE the card (it used to
+   be the round ✓ of the strip); it must not read as "send". */
+.social-owner-question-actions .social-owner-question-dismiss {
+  width: auto;
+  height: auto;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.social-owner-question-actions .social-owner-question-dismiss:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
 }

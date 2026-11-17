@@ -111,11 +111,17 @@ pub fn resolve_media_input(
         return Err("empty media path".to_string());
     }
     if trimmed.starts_with(&format!("{MEDIA_DIR}/")) {
-        let p = resolve_media_virtual(data_root, trimmed)?;
-        if p.exists() {
-            return Ok(p);
+        if let Ok(p) = resolve_media_virtual(data_root, trimmed) {
+            if p.exists() {
+                return Ok(p);
+            }
         }
-        return Err(format!("no such media file: {trimmed}"));
+        // Fall through to the workspace leg: an agent that saved a file into
+        // ITS workspace (`screencapture media/screenshot.png` with the
+        // workspace as cwd) writes exactly this shape, and the virtual path
+        // names the DATA-root media folder where the file is not. The
+        // workspace leg below is containment-checked, so the miss cannot
+        // widen the sandbox.
     }
     if let Ok(ws) = crate::tools::resolve_safe(workspace_root, trimmed, true, None) {
         if ws.exists() {

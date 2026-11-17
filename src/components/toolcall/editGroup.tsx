@@ -1,5 +1,5 @@
 import { restoreCheckpoint } from '../../lib/api'
-import { toWorkspacePath } from '../../lib/fileTree'
+import { toWorkspacePath, displayToolPath } from '../../lib/fileTree'
 import { api } from '../../lib/fs'
 import { reviewPathOf } from '../../lib/reviewTurn'
 import { useStore } from '../../lib/store'
@@ -107,7 +107,10 @@ export const ToolEditGroupView = memo(function ToolEditGroupView({
               <Fragment key={entry.index}>
                 {files.map((file) => {
                   const path = file.path;
-                  const base = path.split("/").pop() || path;
+                  // Root-relative inside the workspace, full path outside it.
+                  // DISPLAY only: the click below and the title keep the RAW
+                  // path, so opening the file (openReview) is unchanged.
+                  const label = displayToolPath(root, path);
                   const diff = file.diff;
                   const stats =
                     file.adds || file.dels ? `+${file.adds} -${file.dels}` : null;
@@ -133,7 +136,7 @@ export const ToolEditGroupView = memo(function ToolEditGroupView({
                   }}
                 >
                   <StatusIcon status={entry.activity.status} />
-                  <span className="edit-group-file" dir="auto">{base}</span>
+                  <span className="edit-group-file" dir="auto">{label}</span>
                   <span className="edit-group-row-end">
                     {stats && (
                       <span className="trace-row-diff-stats" dir="ltr">{stats}</span>

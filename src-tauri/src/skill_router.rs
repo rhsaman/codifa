@@ -36,6 +36,7 @@ pub const CATALOG_MAX_MIN: usize = 1_500;
 pub const CATALOG_MAX_LIMIT: usize = 12_000;
 
 /// Result of building the SKILLS section for one turn.
+#[derive(Default)]
 pub struct SkillSection {
     /// The catalog plus the skills the user attached with an `@mention`. Goes
     /// into the system prompt, which every request re-sends.

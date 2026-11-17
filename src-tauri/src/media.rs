@@ -29,6 +29,9 @@ const UA_AGENT_CLI: &str = "claude-cli/2.0.35 (external, cli)";
 /// Upstream budget for one media request (dictation / one sentence of speech).
 const MEDIA_TIMEOUT_SECS: u64 = 120;
 
+/// Budget for the local decode of one uploaded clip (ffmpeg, no network).
+const STT_CONVERT_TIMEOUT_SECS: u64 = 60;
+
 fn error_response(status: StatusCode, detail: impl Into<String>) -> Response<Body> {
     (status, Json(json!({ "detail": detail.into() }))).into_response()
 }
@@ -94,6 +97,121 @@ pub fn sniff_audio_upload(data: &[u8]) -> (&'static str, &'static str) {
     ("clip.wav", "application/octet-stream")
 }
 
+/// True for a RIFF/WAVE container — the format the composer already uploads.
+fn is_riff_wave(data: &[u8]) -> bool {
+    data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WAVE"
+}
+
+/// Rewrite any recorded clip into the ONE format every STT endpoint accepts:
+/// 16 kHz mono 16-bit WAV.
+///
+/// Whisper-family servers choose their decoder from the file NAME, so a
+/// Telegram voice note (OGG/Opus) forwarded as `audio.wav` is rejected outright,
+/// and a gateway that sniffs the container may refuse Opus as well. Normalizing
+/// HERE — in the one helper both the composer (`transcribe`) and the Telegram
+/// bridge (`forward_transcribe`) go through — means the local sidecar and every
+/// remote provider receive identical bytes, whatever the phone recorded.
+///
+/// The converter is PROVISIONED BY THE APP (`media_edit::ensure_ffmpeg` downloads
+/// the platform build once into the data root), never borrowed from the user's
+/// machine: a GUI launch inherits `/usr/bin` only, so a Homebrew ffmpeg was
+/// invisible and this helper silently forwarded the phone's OGG — the reported
+/// 400. The input is returned untouched only when no converter can be had at
+/// all (offline first run); a lenient gateway still accepts the original, and
+/// strict ones answer with their own error instead of a doctored clip.
+fn to_wav_16k(data: &[u8]) -> Vec<u8> {
+    // Without a data root (unit tests) there is nowhere to provision, so only
+    // the already-installed fallbacks are consulted — never a download.
+    let root = crate::state::current_data_root()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    to_wav_16k_in(&root, data)
+}
+
+/// [`to_wav_16k`] against an explicit data root, so a test can provision into a
+/// temp folder instead of the machine's live `~/.codifa`.
+fn to_wav_16k_in(root: &str, data: &[u8]) -> Vec<u8> {
+    if is_riff_wave(data) {
+        return data.to_vec();
+    }
+    let bin = if root.is_empty() {
+        crate::media_edit::locate_ffmpeg_binary(root)
+    } else {
+        crate::media_edit::ensure_ffmpeg_binary(root).ok()
+    };
+    let Some(bin) = bin else {
+        return data.to_vec();
+    };
+    let stamp = uuid::Uuid::new_v4().simple().to_string();
+    let dir = std::env::temp_dir();
+    // Keep the sniffed extension on the SOURCE file: ffmpeg probes content, but
+    // a matching name keeps its error messages readable.
+    let src = dir.join(format!("codifa-stt-{stamp}-{}", sniff_audio_upload(data).0));
+    let dst = dir.join(format!("codifa-stt-{stamp}.wav"));
+    if std::fs::write(&src, data).is_err() {
+        return data.to_vec();
+    }
+    let args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostdin".into(),
+        "-y".into(),
+        "-i".into(),
+        src.to_string_lossy().to_string(),
+        "-ac".into(),
+        "1".into(),
+        "-ar".into(),
+        "16000".into(),
+        "-c:a".into(),
+        "pcm_s16le".into(),
+        "-f".into(),
+        "wav".into(),
+        dst.to_string_lossy().to_string(),
+    ];
+    let converted = crate::media_edit::run_ffmpeg(
+        &bin,
+        &args,
+        std::time::Duration::from_secs(STT_CONVERT_TIMEOUT_SECS),
+    )
+    .map(|_| std::fs::read(&dst).unwrap_or_default())
+    .unwrap_or_default();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    if converted.is_empty() {
+        data.to_vec()
+    } else {
+        converted
+    }
+}
+
+/// `to_wav_16k` on the blocking pool: it may spawn ffmpeg AND, on the very
+/// first clip of a fresh install, download the converter — the request handler
+/// must not stall the runtime while either runs.
+async fn normalize_for_stt(data: Vec<u8>) -> Vec<u8> {
+    let fallback = data.clone();
+    tokio::task::spawn_blocking(move || to_wav_16k(&data))
+        .await
+        .unwrap_or(fallback)
+}
+
+/// Provision the audio converter ahead of the first voice note.
+///
+/// The download is one-shot and slow, so paying it inside a transcription would
+/// look like a hung request; boot-time warm-up keeps the first Telegram note as
+/// fast as the tenth.
+pub fn prewarm_converter() {
+    std::thread::spawn(|| {
+        let Some(root) = crate::state::current_data_root() else {
+            return;
+        };
+        let root = root.to_string_lossy().to_string();
+        if let Err(e) = crate::media_edit::ensure_ffmpeg_binary(&root) {
+            eprintln!("[media] audio converter unavailable, non-WAV clips pass through: {e}");
+        }
+    });
+}
+
 async fn read_transcribe_form(mut mp: Multipart) -> Result<(Vec<u8>, Value), String> {
     let mut audio: Vec<u8> = Vec::new();
     let mut form: serde_json::Map<String, Value> = serde_json::Map::new();
@@ -127,6 +245,8 @@ pub async fn transcribe(mp: Multipart) -> Response<Body> {
     // Size of the clip actually uploaded (read before `data` is moved into the
     // multipart body) — the diagnosis log below reports it.
     let audio_bytes = data.len();
+    // ONE normalized format for every provider (see `to_wav_16k`).
+    let data = normalize_for_stt(data).await;
     let provider_kind = form_str(&form, "provider").trim().to_string();
     if provider_kind.is_empty() {
         return error_response(
@@ -283,6 +403,9 @@ pub async fn forward_transcribe(
     temperature: &str,
     data: Vec<u8>,
 ) -> Result<String, String> {
+    // The Telegram bridge reaches a provider with the SAME bytes the composer
+    // would send, whatever container the phone recorded.
+    let data = normalize_for_stt(data).await;
     let mut key = key.trim().to_string();
     if key.is_empty() {
         key = crate::providers::env_key(provider_kind, "");
@@ -515,3 +638,6 @@ pub async fn tts(Json(b): Json<TtsBody>) -> Response<Body> {
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "stream failed"))
 }
+
+#[cfg(test)]
+mod tests;

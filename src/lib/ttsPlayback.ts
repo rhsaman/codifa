@@ -41,6 +41,8 @@ const WATCHDOG_PER_BYTE_MS = 0.25
 const WATCHDOG_MAX_MS = 180_000
 /** How often a player waiting for room on the timeline re-checks. */
 const ROOM_POLL_MS = 100
+/** How often the timeline checks whether a chunk's first sample has been reached. */
+const START_POLL_MS = 40
 
 /** One chunk player: the timeline a playback writes its sentences into. */
 export interface ChunkPlayer {
@@ -50,7 +52,10 @@ export interface ChunkPlayer {
    * played is dropped so the queue survives. Callers use the resolution to move
    * the status to `speaking`, so it must never wait for the chunk to END.
    */
-  enqueue(blob: Blob): Promise<void>
+  // `onStart` fires when THIS chunk's first sample is actually audible. The
+  // timeline schedules up to MAX_AHEAD_S ahead of the playhead, so the promise
+  // above resolving is NOT that moment — the live highlight syncs to onStart.
+  enqueue(blob: Blob, onStart?: () => void): Promise<void>
   /** Resolves once everything queued has been played, stopped or aborted. */
   drain(): Promise<void>
   pause(): void
@@ -132,6 +137,9 @@ class TimelineChunkPlayer implements ChunkPlayer {
   private waiters: Array<() => void> = []
   private paused = false
   private stopped = false
+  /** Chunks waiting for their first sample to become audible, ordered by context time. */
+  private starts: Array<{ at: number; cb: () => void }> = []
+  private startTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(ctx: AudioContext, signal: AbortSignal) {
     this.ctx = ctx
@@ -141,7 +149,7 @@ class TimelineChunkPlayer implements ChunkPlayer {
     signal.addEventListener('abort', () => this.stop(), { once: true })
   }
 
-  async enqueue(blob: Blob): Promise<void> {
+  async enqueue(blob: Blob, onStart?: () => void): Promise<void> {
     if (this.dead()) return
     this.decodes++
     try {
@@ -156,7 +164,7 @@ class TimelineChunkPlayer implements ChunkPlayer {
         return
       }
       if (this.dead()) return
-      this.schedule(buffer)
+      this.schedule(buffer, onStart)
     } finally {
       this.decodes--
       this.settle()
@@ -194,6 +202,7 @@ class TimelineChunkPlayer implements ChunkPlayer {
       }
     }
     this.sources.clear()
+    this.clearStarts()
     this.settle()
     // Release the output device instead of holding it for the whole session.
     void this.ctx.close().catch(() => undefined)
@@ -220,7 +229,7 @@ class TimelineChunkPlayer implements ChunkPlayer {
     }
   }
 
-  private schedule(buffer: AudioBuffer): void {
+  private schedule(buffer: AudioBuffer, onStart?: () => void): void {
     const now = this.ctx.currentTime
     const start =
       this.cursor <= 0
@@ -245,6 +254,41 @@ class TimelineChunkPlayer implements ChunkPlayer {
     // suspended context simply delays that), so no watchdog is needed here:
     // the element fallback keeps the one it always had.
     src.start(start)
+    if (onStart) this.watchStart(start, onStart)
+  }
+
+  /** Run `cb` once the context clock reaches `at`. The context clock freezes
+   *  while suspended (pause), so a paused chunk never reports a start early. */
+  private watchStart(at: number, cb: () => void): void {
+    this.starts.push({ at, cb })
+    if (this.startTimer === null) {
+      this.startTimer = setInterval(() => this.fireDueStarts(), START_POLL_MS)
+    }
+  }
+
+  private fireDueStarts(): void {
+    if (this.dead()) {
+      this.clearStarts()
+      return
+    }
+    const now = this.ctx.currentTime
+    while (this.starts.length > 0 && this.starts[0].at <= now) {
+      const due = this.starts.shift()
+      try {
+        due?.cb()
+      } catch {
+        // A highlight callback must never break the audio timeline.
+      }
+    }
+    if (this.starts.length === 0) this.clearStarts()
+  }
+
+  private clearStarts(): void {
+    this.starts = []
+    if (this.startTimer !== null) {
+      clearInterval(this.startTimer)
+      this.startTimer = null
+    }
   }
 }
 
@@ -262,7 +306,7 @@ class ElementChunkPlayer implements ChunkPlayer {
     signal.addEventListener('abort', () => this.stop(), { once: true })
   }
 
-  enqueue(blob: Blob): Promise<void> {
+  enqueue(blob: Blob, onStart?: () => void): Promise<void> {
     if (this.stopped || this.signal.aborted) return Promise.resolve()
     // The queue is serialized on `tail`, but the caller learns about a chunk as
     // soon as it becomes audible — resolving on `ended` would keep the whole
@@ -271,7 +315,7 @@ class ElementChunkPlayer implements ChunkPlayer {
     const started = new Promise<void>((resolve) => {
       markStarted = resolve
     })
-    const job = this.tail.then(() => this.playOne(blob, markStarted))
+    const job = this.tail.then(() => this.playOne(blob, markStarted, onStart))
     // Keep the chain alive even if a chunk rejects: one dead sentence must not
     // poison the queue behind it.
     this.tail = job.catch(() => undefined)
@@ -317,7 +361,7 @@ class ElementChunkPlayer implements ChunkPlayer {
     if (url) URL.revokeObjectURL(url)
   }
 
-  private async playOne(blob: Blob, markStarted: () => void): Promise<void> {
+  private async playOne(blob: Blob, markStarted: () => void, onStart?: () => void): Promise<void> {
     if (this.stopped || this.signal.aborted) {
       markStarted()
       return
@@ -326,12 +370,12 @@ class ElementChunkPlayer implements ChunkPlayer {
     // never heard; the lead-in silence buys it that time (plain PCM WAV only).
     const chunk = this.first ? await padWavLeadIn(blob) : blob
     this.first = false
-    await this.playNow(chunk, markStarted)
+    await this.playNow(chunk, markStarted, onStart)
     if (this.stopped || this.signal.aborted) return
     await sleepUnlessAborted(CHUNK_JOIN_GAP_MS, this.signal)
   }
 
-  private playNow(blob: Blob, markStarted: () => void): Promise<void> {
+  private playNow(blob: Blob, markStarted: () => void, onStart?: () => void): Promise<void> {
     return new Promise((resolve) => {
       if (this.stopped || this.signal.aborted || blob.size === 0) {
         markStarted()
@@ -418,6 +462,8 @@ class ElementChunkPlayer implements ChunkPlayer {
             } catch {
               // Ignore — stopping is the goal.
             }
+          } else {
+            onStart?.()
           }
         },
         () => finish(),

@@ -1,5 +1,5 @@
 // SSR sanity test for SchedulePanel pure helpers (run via tests/run-frontend.sh).
-// Covers: formatNextRunFa (امروز/فردا/تاریخ/خالی) + runStatusFa (done/error/running).
+// Covers: formatNextRunFa (امروز/فردا/تاریخ/خالی) + runStatusFa (done/error/partial/running).
 //
 // Mock the Electron/browser bridge before importing the component (the store
 // module touches `window.coder` at import time).
@@ -97,10 +97,11 @@ console.log("۳) formatNextRunFa — تاریخ دور:")
   check("تاریخ دور نه Today است نه Tomorrow", !far.startsWith("Today") && !far.startsWith("Tomorrow"), far)
 }
 
-console.log("۴) runStatusFa — هر سه وضعیت:")
+console.log("۴) runStatusFa — هر چهار وضعیت:")
 {
   check("done → Done", runStatusFa("done") === "Done")
   check("error → Failed", runStatusFa("error") === "Failed")
+  check("partial → Partial", runStatusFa("partial") === "Partial")
   check("running → Running", runStatusFa("running") === "Running")
 }
 
@@ -184,6 +185,10 @@ console.log("۱۰) findFinishedScheduleRuns — فقط پایان کار اعل�
   const prevDoneErr = new Map([["a", "running" as const]])
   const finishedErr = findFinishedScheduleRuns(prevDoneErr, [{ id: "a", schedule_id: "s", status: "error", started_at: 1 }] as any)
   check("ران running که error شده اعلان می‌دهد", finishedErr.length === 1 && finishedErr[0].status === "error", finishedErr)
+  // partial هم پایانیافته است: مدل اعلام کرده یک مرحله شکست/تأییدنشده مانده
+  // (قرارداد RUN-STATUS) — باید مثل error اعلان بگیرد، نه مثل running بنشیند.
+  const finishedPartial = findFinishedScheduleRuns(new Map(), [{ id: "p", schedule_id: "s", status: "partial", started_at: 4 }] as any)
+  check("ران partial اعلان می‌دهد", finishedPartial.length === 1 && finishedPartial[0].status === "partial", finishedPartial)
   const between = findFinishedScheduleRuns(new Map(), [{ id: "n", schedule_id: "s", status: "done", started_at: 3 }] as any)
   check("رانی که بین دو پولینگ تمام شده اعلان می‌دهد", between.length === 1 && between[0].id === "n", between)
   const started = findFinishedScheduleRuns(new Map(), [{ id: "r", schedule_id: "s", status: "running", started_at: 3 }] as any)
@@ -277,6 +282,34 @@ console.log("15) the grid card shows per-card unseen counts instead of Done (and
   const css = await readFullCss("src/styles/global.css")
   check("the new-count pill has its own accent style", /\.schedule-grid-status\.new\s*\{/.test(css))
   check("the green Done pill style is unused by the grid card now", !inboxSrc.includes("schedule-grid-status done"))
+  // قرارداد RUN-STATUS بک‌اند: پیل کهربایی Partial هم روی کارت گرید هست.
+  check("the partial pill exists with its amber style", inboxSrc.includes("schedule-grid-status partial") && /\.schedule-grid-status\.partial\s*\{/.test(css) && /\.schedule-inbox-status\.partial\s*\{/.test(css))
+}
+
+console.log("16) سؤال‌های پشتیبانی فقط در گرید اینباکس دیده می‌شوند، نه داخل پیام‌های یک اسکجول:")
+{
+  const inboxSrc = readFileSync("src/components/ScheduleInbox.tsx", "utf8")
+  // رگرسیون: پیش از این <OwnerQuestions /> بیرون از شاخه‌ی رندر بود و بالای ترد
+  // پیام‌های همان تسک هم می‌نشست، در حالی که این سؤال‌ها مال چت مشتری‌اند نه مال
+  // ران‌ها. حالا داخل خودِ شاخه‌ی گرید است، پس با ساختار کد قفل می‌شود — نه با
+  // یک شرط کنارِ آن که ممکن است از هم جدا بیفتد.
+  const gridArm = inboxSrc.indexOf("{!detail ? (")
+  const orphanArm = inboxSrc.indexOf(") : orphanView ? (")
+  const panelAt = inboxSrc.indexOf("<OwnerQuestions />")
+  check("شاخه‌ی گرید و شاخه‌ی جزئیات پیدا می‌شوند", gridArm !== -1 && orphanArm > gridArm)
+  check(
+    "OwnerQuestions داخل خودِ شاخه‌ی گرید رندر می‌شود",
+    panelAt > gridArm && panelAt < orphanArm,
+    `gridArm=${gridArm} panelAt=${panelAt} orphanArm=${orphanArm}`,
+  )
+  // و هیچ رندر دیگری بیرون از آن شاخه نمانده باشد:
+  check("OwnerQuestions فقط یک بار رندر می‌شود", inboxSrc.split("<OwnerQuestions />").length === 2)
+  // شرط کنارِ شاخه (که باعث باگ بود) نباید برگردد؛ تورفتگی خودِ پنل داخل شاخه
+  // گرید مجاز است، پس این‌جا فقط شکلِ شرطیِ بیرونی چک می‌شود.
+  check(
+    "دیگر با شرط کنارِ شاخه رندر نمی‌شود",
+    !inboxSrc.includes("{!detail && <OwnerQuestions />}") && !inboxSrc.includes("{!detail && <OwnerQuestions/>}"),
+  )
 }
 
 if (failed > 0) {

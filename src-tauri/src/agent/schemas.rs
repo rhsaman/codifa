@@ -40,7 +40,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             // as "no file named" and a whole round was spent relearning that.
             // The rule is now stated in the description AND enforced by `required`,
             // so the nameless shape is not constructible in the first place.
-            "Replace exact strings in existing files. Put EVERY replacement you know in ONE call via `edits`, and give `path` on EVERY entry — a batch across files still costs ONE call, run IN ORDER. A call with neither a top-level `path` nor a `path` per entry names no file and is refused.",
+            "Replace exact strings in existing files — or CREATE a new file with ONE edit whose old_string is empty and new_string is the whole content (an empty old_string on an existing file is refused). old_string must carry real text: whitespace alone matches everywhere and is refused as ambiguous, so copy the adjacent NON-blank lines with it. Put EVERY replacement you know in ONE call via `edits`, and give `path` on EVERY entry — a batch across files still costs ONE call, run IN ORDER. A call with neither a top-level `path` nor a `path` per entry names no file and is refused.",
             json!({
                 "path": {"type": "string", "description": "The file to edit — required for the single-edit form; when using `edits`, put `path` on every entry instead."},
                 "old_string": {"type": "string"},
@@ -67,7 +67,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             // The schema is where the model learns the DIVISION OF LABOUR: the
             // backend refuses a shell read/search (MEASURED: the model reached
             // for `cat`/`sed -n` whenever the tool list did not say so).
-            "Run shell command(s) in the workspace with a timeout. For terminal-only work: system-level measures (du, df, ps, lsof, env), builds, tests, git, and paths outside the workspace (a shell find/ls there is fine when a glob/grant does not cover it — inside the workspace file discovery is `glob`). It does NOT read workspace files and does NOT locate files — those are `read` and `grep`/`glob`/`find_symbol`. For a long-running process (dev server, watcher) set background=true: detached, output to a log, returns at once — never mute curl/wget (-s/-q hides progress). SEVERAL commands: pass `commands` — they run IN ORDER in this ONE call (one result block each); never spend one round-trip per inspection.",
+            "Run shell command(s) in the workspace with a timeout. For terminal-only work: system-level measures (du, df, ps, lsof, env), builds, tests, git, and paths outside the workspace (a shell find/ls there is fine when a glob/grant does not cover it — inside the workspace file discovery is `glob`). It does NOT read workspace files and does NOT locate files — those are `read` and `grep`/`glob`/`find_symbol`. It is NOT a web reader: a page's TEXT is `fetch_url` (urls:[…] takes SEVERAL pages in ONE call) — curl only downloads (-o), probes (-I) and API/authenticated calls (-H/-d/-X); a curl that dumps a page's text is refused. For a long-running process (dev server, watcher) set background=true: detached, output to a log, returns at once — never mute curl/wget (-s/-q hides progress). SEVERAL commands: pass `commands` — they run IN ORDER in this ONE call (one result block each); never spend one round-trip per inspection.",
             json!({
                 "command": {"type": "string"},
                 "commands": {"type": "array", "items": {"type": "string"}, "description": "Several commands run IN ORDER in this ONE call — one result block per command. Batch every independent inspection here instead of one call each."},
@@ -218,6 +218,19 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // `action` multiplexer (same shape as `computer`) keeps the tool list
         // short: create/update/toggle/delete/list instead of four tools.
         (
+            "manage_subagent",
+            "List, create, edit or delete the user's own sub-agents (Settings → Sub-agents) — the separate agents this one can delegate to. `list` is always allowed; `create`/`update`/`delete` work ONLY in a turn started by the `/subagent` command, and are refused with an explanation anywhere else. An id is derived from the name (`Code Reviewer` → `code_reviewer`) and becomes the delegation tool `agent__<id>` from the next message on. Never touch the settings store directly to do this.",
+            json!({
+                "action": {"type": "string", "enum": ["list", "create", "update", "delete"], "description": "list | create | update | delete"},
+                "id": {"type": "string", "description": "Target id for update/delete; for create it overrides the id derived from `name`"},
+                "name": {"type": "string", "description": "Display name (create), or the row to find when `id` is omitted (update/delete)"},
+                "description": {"type": "string", "description": "ONE short English line saying when to delegate to this sub-agent"},
+                "prompt": {"type": "string", "description": "The standing role the sub-agent plays on every round of its work"},
+                "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional narrowing of the tools it may use; omit for the full research set"},
+                "kind": {"type": "string", "enum": ["research", "browser", "computer"], "description": "Tool-set kind; `research` unless it must drive a page or the desktop"}
+            }),
+        ),
+        (
             "plugin",
             "Create, edit, install or run a plugin: one switchable folder bundling skills, MCP connectors, commands, sub-agents, hooks and scripts. `create` MAKES one, `install` READS one from a repo or folder, `update` patches only what is sent, `toggle` flips `enabled`, `run` executes a script. `list` is compact — one line per bundle; pass `slug` with it for that one bundle's full manifest. Give every part a one-line English `description` — the agent matches requests against it. Scripts are Rust unless the user asked otherwise.",
             json!({
@@ -340,6 +353,15 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             json!({"query": {"type": "string"}}),
         ),
         (
+            "save_knowledge",
+            "Save one fact the OWNER explicitly asked to keep in a business's knowledge base (products, prices, policies, tone). ONLY on an explicit owner command — never save proactively, and never infer a save from a conversation. NEVER store anything about one particular customer (their name, phone, handle, order or invoice): that belongs in that customer's own thread. To CHANGE a row that already exists, confirm the old and new text with confirm_action first.",
+            json!({
+                "content": {"type": "string", "description": "The general business fact, in the customer's language. No customer names, phones, handles or order numbers."},
+                "kind": {"type": "string", "enum": ["policy", "qa", "fact"], "description": "policy (a rule the business applies), qa (an owner-approved answer), or fact (anything else confirmed)."},
+                "business": {"type": "string", "description": "Business id. Omit when the desk runs exactly one business."}
+            }),
+        ),
+        (
             "save_memory",
             "Persist a durable note about the project for future sessions. Save ONLY key points: decisions, user preferences, gotchas, and facts worth remembering — never dump whole files, tool outputs or conversation text. Keep each note under ~500 chars.",
             json!({
@@ -355,19 +377,35 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             }),
         ),
         (
+            "ask_owner",
+            "Support only: ask the OWNER when stuck; tell the customer to wait. Never guess.",
+            json!({"question": {"type": "string", "description": "Question incl. the customer's request"}}),
+        ),
+        (
+            "search_customers",
+            "Search customer chats: phones, requests, leads, summaries. Excerpts + chatId.",
+            json!({"query": {"type": "string"}}),
+        ),
+        (
+            "read_customer_chat",
+            "Read one customer thread. chatId from search_customers.",
+            json!({"chatId": {"type": "string"}}),
+        ),
+        (
             "web_search",
-            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by the user's \"Results per search\" setting (Settings → Web Providers) — do NOT try to request more or fewer results; if the user wants a different count, tell them where to change it. For several searches, fire every web_search call in the SAME turn (parallel tool calls). Only use fetch_url afterwards for one specific URL that was not among the top results.",
+            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by the user's \"Results per search\" setting (Settings → Web Providers) — do NOT try to request more or fewer results; if the user wants a different count, tell them where to change it. For several searches, fire every web_search call in the SAME turn (parallel tool calls). fetch_url READS any page you already have the URL for (urls:[…] takes several in ONE call).",
             json!({
                 "query": {"type": "string", "description": "The search query"}
             }),
         ),
         (
             "fetch_url",
-            "Fetch ONE web page or raw file and return its text (Markdown). The full page comes back, capped at 100000 chars; pass full=true for source files (SKILL.md, docs, raw.githubusercontent / jsdelivr / gist URLs), or offset=N to page past an earlier excerpt. Run web_search first to find the right URL, then fetch only the URLs you need.",
+            "Fetch web page(s) or raw file(s) and return their text (Markdown) — THE way to READ a page; never scrape pages with curl. SEVERAL independent URLs ride ONE call as urls:[…] (parallel, one section per URL, max 10, sections capped at 100000 chars). A single `url` can come back WHOLE: full=true lifts the cap for source files (SKILL.md, docs, raw.githubusercontent / jsdelivr / gist URLs), offset=N pages past an earlier excerpt. web_search FINDS urls; fetch_url READS them.",
             json!({
-                "url": {"type": "string", "description": "The URL to fetch (must start with http:// or https://)"},
-                "full": {"type": "boolean", "description": "Lift the 100000-char cap (use for source/document files)"},
-                "offset": {"type": "integer", "description": "Character offset to start from, when paging through a long page"}
+                "url": {"type": "string", "description": "One URL to fetch (must start with http:// or https://)"},
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 10 URLs fetched in parallel in this ONE call — one section per URL"},
+                "full": {"type": "boolean", "description": "Lift the 100000-char cap (use for source/document files; single-url form only)"},
+                "offset": {"type": "integer", "description": "Character offset to start from, when paging through a long page (single-url form only)"}
             }),
         ),
         (
@@ -739,6 +777,217 @@ pub(super) fn reachable_subagent_id(
     })
 }
 
+/// Which pieces of the static "terminal-only work" enumeration
+/// (`builds, tests, git` — the same list `run_terminal`'s description and the
+/// default prompt carry) a turn's reachable sub-agents take over.
+///
+/// NOTHING here knows a specific sub-agent: a row claims a category when its
+/// own name/description/prompt names that kind of work (token match, so
+/// `test-runner` claims `tests` while `latest` claims nothing), and the claim
+/// only bites when the row can actually DO the work — it must declare
+/// `run_terminal` (or an alias) among its tools, or the child would be bound
+/// to the research set with no way to run anything. Deleting the row deletes
+/// the claim: every prompt, schema and gate below reverts by itself.
+#[derive(Default, Debug)]
+pub(super) struct TerminalClaims {
+    pub tests: bool,
+    pub builds: bool,
+    pub git: bool,
+    /// `(category, tool name)` in claim order — `tool` is the full
+    /// `agent__<slug>` delegation name, ready for messages and gates.
+    pub owners: Vec<(&'static str, String)>,
+}
+
+impl TerminalClaims {
+    pub(super) fn any(&self) -> bool {
+        !self.owners.is_empty()
+    }
+
+    pub(super) fn owner_of(&self, category: &str) -> Option<&String> {
+        self.owners
+            .iter()
+            .find(|(cat, _)| *cat == category)
+            .map(|(_, tool)| tool)
+    }
+}
+
+/// High-precision keywords per category. A token match means the row's OWN
+/// text claims the work, so precision beats recall: `commit` is in (a git
+/// row says "commits"), while `push`/`branch`/`merge` are out ("push
+/// notifications", "merge two lists"). A row can always override both ways
+/// with an explicit `owns` array (`["tests"]` to force, `[]` to silence).
+const CATEGORY_KEYWORDS: [(&str, &[&str]); 3] = [
+    (
+        "tests",
+        &[
+            "test", "tests", "testing", "tester", "e2e", "unittest", "pytest", "vitest",
+            "jest", "mocha", "cypress", "playwright", "lint", "linter", "linting",
+            "typecheck", "typechecking", "qa",
+        ],
+    ),
+    (
+        "builds",
+        &[
+            "build", "builds", "building", "builder", "compile", "compiles", "compiler",
+            "tsc", "webpack", "esbuild",
+        ],
+    ),
+    ("git", &["git", "commit", "commits", "committing", "rebase"]),
+];
+
+/// Categories a row claims, from its explicit `owns` array when present,
+/// otherwise inferred from its own text.
+fn row_claimed_categories(row: &Value) -> Vec<&'static str> {
+    let explicit: Vec<&'static str> = row["owns"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .filter_map(|own| CATEGORY_KEYWORDS.iter().find(|(cat, _)| *cat == own.trim()))
+                .map(|(cat, _)| *cat)
+                .collect()
+        })
+        .unwrap_or_default();
+    if row.get("owns").is_some() {
+        // Explicit wins both ways: `owns: []` silences the inference.
+        return explicit;
+    }
+    let tokens: std::collections::HashSet<String> = ["name", "description", "prompt"]
+        .iter()
+        .filter_map(|key| row[*key].as_str())
+        .flat_map(|text| {
+            text.split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_ascii_lowercase())
+        })
+        .collect();
+    CATEGORY_KEYWORDS
+        .iter()
+        .filter(|(_, words)| words.iter().any(|word| tokens.contains(*word)))
+        .map(|(cat, _)| *cat)
+        .collect()
+}
+
+/// Whether the row's declared tool list reaches the terminal. The aliases are
+/// what [`super::types::canonical_subagent_tool`] folds into `run_terminal`.
+fn row_declares_terminal(row: &Value) -> bool {
+    row["tools"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .any(|tool| super::types::canonical_subagent_tool(tool) == "run_terminal")
+        })
+        .unwrap_or(false)
+}
+
+/// Scan the turn's reachable sub-agents (custom rows, then enabled plugin
+/// profiles — the same list and order [`delegation_schemas`] advertises) and
+/// collect which terminal-work categories each claims. The FIRST claimant of
+/// a category owns it; a browser/computer row never claims (its work is the
+/// page/desktop, not the shell).
+pub(super) fn terminal_claims(
+    root: &std::path::Path,
+    custom: &[Value],
+    allow_browser: bool,
+    allow_computer: bool,
+) -> TerminalClaims {
+    let mut claims = TerminalClaims::default();
+    let mut claimed: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let custom_rows = custom
+        .iter()
+        .filter(|row| custom_subagent_reachable(row, allow_browser, allow_computer));
+    let plugin_rows = crate::plugins::enabled_plugin_agents(root);
+    for row in custom_rows.chain(plugin_rows.iter()) {
+        let kind = profile_kind(Some(row));
+        if kind == "browser" || kind == "computer" {
+            continue;
+        }
+        let id = row["id"].as_str().unwrap_or_default().trim();
+        let name = row["name"].as_str().unwrap_or_default().trim();
+        let prompt = row["prompt"].as_str().unwrap_or_default().trim();
+        if prompt.is_empty() || !row_declares_terminal(&row) {
+            continue;
+        }
+        // Same key rule as the hint's push_line: the stable ID for a custom
+        // row, the profile name for a plugin agent.
+        let key = if id.is_empty() { name } else { id };
+        if key.is_empty() {
+            continue;
+        }
+        for category in row_claimed_categories(&row) {
+            if claimed.insert(category) {
+                claims.owners.push((category, delegation_tool_name(key)));
+                match category {
+                    "tests" => claims.tests = true,
+                    "builds" => claims.builds = true,
+                    "git" => claims.git = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    claims
+}
+
+/// The enumeration text for the claimed categories, in the fixed order the
+/// prompts use, with `and` as the final separator (`", "` for the schema's
+/// "builds, tests, git" list, `" and "` for the prompt's prose).
+pub(super) fn terminal_work_list(claims: &TerminalClaims, and: &str) -> String {
+    let remaining: Vec<&str> = [
+        ("builds", claims.builds),
+        ("tests", claims.tests),
+        ("git", claims.git),
+    ]
+    .into_iter()
+    .filter(|(_, claimed)| !claimed)
+    .map(|(cat, _)| cat)
+    .collect();
+    match remaining.len() {
+        0 => String::new(),
+        1 => remaining[0].to_string(),
+        _ => {
+            let head = remaining[..remaining.len() - 1].join(", ");
+            format!("{head}{and}{}", remaining[remaining.len() - 1])
+        }
+    }
+}
+
+/// The fragment the `run_terminal` schema enumerates its terminal-only work
+/// with. The swapper below replaces exactly this, so an edit to the table's
+/// wording must keep it or the swap silently stops matching (unit-tested).
+const SCHEMA_WORK_ENUM: &str = "builds, tests, git";
+
+/// Rewrite the `run_terminal` description in place so a category a sub-agent
+/// owns is no longer advertised as terminal work, and the refusal is named.
+/// With no claims this is a no-op: the shipped description stays byte-exact.
+pub(super) fn apply_terminal_claims_to_schemas(schemas: &mut [Value], claims: &TerminalClaims) {
+    if !claims.any() {
+        return;
+    }
+    let remaining = terminal_work_list(claims, ", ");
+    let replacement = if remaining.is_empty() {
+        "system-level measures (du, df, ps, lsof, env)".to_string()
+    } else {
+        format!("system-level measures (du, df, ps, lsof, env), {remaining}")
+    };
+    for schema in schemas.iter_mut() {
+        if schema["function"]["name"] != "run_terminal" {
+            continue;
+        }
+        let desc = schema["function"]["description"].as_str().unwrap_or_default();
+        if !desc.contains(SCHEMA_WORK_ENUM) {
+            continue;
+        }
+        let swapped = desc
+            .replacen(SCHEMA_WORK_ENUM, &replacement, 1)
+            + " A category the SUB-AGENTS section assigns to a sub-agent is NOT terminal \
+work: the backend refuses it here, so delegate that piece to the owning agent's \
+`agent__*` tool instead of reaching for the shell.";
+        schema["function"]["description"] = Value::String(swapped);
+    }
+}
+
 /// The system-prompt counterpart of [`delegation_schemas`]: name EVERY agent
 /// this turn can reach — custom rows AND enabled bundle profiles — and state
 /// the selection contract.
@@ -889,6 +1138,35 @@ built from data, converting a document) are NOT desktop work: do them with ONE \
 `run_terminal` call using python-pptx/python-docx/openpyxl or `soffice --headless`, which is \
 also what the sub-agent itself is told. The parent turn has NO direct `computer` tool while \
 `{tool}` exists; page content (including page screenshots) is NOT desktop work."
+        ));
+    }
+    // Terminal-work ownership: a sub-agent whose own text claims a category of
+    // the "terminal-only work" list OWNS that piece this turn — the static
+    // prompt and the run_terminal schema above no longer advertise it, and a
+    // direct attempt is refused. Same pattern as the driver ownership above:
+    // the traced failure was the model reading "builds, tests and git" as its
+    // own job and never delegating, no matter what the agent list said.
+    let claims = terminal_claims(root, custom, allow_browser, allow_computer);
+    if let Some(tool) = claims.owner_of("tests") {
+        text.push_str(&format!(
+            "\nRunning the project's tests (unit/integration/e2e, lint/typecheck) belongs to \
+`{tool}`: delegate the WHOLE test job there in ONE call — it runs the suite and hands back a \
+verified pass-fail report. Running the suite yourself with `run_terminal` is refused while \
+`{tool}` exists; keep `run_terminal` for builds, git and measures no sub-agent owns."
+        ));
+    }
+    if let Some(tool) = claims.owner_of("builds") {
+        text.push_str(&format!(
+            "\nBuilding the project (cargo build / npm run build / tsc and the like) belongs \
+to `{tool}`: delegate a whole build there instead of running it with `run_terminal` — a \
+direct build command is refused while `{tool}` exists."
+        ));
+    }
+    if let Some(tool) = claims.owner_of("git") {
+        text.push_str(&format!(
+            "\nGit operations belong to `{tool}`: delegate commit/branch/history work there \
+instead of running `git` in `run_terminal` — a direct `git` command is refused while \
+`{tool}` exists."
         ));
     }
     text
@@ -1162,6 +1440,15 @@ pub(super) fn research_schemas() -> Vec<Value> {
             json!({"query": {"type": "string"}}),
         ),
         (
+            "save_knowledge",
+            "Save one fact the OWNER explicitly asked to keep in a business's knowledge base (products, prices, policies, tone). ONLY on an explicit owner command — never save proactively, and never infer a save from a conversation. NEVER store anything about one particular customer (their name, phone, handle, order or invoice): that belongs in that customer's own thread. To CHANGE a row that already exists, confirm the old and new text with confirm_action first.",
+            json!({
+                "content": {"type": "string", "description": "The general business fact, in the customer's language. No customer names, phones, handles or order numbers."},
+                "kind": {"type": "string", "enum": ["policy", "qa", "fact"], "description": "policy (a rule the business applies), qa (an owner-approved answer), or fact (anything else confirmed)."},
+                "business": {"type": "string", "description": "Business id. Omit when the desk runs exactly one business."}
+            }),
+        ),
+        (
             "save_memory",
             "Persist a durable note about the project for future sessions. Save ONLY key points: decisions, user preferences, gotchas, and facts worth remembering — never dump whole files, tool outputs or conversation text. Keep each note under ~500 chars.",
             json!({
@@ -1178,18 +1465,19 @@ pub(super) fn research_schemas() -> Vec<Value> {
         ),
         (
             "web_search",
-            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by the user's \"Results per search\" setting (Settings → Web Providers) — do NOT try to request more or fewer results; if the user wants a different count, tell them where to change it. For several searches, fire every web_search call in the SAME turn (parallel tool calls). Only use fetch_url afterwards for one specific URL that was not among the top results.",
+            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by the user's \"Results per search\" setting (Settings → Web Providers) — do NOT try to request more or fewer results; if the user wants a different count, tell them where to change it. For several searches, fire every web_search call in the SAME turn (parallel tool calls). fetch_url READS any page you already have the URL for (urls:[…] takes several in ONE call).",
             json!({
                 "query": {"type": "string", "description": "The search query"}
             }),
         ),
         (
             "fetch_url",
-            "Fetch ONE web page or raw file and return its text (Markdown). The full page comes back, capped at 100000 chars; pass full=true for source files (SKILL.md, docs, raw.githubusercontent / jsdelivr / gist URLs), or offset=N to page past an earlier excerpt. Run web_search first to find the right URL, then fetch only the URLs you need.",
+            "Fetch web page(s) or raw file(s) and return their text (Markdown) — THE way to READ a page; never scrape pages with curl. SEVERAL independent URLs ride ONE call as urls:[…] (parallel, one section per URL, max 10, sections capped at 100000 chars). A single `url` can come back WHOLE: full=true lifts the cap for source files (SKILL.md, docs, raw.githubusercontent / jsdelivr / gist URLs), offset=N pages past an earlier excerpt. web_search FINDS urls; fetch_url READS them.",
             json!({
-                "url": {"type": "string", "description": "The URL to fetch (must start with http:// or https://)"},
-                "full": {"type": "boolean", "description": "Lift the 100000-char cap (use for source/document files)"},
-                "offset": {"type": "integer", "description": "Character offset to start from, when paging through a long page"}
+                "url": {"type": "string", "description": "One URL to fetch (must start with http:// or https://)"},
+                "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 10 URLs fetched in parallel in this ONE call — one section per URL"},
+                "full": {"type": "boolean", "description": "Lift the 100000-char cap (use for source/document files; single-url form only)"},
+                "offset": {"type": "integer", "description": "Character offset to start from, when paging through a long page (single-url form only)"}
             }),
         ),
     ];

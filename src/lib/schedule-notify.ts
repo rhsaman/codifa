@@ -32,7 +32,9 @@ export function findFinishedScheduleRuns(
   if (!prev) return [];
   return (runs ?? []).filter((r) => {
     if (!r) return false;
-    if (r.status !== "done" && r.status !== "error") return false;
+    // `partial` هم پایان کار است: مدل اعلام کرده یک مرحله شکست/تأییدنشده
+    // مانده (قرارداد RUN-STATUS) — مثل error باید اعلان بگیرد.
+    if (r.status !== "done" && r.status !== "error" && r.status !== "partial") return false;
     const before = prev.get(r.id);
     return before === undefined || before === "running";
   });
@@ -111,7 +113,14 @@ export function notifyScheduleRun(
 ): void {
   try {
     const name = (taskName ?? "").trim() || "Scheduled task";
-    const status = run.status === "error" ? "Failed" : run.status === "running" ? "Running" : "Done";
+    const status =
+      run.status === "error"
+        ? "Failed"
+        : run.status === "running"
+          ? "Running"
+          : run.status === "partial"
+            ? "Partial"
+            : "Done";
     const tokens = scheduleRunTokenTotal(run);
     const body = tokens > 0 ? `${status} · ${tokens} tokens` : status;
     const coder = typeof window === "undefined" ? undefined : window.coder;

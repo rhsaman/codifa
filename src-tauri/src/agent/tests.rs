@@ -1,8 +1,17 @@
 // Tests
 // ---------------------------------------------------------------------------
 
-
+    #[cfg(test)]
+    #[path = "fold_tests.rs"]
+    mod fold_tests;
     use super::*;
+
+    /// The shipped prompt with NO terminal-work claims: what every test that
+    /// predates the ownership mechanism asserts against.
+    fn default_system_prompt_plain(run_mode: &str, mode: &str, root: &str) -> String {
+        default_system_prompt(run_mode, mode, root, &TerminalClaims::default())
+    }
+
 
     #[test]
     fn a_running_item_is_ticked_when_the_turn_ends_successfully() {
@@ -206,6 +215,272 @@
         let root = std::path::Path::new("/nonexistent-codifa-delegation-test");
         let hint = delegation_prompt_hint(root, &rows, true, false);
         assert!(hint.is_empty(), "an empty profile has no hint: {hint}");
+    }
+
+    /// Terminal-work ownership is INFERRED from the row's own text: a row whose
+    /// name/description/prompt names a category of the "terminal-only work"
+    /// list owns it — but only when it can actually do the work (declared
+    /// `run_terminal`) and is not a driver agent. Nothing is keyed to a
+    /// specific id: any row, current or future, claims the same way, and
+    /// deleting the row deletes the claim.
+    #[test]
+    fn a_subagent_claims_the_terminal_work_its_text_names() {
+        let root = std::path::Path::new("/nonexistent-codifa-delegation-test");
+        // The traced shape: a test-runner row that declares the terminal.
+        let rows = vec![serde_json::json!({
+            "id": "test-runner", "name": "test-runner", "kind": "research",
+            "description": "Delegate when tests must actually be executed \
+(unit/integration/e2e/lint typecheck) and a verified pass-fail report handed back",
+            "prompt": "تو «تست‌ران» هستی: تنها کارت اجرای تست‌ها و گزارش دقیق نتیجه است.",
+            "tools": ["run_terminal", "read", "grep", "glob"]
+        })];
+        let claims = terminal_claims(root, &rows, false, false);
+        assert!(claims.tests, "a test-runner row claims tests");
+        assert!(!claims.builds && !claims.git);
+        assert_eq!(
+            claims.owner_of("tests").map(String::as_str),
+            Some("agent__test-runner")
+        );
+        assert_eq!(claims.owners.len(), 1);
+
+        // A word that merely CONTAINS "test" is not a claim: token match only.
+        let near = vec![serde_json::json!({
+            "id": "latest-news", "name": "Latest News", "kind": "research",
+            "description": "fetches the latest headlines",
+            "prompt": "summarize news", "tools": ["run_terminal", "web_search"]
+        })];
+        let claims = terminal_claims(root, &near, false, false);
+        assert!(!claims.any(), "no token boundary is crossed: {claims:?}");
+
+        // Capability gate: the same text without a declared terminal owns
+        // nothing — the child would be bound to the research set and could not
+        // run what the gate refused.
+        let unable = vec![serde_json::json!({
+            "id": "test-runner", "name": "test-runner", "kind": "research",
+            "description": "runs the test suite", "prompt": "run tests"
+        })];
+        assert!(!terminal_claims(root, &unable, false, false).any());
+
+        // A driver agent never claims shell work: the browser agent's page is
+        // not the terminal's list.
+        let driver = vec![serde_json::json!({
+            "id": "browser", "name": "Browser Navigator", "kind": "browser",
+            "description": "opens pages and tests layouts", "prompt": "drive",
+            "tools": ["browser_navigate"]
+        })];
+        assert!(!terminal_claims(root, &driver, true, false).any());
+
+        // An explicit `owns` wins both ways: force a claim the text misses,
+        // silence one the text would infer.
+        let forced = vec![serde_json::json!({
+            "id": "releaser", "name": "Releaser", "kind": "research",
+            "description": "cuts releases", "prompt": "cut releases",
+            "tools": ["run_terminal"], "owns": ["git"]
+        })];
+        let claims = terminal_claims(root, &forced, false, false);
+        assert!(claims.git && !claims.builds);
+        let silenced = vec![serde_json::json!({
+            "id": "test-runner", "name": "test-runner", "kind": "research",
+            "description": "runs the test suite", "prompt": "run tests",
+            "tools": ["run_terminal"], "owns": []
+        })];
+        assert!(!terminal_claims(root, &silenced, false, false).any());
+    }
+
+    /// The terminal-work classifier is CONSERVATIVE: it names a category only
+    /// for shapes it is sure of, and the owning STAGE decides (plumbing does
+    /// not). The gate joins this with the turn's claims — with no claims the
+    /// classifier changes nothing, which is why `cargo test` stays allowed on
+    /// every turn that has no test sub-agent.
+    #[test]
+    fn the_terminal_work_classifier_is_conservative() {
+        let tests = [
+            "cargo test",
+            "cargo test --lib 2>&1 | tail -5",
+            "cargo nextest run",
+            "npm test",
+            "npm run test:unit",
+            "pnpm e2e",
+            "npx vitest run",
+            "pytest -q",
+            "python3 -m pytest tests/",
+            "go test ./...",
+            "make test",
+        ];
+        for cmd in tests {
+            assert_eq!(
+                terminal_work_category(cmd),
+                Some("tests"),
+                "{cmd} should classify as tests"
+            );
+        }
+        assert_eq!(terminal_work_category("git status"), Some("git"));
+        assert_eq!(terminal_work_category("cargo build --release"), Some("builds"));
+        assert_eq!(terminal_work_category("npm run build"), Some("builds"));
+        assert_eq!(terminal_work_category("tsc --noEmit"), Some("builds"));
+        // `cd x && cargo test`: the statement that OWNS its input decides.
+        assert_eq!(terminal_work_category("cd src && cargo test"), Some("tests"));
+        // Not work the list enumerates: the gate never fires on these.
+        for cmd in [
+            "npm --version",
+            "cargo add serde",
+            "ls -la",
+            "cat /tmp/probe.log",
+            "echo hi",
+            "git",
+            "cargo",
+        ] {
+            assert_eq!(terminal_work_category(cmd), None, "{cmd} is uncategorized");
+        }
+    }
+
+    /// A claimed category leaves the prompt AND the schema; with no claims the
+    /// shipped text is byte-exact, so the prefix cache sees exactly the old
+    /// bytes (the body is `messages[0]` — one changed character re-bills it).
+    #[test]
+    fn a_claimed_category_leaves_the_prompt_and_the_schema() {
+        let root = "/nonexistent-codifa-claims-test";
+        let plain = TerminalClaims::default();
+        let rows = vec![serde_json::json!({
+            "id": "test-runner", "name": "test-runner", "kind": "research",
+            "description": "runs the test suite", "prompt": "run tests",
+            "tools": ["run_terminal"]
+        })];
+        let claimed = terminal_claims(std::path::Path::new(root), &rows, false, false);
+
+        // Build prompt: the enumeration drops "tests" and names the delegation.
+        let base = default_system_prompt("code", "build", root, &plain);
+        assert!(base.contains("builds, tests and git"), "{base}");
+        assert!(!base.contains("SUB-AGENTS section below OWNS"), "{base}");
+        assert!(base.contains("run ONLY the test covering what you"), "{base}");
+        let owned = default_system_prompt("code", "build", root, &claimed);
+        assert!(owned.contains("builds and git"), "{owned}");
+        assert!(!owned.contains("builds, tests and git"), "{owned}");
+        assert!(owned.contains("SUB-AGENTS section below OWNS"), "{owned}");
+        assert!(owned.contains("test sub-agent's job"), "{owned}");
+
+        // Ask mode: the inspection list loses the claimed pieces.
+        let ask = default_system_prompt("code", "ask", root, &claimed);
+        assert!(
+            ask.contains("(du/df/ps/lsof, git status/diff/log, builds)"),
+            "{ask}"
+        );
+        // The inspection LIST loses the claimed pieces ("typecheck" itself
+        // still appears in the unrelated edit_file-diagnostics bullet).
+        assert!(!ask.contains(", tests, typecheck"), "{ask}");
+        let ask_plain = default_system_prompt("code", "ask", root, &plain);
+        assert!(
+            ask_plain.contains("(du/df/ps/lsof, git status/diff/log, builds, tests, typecheck)"),
+            "{ask_plain}"
+        );
+
+        // Plan mode: same list, same drop.
+        let plan = default_system_prompt("code", "plan", root, &claimed);
+        assert!(
+            plan.contains("inspection is otherwise wide open (du/df/ps/lsof, git status/diff/log, builds)"),
+            "{plan}"
+        );
+
+        // Schema: the run_terminal description stops advertising the claimed
+        // work; with no claims it is untouched.
+        let mut schemas = tool_schemas(false, false);
+        let before = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == "run_terminal")
+            .map(|s| s["function"]["description"].as_str().unwrap_or("").to_string())
+            .unwrap_or_default();
+        assert!(before.contains("builds, tests, git"));
+        apply_terminal_claims_to_schemas(&mut schemas, &plain);
+        assert_eq!(
+            schemas
+                .iter()
+                .find(|s| s["function"]["name"] == "run_terminal")
+                .map(|s| s["function"]["description"].as_str().unwrap_or("")),
+            Some(before.as_str()),
+            "no claims: the shipped description is byte-exact"
+        );
+        apply_terminal_claims_to_schemas(&mut schemas, &claimed);
+        let after = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == "run_terminal")
+            .map(|s| s["function"]["description"].as_str().unwrap_or(""))
+            .unwrap_or_default();
+        assert!(after.contains("builds, git"), "{after}");
+        assert!(!after.contains("builds, tests, git"), "{after}");
+        assert!(after.contains("delegate that piece"), "{after}");
+    }
+
+    /// The delegation hint states the ownership like the driver paragraphs do:
+    /// the model must learn from the prompt WHEN the terminal is not its tool.
+    #[test]
+    fn the_hint_names_the_terminal_work_owner() {
+        let root = std::path::Path::new("/nonexistent-codifa-delegation-test");
+        let rows = vec![serde_json::json!({
+            "id": "test-runner", "name": "test-runner", "kind": "research",
+            "description": "runs the test suite", "prompt": "run tests",
+            "tools": ["run_terminal"]
+        })];
+        let hint = delegation_prompt_hint(root, &rows, false, false);
+        assert!(hint.contains("Running the project's tests"), "{hint}");
+        assert!(hint.contains("`agent__test-runner`"), "{hint}");
+        assert!(hint.contains("pass-fail report"), "{hint}");
+        assert!(hint.contains("is refused while"), "{hint}");
+        // No test-claiming row, no paragraph: the shipped hint is unchanged.
+        let quiet = vec![serde_json::json!({
+            "id": "researcher", "name": "Researcher", "kind": "research",
+            "description": "", "prompt": "dig"
+        })];
+        let hint = delegation_prompt_hint(root, &quiet, false, false);
+        assert!(!hint.contains("Running the project's tests"), "{hint}");
+    }
+
+    /// A batch is not a shelter for the ownership gate either: `cargo test`
+    /// inside a `batch` is refused with the same redirect, and the stand-downs
+    /// match the top level (child mode, no claims).
+    #[test]
+    fn a_batch_is_not_a_shelter_for_the_ownership_gate() {
+        let caps = caps_for_mode("build");
+        let claims = TerminalClaims {
+            tests: true,
+            owners: vec![("tests", "agent__test-runner".to_string())],
+            ..TerminalClaims::default()
+        };
+        let refusal = batch_op_refusal(
+            &caps,
+            "run_terminal",
+            &serde_json::json!({"command": "cargo test 2>&1 | tail -5"}),
+            "build",
+            "/w",
+            true,
+            true,
+            &claims,
+        );
+        let refusal = refusal.expect("a claimed test run is refused in a batch too");
+        assert!(refusal.contains("agent__test-runner"), "{refusal}");
+        // Same call with no claims: the shipped behaviour — allowed.
+        assert!(batch_op_refusal(
+            &caps,
+            "run_terminal",
+            &serde_json::json!({"command": "cargo test 2>&1 | tail -5"}),
+            "build",
+            "/w",
+            true,
+            true,
+            &TerminalClaims::default(),
+        )
+        .is_none());
+        // A child runs its own tests: the gate stands down for it.
+        assert!(batch_op_refusal(
+            &caps,
+            "run_terminal",
+            &serde_json::json!({"command": "cargo test"}),
+            "subagent",
+            "/w",
+            true,
+            true,
+            &claims,
+        )
+        .is_none());
     }
 
     /// A bundle profile is a sub-agent like any other: the model must see it in
@@ -1267,11 +1542,14 @@
             id: "call1".into(),
             name: "explore".into(),
             args: json!({}),
+            step: 3,
         }
         .to_json();
         assert_eq!(ts["kind"], "tool");
         assert_eq!(ts["tool"], "explore");
         assert_eq!(ts["id"], "call1");
+        // The 1-based round rides along so the chat can count steps, not calls.
+        assert_eq!(ts["step"], 3);
     }
 
     #[test]
@@ -1280,6 +1558,7 @@
             id: "c9".into(),
             name: "grep".into(),
             args: json!({"pattern": "x"}),
+            step: 2,
         };
         let v = AgentEvent::Branch { branch: 7, sub: true, inner: Box::new(inner_call) }.to_json();
         assert_eq!(v["kind"], "tool");
@@ -1296,6 +1575,7 @@
                 id: "e1".into(),
                 name: "explore".into(),
                 args: json!({}),
+                step: 1,
             }),
         }
         .to_json();
@@ -1356,6 +1636,37 @@
         // A still-running call is not reported as completed work.
         // (Match the list item, not the bare word: "already" contains "read".)
         assert!(!recap.contains("- read"), "{recap}");
+    }
+
+    #[test]
+    fn history_recap_keeps_a_result_long_enough_to_answer_from() {
+        // The recap is the ONLY copy of a past result a later request sees (the
+        // wire history is rebuilt from the frontend store every turn, and that
+        // projection carries the same slice). A 400-char teaser made the model
+        // re-run the lookup, so the cap must carry a real finding — this is the
+        // "context keeps shrinking and it re-searches" regression.
+        let finding = "x".repeat(5_000);
+        let m = json!({
+            "role": "assistant",
+            "content": "done",
+            "toolActivity": [{
+                "tool": "grep",
+                "status": "done",
+                "resultText": finding,
+                "results": [{"content": "y".repeat(5_000)}]
+            }]
+        });
+        let recap = history_recap(&m);
+        assert!(
+            recap.contains(&"x".repeat(RECAP_RESULT_CHARS)),
+            "resultText must survive at RECAP_RESULT_CHARS"
+        );
+        assert!(
+            recap.contains(&"y".repeat(RECAP_RESULT_ROW_CHARS)),
+            "each result row must survive at RECAP_RESULT_ROW_CHARS"
+        );
+        // Still bounded: the cap is real, not a pass-through.
+        assert!(!recap.contains(&"x".repeat(RECAP_RESULT_CHARS + 1)));
     }
 
     #[test]
@@ -1977,6 +2288,7 @@
                 root,
                 true,
                 true,
+                &TerminalClaims::default(),
             )
         };
         // File discovery and workspace dumps are refused INSIDE a batch too.
@@ -2020,6 +2332,7 @@
             root,
             false,
             false,
+            &TerminalClaims::default(),
         )
         .is_none());
         // But a child that DOES bind `grep` has the same alternative the main
@@ -2033,6 +2346,7 @@
             root,
             true,
             false,
+            &TerminalClaims::default(),
         )
         .is_some());
         // The read-only caps still bite inside a batch.
@@ -2045,6 +2359,7 @@
             root,
             true,
             true,
+            &TerminalClaims::default(),
         )
         .is_some());
         assert!(batch_op_refusal(
@@ -2055,8 +2370,129 @@
             root,
             true,
             true,
+            &TerminalClaims::default(),
         )
         .is_some());
+    }
+
+    #[test]
+    fn curl_page_dumps_refuse_but_downloads_probes_and_apis_stay_free() {
+        // THE traced anti-pattern (`mwfe2pce` r4): the agent scraped a docs
+        // site with `curl … | python3 -c` INSIDE run_terminal and in batches —
+        // fourteen terminal calls against ONE fetch_url — because nothing
+        // refused the shape and curl rides `commands:[…]`/batches for free.
+        // The gate routes page TEXT to `fetch_url` (which takes urls:[…] and
+        // pages by offset) while keeping everything fetch_url cannot do.
+        for cmd in [
+            // the traced shapes
+            "curl -sL --max-time 20 'https://strategytune.com/docs' | python3 -c \"import sys,re; …\"",
+            "curl -s https://strategytune.com/sitemap.xml | head -c 3000",
+            "curl -sL 'https://x.com' | grep -i pricing",
+            "curl https://x.com/a",
+            "for p in a b c; do curl -sL \"https://x.com/$p\" | python3 -c 'x'; done",
+            "curl -sL \"$u\" | python3 -c 'x'",
+            "wget -qO- https://x.com/feed | grep -o 'href'",
+            "wget --output-document=- https://x.com/feed",
+            "curl -s https://x.com/api > /dev/stdout",
+        ] {
+            assert!(
+                web_page_read(cmd),
+                "{cmd:?} dumps a page's text to stdout and must route to `fetch_url`"
+            );
+        }
+        for cmd in [
+            // downloads (the traced wine-mono.msi fetch)
+            "curl -sL --max-time 120 -o wine-mono.msi 'https://dl.winehq.org/wine-mono.msi'",
+            "curl -sLO 'https://x.com/f.zip'",
+            "curl -s https://x.com > /tmp/page.html",
+            "curl -s https://x.com >page.html",
+            "wget https://x.com/f.zip",
+            "wget -O out.bin https://x.com/f.zip",
+            // probes (the traced redirector check)
+            "curl -s -o /dev/null -w 'status=%{http_code} redirect=%{redirect_url}\\n' -L 'https://x.com/d'",
+            "curl -sIL 'https://x.com/d'",
+            "curl --head 'https://x.com'",
+            "wget --spider https://x.com/f.zip",
+            "curl -sL \"$u\" > /dev/null",
+            // authenticated / non-GET / API calls fetch_url cannot stand in for
+            "curl -s -H 'Authorization: Bearer t' -d '{\"a\":1}' https://api.x.com/v1",
+            "curl -X POST -F file=@a.bin https://api.x.com/up",
+            "curl -u user:pass https://api.x.com/v1",
+            "curl -s --config netrc https://api.x.com/v1",
+            // the installer pipe: the next stage RUNS the stream
+            "curl -fsSL https://example.com/install.sh | sh",
+            "curl -fsSL https://example.com/install.sh | sudo bash",
+            // no curl at all
+            "cargo build",
+            "git fetch origin",
+            "echo curl",
+        ] {
+            assert!(
+                !web_page_read(cmd),
+                "{cmd:?} is a download/probe/API/installer and must stay allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_batch_shelters_no_page_dump_either() {
+        // Same verdict one level down: the traced scrape ran as batch ops, so
+        // the batch boundary must refuse it with the fetch_url pointer too.
+        let root = env!("CARGO_MANIFEST_DIR");
+        let build = caps_for_mode("build");
+        assert!(batch_op_refusal(
+            &build,
+            "run_terminal",
+            &json!({ "command": "curl -sL https://x.com/docs | python3 -c 'x'" }),
+            "agent",
+            root,
+            true,
+            true,
+            &TerminalClaims::default(),
+        )
+        .unwrap()
+        .contains("fetch_url"));
+        // A commands ARRAY is judged per entry — the traced batch shape.
+        assert!(batch_op_refusal(
+            &build,
+            "run_terminal",
+            &json!({ "commands": ["du -sh *", "curl -s https://x.com | grep x"] }),
+            "agent",
+            root,
+            true,
+            true,
+            &TerminalClaims::default(),
+        )
+        .is_some());
+        // …and the legit downloads inside a batch stay free.
+        assert!(batch_op_refusal(
+            &build,
+            "run_terminal",
+            &json!({ "commands": ["curl -sL -o /tmp/x.msi 'https://dl/x.msi'", "du -sh /tmp/x.msi"] }),
+            "agent",
+            root,
+            true,
+            true,
+            &TerminalClaims::default(),
+        )
+        .is_none());
+        // A turn WITHOUT the web cap keeps curl as its only reader — the gate
+        // must not strand it.
+        let no_web = ToolCaps {
+            web: false,
+            ..caps_for_mode("build")
+        };
+        assert!(batch_op_refusal(
+            &no_web,
+            "run_terminal",
+            &json!({ "command": "curl -sL https://x.com | python3 -c 'x'" }),
+            "agent",
+            root,
+            true,
+            true,
+            &TerminalClaims::default(),
+        )
+        .is_none());
     }
 
     #[test]
@@ -3045,27 +3481,37 @@
             // Raised once for `browser_screenshot`: the one browser action that
             // hands the model a PICTURE instead of text, so the vision-class
             // checks (layout, spacing, contrast, a chart) stop being guesses.
-            ("main", tool_schemas(false, false), 25_100usize),
-            ("main+browser", tool_schemas(false, true), 33_200),
-            // Raised when the `plugin` tool learned `scripts`/`run`: a capability
-            // addition is exactly what this ceiling exists to make deliberate.
-            // Raised again for the `artifact` schema's `files` field: an artifact
-            // may now carry a Rust backend, which is what makes the tool a
-            // project builder instead of a document writer. The step is the
-            // added prose itself; the ~3.5% headroom convention still holds.
-            // Raised once more for `use_mcp`, the native tool that replaced the
-            // EAGER inlining of every connector's whole catalogue. That trade is
-            // the point: +243 chars of native schema bought back ~236K chars of
-            // connector schemas on a trace where one connector was switched on.
+            // Raised for `manage_subagent`: the ONE door to the user's own
+            // sub-agents, so the settings store is never edited by hand. Its
+            // actions are gated at CALL time (`/subagent` only), which is why
+            // the schema rides in both the plain and the authoring set.
+            // Raised for `fetch_url` `urls:[…]`: the multi-page form is what
+            // makes `curl … | python3` page-scraping pointless (one call, N
+            // pages, parallel), so the schema must SAY it — and `run_terminal`
+            // must say it is NOT a web reader, because the traced turns
+            // scraped docs with curl for want of one sentence.
+            // Raised for `save_knowledge`: the ONE door an owner opens to teach
+            // a business a fact by hand. It rides in the plain set because the
+            // owner types it in their own chat, and it must be visible there —
+            // the sample below is the added prose itself, nothing else moved.
             // Raised for `ask_user` `sections` (see the `main` note above).
-            ("main+authoring", tool_schemas(true, false), 26_450),
-            ("main+authoring+browser", tool_schemas(true, true), 33_300),
+            // Raised again for `ask_owner`: the escalation door a support turn
+            // needs, and the one place the model is told to close with a wait
+            // message instead of inventing an answer. Its prose rides in the
+            // plain set because a customer turn is a plain turn.
+            ("main", tool_schemas(false, false), 29_600usize),
+            ("main+browser", tool_schemas(false, true), 36_900),
+            // Raised for `ask_owner` (see the `main` note above): the same schema
+            // rides in the authoring set.
+            ("main+authoring", tool_schemas(true, false), 29_600),
+            ("main+authoring+browser", tool_schemas(true, true), 36_900),
             // Re-based when `batch` joined the RESEARCH set: the explore
             // sub-agent is the heaviest search caller, so the whole-step
             // executor rides there too (that is where the round-trips are).
             // Raised again for `load_plugin`: a sub-agent loads any installed
             // plugin on its own, so the schema is part of this set.
-            ("explore", research_schemas(), 11_200),
+            // Raised for `ask_owner` (see the `main` note above).
+            ("explore", research_schemas(), 12_900),
         ] {
             let got = chars(&schemas);
             if got > budget {
@@ -3322,7 +3768,8 @@
         let mut report = String::new();
         let mut err = String::new();
         let text = |s: &str| AgentEvent::Text { content: s.into() };
-        let tool = |n: &str| AgentEvent::ToolStart { id: "i".into(), name: n.into(), args: json!({}) };
+        let tool =
+            |n: &str| AgentEvent::ToolStart { id: "i".into(), name: n.into(), args: json!({}), step: 1 };
         fold_subagent_event(&mut report, &mut err, &text("Let me search..."));
         fold_subagent_event(&mut report, &mut err, &tool("grep"));
         fold_subagent_event(&mut report, &mut err, &text("Now reading..."));
@@ -4063,6 +4510,28 @@
                 "{cmd:?}: every lone shell round grows the streak"
             );
         }
+        // THE DELIBERATE DIVERGENCE: a curl page dump is REFUSED work now (the
+        // page's text is `fetch_url`, whose urls:[…] form is the real
+        // batching), so the hint must never advertise it as batchable —
+        // advising a batch the batch boundary then refuses is a wasted round
+        // by the lever's own accounting. (The piped shape already fails
+        // `is_shell_read_only` on the pipe; the bare dump is the shape this
+        // exclusion exists for.)
+        for cmd in [
+            "curl -sL https://x.com/docs | python3 -c 'x'",
+            "curl -s https://x.com",
+            "wget -qO- https://x.com/feed",
+        ] {
+            let call = vec![(
+                "c1".to_string(),
+                "run_terminal".to_string(),
+                json!({"command": cmd}).to_string(),
+            )];
+            assert!(
+                !shell_read_is_batchable(&call[0].2, root),
+                "{cmd:?} is REFUSED work — the hint must stay silent, not advise batching it"
+            );
+        }
     }
 
     #[test]
@@ -4498,7 +4967,7 @@
         // (search results / file list) must both survive — the main agent works
         // from this report, so a lost tail is lost work it would re-delegate.
         let big = format!("HEAD{}TAIL", "x".repeat(EXPLORE_REPORT_CAP + 100));
-        finish_tool(&mut messages, &mut emit, &trace, "c1", "explore", &json!({}), big, true, false, None, None);
+        finish_tool(&mut messages, &mut emit, &trace, "c1", "explore", &json!({}), big, true, false, None, None, &mut LookupWidening::default());
         let c = messages[0]["content"].as_str().unwrap();
         assert!(c.contains("HEAD") && c.contains("TAIL"), "head and tail must survive");
         assert!(c.contains("ask explore") && !c.contains("offset/limit"));
@@ -4506,9 +4975,24 @@
         // names the exact resume offset, because "truncated" alone made the
         // model re-read the whole file to find out where it stopped.
         let big2 = "x".repeat(MODEL_RESULT_CAP + 100);
-        finish_tool(&mut messages, &mut emit, &trace, "c2", "read", &json!({}), big2, true, true, None, None);
+        finish_tool(&mut messages, &mut emit, &trace, "c2", "read", &json!({}), big2, true, true, None, None, &mut LookupWidening::default());
         let c = messages[1]["content"].as_str().unwrap();
         assert!(c.contains("read the rest with offset="), "got: {c}");
+    }
+
+    #[test]
+    fn a_retry_moves_to_the_next_model_instead_of_repeating_the_failed_one() {
+        // The reported bug: the retry button re-asked the SAME model, so a click
+        // on a banner whose model was dead produced the same error again. A
+        // retry now walks the user's Tool Models list exactly like the automatic
+        // ladder, wrapping to the top when the list runs out.
+        assert_eq!(next_rung_index(3, 0), 1, "slot model → first fallback");
+        assert_eq!(next_rung_index(3, 1), 2, "first fallback → second fallback");
+        assert_eq!(next_rung_index(3, 2), 0, "last fallback wraps to the slot model");
+        // A single-model list has nowhere to go: the caller must see its own
+        // index back, so it can report "same model" instead of claiming a move.
+        assert_eq!(next_rung_index(1, 0), 0);
+        assert_eq!(next_rung_index(0, 0), 0);
     }
 
     #[test]
@@ -5366,6 +5850,506 @@
     }
 
     #[test]
+    fn fold_shrinks_stale_write_file_arguments_too() {
+        // Traced on a build turn: `write_file` carries a whole file body per
+        // call and nothing trimmed it — only `edit_file` was folded, so the
+        // LARGER half of the writer waste stayed on the wire for every later
+        // round of the turn. The body must shrink; the call and its `path`
+        // (which tells the model WHICH file an earlier round wrote) survive.
+        let body = "w".repeat(40_000);
+        let args = json!({"path": "src/b.rs", "content": body}).to_string();
+        let mut messages: Vec<Value> = vec![json!({"role": "user", "content": "go"})];
+        messages.extend(fold_round_args("c1", "write_file", &args, "wrote 40000 bytes"));
+        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
+            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
+        }
+
+        let mut seen = seen_set();
+        let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen);
+
+        assert!(folded > 0, "the oversized write_file args must be folded");
+        assert!(removed > 20_000, "most of the 40K body must come off the wire");
+        let calls = messages[1]["tool_calls"].as_array().expect("call kept");
+        let folded_args = calls[0]["function"]["arguments"].as_str().unwrap();
+        assert!(folded_args.contains(MAIN_FOLD_MARKER));
+        let reparsed: Value = serde_json::from_str(folded_args)
+            .expect("folded arguments must remain parseable JSON");
+        assert_eq!(reparsed["path"].as_str(), Some("src/b.rs"));
+        // The pairing the provider validates is intact.
+        assert_eq!(messages[2]["tool_call_id"].as_str(), Some("c1"));
+    }
+
+    #[test]
+    fn fold_shrinks_the_multi_entry_write_and_edit_forms() {
+        // The multi-member shapes are the ones the prompt asks for, so they are
+        // the shapes that actually appear on the wire: `files:[{path, content}]`
+        // and `edits:[{path, old_string, new_string}]`. Trimming only the
+        // single-member fields left these untouched — the whole point of asking
+        // for them is that they carry MORE bodies per call.
+        let big = "z".repeat(20_000);
+        let write_args = json!({"files": [
+            {"path": "a.rs", "content": big},
+            {"path": "b.rs", "content": big},
+        ]})
+        .to_string();
+        let edit_args = json!({"edits": [
+            {"path": "c.rs", "old_string": big, "new_string": big},
+        ]})
+        .to_string();
+        let mut messages: Vec<Value> = vec![json!({"role": "user", "content": "go"})];
+        messages.extend(fold_round_args("w1", "write_file", &write_args, "ok"));
+        messages.extend(fold_round_args("e1", "edit_file", &edit_args, "ok"));
+        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
+            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
+        }
+
+        let mut seen = seen_set();
+        let (removed, _) = fold_stale_tool_results(&mut messages, &mut seen);
+
+        assert!(removed > 40_000, "both multi-member bodies must be trimmed");
+        let w: Value = serde_json::from_str(
+            messages[1]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
+        )
+        .expect("write_file arguments must stay parseable");
+        let files = w["files"].as_array().expect("files kept");
+        assert_eq!(files.len(), 2, "no entry may be dropped");
+        assert_eq!(files[0]["path"].as_str(), Some("a.rs"));
+        assert!(files[0]["content"].as_str().unwrap().contains(MAIN_FOLD_MARKER));
+
+        let e: Value = serde_json::from_str(
+            messages[3]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
+        )
+        .expect("edit_file arguments must stay parseable");
+        let edits = e["edits"].as_array().expect("edits kept");
+        assert_eq!(edits[0]["path"].as_str(), Some("c.rs"));
+        assert!(edits[0]["old_string"].as_str().unwrap().contains(MAIN_FOLD_MARKER));
+    }
+
+    #[test]
+    fn a_stale_build_log_is_compacted_to_its_verdict_lines() {
+        // A test/build log is evidence of a VERDICT, not data: its head is
+        // compiler progress and the lines that decide the next step are
+        // scattered through it. Head-folding it keeps the useless part and drops
+        // the answer, so the fold must keep the verdicts instead.
+        let mut log = String::new();
+        for n in 0..300 {
+            log.push_str(&format!("   Compiling crate{n} v0.1.0\n"));
+        }
+        log.push_str("error[E0308]: mismatched types\n");
+        log.push_str("  --> src/a.rs:42:9\n");
+        log.push_str("test result: FAILED. 12 passed; 1 failed\n");
+        for n in 0..300 {
+            log.push_str(&format!("   Finished build step {n}\n"));
+        }
+        let mut messages: Vec<Value> = vec![json!({"role": "user", "content": "go"})];
+        messages.extend(fold_round_args("t1", "run_terminal", "{\"command\":\"cargo test\"}", &log));
+        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
+            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
+        }
+
+        let mut seen = seen_set();
+        let (removed, _) = fold_stale_tool_results(&mut messages, &mut seen);
+
+        assert!(removed > 10_000, "the compile noise must come off the wire");
+        let kept = messages[2]["content"].as_str().unwrap();
+        assert!(kept.contains("error[E0308]"), "the error must survive");
+        assert!(kept.contains("src/a.rs:42:9"), "its location must survive");
+        assert!(kept.contains("test result: FAILED"), "the verdict must survive");
+        assert!(!kept.contains("Compiling crate7 "), "progress lines must go");
+    }
+
+    #[test]
+    fn a_log_of_mostly_verdicts_is_left_alone() {
+        // When the verdict lines ARE most of the log, compacting saves nothing
+        // and a lossy summary is worse than the full text — so the pass declines.
+        let log = "error: one\nerror: two\nerror: three\n".repeat(200);
+        let meta = ("run_terminal".to_string(), "{}".to_string());
+        assert_eq!(compact_build_log(Some(&meta), &log), None);
+        // A non-shell result is never touched, whatever it looks like.
+        let read_meta = ("read".to_string(), "{}".to_string());
+        assert_eq!(compact_build_log(Some(&read_meta), &log), None);
+        // A small log is already cheap.
+        let small = "error: x\n".to_string();
+        assert_eq!(compact_build_log(Some(&meta), &small), None);
+    }
+
+    #[test]
+    fn a_cut_lookup_earns_exactly_one_widened_retry() {
+        // A cut result is the only repeat that is NOT waste: the model asked for
+        // the same lookup again because the answer was too short, and answering
+        // it with "already returned above" points at text it never received.
+        // The entitlement is per-key, consumed once, and must not loop.
+        let mut lookups = LookupWidening::default();
+        let key = "read:src/a.rs:1:50";
+        assert!(!lookups.take(key), "nothing was cut yet");
+
+        lookups.note_cut(key);
+        assert!(lookups.take(key), "the first repeat widens");
+        assert!(lookups.is_widened(key));
+        assert!(!lookups.take(key), "the second repeat must not widen again");
+
+        // A cut result that arrives while the key is ALREADY widened cannot arm
+        // another retry: that is the loop the guard exists to prevent.
+        lookups.note_cut(key);
+        assert!(!lookups.take(key));
+
+        // A new turn starts clean: the state belongs to the turn, so a fresh one
+        // carries no entitlement.
+        assert!(!LookupWidening::default().is_widened(key));
+    }
+
+    #[test]
+    fn a_widening_record_is_per_turn_never_shared() {
+        // The main turn and a sub-agent it delegated run CONCURRENTLY. A shared
+        // process global let one of them clear (or spend) the other's
+        // entitlement, and whether the widening fired depended only on timing —
+        // the same lookup widened in one run and not in the next.
+        let key = "read:src/c.rs:1:900";
+        let mut parent = LookupWidening::default();
+        parent.note_cut(key);
+
+        let mut child = LookupWidening::default();
+        assert!(!child.take(key), "the child must not spend the parent's entitlement");
+        child.note_cut(key);
+        assert!(child.take(key));
+
+        // The parent's record is untouched by everything the child did.
+        assert!(parent.take(key), "the parent's own widening still fires");
+    }
+
+    #[test]
+    fn a_read_continuation_offset_earns_one_widened_retry() {
+        let original = json!({"filePath":"src/a.rs", "offset":1, "limit":400});
+        let continuation = json!({"filePath":"src/a.rs", "offset":101, "limit":400});
+        let later_unadvertised = json!({"filePath":"src/a.rs", "offset":102, "limit":400});
+        let unrelated = json!({"filePath":"src/b.rs", "offset":101, "limit":400});
+        let selector = read_continuation_key("read", &original).unwrap();
+        let original_key = lookup_key("read", &original).unwrap();
+        let continuation_key = lookup_key("read", &continuation).unwrap();
+        assert_ne!(original_key, continuation_key);
+
+        let mut lookups = LookupWidening::default();
+        lookups.note_read_cut(&selector, &original_key, 101);
+        assert!(!lookups.take_read_retry(
+            &read_continuation_key("read", &unrelated).unwrap(),
+            &lookup_key("read", &unrelated).unwrap(),
+            101,
+        ));
+        assert!(!lookups.take_read_retry(
+            &selector,
+            &lookup_key("read", &later_unadvertised).unwrap(),
+            102,
+        ));
+        assert!(lookups.take_read_retry(&selector, &continuation_key, 101));
+        assert!(lookups.is_read_widened(&continuation_key));
+        assert!(!lookups.is_read_widened(&original_key));
+        assert!(!lookups.take_read_retry(&selector, &continuation_key, 101));
+        assert!(!lookups.is_read_widened(&lookup_key("read", &unrelated).unwrap()));
+    }
+
+    #[test]
+    fn a_widened_retry_carries_a_larger_cap() {
+        // The cap is what the widening BUYS: at the flat 16K cap the retry would
+        // be cut at exactly the same point and the round would be spent for
+        // nothing.
+        assert!(MODEL_RESULT_CAP * WIDENED_RESULT_FACTOR > MODEL_RESULT_CAP);
+        let mut lookups = LookupWidening::default();
+        let key = "read:src/b.rs:1:900";
+        lookups.note_cut(key);
+        assert!(lookups.take(key));
+        assert!(lookups.is_widened(key), "finish_tool reads this to pick the cap");
+    }
+
+    #[test]
+    fn a_long_search_streak_reroutes_the_per_op_and_the_top_level_gate_alike() {
+        // The reported behaviour: the MAIN agent does nearly all of the searching
+        // itself. The gate existed, but it tested the top-level CALL name — and
+        // the prompt tells the model to run targeted searches as `batch_search`,
+        // so the ops carried by the wrapper were never judged. The streak climbed
+        // and nothing was ever rerouted.
+        let root = env!("CARGO_MANIFEST_DIR");
+        assert_eq!(
+            search_gate_refusal("code", DISCOVERY_DELEGATE_THRESHOLD - 1, "grep", &json!({}), root, true),
+            None,
+            "a short sweep is still the main agent's own work"
+        );
+        // Top-level AND per-op names answer identically once the streak is spent.
+        for tool in ["grep", "glob", "find_symbol", "lsp_references"] {
+            assert!(
+                search_gate_refusal("code", DISCOVERY_DELEGATE_THRESHOLD, tool, &json!({}), root, true)
+                    .is_some(),
+                "{tool} must be rerouted inside batch_search too"
+            );
+        }
+        // A read of a file the model can NAME stays direct, however long the hunt.
+        assert_eq!(search_gate_refusal("code", 9, "read", &json!({}), root, true), None);
+        assert_eq!(search_gate_refusal("code", 9, "lsp_symbols", &json!({}), root, true), None);
+        assert_eq!(search_gate_refusal("code", 9, "lsp_definition", &json!({}), root, true), None);
+        // The TERMINAL is not a side door. A refused `grep` one round up comes back
+        // as `run_terminal` on the next one, and a script (`python3 -c`, `node -e`,
+        // `git ls-files`) is the same lookup wearing another name — refusing only
+        // the named tools just moved the search, one re-sent round per attempt.
+        for cmd in [
+            "grep -rn foo src",
+            "git ls-files src",
+            "python3 -c \"import os; print(os.listdir('src'))\"",
+            "node -e \"console.log(require('fs').readdirSync('src'))\"",
+            "cd src-tauri && ruby -e 'puts Dir[\"**/*.rs\"]'",
+        ] {
+            assert!(
+                search_gate_refusal("code", 9, "run_terminal", &json!({"command": cmd}), root, true)
+                    .is_some(),
+                "{cmd} is a search and must be rerouted after the streak"
+            );
+        }
+        // …while real terminal work keeps working: build, test, git, measures.
+        for cmd in [
+            "cargo test 2>&1 | tail -20",
+            "cargo build --release",
+            "git status --short",
+            "git diff --stat",
+            "ps aux | sort -k3 -rn | head",
+        ] {
+            assert_eq!(
+                search_gate_refusal("code", 9, "run_terminal", &json!({"command": cmd}), root, true),
+                None,
+                "{cmd} is terminal work, not a lookup"
+            );
+        }
+        // `commands:[…]` is the batched shell form and is judged the same way.
+        assert!(search_gate_refusal(
+            "code",
+            9,
+            "run_terminal",
+            &json!({"commands": ["cargo test", "python3 -c \"print(1)\""]}),
+            root,
+            true
+        )
+        .is_some());
+        // `explore` is PARENT_ONLY: a child has nothing to delegate to, so its
+        // searches must keep working — and a turn that never bound the tool
+        // cannot be told to call it.
+        assert_eq!(search_gate_refusal("subagent", 9, "grep", &json!({}), root, true), None);
+        assert_eq!(search_gate_refusal("code", 9, "grep", &json!({}), root, false), None);
+        // The refusal is the copy-ready invitation, not a bare "no".
+        let text = search_gate_refusal("code", 6, "grep", &json!({}), root, true).unwrap();
+        assert!(text.contains("ONE `explore` call"), "got: {text}");
+        assert!(text.contains("what the report must answer"), "got: {text}");
+        assert!(text.contains("stay direct"), "got: {text}");
+    }
+
+    #[test]
+    fn a_spent_search_budget_stays_spent_for_the_rest_of_the_turn() {
+        // The traced leak, reproduced as the counter's own lifecycle. The gate
+        // fired 12 times in ONE turn and 277 grep ops ran between the firings:
+        // the streak was a plain counter, so every work round reset it to zero
+        // and four more searches re-opened the door.
+        const ROUNDS: usize = 40;
+        let mut streak: usize = 0;
+        let mut latched = false;
+        // A round that reads and searches is discovery; a work round is not.
+        for round in 0..ROUNDS {
+            let is_discovery = round % 5 != 4;
+            // The verdict the gate reaches BEFORE this round runs.
+            let gated = latched || discovery_gate_reached(streak);
+            if round >= DISCOVERY_DELEGATE_THRESHOLD {
+                assert!(gated, "round {round} re-opened the search door");
+            }
+            if is_discovery {
+                streak += 1;
+                if discovery_gate_reached(streak) {
+                    latched = true;
+                }
+            } else if !latched {
+                streak = 0;
+            }
+        }
+        // The latch outlives every later work round, and the count keeps climbing
+        // so the refusal reports the TRUE number of rounds spent.
+        assert!(streak >= DISCOVERY_DELEGATE_THRESHOLD);
+        // A fresh turn starts unlocked: the latch is per turn, not global.
+        let mut fresh = 0usize;
+        fresh += 1;
+        assert!(!discovery_gate_reached(fresh));
+    }
+
+    #[test]
+    fn the_search_gate_latches_and_covers_every_terminal_shape() {
+        // THREE live leaks, all from traces of the real main agent.
+        let root = env!("CARGO_MANIFEST_DIR");
+
+        // (1) THE LATCH. The gate fired 12 times in ONE turn and 277 grep ops ran
+        // between the firings: the streak was a plain counter, so any work round
+        // reset it to zero and four more searches re-opened the door. Once the
+        // budget is spent it stays spent.
+        assert!(!discovery_gate_reached(DISCOVERY_DELEGATE_THRESHOLD - 1));
+        assert!(discovery_gate_reached(DISCOVERY_DELEGATE_THRESHOLD));
+        assert!(discovery_gate_reached(DISCOVERY_DELEGATE_THRESHOLD + 40));
+
+        // (2) THE BATCHED SHELL SHAPE. Both gates read only `args["command"]`,
+        // which is EMPTY when the call carries `commands:[…]` — traced, a
+        // `commands:["… ls -la …", "… find . -name '*.rs'"]` call came back `ok`
+        // after the gate had already closed on the un-batched form.
+        let batched = json!({"commands": ["cargo test", "find . -name '*.rs'"]});
+        assert_eq!(
+            terminal_commands(&batched).collect::<Vec<_>>(),
+            vec!["cargo test", "find . -name '*.rs'"]
+        );
+        assert!(
+            search_gate_refusal("code", 9, "run_terminal", &batched, root, true).is_some(),
+            "the batched form must be judged, not skipped"
+        );
+        // A batched call of real work is still work.
+        let work = json!({"commands": ["cargo build --release", "git status --short"]});
+        assert_eq!(search_gate_refusal("code", 9, "run_terminal", &work, root, true), None);
+        // The singular shape keeps answering as it always did.
+        assert_eq!(terminal_commands(&json!({"command": "ls"})).collect::<Vec<_>>(), vec!["ls"]);
+        assert_eq!(terminal_commands(&json!({})).count(), 0, "no invented command");
+
+        // (3) THE SCRIPT FALSE POSITIVE. `python3 /tmp/trace_gate.py` analyses JSONL
+        // and searches nothing, but the interpreter list alone refused it — it
+        // even refused the analysis of this very trace. An inline program is the
+        // walk; a script FILE is a program the gate cannot read.
+        for cmd in [
+            "python3 /tmp/trace_gate.py",
+            "node scripts/analyse.js",
+            "ruby ./report.rb",
+            "python3 -m json.tool /tmp/x.json",
+        ] {
+            assert!(
+                !is_indirect_search_command(cmd),
+                "{cmd} runs a program, it does not locate files"
+            );
+        }
+        for cmd in [
+            "python3 -c \"import os; print(os.listdir('src'))\"",
+            "node -e \"console.log(require('fs').readdirSync('src'))\"",
+            "ruby -e 'puts Dir[\"**/*.rs\"]'",
+            "deno eval \"Deno.readDirSync('.')\"",
+            "python3 -c 'print(1)' && cd /tmp",
+            "git ls-files src",
+        ] {
+            assert!(
+                is_indirect_search_command(cmd),
+                "{cmd} walks the tree and must stay gated"
+            );
+        }
+        // `awk`/`sed` are deliberately NOT indirect searches: outside this gate a
+        // log transform is ordinary work, and an `awk`/`sed` over a WORKSPACE file
+        // is already refused by the file-DUMP gate instead.
+        assert!(!is_indirect_search_command("awk 'NR<5' src/main.rs"));
+        assert!(is_file_dump_command("awk 'NR<5' src/main.rs"));
+    }
+
+    #[test]
+    fn the_prompt_tells_the_model_to_chain_dependent_commands_and_test_in_layers() {
+        // Both rules exist to stop a round per link in a build turn, and both are
+        // wire text re-sent on EVERY round — a silent edit that dropped them
+        // would show up only as cost. Pin them.
+        let body = default_system_prompt_plain("code", "build", "/root");
+        assert!(body.contains("A CHAIN of dependent commands is ONE invocation too"));
+        assert!(body.contains("&&"));
+        assert!(body.contains("TEST IN LAYERS"));
+        assert!(body.contains("whole suite"));
+        // These rules live in the shared batching tail, so every mode that binds
+        // `run_terminal` gets them — including a read-only turn, where they are
+        // still the cheapest way to verify. Pin them so a silent edit cannot
+        // drop wire text whose absence only shows up as cost.
+        let ask = default_system_prompt_plain("code", "ask", "/root");
+        assert!(ask.contains("TEST IN LAYERS"));
+    }
+
+    #[test]
+    fn the_callers_per_turn_suffix_rides_the_tail_not_the_system_prompt() {
+        // `system_suffix` is the caller's per-turn instruction (the edit badge's
+        // pinned folder, the live-voice answer shape). It used to be appended to
+        // the system prompt on the assumption that it never changed — false for
+        // the caller that actually sends it: the badge re-targets whenever the
+        // user points at a different file or folder. Measured on a real chat,
+        // two build turns carried 29,444 and 29,628 chars in `messages[0]`; a
+        // 184-char delta there discards the whole cached history behind it and
+        // bills every later round of the turn cold.
+        assert!(suffix_context_message("").is_none());
+        assert!(suffix_context_message("   \n\t ").is_none());
+
+        let m = suffix_context_message("Work inside /repo/src only.").expect("non-empty suffix");
+        assert_eq!(m["role"], "user", "the suffix must NOT be a system message");
+        let text = m["content"].as_str().unwrap();
+        // The label keeps a stale per-turn instruction from reading as the
+        // user's newest request.
+        assert!(text.starts_with(SUFFIX_CONTEXT_HEAD), "{text}");
+        assert!(text.contains("NOT a new request"), "{text}");
+        assert!(text.contains("Work inside /repo/src only."), "{text}");
+        assert!(text.contains("end of context"), "{text}");
+
+        // Wire-only: the renderer never stores this message, so the fold must
+        // recognise and exclude it — otherwise its bytes inflate the kept-window
+        // count and the fold instruction no longer matches the wire.
+        assert!(is_wire_only_context(text), "the tail must stay out of the fold");
+
+        // And the builtin prompt must not carry it: the two live in different
+        // places, and confusing them is what cost the prefix cache.
+        let body = default_system_prompt_plain("code", "build", "/repo");
+        assert!(!body.contains("Work inside /repo/src only."), "suffix leaked into messages[0]");
+        assert!(!body.contains(SUFFIX_CONTEXT_HEAD), "suffix head leaked into messages[0]");
+    }
+
+    #[test]
+    fn the_system_prompt_is_byte_stable_for_one_mode_and_root() {
+        // The prefix cache is billed per BYTE of the prefix: if the same
+        // (run_mode, mode, root) rendered a different string on a later turn,
+        // the whole prompt would be re-charged instead of read from cache.
+        //
+        // `trace_ruler` used to report `byte-stable: main 0/1` and it looked
+        // like exactly that bug. It was the RULER: it compared an `ask` prompt
+        // against a `build` prompt. Diffing the real prompt rows showed every
+        // (mode, root, agent) group had distinct_bytes=1 — the prompt never
+        // varied. This test holds that invariant at the source, so a future
+        // timestamp / counter / random id leaking into the prompt fails here
+        // instead of silently costing a full uncached prompt every turn.
+        for run_mode in ["code", "chat"] {
+            for mode in ["build", "ask", "plan"] {
+                let first = default_system_prompt_plain(run_mode, mode, "/root");
+                let again = default_system_prompt_plain(run_mode, mode, "/root");
+                assert_eq!(
+                    first, again,
+                    "prompt varied between renders for run_mode={run_mode} mode={mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn round_work_units_counts_batch_ops_not_calls() {
+        // A lone `batch_search` with 8 ops is a well-batched round, but it is
+        // ONE tool call. Counting calls scored it `solo`, and that is how a
+        // trace with 23 filled batches got read as "the model never batches".
+        let batch = |ops: usize| {
+            json!({
+                "function": {
+                    "name": "batch_search",
+                    "arguments": json!({"ops": (0..ops).map(|i| json!({"tool": "grep", "args": {"pattern": format!("p{i}")}})).collect::<Vec<_>>()}).to_string()
+                }
+            })
+        };
+        assert_eq!(round_work_units(&[batch(8)]), 8);
+        assert_eq!(round_work_units(&[batch(1)]), 1);
+        // Two plain calls are two units, same as two ops in a batch.
+        let plain = |n: &str| json!({"function": {"name": n, "arguments": "{}"}});
+        assert_eq!(round_work_units(&[plain("read"), plain("grep")]), 2);
+        // Mixed: the batch contributes its ops plus the one plain call.
+        assert_eq!(round_work_units(&[batch(3), plain("read")]), 4);
+        // A malformed batch argument did no work, so it floors at 1 — never 0,
+        // or a round that called a tool would count as an empty round.
+        let broken = json!({"function": {"name": "batch_search", "arguments": "{not json"}});
+        assert_eq!(round_work_units(&[broken]), 1);
+        // A nameless placeholder call (a streamed delta with no name yet) is not
+        // work: the old `filter_map` skipped these and the count must match.
+        let nameless = json!({"function": {"name": "", "arguments": "{}"}});
+        assert_eq!(round_work_units(&[nameless]), 0);
+    }
+
+    #[test]
     fn estimate_wire_tokens_counts_content_and_call_arguments() {
         let msgs = vec![json!({"role": "user", "content": "x".repeat(400)})];
         assert_eq!(estimate_wire_tokens(&msgs), 100);
@@ -5768,7 +6752,9 @@
             mode: "build".into(),
             run_mode: "code".into(),
             prompt: "hi".into(),
+            turn_id: String::new(),
             history: Vec::new(),
+            restart: false,
             system_prompt: String::new(),
             system_suffix: String::new(),
             skills: Vec::new(),
@@ -5785,6 +6771,7 @@
             allow_computer: false,
             allow_computer_chat: false,
             allow_create: false,
+            allow_subagents: false,
             allow_browser: false,
             allow_outside: false,
             allow_outside_folders: Vec::new(),
@@ -5819,6 +6806,9 @@
             headless: false,
             // A plain top-level turn: no settings-driven custom sub-agents, and
             // not a sub-agent turn itself.
+            chat_only: false,
+            headless_banner: None,
+            max_tokens: None,
         }
     }
 
@@ -6543,6 +7533,179 @@
         assert!(
             user_text.contains("PAGE:") && user_text.contains("Mock Page"),
             "the fetched page must be the distiller's input: {user_text}"
+        );
+    }
+
+    /// The multi-URL form: ONE `fetch_url` carrying `urls:[a, b]` returns BOTH
+    /// pages in one round-trip — one section per URL, one card row per URL, a
+    /// failed URL isolated from the rest. This is the shape that makes
+    /// `curl … | python3` page-scraping in the terminal pointless.
+    #[tokio::test]
+    async fn fetch_url_multi_returns_one_section_per_url() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let page = |title: &str, body: &str| {
+            format!("<html><head><title>{title}</title></head><body><p>{body}</p></body></html>")
+        };
+        let alpha = page("Alpha Page", "alpha body content unique-words-aa");
+        let beta = page("Beta Page", "beta body content unique-words-bb");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let tx = tx.clone();
+                let alpha = alpha.clone();
+                let beta = beta.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + 4 + len {
+                        let n = sock.read(&mut tmp).await.unwrap();
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = serde_json::from_slice(&buf[head_end + 4..]).unwrap_or(Value::Null);
+                    let _ = tx.send(body.clone());
+                    let frame = |payload: String| format!("data: {payload}\n\n");
+                    let resp: String = if body.is_null() {
+                        let path = head
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .split(' ')
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_string();
+                        let page_body: &str = if path == "/a" {
+                            &alpha
+                        } else if path == "/b" {
+                            &beta
+                        } else {
+                            "<html><body>not found</body></html>"
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            page_body.len(),
+                            page_body
+                        )
+                    } else if body["stream"] == json!(true) {
+                        let mut sse = String::new();
+                        // The FIRST streamed call is the parent turn's opener
+                        // (last message role=user): it issues the multi fetch.
+                        // The next streamed call arrives with the tool result
+                        // as the last message and answers "done".
+                        let is_first = body["messages"]
+                            .as_array()
+                            .and_then(|m| m.last())
+                            .and_then(|m| m["role"].as_str())
+                            == Some("user");
+                        if is_first {
+                            let args = json!({
+                                "urls": [format!("http://{addr}/a"), format!("http://{addr}/b")]
+                            })
+                            .to_string();
+                            sse.push_str(&frame(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"fetch_url","arguments":args}}]}}]}).to_string()));
+                            sse.push_str(&frame(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"input_tokens":5,"output_tokens":3}}).to_string()));
+                        } else {
+                            sse.push_str(&frame(json!({"choices":[{"delta":{"content":"done"}}]}).to_string()));
+                            sse.push_str(&frame(json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"input_tokens":11,"output_tokens":2}}).to_string()));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        )
+                    } else {
+                        let payload =
+                            json!({"choices":[{"message":{"content":"unexpected non-stream"}}]})
+                                .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        )
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let mock_base = format!("http://{addr}");
+        let bodies = drain_bodies(rx);
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let req = json!({
+            "provider": "custom",
+            "provider_id": "chat-provider",
+            "model": "main/parent-model",
+            "base_url": format!("{mock_base}/v1"),
+            "api_key": "sk",
+            "api_keys": ["sk"],
+            "root": "/tmp/codifa-live-fetch-multi",
+            "mode": "build",
+            "prompt": "read both pages",
+            "history": [],
+            "providers": {}
+        });
+        let req: AgentRequest = serde_json::from_value(req).unwrap();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let ev_clone = std::sync::Arc::clone(&events);
+        let mut emit = move |e: &AgentEvent| {
+            ev_clone.lock().unwrap().push(e.to_json());
+        };
+        let _ = run_turn(&req, &mut emit, &cancel).await;
+
+        let evs = events.lock().unwrap().clone();
+        let tool = evs
+            .iter()
+            .find(|e| e["kind"] == "tool_result" && e["name"] == "fetch_url")
+            .unwrap_or_else(|| panic!("a fetch_url tool_result event must fire; got {evs:?}"));
+        assert!(tool["ok"] == json!(true), "{tool}");
+        let result = tool["result"].as_str().unwrap_or_default();
+        assert!(
+            result.contains("2 pages fetched in one call"),
+            "the multi header must name the count: {result}"
+        );
+        assert!(
+            result.contains("Alpha Page") && result.contains("alpha body content"),
+            "page A's section must carry its title and body: {result}"
+        );
+        assert!(
+            result.contains("Beta Page") && result.contains("beta body content"),
+            "page B's section must carry its title and body: {result}"
+        );
+        let rows = tool["results"].as_array().unwrap_or_else(|| {
+            panic!("the card rows must be an array of one row per URL: {tool}")
+        });
+        assert_eq!(rows.len(), 2, "one row per URL: {rows:?}");
+        assert!(
+            rows.iter().all(|r| r["fetched"] == json!(true)),
+            "both pages fetched: {rows:?}"
+        );
+        // One round-trip only: the upstream saw the opener, the page GETs, and
+        // the closing "done" — no per-page second model round.
+        let sent = bodies.lock().unwrap().clone();
+        let streamed = sent
+            .iter()
+            .filter(|b| b["stream"] == json!(true))
+            .count();
+        assert_eq!(
+            streamed, 2,
+            "opener + closer is the whole model bill for two pages: {sent:?}"
         );
     }
 
@@ -7844,7 +9007,23 @@ done
     /// later stream returns plain text "done") and a non-streaming JSON
     /// completion for the compaction summarizer. Every request body is forwarded
     /// so a test can also assert that the summarizer was really called.
+    ///
+    /// `realistic_usage` bills each stream round-trip with the serialized wire
+    /// (chars/4, the provider's own basis) instead of a toy fixed number. The
+    /// double-compact regression turns on the step-2 trigger measurement seeing
+    /// the REAL post-compact prompt — a fixed 250 can never reproduce a refire,
+    /// because the refire is the trigger re-measuring a prompt that stayed past
+    /// the threshold after one compact.
+    ///
+    /// `overflow_first_stream` makes the FIRST stream call answer HTTP 400 with
+    /// the provider's context-overflow body (`context_length_exceeded`) — the
+    /// forced-compaction regression: the turn must react to the provider's own
+    /// "run compaction" verdict by folding the history and re-issuing the step,
+    /// not by surfacing the error and leaving the retry ladder to re-send the
+    /// same oversized wire ten times.
     async fn spawn_compact_mock_upstream(
+        realistic_usage: bool,
+        overflow_first_stream: bool,
     ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -7882,10 +9061,56 @@ done
                     }
                     let body = serde_json::from_slice(&buf[head_end + 4..]).unwrap_or(Value::Null);
                     let _ = tx.send(body.clone());
+                    // The wire the provider would bill: serialized messages at
+                    // ~4 chars/token. Only used when the caller asked for
+                    // realistic usage; the fixed numbers below keep the older
+                    // trigger tests' arithmetic exactly as it was.
+                    let billed = if realistic_usage {
+                        serde_json::to_string(&body["messages"])
+                            .map(|s| s.chars().count().div_ceil(4))
+                            .unwrap_or(0) as u64
+                    } else {
+                        0
+                    };
                     let resp: String = if body["stream"].as_bool() == Some(true) {
                         let idx = streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        let mut sse = String::new();
-                        if idx == 0 {
+                        if overflow_first_stream && idx == 0 {
+                            // The provider's own verdict: the wire is longer
+                            // than the model's real window. The turn must fold
+                            // and re-issue, not give up.
+                            let payload = json!({
+                                "error": {
+                                    "message": "Your request resulted in more tokens than this model's maximum context length allows. Please reduce the length of the messages or run compaction.",
+                                    "type": "invalid_request_error",
+                                    "code": "context_length_exceeded",
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        } else if overflow_first_stream {
+                            // The re-issued step AFTER the forced compaction:
+                            // the folded wire is accepted and the turn finishes.
+                            let mut sse = String::new();
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                json!({"choices":[{"delta":{"content":"done"}}]}).to_string()
+                            ));
+                            sse.push_str(&format!(
+                                "data: {}\n\n",
+                                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":if realistic_usage { billed } else { 300 },"completion_tokens":1}}).to_string()
+                            ));
+                            sse.push_str("data: [DONE]\n\n");
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
+                        } else if idx == 0 {
+                            let mut sse = String::new();
                             sse.push_str(&format!(
                                 "data: {}\n\n",
                                 json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"noop_tool","arguments":"{}"}}]}}]}).to_string()
@@ -7898,24 +9123,31 @@ done
                             // larger.
                             sse.push_str(&format!(
                                 "data: {}\n\n",
-                                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":250,"completion_tokens":2}}).to_string()
+                                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":if realistic_usage { billed } else { 250 },"completion_tokens":2}}).to_string()
                             ));
+                            sse.push_str("data: [DONE]\n\n");
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
                         } else {
+                            let mut sse = String::new();
                             sse.push_str(&format!(
                                 "data: {}\n\n",
                                 json!({"choices":[{"delta":{"content":"done"}}]}).to_string()
                             ));
                             sse.push_str(&format!(
                                 "data: {}\n\n",
-                                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":1}}).to_string()
+                                json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":if realistic_usage { billed } else { 300 },"completion_tokens":1}}).to_string()
                             ));
+                            sse.push_str("data: [DONE]\n\n");
+                            format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            )
                         }
-                        sse.push_str("data: [DONE]\n\n");
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                            sse.len(),
-                            sse
-                        )
                     } else {
                         let payload = json!({
                             "choices": [{ "message": { "content": "SUMMARY TEXT" } }]
@@ -7936,7 +9168,13 @@ done
 
     /// A main-agent request pointed at the mock with an explicit window and
     /// threshold — the two inputs the mid-turn compaction trigger reads.
+    ///
+    /// The data root derives from the mock's PORT, so every test AND every run
+    /// gets its own store: the learned-window caps persist on disk by design,
+    /// and a shared root let one test's overflow clamp another test's window
+    /// (the threshold trigger then fired at step 0 off a previous run's cap).
     fn compact_req(base: &str, ctx: u64, percent: u64) -> AgentRequest {
+        let port = base.rsplit(':').next().unwrap_or("0");
         let v = json!({
             "provider": "custom",
             "provider_id": "chat-provider",
@@ -7950,7 +9188,7 @@ done
             "history": [],
             "context_window": ctx,
             "compact_at_percent": percent,
-            "data_root": "/tmp/codifa-live-compact-data"
+            "data_root": format!("/tmp/codifa-live-compact-{port}")
         });
         serde_json::from_value(v).unwrap()
     }
@@ -8143,6 +9381,59 @@ done
         assert_eq!(effective_context_window(&req), DEFAULT_CONTEXT_WINDOW);
     }
 
+    #[test]
+    fn the_learned_window_cap_clamps_whatever_the_maps_believe() {
+        // A provider 400-ing a ~67k wire taught the store where its REAL window
+        // sits; the trigger must measure against that bound, not the configured
+        // one (traced Nov 16: a 160k threshold over a ~65k real window = the
+        // turn hard-failed before any compaction). No model is named here — the
+        // bound is keyed by (provider_id, model) and learned at runtime.
+        let root = std::env::temp_dir().join(format!(
+            "codifa-learned-window-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let root_s = root.to_string_lossy().to_string();
+        let mut req: AgentRequest = serde_json::from_value(json!({
+            "provider": "custom",
+            "provider_id": "p-learn",
+            "model": "m-learn",
+            "base_url": "http://127.0.0.1:1/v1",
+            "root": "/tmp/x",
+            "prompt": "hi",
+            "context_window": 200_000,
+            "data_root": root_s,
+        }))
+        .unwrap();
+        assert_eq!(
+            effective_context_window(&req),
+            200_000,
+            "no bound learned yet: the configured number stands"
+        );
+        // The provider rejected a 67k wire → the believed window clamps down.
+        crate::model_windows::note_context_overflow(&root_s, "p-learn", "m-learn", 67_000);
+        assert_eq!(
+            effective_context_window(&req),
+            67_000,
+            "the provider's own bound must win over the maps"
+        );
+        // The clamp never RAISES a believed window.
+        crate::model_windows::note_context_overflow(&root_s, "p-learn", "m-learn", 500_000);
+        assert_eq!(effective_context_window(&req), 67_000);
+        // The provider SERVED a call billed above the bound: the cap was too
+        // tight and clears, restoring the configured number.
+        crate::model_windows::note_served_input(&root_s, "p-learn", "m-learn", 70_000);
+        assert_eq!(
+            effective_context_window(&req),
+            200_000,
+            "a served call above the bound proves it stale"
+        );
+        // Another model of the same provider is unaffected either way.
+        req.model = "m-other".into();
+        assert_eq!(effective_context_window(&req), 200_000);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn mid_turn_compaction_fires_when_the_prompt_crosses_the_threshold() {
         // Reported bug: with a LOW threshold (20%) mid-turn compaction never
@@ -8152,7 +9443,7 @@ done
         // fix feeds the FULL prompt estimate (and the provider's own token
         // count) into the trigger. A deliberately tiny window makes the 20%
         // threshold trivially reachable, so the fold MUST happen.
-        let (mock_base, rx) = spawn_compact_mock_upstream().await;
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, false).await;
         let bodies = drain_bodies(rx);
         let req = compact_req(&mock_base, 1_000, 20);
         assert_eq!(req.compact_at_percent, 20);
@@ -8194,7 +9485,7 @@ done
     async fn mid_turn_compaction_stays_off_below_the_threshold() {
         // Control: a huge window at the SAME 20% must NOT fold — the trigger has
         // to track the threshold, not fire unconditionally.
-        let (mock_base, rx) = spawn_compact_mock_upstream().await;
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, false).await;
         let _bodies = drain_bodies(rx);
         let req = compact_req(&mock_base, 1_000_000, 20);
         let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
@@ -8207,6 +9498,317 @@ done
         assert!(
             !evs.iter().any(|e| e["kind"] == "compact"),
             "nothing may be folded far below the threshold: {evs:?}"
+        );
+    }
+
+    #[test]
+    fn an_oversized_tail_folds_older_results_but_keeps_the_freshest() {
+        // fold_prefix_len exempts the whole last assistant block; the split
+        // folds the block's OLDER results when the block alone busts the tail
+        // budget, keeping the freshest ones and pruning the assistant's calls
+        // to the survivors (an unpaired call would 400 as an orphan).
+        let calls: Vec<Value> = (1..=4)
+            .map(|i| {
+                json!({"id": format!("c{i}"), "function": {"name": "t", "arguments": "{}"}})
+            })
+            .collect();
+        let tail = vec![
+            json!({"role": "assistant", "content": "working", "tool_calls": calls}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": format!("R1 {}", "x".repeat(2_000))}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": format!("R2 {}", "x".repeat(2_000))}),
+            json!({"role": "tool", "tool_call_id": "c3", "content": format!("R3 {}", "x".repeat(2_000))}),
+            json!({"role": "tool", "tool_call_id": "c4", "content": format!("R4 {}", "x".repeat(2_000))}),
+            json!({"role": "user", "content": "current ask"}),
+        ];
+        // est: assistant ≈ 5, user ≈ 3, each result ≈ 501. Budget 1_100 keeps
+        // assistant + user (8) + R4 (509) + R3 (1_010); R2 would pass it.
+        let (folded, kept) = split_oversized_tail(&tail, 1_100);
+        assert_eq!(folded.len(), 2, "R1 and R2 fold: {folded:?}");
+        assert_eq!(folded[0]["tool_call_id"], "c1");
+        assert_eq!(folded[1]["tool_call_id"], "c2");
+        // kept: the assistant (pruned), R3, R4, the current ask.
+        assert_eq!(kept.len(), 4, "{kept:?}");
+        assert_eq!(kept[0]["role"], "assistant");
+        let ids: Vec<&str> = kept[0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tc| tc["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["c3", "c4"], "the assistant keeps only surviving calls");
+        assert_eq!(kept[1]["tool_call_id"], "c3");
+        assert_eq!(kept[2]["tool_call_id"], "c4");
+        assert_eq!(kept[3]["role"], "user", "the live prompt always stays");
+    }
+
+    #[test]
+    fn a_tail_that_fits_the_budget_is_returned_untouched() {
+        let tail = vec![
+            json!({"role": "assistant", "content": "done", "tool_calls": [
+                {"id": "c1", "function": {"name": "t", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        let (folded, kept) = split_oversized_tail(&tail, 10_000);
+        assert!(folded.is_empty());
+        assert_eq!(kept, tail, "nothing may change when the block fits");
+    }
+
+    #[test]
+    fn the_newest_result_is_kept_even_when_it_alone_exceeds_the_budget() {
+        // Same rule as the manual path's tail walk: the FIRST (newest) message
+        // is kept regardless of size — it is what the next model call acts on.
+        let tail = vec![
+            json!({"role": "assistant", "content": "w", "tool_calls": [
+                {"id": "c1", "function": {"name": "t", "arguments": "{}"}},
+                {"id": "c2", "function": {"name": "t", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": format!("R1 {}", "x".repeat(2_000))}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": format!("R2 {}", "x".repeat(30_000))}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        let (folded, kept) = split_oversized_tail(&tail, 500);
+        assert_eq!(folded.len(), 1, "only R1 folds: {folded:?}");
+        assert_eq!(folded[0]["tool_call_id"], "c1");
+        assert_eq!(kept.len(), 3);
+        let ids: Vec<&str> = kept[0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tc| tc["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["c2"], "the giant freshest result stays with its call");
+        assert_eq!(kept[1]["tool_call_id"], "c2");
+        assert_eq!(kept[2]["role"], "user");
+    }
+
+    #[test]
+    fn a_text_only_tail_has_nothing_to_split() {
+        // No tool region: the split is a no-op even when the assistant's text
+        // alone busts the budget — folding it would leave no wire at all.
+        let tail = vec![
+            json!({"role": "assistant", "content": "x".repeat(9_000)}),
+            json!({"role": "user", "content": "next"}),
+        ];
+        let (folded, kept) = split_oversized_tail(&tail, 10);
+        assert!(folded.is_empty());
+        assert_eq!(kept, tail);
+    }
+
+    #[tokio::test]
+    async fn a_fat_last_assistant_block_folds_in_one_compact() {
+        // Traced on the Nov 16 corpus (traces/mwie5pq3): a turn starting right
+        // after a heavy last-assistant block ran the auto-compact TWICE. The
+        // boundary rule keeps that whole block verbatim, so the first compact
+        // folded only the small head (220k → 181k est), stayed past the 80%
+        // threshold, billed one full-price model call (189k in) and
+        // re-triggered on the next step. The block's OLDER results must fold
+        // in the SAME compact: one compact_start, the folded results reach the
+        // summarizer, and the follow-up wire keeps only the freshest results
+        // with their calls still paired.
+        let (mock_base, rx) = spawn_compact_mock_upstream(true, false).await;
+        let bodies = drain_bodies(rx);
+        // 30 results × ~3k est tokens each: the block (~90k) is far past the
+        // 38k tail budget AND the whole prompt (~108k incl. system + schemas)
+        // is past the 80k threshold, while the post-compact wire (~40k) sits
+        // below it — the window where ONE compact must do the whole job.
+        let results: Vec<Value> = (1..=30)
+            .map(|i| {
+                json!({
+                    "role": "tool",
+                    "tool_call_id": format!("c{i}"),
+                    "content": format!("RES-{i:02}-MARK {}", "x".repeat(12_000)),
+                })
+            })
+            .collect();
+        let calls: Vec<Value> = (1..=30)
+            .map(|i| {
+                json!({
+                    "id": format!("c{i}"),
+                    "type": "function",
+                    "function": {"name": "noop_tool", "arguments": "{}"},
+                })
+            })
+            .collect();
+        let history = vec![
+            json!({"role": "user", "content": "U-OLD-MARK earlier ask"}),
+            json!({"role": "assistant", "content": "A-OLD-MARK earlier plan"}),
+            json!({"role": "assistant", "content": "working", "tool_calls": calls}),
+        ];
+        let history: Vec<Value> = history.into_iter().chain(results).collect();
+        let mut req = compact_req(&mock_base, 100_000, 80);
+        req.history = history;
+
+        let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let mut emit = move |e: &AgentEvent| ev.lock().unwrap().push(e.to_json());
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res = run_turn(&req, &mut emit, &cancel).await;
+        assert!(res.is_ok(), "turn errored: {res:?}");
+
+        let evs = events.lock().unwrap().clone();
+        let compact_starts = evs
+            .iter()
+            .filter(|e| e["kind"] == "compact_start")
+            .count();
+        assert_eq!(
+            compact_starts, 1,
+            "ONE compact must do the whole job — a second one means the first \
+             compact left the prompt past the threshold: {evs:?}"
+        );
+        let compact = evs
+            .iter()
+            .find(|e| e["kind"] == "compact")
+            .unwrap_or_else(|| panic!("the compact must succeed: {evs:?}"));
+        assert!(
+            compact["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SUMMARY TEXT"),
+            "the summary must be stored: {compact:?}"
+        );
+
+        let sent = bodies.lock().unwrap().clone();
+        // The summarizer saw the head AND the block's older results — never
+        // the freshest ones, which stay verbatim on the wire.
+        let summaries: Vec<&Value> = sent
+            .iter()
+            .filter(|b| b["stream"].as_bool() == Some(false))
+            .collect();
+        assert_eq!(summaries.len(), 1, "exactly one summarizer call: {sent:?}");
+        let summary_body = serde_json::to_string(&summaries[0]).unwrap();
+        assert!(summary_body.contains("U-OLD-MARK"), "the head is summarized");
+        assert!(summary_body.contains("RES-01-MARK"), "the block's oldest result is summarized");
+        assert!(summary_body.contains("RES-18-MARK"), "the last folded result is summarized");
+        assert!(
+            !summary_body.contains("RES-19-MARK") && !summary_body.contains("RES-30-MARK"),
+            "the freshest results stay verbatim, out of the summarizer"
+        );
+
+        // The follow-up model call (the first stream request) carries the kept
+        // side: freshest results + current prompt, nothing folded.
+        let streams: Vec<&Value> = sent
+            .iter()
+            .filter(|b| b["stream"].as_bool() == Some(true))
+            .collect();
+        assert!(!streams.is_empty(), "the turn must still call the model");
+        let wire = serde_json::to_string(&streams[0]).unwrap();
+        assert!(!wire.contains("RES-01-MARK"), "folded results must leave the wire: {wire}");
+        assert!(!wire.contains("RES-18-MARK"));
+        assert!(wire.contains("RES-19-MARK"), "the kept results stay verbatim");
+        assert!(wire.contains("RES-30-MARK"));
+        assert!(wire.contains("do the thing"), "the current prompt stays");
+        // The kept assistant's tool_calls pruning is pinned by the splitter's
+        // unit tests: stored history rides the wire as {role, content} (the
+        // assembly loop rebuilds it — tool pairing only exists for results
+        // appended LIVE inside a turn), so this harness has no call ids to
+        // assert against.
+    }
+
+    #[tokio::test]
+    async fn a_provider_declared_context_overflow_forces_one_compact_and_reissues_the_step() {
+        // Traced Nov 16 (mwish05f, mwj3tnw9): the provider answers
+        // `context_length_exceeded` and the ladder re-sent the SAME oversized
+        // wire ten full-priced times — the provider's own advice ("run
+        // compaction") was never acted on. The turn must react to the 400 the
+        // way it reacts to a rejected image: fold the history (threshold
+        // bypassed — the 400 IS the measurement) and re-issue the step.
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, true).await;
+        let bodies = drain_bodies(rx);
+        // A huge window at a 20% threshold: the trigger's own arithmetic can
+        // never fire (20% of 1M ≫ anything here), so a compact_start proves it
+        // was the FORCED path — the provider's 400 — that armed it.
+        let mut req = compact_req(&mock_base, 1_000_000, 20);
+        req.history = vec![
+            json!({"role": "user", "content": "U-OLD-MARK earlier ask"}),
+            json!({"role": "assistant", "content": "A-OLD-MARK earlier plan"}),
+        ];
+
+        let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let mut emit = move |e: &AgentEvent| ev.lock().unwrap().push(e.to_json());
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res = run_turn(&req, &mut emit, &cancel).await;
+        assert!(res.is_ok(), "turn errored: {res:?}");
+
+        let evs = events.lock().unwrap().clone();
+        let compact_starts = evs
+            .iter()
+            .filter(|e| e["kind"] == "compact_start")
+            .count();
+        assert_eq!(
+            compact_starts, 1,
+            "the overflow must arm exactly ONE forced compaction: {evs:?}"
+        );
+        let compact = evs
+            .iter()
+            .find(|e| e["kind"] == "compact")
+            .unwrap_or_else(|| panic!("the forced compaction must succeed: {evs:?}"));
+        assert!(
+            compact["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SUMMARY TEXT"),
+            "the folded wire must carry the summary: {compact:?}"
+        );
+        // The step is RE-ISSUED, not failed: no error banner with the provider's
+        // 400, and the turn ends normally.
+        assert!(
+            !evs.iter().any(|e| {
+                e["kind"] == "error"
+                    && (e["content"].as_str().unwrap_or_default())
+                        .contains("context_length_exceeded")
+            }),
+            "the overflow must be fixed in-turn, not surfaced: {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| e["kind"] == "done"),
+            "the turn must complete after the folded retry: {evs:?}"
+        );
+        // The re-issued call carried the FOLDED wire: the summarizer's answer
+        // replaces the folded turns on the wire (the first stream body is the
+        // 400-ed original, the second the accepted re-issue).
+        let sent = bodies.lock().unwrap().clone();
+        let streams: Vec<&Value> = sent
+            .iter()
+            .filter(|b| b["stream"].as_bool() == Some(true))
+            .collect();
+        assert_eq!(
+            streams.len(),
+            2,
+            "one rejected call + one re-issued call: {sent:?}"
+        );
+        let reissue = serde_json::to_string(&streams[1]).unwrap();
+        assert!(
+            reissue.contains("SUMMARY TEXT"),
+            "the re-issued wire must hold the summary: {reissue}"
+        );
+        assert!(
+            !reissue.contains("U-OLD-MARK"),
+            "the folded turn must leave the wire: {reissue}"
+        );
+        // The summarizer really ran between the two calls, on the folded head.
+        let summaries: Vec<&Value> = sent
+            .iter()
+            .filter(|b| b["stream"].as_bool() == Some(false))
+            .collect();
+        assert_eq!(summaries.len(), 1, "exactly one summarizer call: {sent:?}");
+        let summary_body = serde_json::to_string(&summaries[0]).unwrap();
+        assert!(
+            summary_body.contains("U-OLD-MARK"),
+            "the folded head must reach the summarizer: {summary_body}"
+        );
+        // The provider's 400 also TAUGHT the window store: the next turn
+        // measures against the demonstrated real window instead of the
+        // configured one (the no-hardcode fix — the bound is keyed by
+        // provider+model and learned at runtime).
+        let windows_file = std::path::Path::new(&req.data_root).join("model-windows.json");
+        let raw = std::fs::read_to_string(&windows_file)
+            .unwrap_or_else(|e| panic!("the learned cap must be on disk at {windows_file:?}: {e}"));
+        assert!(
+            raw.contains("main/compact-test-model") && raw.contains("chat-provider"),
+            "the overflow must record the (provider, model) bound: {raw}"
         );
     }
 
@@ -9500,9 +11102,9 @@ done
         // 58_432 input tokens at a 0.0% cache hit — while the next ask->ask
         // turn of the same size hit 94.6%. See `default_system_prompt`.
         let root = "/Users/someone/projects/a-really-long-workspace-name";
-        let build = default_system_prompt("code", "build", root);
-        let ask = default_system_prompt("code", "ask", root);
-        let plan = default_system_prompt("code", "plan", root);
+        let build = default_system_prompt_plain("code", "build", root);
+        let ask = default_system_prompt_plain("code", "ask", root);
+        let plan = default_system_prompt_plain("code", "plan", root);
 
         // The two prompts differ ONLY after the constant instructional body.
         let shared = build
@@ -9546,9 +11148,9 @@ done
         // long structured dump: the brevity rule lived in the appstate text,
         // which the backend never sends. The rule must ride the prompt the model
         // actually gets, and it must be ASK-only.
-        let ask = default_system_prompt("code", "ask", "/tmp/x");
-        let build = default_system_prompt("code", "build", "/tmp/x");
-        let plan = default_system_prompt("code", "plan", "/tmp/x");
+        let ask = default_system_prompt_plain("code", "ask", "/tmp/x");
+        let build = default_system_prompt_plain("code", "build", "/tmp/x");
+        let plan = default_system_prompt_plain("code", "plan", "/tmp/x");
 
         assert!(ask.contains("ASK mode"), "ask must carry its own rule");
         // Brevity is the default, depth is opt-in.
@@ -9574,9 +11176,9 @@ done
         // only deliverable is prose. Pin all three here so a rule cannot be
         // written in the dead table again.
         let root = "/tmp/ws";
-        let ask = default_system_prompt("code", "ask", root);
-        let build = default_system_prompt("code", "build", root);
-        let plan = default_system_prompt("code", "plan", root);
+        let ask = default_system_prompt_plain("code", "ask", root);
+        let build = default_system_prompt_plain("code", "build", root);
+        let plan = default_system_prompt_plain("code", "plan", root);
 
         // Build: the edit is the artifact, the reply is a short report of it.
         assert!(build.contains("IS the artifact"));
@@ -9613,12 +11215,12 @@ done
         // in `appstate::system_prompts` is display-only. Without it the model
         // ran a 20-call plugin workflow with no update_plan at all, so the right
         // panel had no todos to show.
-        let build = default_system_prompt("code", "build", "/tmp/x");
+        let build = default_system_prompt_plain("code", "build", "/tmp/x");
         assert!(build.contains("CHECKLIST"), "{build}");
         assert!(build.contains("update_plan"), "{build}");
         assert!(build.contains("plugin workflow"), "{build}");
         // Ask stays a short answer: no checklist duty there.
-        assert!(!default_system_prompt("code", "ask", "/tmp/x").contains("CHECKLIST"));
+        assert!(!default_system_prompt_plain("code", "ask", "/tmp/x").contains("CHECKLIST"));
     }
 
     #[test]
@@ -9640,9 +11242,9 @@ done
         // in every mode, so a bare-phrase check would pass on the label alone.
         const HEADER: &str = "CODING RULES — apply to every write, edit and review:";
         let root = "/tmp/x";
-        let build = default_system_prompt("code", "build", root);
+        let build = default_system_prompt_plain("code", "build", root);
         for mode in ["build", "plan"] {
-            let p = default_system_prompt("code", mode, root);
+            let p = default_system_prompt_plain("code", mode, root);
             assert!(
                 p.contains(HEADER),
                 "{mode} acts on the change — it must carry the coding rules"
@@ -9656,7 +11258,7 @@ done
         // different prompt entirely (`req.system_prompt` is non-empty for
         // them), so asserting on them here would test code that never runs.
         for mode in ["ask"] {
-            let p = default_system_prompt("code", mode, root);
+            let p = default_system_prompt_plain("code", mode, root);
             assert!(
                 !p.contains(HEADER),
                 "{mode} is read-only — it must not be billed the coding rules"
@@ -9674,7 +11276,7 @@ done
         let body = |p: &str| p.split("Workspace root:").next().unwrap_or_default().to_string();
         assert_eq!(
             body(&build),
-            body(&default_system_prompt("code", "ask", root)),
+            body(&default_system_prompt_plain("code", "ask", root)),
             "the rules must ride in the per-mode tail, not the cached body — \
              otherwise it costs a cache re-bill per switch"
         );
@@ -9682,7 +11284,7 @@ done
         // must share one byte-identical body, or `build` -> `plan` re-bills it.
         assert_eq!(
             body(&build),
-            body(&default_system_prompt("code", "plan", root)),
+            body(&default_system_prompt_plain("code", "plan", root)),
             "build and plan must share the cached body — the rules ride the tail"
         );
     }
@@ -9697,7 +11299,7 @@ done
     fn code_turns_load_the_test_ui_skill_and_chat_turns_never_do() {
         let root = "/tmp/ws";
         for mode in ["build", "plan", "ask"] {
-            let p = default_system_prompt("code", mode, root);
+            let p = default_system_prompt_plain("code", mode, root);
             assert!(
                 p.contains("`slug=builtin-plugin`") && p.contains("`skill=Test UI`"),
                 "code/{mode} must name the exact load_plugin call for the UI harness"
@@ -9711,7 +11313,7 @@ done
         }
         // A chat turn writes documents, not app UI: no harness obligation.
         for mode in ["build", "plan", "ask"] {
-            let p = default_system_prompt("chat", mode, root);
+            let p = default_system_prompt_plain("chat", mode, root);
             assert!(
                 !p.contains("Test UI"),
                 "chat/{mode} must not be told to run a renderer harness"
@@ -9720,8 +11322,8 @@ done
         // The rule rides the TAIL, so it may not disturb the cached body.
         let body = |p: &str| p.split("Workspace root:").next().unwrap_or_default().to_string();
         assert_eq!(
-            body(&default_system_prompt("code", "build", root)),
-            body(&default_system_prompt("chat", "build", root)),
+            body(&default_system_prompt_plain("code", "build", root)),
+            body(&default_system_prompt_plain("chat", "build", root)),
             "the UI rule belongs to the per-run_mode tail, not the shared body"
         );
     }
@@ -9740,7 +11342,7 @@ done
     fn the_refused_terminal_shapes_are_named_in_every_mode() {
         let root = "/tmp/x";
         for mode in ["build", "plan", "ask"] {
-            let p = default_system_prompt("code", mode, root);
+            let p = default_system_prompt_plain("code", mode, root);
             assert!(
                 p.contains("`find`/`fd`/`tree`/`rg`/`grep -r`"),
                 "{mode} may not search through the shell — it must see the exact refused shapes"
@@ -9763,7 +11365,7 @@ done
         // volatile tail so the cached body stays shared between personas.
         let root = "/tmp/ws";
         for mode in ["ask", "plan", "build"] {
-            let chat = default_system_prompt("chat", mode, root);
+            let chat = default_system_prompt_plain("chat", mode, root);
             assert!(
                 !chat.contains("CODING RULES"),
                 "chat/{mode} must not be billed the coding rules"
@@ -9786,18 +11388,18 @@ done
             };
             assert_eq!(
                 body_of(&chat),
-                body_of(&default_system_prompt("code", mode, root)),
+                body_of(&default_system_prompt_plain("code", mode, root)),
                 "chat and code must share the cached body in {mode}"
             );
         }
         // Code keeps the rules where they govern a write or a described write.
         for mode in ["build", "plan"] {
             assert!(
-                default_system_prompt("code", mode, root).contains("CODING RULES"),
+                default_system_prompt_plain("code", mode, root).contains("CODING RULES"),
                 "code/{mode} keeps the rules"
             );
         }
-        assert!(default_system_prompt("code", "build", root).contains("SOFTWARE-ENGINEERING agent"));
+        assert!(default_system_prompt_plain("code", "build", root).contains("SOFTWARE-ENGINEERING agent"));
     }
 
     #[test]

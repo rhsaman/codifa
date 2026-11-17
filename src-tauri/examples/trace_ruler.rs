@@ -220,6 +220,10 @@ struct Rounds {
     solo: usize,
     multi: usize,
     tool_calls: usize,
+    /// Ops executed across this role's rounds (a `batch_search` contributes its
+    /// `ops`). Rounds are classified by this, so a well-batched round cannot be
+    /// scored `solo` just because it carried one call.
+    work_units: usize,
     retries: usize,
     giveups: usize,
     durations_ms: Vec<usize>,
@@ -278,6 +282,23 @@ fn list_jsonl(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Identity of the conversation a prompt row belongs to.
+///
+/// Two prompts are comparable only when they would have shared a provider
+/// prefix at all: same MODE, same WORKSPACE ROOT and same AGENT. One trace file
+/// can hold several scenario processes (each with its own temp root) and one
+/// turn can alternate a custom sub-agent with the built-in explore, so pairing
+/// those reported prefix breaks that never happened — the metric blamed the
+/// product for what were two different conversations.
+fn prompt_identity(p: &str, mode: &str) -> String {
+    let root = p
+        .split_once("Workspace root: ")
+        .map(|(_, rest)| rest.split([' ', '\n']).next().unwrap_or(""))
+        .unwrap_or("");
+    let head: String = p.chars().take(120).collect();
+    format!("{mode}\u{1}{root}\u{1}{head}")
+}
+
 fn report(path: &Path) {
     let Ok(text) = std::fs::read_to_string(path) else {
         println!("!! cannot read {}", path.display());
@@ -320,6 +341,14 @@ fn report(path: &Path) {
     // made the textual single-call hint look effective for eight phases.
     let mut lever_fires: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut rounds = Rounds::default();
+    // Round shape is only meaningful PER ROLE. An explore run is a different
+    // loop with a different prompt, so pooling its rows into one solo/multi
+    // number hid the fact that the MAIN agent does batch: one real trace held
+    // main {1:85, 2:22, 3:3} while the pooled count printed `multi=0` (every
+    // main round in it happened to be solo, and that was generalized into "the
+    // model never batches" — it was a sample of one).
+    let mut main_rounds = Rounds::default();
+    let mut sub_rounds = Rounds::default();
     let mut batch_op_tools: BTreeMap<String, usize> = BTreeMap::new();
 
     for row in &rows {
@@ -354,12 +383,49 @@ fn report(path: &Path) {
                     .and_then(Value::as_array)
                     .map(|a| a.len())
                     .unwrap_or(0);
-                if tc > 1 {
-                    rounds.multi += 1;
+                // Shape is decided by WORK, not by call count. A single
+                // `batch_search` carrying 8 ops does eight lookups in one
+                // round-trip — the whole point of the batch parameters — yet
+                // `tool_calls.len() == 1` scored it `solo`. Measured: one trace
+                // held main {1:85, 2:22, 3:3} and was read as "the model never
+                // batches" when 23 of those rounds were one batch call. Rows
+                // written before `work_units` existed fall back to the call
+                // count, so old traces stay readable.
+                let work = row
+                    .get("detail")
+                    .and_then(|d| d.get("work_units"))
+                    .and_then(Value::as_u64)
+                    .map(|w| w as usize)
+                    .unwrap_or(tc);
+                // Resolved BEFORE the shape is counted: the role decides which
+                // bucket the round belongs to, and the same value is reused by
+                // the attribution match below.
+                //
+                // The row's OWN recorded `mode` wins: it is ground truth. The
+                // run-id correlation is only a fallback for rows written before
+                // the field existed, because it fails whenever a run id was
+                // never paired with a prompt row (traced: 81 of 139 rows came
+                // back `un-attributed`, so the split described neither role).
+                let recorded_sub = row
+                    .get("detail")
+                    .and_then(|d| d.get("mode"))
+                    .and_then(Value::as_str)
+                    .map(|m| m == "subagent");
+                let role_sub = recorded_sub.or(run.and_then(|r| run_is_sub.get(&r).copied()));
+                let bucket = match role_sub {
+                    Some(true) => &mut sub_rounds,
+                    Some(false) => &mut main_rounds,
+                    // No run id: the role is unknowable, so it stays in its own
+                    // bucket instead of being guessed into either.
+                    None => &mut rounds,
+                };
+                if work > 1 {
+                    bucket.multi += 1;
                 } else {
-                    rounds.solo += 1;
+                    bucket.solo += 1;
                 }
-                rounds.tool_calls += tc;
+                bucket.tool_calls += tc;
+                bucket.work_units += work;
                 if let Some(ms) = row
                     .get("detail")
                     .and_then(|d| d.get("duration_ms"))
@@ -371,7 +437,7 @@ fn report(path: &Path) {
                 if let Some(r) = run {
                     rows_per_run.entry(r).or_default().push(row.clone());
                 }
-                match run.and_then(|r| run_is_sub.get(&r).copied()) {
+                match role_sub {
                     Some(sub) => {
                         by_run += 1;
                         if sub {
@@ -380,11 +446,12 @@ fn report(path: &Path) {
                             main.add(row);
                         }
                     }
-                    // No run id: the row predates the field. Position is only
-                    // PROOF of main before the first sub-agent prompt exists —
-                    // after that, a still-running sibling and a continuing main
-                    // are indistinguishable in the file, so those rows are
-                    // reported as ambiguous instead of being guessed into main.
+                    // No role anywhere: the row predates BOTH the `mode` field
+                    // and the run id. Position is only PROOF of main before the
+                    // first sub-agent prompt exists — after that, a
+                    // still-running sibling and a continuing main are
+                    // indistinguishable in the file, so those rows are reported
+                    // as ambiguous instead of being guessed into main.
                     None => {
                         by_position += 1;
                         if saw_sub_prompt {
@@ -734,9 +801,22 @@ fn report(path: &Path) {
     let mut durs = rounds.durations_ms.clone();
     let med = median(&mut durs);
     println!(
-        "   R) rounds        : solo={} multi={} (tool calls={})",
-        rounds.solo, rounds.multi, rounds.tool_calls
+        "   R) rounds        : main solo={} multi={} (calls={}, ops={}) | explore solo={} multi={} (calls={}, ops={})",
+        main_rounds.solo,
+        main_rounds.multi,
+        main_rounds.tool_calls,
+        main_rounds.work_units,
+        sub_rounds.solo,
+        sub_rounds.multi,
+        sub_rounds.tool_calls,
+        sub_rounds.work_units
     );
+    if rounds.solo + rounds.multi > 0 {
+        println!(
+            "      un-attributed : solo={} multi={} (calls={}, ops={}) — no run id, role unknown",
+            rounds.solo, rounds.multi, rounds.tool_calls, rounds.work_units
+        );
+    }
     println!(
         "      failures      : retries={} giveup={}",
         rounds.retries, rounds.giveups
@@ -1003,8 +1083,14 @@ fn report(path: &Path) {
     // `req.system_prompt`, whose text does NOT start with "You are Codifa", so
     // the guess dropped every app-driven main turn and a file with four distinct
     // main prefixes reported a single turn-prompt and no comparison at all.
-    let mut prev_main: Option<String> = None;
-    let mut prev_sub: Option<String> = None;
+    // Keyed by MODE, never a single slot: an `ask` prompt and a `build` prompt
+    // are different strings BY DESIGN (mode rule, tool set), so pairing them
+    // reported a prefix break that never happened — one file's `main 0/1` was
+    // exactly that, an ask row diffed against a build row. Only a same-mode
+    // pair answers the question this metric exists for: would the prefix cache
+    // have survived?
+    let mut prev_main: BTreeMap<String, String> = BTreeMap::new();
+    let mut prev_sub: BTreeMap<String, String> = BTreeMap::new();
     let mut main_lens: Vec<usize> = Vec::new();
     // (common prefix with the previous main prompt, length of this prompt)
     let mut main_prefix: Vec<(usize, usize)> = Vec::new();
@@ -1046,17 +1132,26 @@ fn report(path: &Path) {
                 }
             }
         };
+        let mode_key = row
+            .get("detail")
+            .and_then(|d| d.get("mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        // `mode` alone is too coarse: every sub-agent reports `subagent`, so a
+        // custom one and the built-in explore shared a key and looked unstable.
+        let mode_key = prompt_identity(&p, &mode_key);
         if is_sub {
-            if let Some(prev) = prev_sub.as_ref() {
+            if let Some(prev) = prev_sub.get(&mode_key) {
                 sub_prefix.push((common_prefix_len(prev, &p), p.len()));
             }
-            prev_sub = Some(p);
+            prev_sub.insert(mode_key, p);
         } else {
-            if let Some(prev) = prev_main.as_ref() {
+            if let Some(prev) = prev_main.get(&mode_key) {
                 main_prefix.push((common_prefix_len(prev, &p), p.len()));
             }
             main_lens.push(p.len());
-            prev_main = Some(p);
+            prev_main.insert(mode_key, p);
         }
     }
     let main_stable = main_prefix.iter().filter(|(c, l)| c == l).count();

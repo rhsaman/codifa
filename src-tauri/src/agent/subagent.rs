@@ -19,6 +19,19 @@ use super::*;
 /// always terminal for the attempt that produced it (see `run_turn`'s only
 /// Error emit), so a non-empty `sub_error` always means the attempt failed,
 /// with or without partial text.
+/// The rung ONE step further down a try list, wrapping back to the top.
+///
+/// Every rung gets exactly one try before the walk moves on: re-asking the model
+/// that just failed can only reproduce the error, whether the failed attempt was
+/// automatic or the user pressed retry. A list with a single rung has nowhere to
+/// go, so the caller sees its own index back and knows there was no move.
+pub(super) fn next_rung_index(len: usize, current: usize) -> usize {
+    if len <= 1 {
+        return current;
+    }
+    if current + 1 >= len { 0 } else { current + 1 }
+}
+
 pub(super) fn classify_subagent_attempt(res: &Result<(), String>, report: &str, sub_error: &str) -> Result<(), String> {
     // The idle guard already converted a hang into a real error.
     if let Err(e) = res {
@@ -617,6 +630,22 @@ pub(super) fn record_extended_coverage(seen: &mut std::collections::HashSet<Stri
 /// limit) or a grep (pattern + scope). Two calls with the same key return the
 /// same payload, so the second one is answered with a pointer instead of the
 /// body — the content is already in the context above.
+pub(super) fn read_continuation_key(name: &str, args: &Value) -> Option<String> {
+    if name != "read" {
+        return None;
+    }
+    let file = args["filePath"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| args["path"].as_str())?;
+    if file.trim().is_empty() || !args["ranges"].is_null() {
+        return None;
+    }
+    let limit = args["limit"].as_u64().unwrap_or(400);
+    let ranges = args["ranges"].to_string();
+    Some(format!("read-cont|{file}|{limit}|{ranges}"))
+}
+
 pub(super) fn lookup_key(name: &str, args: &Value) -> Option<String> {
     let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
     match name {
@@ -838,6 +867,99 @@ pub(super) fn is_discovery_tool(name: &str) -> bool {
     )
 }
 
+/// Whether a lookup is an OPEN-ENDED search — one that locates code instead of
+/// reading a file the step can already name.
+///
+/// This is the set the long-search delegation gate reroutes to `explore`. It is
+/// judged per OP, never by the `batch_search` wrapper: measured on the main
+/// agent, the prompt tells it to run its targeted searches as `batch_search`, so
+/// a gate that only saw the top-level names `grep`/`glob` never fired on the
+/// rounds that carried the search. `find_symbol` and `lsp_references` answer
+/// "where is X used", which is the same question as a grep for X. A `read`, an
+/// `lsp_symbols` outline or an `lsp_definition` names its target, so it stays
+/// direct.
+pub(super) fn is_open_discovery_op(name: &str) -> bool {
+    matches!(name, "grep" | "glob" | "find_symbol" | "lsp_references")
+}
+
+/// How many discovery rounds a turn may spend before further open-ended
+/// searches are rerouted to ONE `explore` delegation.
+///
+/// Four: enough for a targeted sweep to prove it is a hunt, few enough that the
+/// reroute lands while the turn's context is still small (a discovery round at
+/// depth 20 costs ~79K wire tokens, roughly five times an inner explore round
+/// with the same question).
+pub(super) const DISCOVERY_DELEGATE_THRESHOLD: usize = 4;
+
+/// Whether the turn has spent enough discovery rounds that searching stays gone.
+///
+/// The caller LATCHES on this: the streak used to be a plain counter that any
+/// work round reset to zero, so a turn could re-open the door every four rounds
+/// — traced, the gate fired 12 times in ONE turn while 277 grep ops ran between
+/// the firings. Once a turn crosses the threshold its searching is spent for the
+/// rest of the turn; reaching the goal is not a reason to search again.
+pub(super) fn discovery_gate_reached(streak: usize) -> bool {
+    streak >= DISCOVERY_DELEGATE_THRESHOLD
+}
+
+/// The ONE verdict behind the long-search gate, shared by the TOP-LEVEL call
+/// boundary and the PER-OP boundary inside `batch_search`.
+///
+/// Sharing is the fix, not a tidy-up. The prompt tells the main agent to run its
+/// targeted searches as `batch_search`, so a gate that only tested the WRAPPER's
+/// name saw no lookup at all: the discovery streak climbed round after round
+/// while nothing was ever rerouted — traced, the main agent did nearly all of
+/// the searching itself and the delegation never fired.
+///
+/// `mode` and `explore_bound` keep the refusal honest: `explore` is PARENT_ONLY
+/// (see `subagent_schemas`), so refusing a CHILD's search would leave it with no
+/// way to look at the code at all — and a turn that never bound the tool cannot
+/// be told to call it.
+///
+/// The terminal is not a side door. A search that arrives as `run_terminal` is
+/// the same lookup whether it says `grep -rn` (see
+/// [`crate::agent::shell_safety::is_file_search_command`]) or hides behind a
+/// script (`python3 -c`, `node -e`, `git ls-files` — see
+/// [`crate::agent::shell_safety::is_indirect_search_command`]); refusing only the
+/// named tools just taught the model to re-ask through the shell, one round each.
+pub(super) fn search_gate_refusal(
+    mode: &str,
+    streak: usize,
+    tool: &str,
+    args: &Value,
+    root: &str,
+    explore_bound: bool,
+) -> Option<String> {
+    if mode == "subagent" || !explore_bound || streak < DISCOVERY_DELEGATE_THRESHOLD {
+        return None;
+    }
+    let searching = is_open_discovery_op(tool) || (tool == "run_terminal" && shell_is_searching(args, root));
+    searching.then(|| delegate_search_refusal(streak))
+}
+
+/// Whether a `run_terminal` call would LOCATE files — directly or via a script —
+/// instead of doing work only the terminal can do (build, test, git, probes).
+fn shell_is_searching(args: &Value, root: &str) -> bool {
+    crate::agent::shell_safety::terminal_commands(args).any(|c| {
+        crate::agent::shell_safety::is_file_search_command(c, root)
+            || crate::agent::shell_safety::is_indirect_search_command(c)
+    })
+}
+
+/// The refusal a main-agent search gets once the turn has spent `streak`
+/// discovery rounds. One text for the top-level gate and the per-op gate inside
+/// `batch_search`, so both give the model the same instruction.
+pub(super) fn delegate_search_refusal(streak: usize) -> String {
+    format!(
+        "this turn has already spent {streak} rounds on search lookups on the main context \
+(each one re-sends the whole conversation), so open-ended searches (grep, glob, \
+find_symbol, lsp_references) now go to `explore`. Delegate the remaining search to ONE \
+`explore` call — the question in one sentence, the paths/symbols you already found, and \
+what the report must answer — it runs on a short context and returns the full findings; \
+work from its report. Reads of files you can NAME stay direct."
+    )
+}
+
 /// Whether a WHOLE round only locates or reads — the unit the discovery streak
 /// counts.
 ///
@@ -982,12 +1104,12 @@ pub(super) fn discovery_streak_hint(mode: &str, streak: usize) -> Option<&'stati
     // The first boundary, then the late one, then a bounded cadence past it.
     if streak == STREAK_NUDGE_AT {
         return Some(
-            "[hint] This step is the 3rd round of locating/reading in a row, and every round re-sends the whole conversation. A question this broad — where something is wired up, how an area works — is exactly what ONE `explore` answers in a single round-trip: give it the question (plus the file paths you already found) and work from its report. Only keep looking here when the very next call answers what you need.",
+            "[hint] This step is the 3rd round of locating/reading in a row, and every round re-sends the whole conversation. A question this broad — where something is wired up, how an area works — is exactly what ONE `explore` answers in a single round-trip. Send it ready to run: the question in one sentence, the paths/symbols you already found, and what the report must answer — e.g. explore(\"How does the fold pass decide which tool results to elide? Already found: fold.rs (fold_with), context.rs (MAIN_FOLD_KEEP_ROUNDS). Report each decision point with file:line.\"). Only keep looking here when the very next call answers what you need.",
         );
     }
     if streak >= STREAK_NUDGE_LATE && (streak - STREAK_NUDGE_LATE) % STREAK_NUDGE_EVERY == 0 {
         return Some(
-            "[hint] This step is the 7th round of locating/reading in a row: the search has outgrown targeted checks and each further round re-sends the whole conversation for one lookup. Hand the question to ONE `explore` now (question + the paths already found) and keep this transcript for the work that follows. If the answer is already in hand, stop looking and act on it.",
+            "[hint] This step is the 7th round of locating/reading in a row: the search has outgrown targeted checks and each further round re-sends the whole conversation for one lookup. Hand the question to ONE `explore` now — question + the paths already found + what the report must answer — and keep this transcript for the work that follows. If the answer is already in hand, stop looking and act on it.",
         );
     }
     None
@@ -1037,7 +1159,10 @@ pub(super) fn round_hint_with(
 pub(super) fn shell_read_is_batchable(raw_args: &str, root: &str) -> bool {
     let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
     let cmd = args["command"].as_str().unwrap_or_default();
-    !cmd.trim().is_empty() && is_shell_read_only(cmd, root)
+    // A page dump is read-only, but it is no longer ALLOWED work — the gate
+    // routes it to `fetch_url`, whose urls:[…] form IS the batching. The levers
+    // must not advertise a batch that the batch boundary then refuses.
+    !cmd.trim().is_empty() && !web_page_read(cmd) && is_shell_read_only(cmd, root)
 }
 
 /// Expand a lone `batch` call into the ops it actually carries.
@@ -1586,6 +1711,14 @@ pub(super) const PLUGIN_CONTEXT_HEAD: &str =
 pub(super) const ACTIVE_PLUGIN_CONTEXT_HEAD: &str =
     "=== CONTEXT: active plugin, already loaded as one unit (NOT a new request) ===";
 
+/// Opening line of the trailing per-turn extra-instruction message (the
+/// caller's `system_suffix`: the edit badge's pinned folder, the live-voice
+/// answer shape).
+///
+/// Wire-only, like the plan context: the renderer never stores it.
+pub(super) const SUFFIX_CONTEXT_HEAD: &str =
+    "=== CONTEXT: per-turn instruction (NOT a new request) ===";
+
 /// Opening line of the trailing Plan-Execute protocol message: the model's
 /// FIRST tool-carrying reply of the turn must be ONE `batch` with the whole
 /// step. This is the model-INDEPENDENT round-trip lever — the reply SHAPE is
@@ -1599,6 +1732,7 @@ pub(super) const BATCH_PROTOCOL_HEAD: &str =
 /// off the cached prefix, so the fold count must ignore all of them.
 pub(super) fn is_wire_only_context(content: &str) -> bool {
     content.starts_with(PLAN_CONTEXT_HEAD)
+        || content.starts_with(SUFFIX_CONTEXT_HEAD)
         || content.starts_with(SKILLS_CONTEXT_HEAD)
         || content.starts_with(crate::skill_router::AUTO_MATCH_HEAD)
         || content.starts_with(PLUGIN_CONTEXT_HEAD)
@@ -1620,6 +1754,18 @@ pub(super) fn plan_context_keep(tail: &[Value]) -> usize {
 
 pub(super) fn plan_context_message(section: &str) -> Option<Value> {
     trailing_context_message(PLAN_CONTEXT_HEAD, section)
+}
+
+/// The caller's per-turn extra instruction as a TRAILING message.
+///
+/// It must never ride on `messages[0]` (the system prompt): every byte a
+/// prefix cache could reuse lives there, and this string changes between
+/// turns — the edit badge re-targets it whenever the user points at a different
+/// file or folder. Appending it to `system` billed the whole history cold on
+/// every round of such a turn (measured: 29,444 vs 29,628 chars in the first
+/// message between two build turns of one chat).
+pub(super) fn suffix_context_message(suffix: &str) -> Option<Value> {
+    trailing_context_message(SUFFIX_CONTEXT_HEAD, suffix)
 }
 
 pub(super) fn plugin_context_message(section: &str) -> Option<Value> {
@@ -1875,7 +2021,8 @@ different directories go in the same step; then continue from step 2 or 3 on wha
 it found.\n\
 5. The question is EXTERNAL — docs, a package, an API, or anything current — or the \
 layout has nothing to search: use web_search. It already fetches the top results; \
-use fetch_url only for one specific URL those results did not cover. Cite the URLs \
+fetch_url READS the pages themselves — several independent URLs ride ONE call as \
+urls:[…]. Cite the URLs \
 you used. Never answer external facts from memory, and never use the web as a \
 substitute for reading the workspace when the question is about this codebase.\n\
 6. If an lsp_* tool says the language server is unavailable, stop using LSP for \
@@ -2370,13 +2517,45 @@ pub(super) async fn run_subagent(
         // child of a chat turn must not turn into a coding agent.
         run_mode: parent.run_mode.clone(),
         prompt,
+        // A child's own turn identity: stable across the retry ladder of ONE
+        // delegation (so a failed attempt resumes) and distinct from the parent
+        // and from every sibling (so no run resumes another's turn). It also
+        // scopes the checkpoint FILE, which the parent chat id alone cannot do —
+        // see `checkpoint::snapshot_scope`. The parent turn id is mixed in
+        // because `branch` restarts at 1 in each process launch: two runs of the
+        // app would otherwise reuse the key `sub-1`, and a fresh delegation
+        // could resume a snapshot left behind by the previous session.
+        turn_id: {
+            let parent_turn = parent.turn_id.trim();
+            if parent_turn.is_empty() {
+                format!("sub-{branch}")
+            } else {
+                format!("sub-{parent_turn}-{branch}")
+            }
+        },
         history: Vec::new(),
+        // Overwritten per attempt below: the first attempt starts clean, a retry
+        // resumes the wire list this same delegation already built.
+        restart: true,
         system_prompt: match profile.as_ref().and_then(|p| p["prompt"].as_str()) {
             Some(text) if !text.trim().is_empty() => text.to_string(),
             _ => explore_system_prompt(&parent.root),
         },
         // A sub-agent is read, not heard: never apply the live-voice rules.
-        system_suffix: String::new(),
+        // A browser child ALSO gets the web-reader boundary: the traced runs
+        // drove a whole Chromium round-trip (navigate → snapshot → evaluate)
+        // to read STATIC docs pages that `fetch_url` returns in one call —
+        // and unlike the profile prompt (saved per user row, so an edit here
+        // cannot reach existing rows), this suffix rides every browser run.
+        system_suffix: if kind == "browser" {
+            "WEB-READER BOUNDARY: a page that needs NO login, NO JavaScript and NO \
+interaction (docs, articles, API JSON) is cheaper through your `fetch_url` tool — \
+urls:[…] reads SEVERAL pages in ONE call, one section each. Keep the browser for \
+what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOOKS."
+                .to_string()
+        } else {
+            String::new()
+        },
         // A skill the user attached to this turn is MANDATORY for the work,
         // including the part a child does. Dropping it here (the request used
         // to pass `Vec::new()`) let a browser child run a live-UI task without
@@ -2445,6 +2624,9 @@ pub(super) async fn run_subagent(
         allow_browser: parent.allow_browser && kind == "browser",
         // Authoring tools are never delegated either.
         allow_create: false,
+        // Authoring tools are never delegated either — the sub-agent list
+        // belongs to the parent's own `/subagent` turn.
+        allow_subagents: false,
         // A read grant is inherited: the user widened THIS TURN's reach, and a
         // sub-agent the turn delegates to searches the same disk.
         allow_outside: parent.allow_outside,
@@ -2498,6 +2680,13 @@ pub(super) async fn run_subagent(
         // surface a mid-turn stream error instead of ending "successfully"
         // with a partial report (the parent's ladder handles Err already).
         headless: parent.headless,
+        // The banner follows the parent: a scheduled run's explore keeps it, a
+        // support turn's (nonexistent) child would not leak the wording.
+        headless_banner: parent.headless_banner,
+        max_tokens: parent.max_tokens,
+        // A chat-only parent has no delegation path (allow_subagents: false),
+        // but if one ever appeared it must stay chat-only too.
+        chat_only: parent.chat_only,
         // …and its capabilities: a read-only parent must not become writable
         // just because it handed the work to a sub-agent.
         cap: Some(inherited_caps(parent)),
@@ -2586,6 +2775,17 @@ pub(super) async fn run_subagent(
     // short chain keeps exactly the retry story it had.
     let max_attempts = SUBAGENT_MAX_ATTEMPTS
         .max(chain.len().saturating_add(1) * SUBAGENT_RUNG_ATTEMPTS);
+    // Same start line the scheduler's ladder logs: the rung COUNT and rung 0 —
+    // the slot's OWN model. A tool's first try is always this model; without
+    // this line rust.log only showed the fallback switches, which read as
+    // "the tool started from the first fallback" when rung 0 in fact failed
+    // first (a fast 429/402 makes the walk land on the fallbacks in seconds).
+    eprintln!(
+        "[subagent] {display_name} ladder starting: {} rung(s), first '{}' (slot '{}')",
+        chain.len(),
+        chain.first().map(|(m, ..)| m.as_str()).unwrap_or("-"),
+        applied_slot,
+    );
     // Attempts spent on the rung `sub_req` currently points at, reset whenever
     // the rung changes. The budget belongs to ONE model, not to the ladder.
     let mut rung_attempts = 0usize;
@@ -2604,6 +2804,14 @@ pub(super) async fn run_subagent(
         // sees the user's prompt byte-for-byte; a retry sees the same task plus
         // what already happened.
         sub_req.prompt = format!("{original_prompt}{}", continuation_block(&progress));
+        // First attempt: nothing to resume, so drop any stale file this
+        // delegation key may have left behind. Every later attempt continues
+        // the SAME wire list (system prompt, task, every tool call and its
+        // result) instead of rebuilding the child's context from the capped
+        // progress log — that rebuild is what made a retried child forget what
+        // it was doing. The log below stays as the fallback for when the
+        // snapshot cannot be resumed (oversized, expired, no data root).
+        sub_req.restart = attempt == 1;
         // Re-resolve the slot BEFORE every attempt. The user fixing the
         // sub-agent model while it retries expects the NEXT attempt to use it,
         // not the next turn — before this the ladder kept hammering the very
@@ -2896,22 +3104,40 @@ stuck tool call or a provider that stopped responding) — attempt aborted",
         // deliberately leave `last` untouched: if the ladder later gives up it
         // must still report the REAL failure reason, never an empty "requested".
         if was_nudged {
-            // A manual retry is a fresh attempt at the SAME model: it must not
-            // count against the rung's budget, or pressing the button twice
-            // would jump to a fallback the user never asked for.
+            // A retry is NOT "press the same button again": the model that just
+            // failed is still the model that fails next, so the click moves the
+            // walk to the NEXT model of the Tool Models list — the same order
+            // the automatic ladder uses, wrapping back to the slot's own model
+            // when the list runs out. Repeating the same rung is what made the
+            // user click a button that kept asking a dead model.
             rung_attempts = 0;
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
             if attempt == max_attempts {
-                // A manual retry on the final attempt: nothing is left to try, so
-                // end with a truthful reason instead of silently looping.
+                // A retry on the final attempt: nothing is left to try, so end
+                // with a truthful reason instead of silently looping.
                 last = (
-                    "the last attempt was cut short for a manual retry and no attempts remained"
-                        .into(),
+                    "the last attempt was cut short for a retry and no attempts remained".into(),
                     false,
                 );
                 break;
+            }
+            let mut switched = false;
+            let next = next_rung_index(chain.len(), chain_idx);
+            if next != chain_idx {
+                if let Some((m, b, keys, pid, kind)) = chain.get(next) {
+                    chain_idx = next;
+                    using_fallback = true;
+                    switched = true;
+                    sub_req.model = m.clone();
+                    sub_req.provider_id = pid.clone();
+                    sub_req.base_url = b.clone();
+                    sub_req.api_keys = keys.clone();
+                    sub_req.provider = kind.clone();
+                    sub_req.model_reasoning = provider_model_reasoning(&parent.providers, pid, m);
+                    sub_req.thinking_level = chain_level.clone();
+                }
             }
             emit(&AgentEvent::Retry {
                 // NEXT attempt, not the one just abandoned: re-emitting the
@@ -2924,13 +3150,17 @@ stuck tool call or a provider that stopped responding) — attempt aborted",
                 // the badge jump between "6/10" and "7/14" after a click.
                 max_attempts,
                 delay_secs: 0,
-                reason: "retrying now (requested)".into(),
+                reason: if switched {
+                    format!("{} — retrying on the next model", last.0)
+                } else {
+                    "retrying now (requested)".into()
+                },
                 agent: format!("{display_name} subagent"),
                 tool: tool.to_string(),
                 model: sub_req.model.clone(),
                 provider_id: sub_req.provider_id.clone(),
                 reconnecting: true,
-                fallback: false,
+                fallback: switched,
             });
             continue;
         }

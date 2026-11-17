@@ -284,3 +284,137 @@
   line-height: 1.6;
   color: var(--danger);
 }
+
+/* The pairing deep link opens on click (t.me / ble.ir hands the chat to the
+   right app) — styled as a link so it never reads as plain text. */
+.telegram-pair-link {
+  cursor: pointer;
+  text-decoration: underline;
+  color: var(--link);
+}
+
+.telegram-pair-link:hover {
+  text-decoration: none;
+}
+
+/* Social businesses: bordered sub-cards so each business reads as one unit
+   (header: avatar + name + platform + live thread count; actions right). */
+.social-biz {
+  border: 1px solid color-mix(in srgb, var(--text-dim) 28%, transparent);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 0 0 10px;
+}
+
+.social-biz-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.social-biz-avatar {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 14px;
+  color: var(--link);
+  background: color-mix(in srgb, var(--link) 16%, transparent);
+}
+
+.social-biz-title-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.social-biz-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.social-biz-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.social-biz-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.social-biz-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.social-biz-prompt textarea {
+  width: 100%;
+  resize: vertical;
+}
+
+.social-biz-prompt-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+/* The LEARNED rows: what the business picked up from owner answers. Presented
+   beside the hand-written base so a wrong row is visible and removable. */
+.social-biz-learned {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding: 12px 16px 16px;
+  border-top: 1px dashed color-mix(in srgb, var(--fg) 14%, transparent);
+}
+
+.social-learned-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.social-learned-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.social-learned-kind {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.social-learned-text {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.social-biz-add {
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
+}

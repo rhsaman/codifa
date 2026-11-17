@@ -234,11 +234,19 @@ export function pluginDisplayName(slug: string, plugins: PluginInfo[]): string {
   return row?.name || row?.slug || slug
 }
 
-/** Plugins behind the turn's skills and connectors, plus the ones the agent
- *  loaded directly through `load_plugin` / `plugin run`, in first-seen order.
- *  The loaded ones come first: they are what the turn actually ran with, and
- *  without them a plugin with no skill/connector of its own (the common case
- *  for a toolbox like `instagram-api-less`) never appeared on the card. */
+/** Plugins the CURRENT turn actually used, in first-seen order: the ones the
+ *  agent loaded directly through `load_plugin` / `plugin run`, plus the owners
+ *  of skills it loaded and of connectors it loaded or called this turn. The
+ *  loaded ones come first: without them a plugin with no skill/connector of its
+ *  own (the common case for a toolbox like `instagram-api-less`) never appeared
+ *  on the card.
+ *
+ *  An attached-but-untouched skill or an enabled-but-never-called connector
+ *  does NOT pull its owning plugin in: an open plugin session re-attaches the
+ *  whole bundle on every send, so listing those owners made earlier turns'
+ *  plugins reappear on a turn that never used them. A plugin from an earlier
+ *  turn still shows while this turn keeps using it (its skill, connector tool
+ *  or `plugin run` call lands in this turn's window). */
 export function usagePlugins(
   usage: TurnUsage,
   catalog: SkillRow[],
@@ -249,8 +257,11 @@ export function usagePlugins(
     if (name && !out.includes(name)) out.push(name)
   }
   for (const p of usage.plugins ?? []) add(pluginDisplayName(p.name, plugins))
-  for (const s of usage.skills) add(skillOwner(s.name, catalog))
+  for (const s of usage.skills) {
+    if (s.used) add(skillOwner(s.name, catalog))
+  }
   for (const connector of usage.mcp) {
+    if (!connector.used) continue
     for (const p of plugins) {
       if (p.mcp?.includes(connector.name)) add(p.name || p.slug)
     }

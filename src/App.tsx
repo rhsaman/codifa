@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, Suspense, lazy } from 'react'
-import { useStore, workspaceKey } from './lib/store'
+import { chatWorkspaceKey, useStore } from './lib/store'
 import { api } from './lib/fs'
 import { UserHub } from './components/UserHub'
 import { ChatWindows } from './components/ChatWindows'
@@ -24,7 +24,7 @@ function ChatArea() {
     s.chatTree ? collectChatIds(s.chatTree).length > 0 : s.visibleChatIds.length > 0,
   )
   const hasChats = useStore((s) =>
-    s.chats.some((c) => workspaceKey(c.root ?? '') === activeWorkspaceKey),
+    s.chats.some((c) => chatWorkspaceKey(c) === activeWorkspaceKey),
   )
   if (hasWindows) return <ChatWindows />
   return (
@@ -84,7 +84,6 @@ import { DEFAULT_THEME, THEMES } from './lib/themes'
 import { UpdateButton } from './components/UpdateButton'
 import { UsageChip } from './components/UsageChip'
 import { invalidateSidecarCache } from './lib/api'
-import { fetchAndPersist } from './lib/provider-fetch'
 import { WindowStripCluster } from './components/WindowStripCluster'
 import { WorkspaceMenuButton } from './components/WorkspaceMenuButton'
 import { ScheduleRunsWatcher } from './components/ScheduleRunsWatcher'
@@ -544,31 +543,13 @@ export default function App() {
     }
   }, [])
 
-  // One-time startup model refresh: for every configured provider, ask the
-  // sidecar `/models` endpoint and persist the result (model ids, context
-  // windows, per-model pricing, reasoning support) into the store. This is
-  // the ONLY automatic fetch — the model picker popup reads the persisted
-  // list and never refetches on open, so models are fetched exactly at
-  // startup and when a provider is added/edited (SettingsModal).
-  //
-  // Runs ONCE per session (gated by `loaded` so it only fires after the
-  // persisted providers are in the store). Parallel via `allSettled` so a
-  // single unreachable provider (e.g. ollama not running) doesn't block the
-  // rest. Custom-added and explicitly-removed entries are preserved via the
-  // same merge rule the Settings modal uses.
-  useEffect(() => {
-    if (!loaded) return
-    let cancelled = false
-    void (async () => {
-      const providers = useStore.getState().settings.providers
-      await Promise.allSettled(
-        providers.map((p) => fetchAndPersist(p, { cancelled: () => cancelled })),
-      )
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [loaded])
+  // One-time startup model refresh: REMOVED. Fetching `/models` for every
+  // provider at boot fired ~25 concurrent requests on startup — on a slow
+  // link they queued behind the models.dev catalog and stalled the app's
+  // first minute (models, model tests and chat sends all share that link).
+  // The model picker reads the PERSISTED catalog (last manual fetch), and
+  // `/models` is fetched only when the user clicks "Fetch models" on a
+  // provider row in Settings (SettingsModal::fetchModelsNow).
 
   useEffect(() => {
     const cancelPrefix = () => {

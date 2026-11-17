@@ -43,10 +43,34 @@ pub enum Callback {
     Workspace(usize),
     /// Open a chat by index into the last listing.
     Chat(usize),
+    /// Pick a recent model by index into `/model`'s Recent list.
+    ModelRecent(usize),
+    /// Open one provider's model page (from the `/model` home).
+    ModelPage(usize, usize),
+    /// Pick a model: index into the provider list + index into that
+    /// provider's catalog (re-derived from settings — a `providerId/model`
+    /// string would not always fit the 64-byte `callback_data` cap).
+    Model(usize, usize),
+    /// Back to the `/model` home from a provider page.
+    ModelHome,
     /// Start a fresh chat in the selected workspace.
     NewChat,
     /// Run the sub-command `/command sub` — a button in a sub-menu.
     Sub(String, String),
+    /// Aim the sender's personal bot at a customer thread: every message they
+    /// type is relayed to that escalated customer (Social) until they tap the
+    /// end/cancel buttons.
+    AnswerSoc(String),
+    /// AUTO answer mode on that thread: what the owner types INSTRUCTS the
+    /// agent, and the agent's own answer is delivered to the customer — the
+    /// same semantics the app's `social.mode = auto` has.
+    AnswerSocAuto(String),
+    /// MANUAL answer mode: the owner's text IS the answer and goes out as-is.
+    AnswerSocManual(String),
+    /// Close the answer mode: the accumulated draft is taught to the business.
+    AnswerSocEnd(String),
+    /// Close the answer mode WITHOUT teaching (parts already went out).
+    AnswerSocCancel(String),
     /// A button that only acknowledges (no state change).
     Noop,
 }
@@ -81,6 +105,63 @@ pub fn parse_callback(data: &str) -> Callback {
             .next()
             .and_then(|s| s.parse::<usize>().ok())
             .map(Callback::Chat)
+            .unwrap_or(Callback::Noop),
+        "mr" => parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(Callback::ModelRecent)
+            .unwrap_or(Callback::Noop),
+        "mp" => {
+            let pidx = parts.next().and_then(|s| s.parse::<usize>().ok());
+            let page = parts.next().and_then(|s| s.parse::<usize>().ok());
+            match (pidx, page) {
+                (Some(p), Some(g)) => Callback::ModelPage(p, g),
+                _ => Callback::Noop,
+            }
+        }
+        "m" => {
+            let pidx = parts.next().and_then(|s| s.parse::<usize>().ok());
+            let midx = parts.next().and_then(|s| s.parse::<usize>().ok());
+            match (pidx, midx) {
+                (Some(p), Some(m)) => Callback::Model(p, m),
+                _ => Callback::Noop,
+            }
+        }
+        "mb" => Callback::ModelHome,
+        // `a:<soc chat id>` — the escalation "answer here" button.
+        "a" => parts
+            .next()
+            .and_then(|c| c.strip_prefix("soc-"))
+            .filter(|c| !c.is_empty())
+            .map(|c| Callback::AnswerSoc(format!("soc-{c}")))
+            .unwrap_or(Callback::Noop),
+        // `ae:` / `ax:` — end (teach) / cancel the answer mode.
+        "ae" => parts
+            .next()
+            .and_then(|c| c.strip_prefix("soc-"))
+            .filter(|c| !c.is_empty())
+            .map(|c| Callback::AnswerSocEnd(format!("soc-{c}")))
+            .unwrap_or(Callback::Noop),
+        "ax" => parts
+            .next()
+            .and_then(|c| c.strip_prefix("soc-"))
+            .filter(|c| !c.is_empty())
+            .map(|c| Callback::AnswerSocCancel(format!("soc-{c}")))
+            .unwrap_or(Callback::Noop),
+        // `aa:` / `am:` — the two reply MODES the owner picks after tapping
+        // "answer this customer": AUTO (the agent writes it) or MANUAL (their
+        // own words go out). Mirrors the app's per-thread `social.mode`.
+        "aa" => parts
+            .next()
+            .and_then(|c| c.strip_prefix("soc-"))
+            .filter(|c| !c.is_empty())
+            .map(|c| Callback::AnswerSocAuto(format!("soc-{c}")))
+            .unwrap_or(Callback::Noop),
+        "am" => parts
+            .next()
+            .and_then(|c| c.strip_prefix("soc-"))
+            .filter(|c| !c.is_empty())
+            .map(|c| Callback::AnswerSocManual(format!("soc-{c}")))
             .unwrap_or(Callback::Noop),
         "n" => Callback::NewChat,
         // `x:<command>:<sub>` — a sub-menu button. The command and the
@@ -201,4 +282,23 @@ pub fn permission_answer(allowed: bool) -> Value {
 /// The payload for an answered question.
 pub fn ask_answer(text: &str) -> Value {
     json!({ "answer": text })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_callbacks_parse_their_indexes() {
+        assert_eq!(parse_callback("m:3:4"), Callback::Model(3, 4));
+        assert_eq!(parse_callback("mp:2:1"), Callback::ModelPage(2, 1));
+        assert_eq!(parse_callback("mr:5"), Callback::ModelRecent(5));
+        assert_eq!(parse_callback("mb"), Callback::ModelHome);
+        // Malformed forms never parse into a pick.
+        assert_eq!(parse_callback("m:"), Callback::Noop);
+        assert_eq!(parse_callback("m:x"), Callback::Noop);
+        assert_eq!(parse_callback("m:1"), Callback::Noop);
+        assert_eq!(parse_callback("mp:1"), Callback::Noop);
+        assert_eq!(parse_callback("mr:"), Callback::Noop);
+    }
 }

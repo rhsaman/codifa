@@ -225,6 +225,28 @@ console.log('۵) fallback to elements when the engine has no AudioContext:')
   ;(globalThis as any).AudioContext = saved
 }
 
+console.log('۶) onStart fires when a chunk is AUDIBLE, not when it is scheduled:')
+{
+  // Regression for "the highlight shows the wrong sentence": the timeline
+  // schedules chunks up to several seconds ahead of the playhead, so the
+  // enqueue promise resolving is not the moment a sentence is heard. The live
+  // highlight must follow onStart, driven by the context clock.
+  const controller = new AbortController()
+  const player = createChunkPlayer(controller.signal)
+  const ctx = MockAudioContext.last!
+  const started: number[] = []
+  await player.enqueue(blobOf(1), () => started.push(1))
+  await player.enqueue(blobOf(1), () => started.push(2))
+  check('nothing is reported at schedule time', started.length === 0, started)
+  ctx.currentTime = ctx.starts[0].at + 0.01
+  await sleep(120)
+  check('first chunk reported once the clock reaches it', started.join() === '1', started)
+  ctx.currentTime = ctx.starts[1].at + 0.01
+  await sleep(120)
+  check('second chunk reported next, in order', started.join() === '1,2', started)
+  controller.abort()
+}
+
 if (failed > 0) {
   console.error(`\n❌ ${failed} تست شکست خورد`)
   process.exit(1)

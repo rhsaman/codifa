@@ -106,6 +106,20 @@ pub fn fs_walk(root: String) -> Vec<FileEntry> {
     out
 }
 
+/// Read a file as text for the viewer, tolerating bytes that are not valid UTF-8.
+///
+/// `fs::read_to_string` rejects the WHOLE file on the first bad byte, so a real
+/// source file carrying a Latin-1 comment (or a stray byte from an old tool)
+/// surfaced as `stream did not contain valid UTF-8` and never opened at all.
+/// Invalid sequences become U+FFFD — the same lossy decode the document reader
+/// (`docs::read_text_file`) and the agent's read tool already use — so the file
+/// still shows up instead of being unopenable. NUL bytes survive the decode, so
+/// the viewer's binary-file detection keeps working.
+fn read_text_lossy(path: &Path) -> Result<String, String> {
+    let raw = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
 #[tauri::command]
 pub fn fs_read(root: String, rel: String) -> Result<Option<serde_json::Value>, String> {
     let target = resolve_safe(Path::new(&root), &rel)?;
@@ -115,7 +129,7 @@ pub fn fs_read(root: String, rel: String) -> Result<Option<serde_json::Value>, S
     if target.is_dir() {
         return Err("path is a directory".into());
     }
-    let content = std::fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let content = read_text_lossy(&target)?;
     Ok(Some(serde_json::json!({ "content": content })))
 }
 
@@ -251,7 +265,7 @@ pub fn coder_read(app: AppHandle, rel: String) -> Result<Option<serde_json::Valu
     if target.is_dir() {
         return Err("path is a directory".into());
     }
-    let content = std::fs::read_to_string(&target).map_err(|e| e.to_string())?;
+    let content = read_text_lossy(&target)?;
     Ok(Some(serde_json::json!({ "content": content })))
 }
 

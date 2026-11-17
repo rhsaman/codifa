@@ -55,45 +55,65 @@ fn str_of(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// Run the turn, streaming gate requests through `tx`. Returns the final text.
-pub async fn execute(
-    data_root: PathBuf,
-    link: Value,
-    prompt: String,
-    images: Vec<String>,
-    attachments: Vec<String>,
-    tx: tokio::sync::mpsc::UnboundedSender<TurnEvent>,
-) -> Result<String, String> {
-    let root = str_of(&link, "root");
-    let chat_id = str_of(&link, "chat");
-    if root.trim().is_empty() {
-        return Err("اول یک ورک‌اسپیس انتخاب کنید (/workspaces)".into());
-    }
-    if chat_id.trim().is_empty() {
-        return Err("اول یک چت انتخاب کنید (/chats)".into());
-    }
+/// What differs between the two bot callers. Everything else — settings
+/// shaping, provider resolution, the fallback chain, history — is shared, so a
+/// customer's answer is assembled exactly like the owner's remote-control
+/// turn apart from the profile below.
+pub(crate) enum TurnProfile {
+    /// The owner's remote control: behaves exactly like a desktop turn, gates
+    /// forwarded to the phone as cards.
+    Personal,
+    /// Customer support: chat-only. No tools but the agent's own memory, no
+    /// gates (headless, banner suppressed), the business's system prompt.
+    Support { system_prompt: String },
+}
 
-    // The merged view: machine keys (providers with their encrypted keys)
-    // from settings.json + the desk's personal keys (model prefs, tool
-    // fallbacks, …) from its DB blob.
-    let desk = str_of(&link, "user");
-    let mut settings: Value =
-        Value::Object(crate::store::merged_settings(&data_root, Some(&desk)));
-    crate::secrets::decrypt_provider_secrets(&mut settings);
+/// Everything a bot turn needs besides settings — one struct so the personal
+/// and support callers cannot drift apart.
+pub(crate) struct TurnContext {
+    pub data_root: PathBuf,
+    pub desk: String,
+    pub root: String,
+    pub chat_id: String,
+    /// The chat row (model/providerId/thinkingLevel/runMode pins).
+    pub doc: Value,
+    pub prompt: String,
+    pub images: Vec<String>,
+    pub attachments: Vec<String>,
+    /// Only the personal profile attaches these (a `/<plugin-slug>` command's
+    /// bundle); a customer turn never carries skills or plugins.
+    pub skills: Vec<String>,
+    pub plugins: Vec<String>,
+    /// The transcript to replay, when the caller already read it. `None` = read
+    /// it here (`chat::history`). A support turn passes its own copy because it
+    /// must hand over the transcript WITHOUT the trailing echo of the message
+    /// that is already riding as `prompt`.
+    pub history: Option<Vec<Value>>,
+}
 
-    let doc = chat::load(&data_root, &root, &chat_id).unwrap_or_else(|| json!({}));
-    let Some(provider) = resolve_base(&settings, &doc) else {
+/// The chat's own provider/model resolved from the desk settings: the pin when
+/// the chat has one, else the desk's active provider. Both the turn AND the
+/// Tool-slot title call start from here, so the pins are read identically.
+pub(crate) struct BaseTarget {
+    pub kind: String,
+    pub provider_id: String,
+    pub base_url: String,
+    pub keys: Vec<String>,
+    pub model: String,
+}
+
+pub(crate) fn base_target(settings: &Value, doc: &Value) -> Result<BaseTarget, String> {
+    let Some(provider) = resolve_base(settings, doc) else {
         return Err("هیچ پراوایدری در تنظیمات نیست — اول در برنامه یک مدل اضافه کنید.".into());
     };
-
-    let base_provider_id = str_of(&provider, "id");
-    let base_kind = {
+    let provider_id = str_of(&provider, "id");
+    let kind = {
         let k = str_of(&provider, "kind");
         if k.is_empty() { "custom".to_string() } else { k }
     };
     let base_url = str_of(&provider, "baseUrl");
-    let base_key = str_of(&provider, "apiKey");
-    let mut base_keys: Vec<String> = provider
+    let key = str_of(&provider, "apiKey");
+    let mut keys: Vec<String> = provider
         .get("apiKeys")
         .and_then(Value::as_array)
         .map(|a| {
@@ -104,30 +124,36 @@ pub async fn execute(
                 .collect()
         })
         .unwrap_or_default();
-    if base_keys.is_empty() && !base_key.trim().is_empty() {
-        base_keys.push(base_key.clone());
+    if keys.is_empty() && !key.trim().is_empty() {
+        keys.push(key.clone());
     }
-    let base_model = {
-        let pinned = str_of(&doc, "model");
+    let model = {
+        let pinned = str_of(doc, "model");
         if !pinned.trim().is_empty() {
-            pinned
+            // Pins written by older telegram builds carried the
+            // "providerId/model" pair as the model id; the provider must
+            // receive the BARE id (the desktop picker always sends bare — the
+            // prefixed form upstream 404s as "model does not exist"). Strip a
+            // redundant prefix whatever wrote it.
+            crate::telegram::slash::bare_model_id(&provider_id, &pinned).to_string()
         } else {
             let own = str_of(&provider, "model");
             if own.trim().is_empty() {
-                base_keys
-                    .first()
-                    .map(|_| String::new())
-                    .unwrap_or_default()
+                keys.first().map(|_| String::new()).unwrap_or_default()
             } else {
                 own
             }
         }
     };
-    if base_model.trim().is_empty() {
+    if model.trim().is_empty() {
         return Err("برای این چت مدلی انتخاب نشده است.".into());
     }
+    Ok(BaseTarget { kind, provider_id, base_url, keys, model })
+}
 
-    let providers_map: std::collections::HashMap<String, Value> = settings
+/// Providers by id — the map the slot resolution reads.
+pub(crate) fn providers_map(settings: &Value) -> std::collections::HashMap<String, Value> {
+    settings
         .get("providers")
         .and_then(Value::as_array)
         .map(|a| {
@@ -139,20 +165,31 @@ pub async fn execute(
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    let string_map = |key: &str| -> std::collections::HashMap<String, String> {
-        settings
-            .get(key)
-            .and_then(Value::as_object)
-            .map(|m| {
-                m.iter()
-                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let tool_fallbacks: std::collections::HashMap<String, Vec<String>> = settings
+/// A `Record<string, string>` settings block as a map (`subagentModels`,
+/// `subagentThinking`, …).
+pub(crate) fn settings_str_map(
+    settings: &Value,
+    key: &str,
+) -> std::collections::HashMap<String, String> {
+    settings
+        .get(key)
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The per-slot fallback lists (`toolFallbacks`).
+pub(crate) fn settings_fallbacks(
+    settings: &Value,
+) -> std::collections::HashMap<String, Vec<String>> {
+    settings
         .get("toolFallbacks")
         .and_then(Value::as_object)
         .map(|m| {
@@ -170,13 +207,67 @@ pub async fn execute(
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
 
-    let slot_entry = format!("{base_provider_id}/{base_model}");
-    let fallbacks = tool_fallbacks
-        .get("chat")
-        .cloned()
-        .unwrap_or_default();
+/// Assemble the fallback chain of fully-formed requests for one bot turn: the
+/// primary rung (chat pin → profile slot → desk's active provider) plus the
+/// slot's cross-provider fallbacks, each one cheap to walk on failure.
+pub(crate) fn assemble_candidates(
+    ctx: &TurnContext,
+    profile: &TurnProfile,
+) -> Result<Vec<crate::agent::AgentRequest>, String> {
+    let TurnContext { data_root, desk, root, chat_id, doc, prompt, images, attachments, skills, plugins, history: history_override } = ctx;
+
+    // The merged view: machine keys (providers with their encrypted keys)
+    // from settings.json + the desk's personal keys (model prefs, tool
+    // fallbacks, …) from its DB blob.
+    let settings = crate::store::merged_desk_settings(data_root, desk);
+
+    let base = base_target(&settings, doc)?;
+    let base_provider_id = base.provider_id.clone();
+    let base_kind = base.kind.clone();
+    let base_url = base.base_url.clone();
+    let base_keys = base.keys.clone();
+    let base_model = base.model.clone();
+
+    let providers_map = providers_map(&settings);
+    let tool_fallbacks = settings_fallbacks(&settings);
+
+    // Primary rung + fallback list, per profile. The personal turn runs on the
+    // chat's own model with the "chat" fallbacks; a support turn prefers the
+    // composer's chat pin, then the Settings → Tools "support" slot, and walks
+    // THAT slot's fallbacks.
+    let (slot_entry, fallbacks) = match profile {
+        TurnProfile::Personal => (
+            format!("{base_provider_id}/{base_model}"),
+            tool_fallbacks
+                .get("chat")
+                .cloned()
+                .unwrap_or_default(),
+        ),
+        TurnProfile::Support { .. } => {
+            let support_slot = settings
+                .get("subagentModels")
+                .and_then(|m| m.get("support"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let pinned = str_of(doc, "model");
+            let entry = if !pinned.trim().is_empty() || support_slot.trim().is_empty() {
+                format!("{base_provider_id}/{base_model}")
+            } else {
+                support_slot
+            };
+            (
+                entry,
+                tool_fallbacks
+                    .get("support")
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        }
+    };
     let chain = crate::backend_light::resolve_slot_chain(
         &slot_entry,
         &fallbacks,
@@ -188,18 +279,37 @@ pub async fn execute(
         &providers_map,
     );
 
-    let mode = {
-        let pinned = str_of(&doc, "mode");
-        if pinned.trim().is_empty() { "build".to_string() } else { pinned }
+    let (mode, run_mode) = match profile {
+        TurnProfile::Personal => (
+            {
+                let pinned = str_of(doc, "mode");
+                if pinned.trim().is_empty() { "build".to_string() } else { pinned }
+            },
+            {
+                let rm = str_of(doc, "runMode");
+                if rm.trim().is_empty() { "chat".to_string() } else { rm }
+            },
+        ),
+        // A customer conversation is a chat: no workspace writes, no build
+        // persona — and the system prompt is the business's own anyway.
+        TurnProfile::Support { .. } => ("chat".to_string(), "chat".to_string()),
     };
-    let history = chat::history(&data_root, &root, &chat_id, 40);
+    let history = match history_override {
+        Some(h) => h.clone(),
+        None => chat::history(data_root, root, chat_id, 40),
+    };
     let web_auto = settings
         .get("webSearchAutoFetch")
         .and_then(Value::as_u64)
         .map(|v| v as usize)
         .unwrap_or(crate::websearch::WEB_SEARCH_AUTO_FETCH_DEFAULT);
-    let allow_browser = settings.get("browserUse").and_then(Value::as_bool).unwrap_or(false);
-    let allow_computer = settings.get("computerUse").and_then(Value::as_bool).unwrap_or(false);
+    let (allow_browser, allow_computer) = match profile {
+        TurnProfile::Personal => (
+            settings.get("browserUse").and_then(Value::as_bool).unwrap_or(false),
+            settings.get("computerUse").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        TurnProfile::Support { .. } => (false, false),
+    };
 
     let build = |kind: &str, model: &str, base: &str, keys: &[String], pid: &str| {
         crate::agent::AgentRequest {
@@ -211,60 +321,104 @@ pub async fn execute(
             api_keys: keys.to_vec(),
             root: root.clone(),
             mode: mode.clone(),
-            run_mode: {
-                let rm = str_of(&doc, "runMode");
-                if rm.trim().is_empty() { "chat".to_string() } else { rm }
-            },
+            run_mode: run_mode.clone(),
             prompt: prompt.clone(),
+            // A bot turn has no renderer user-message id; the prompt is its
+            // only identity for the checkpoint.
+            turn_id: String::new(),
+            // Bot turns are not resumed by a renderer retry, so never pick
+            // up a snapshot left by an earlier desktop turn of this chat.
+            restart: true,
             history: history.clone(),
-            system_prompt: String::new(),
+            // The support profile REPLACES the default prompt with the
+            // business's own (turn.rs uses it verbatim when non-empty).
+            system_prompt: match profile {
+                TurnProfile::Personal => String::new(),
+                TurnProfile::Support { system_prompt } => system_prompt.clone(),
+            },
             system_suffix: String::new(),
-            skills: Vec::new(),
-            plugins: Vec::new(),
+            skills: match profile {
+                TurnProfile::Personal => skills.clone(),
+                TurnProfile::Support { .. } => Vec::new(),
+            },
+            plugins: match profile {
+                TurnProfile::Personal => plugins.clone(),
+                TurnProfile::Support { .. } => Vec::new(),
+            },
             context_window: 0,
             chat_id: chat_id.clone(),
             mcp_servers: Value::Null,
             mcp_active: Vec::new(),
-            custom_subagents: settings
-                .get("customSubagents")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+            custom_subagents: match profile {
+                TurnProfile::Personal => settings
+                    .get("customSubagents")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                TurnProfile::Support { .. } => Vec::new(),
+            },
             subagent_kind: None,
-            subagent_models: string_map("subagentModels"),
+            subagent_models: settings_str_map(&settings, "subagentModels"),
             providers: providers_map.clone(),
             data_root: data_root.to_string_lossy().to_string(),
             allow_computer,
             allow_computer_chat: false,
-            // Never pre-approved: every gate must reach the Telegram card.
+            // Never pre-approved: personal gates must reach the Telegram card,
+            // support turns carry no tools that could open one.
             allow_confirm_chat: false,
             allow_ssh_hosts: Vec::new(),
             allow_browser,
             allow_create: false,
+            // `/subagent` is a desktop composer command; a bot turn never
+            // carries its grant.
+            allow_subagents: false,
             subagent_tools: Vec::new(),
             subagent_profile: false,
             subagent_focus: String::new(),
             allow_outside: false,
             allow_outside_folders: Vec::new(),
-            search_plugins: settings
-                .get("searchPlugins")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            image_provider_id: str_of(&settings, "imageProviderId"),
-            image_model: str_of(&settings, "imageModel"),
-            image_fallbacks: settings
-                .get("imageFallbacks")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
-            video_provider_id: str_of(&settings, "videoProviderId"),
-            video_model: str_of(&settings, "videoModel"),
-            video_fallbacks: settings
-                .get("videoFallbacks")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default(),
+            search_plugins: match profile {
+                TurnProfile::Personal => settings
+                    .get("searchPlugins")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                TurnProfile::Support { .. } => Vec::new(),
+            },
+            image_provider_id: match profile {
+                TurnProfile::Personal => str_of(&settings, "imageProviderId"),
+                TurnProfile::Support { .. } => String::new(),
+            },
+            image_model: match profile {
+                TurnProfile::Personal => str_of(&settings, "imageModel"),
+                TurnProfile::Support { .. } => String::new(),
+            },
+            image_fallbacks: match profile {
+                TurnProfile::Personal => settings
+                    .get("imageFallbacks")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                TurnProfile::Support { .. } => Vec::new(),
+            },
+            video_provider_id: match profile {
+                TurnProfile::Personal => str_of(&settings, "videoProviderId"),
+                TurnProfile::Support { .. } => String::new(),
+            },
+            video_model: match profile {
+                TurnProfile::Personal => str_of(&settings, "videoModel"),
+                TurnProfile::Support { .. } => String::new(),
+            },
+            video_fallbacks: match profile {
+                TurnProfile::Personal => settings
+                    .get("videoFallbacks")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                TurnProfile::Support { .. } => Vec::new(),
+            },
+            // Mid-turn auto-compaction: silent for bot turns either way — the
+            // phone/app only ever sees the final answer.
             compact_at_percent: settings
                 .get("compactAtPercent")
                 .and_then(Value::as_u64)
@@ -274,16 +428,49 @@ pub async fn execute(
             fallback_base_url: String::new(),
             fallback_api_key: String::new(),
             fallback_api_keys: Vec::new(),
-            thinking_level: str_of(&doc, "thinkingLevel"),
+            max_tokens: match profile {
+                TurnProfile::Personal => None,
+                // A customer reply is a few paragraphs: the cap keeps the
+                // request small enough for low-credit providers AND cheap.
+                TurnProfile::Support { .. } => Some(4096),
+            },
+            thinking_level: match profile {
+                TurnProfile::Personal => str_of(doc, "thinkingLevel"),
+                // The support slot may carry its own reasoning effort.
+                TurnProfile::Support { .. } => settings_str_map(&settings, "subagentThinking")
+                    .get("support")
+                    .cloned()
+                    .unwrap_or_default(),
+            },
             model_reasoning: crate::agent::provider_model_reasoning(&providers_map, pid, model),
-            subagent_thinking: string_map("subagentThinking"),
+            subagent_thinking: settings_str_map(&settings, "subagentThinking"),
             tool_fallbacks: tool_fallbacks.clone(),
+            // Customer photos reach the SAME vision path as the owner's: the
+            // main model when it is vision-capable, else the vision slot.
             images: images.clone(),
             attachments: attachments.clone(),
             web_search_auto_fetch: web_auto,
-            cap: None,
-            // NOT headless: the whole point is that gates stay answerable.
-            headless: false,
+            cap: match profile {
+                TurnProfile::Personal => None,
+                // Chat-only: files, terminal and web stay unreachable — but
+                // the agent's own memory (per-customer notes) stays open.
+                TurnProfile::Support { .. } => Some(crate::agent::ToolCaps {
+                    read_files: false,
+                    write_files: false,
+                    run_terminal: false,
+                    web: false,
+                    memory: true,
+                }),
+            },
+            // Personal: NOT headless — the whole point is answerable gates.
+            // Support: headless (a customer cannot answer a gate), but the
+            // scheduler banner must not leak into the business's prompt.
+            headless: matches!(profile, TurnProfile::Support { .. }),
+            headless_banner: match profile {
+                TurnProfile::Personal => None,
+                TurnProfile::Support { .. } => Some(false),
+            },
+            chat_only: matches!(profile, TurnProfile::Support { .. }),
         }
     };
 
@@ -301,7 +488,60 @@ pub async fn execute(
             &base_provider_id,
         ));
     }
+    Ok(candidates)
+}
 
+/// Run the turn, streaming gate requests through `tx`. Returns the final text.
+pub async fn execute(
+    data_root: PathBuf,
+    link: Value,
+    prompt: String,
+    images: Vec<String>,
+    attachments: Vec<String>,
+    // A `/<plugin-slug>` command attaches its bundle: `plugins` expands into
+    // the bundle's skills and connectors, `skills` names them directly — the
+    // same pair the desktop send carries.
+    skills: Vec<String>,
+    plugins: Vec<String>,
+    tx: tokio::sync::mpsc::UnboundedSender<TurnEvent>,
+) -> Result<String, String> {
+    let root = str_of(&link, "root");
+    let chat_id = str_of(&link, "chat");
+    if root.trim().is_empty() {
+        return Err("اول یک ورک‌اسپیس انتخاب کنید (/workspaces)".into());
+    }
+    if chat_id.trim().is_empty() {
+        return Err("اول یک چت انتخاب کنید (/chats)".into());
+    }
+
+    let desk = str_of(&link, "user");
+    let doc = chat::load(&data_root, &root, &chat_id).unwrap_or_else(|| json!({}));
+    let ctx = TurnContext {
+        data_root,
+        desk,
+        root,
+        chat_id,
+        doc,
+        prompt,
+        images,
+        attachments,
+        skills,
+        plugins,
+        history: None,
+    };
+    let candidates = assemble_candidates(&ctx, &TurnProfile::Personal)?;
+    // The gate-forwarding runner: Permission/Ask events become Telegram cards.
+    run_candidates(candidates, Some(&tx)).await
+}
+
+/// Walk the candidate chain and return the best answer. SHARED by the
+/// personal bot (gates forwarded to the phone through `tx`) and the Social
+/// support worker (chat-only turns — no gates can open, so `tx` is unused
+/// there and a `None` simply drops the two event kinds).
+pub(crate) async fn run_candidates(
+    candidates: Vec<crate::agent::AgentRequest>,
+    tx: Option<&tokio::sync::mpsc::UnboundedSender<TurnEvent>>,
+) -> Result<String, String> {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut final_text = String::new();
     let mut last_err = String::new();
@@ -311,7 +551,7 @@ pub async fn execute(
         // appends to are shared through a mutex and read back after the turn.
         let sink = std::sync::Arc::new(std::sync::Mutex::new((String::new(), Vec::<String>::new())));
         let res = {
-            let tx = tx.clone();
+            let tx = tx.cloned();
             let sink = sink.clone();
             let mut emit = move |ev: &crate::agent::AgentEvent| {
                 let mut guard = match sink.lock() {
@@ -329,13 +569,15 @@ pub async fn execute(
                         scope,
                         ..
                     } => {
-                        let _ = tx.send(TurnEvent::Permission {
-                            id: id.clone(),
-                            action: action.clone(),
-                            path: path.clone(),
-                            reason: reason.clone(),
-                            scope: scope.clone(),
-                        });
+                        if let Some(tx) = tx.as_ref() {
+                            let _ = tx.send(TurnEvent::Permission {
+                                id: id.clone(),
+                                action: action.clone(),
+                                path: path.clone(),
+                                reason: reason.clone(),
+                                scope: scope.clone(),
+                            });
+                        }
                     }
                     crate::agent::AgentEvent::Ask {
                         id,
@@ -343,11 +585,13 @@ pub async fn execute(
                         options,
                         sections,
                     } => {
-                        let _ = tx.send(TurnEvent::Ask {
-                            id: id.clone(),
-                            question: question.clone(),
-                            options: gates::ask_options(options, sections),
-                        });
+                        if let Some(tx) = tx.as_ref() {
+                            let _ = tx.send(TurnEvent::Ask {
+                                id: id.clone(),
+                                question: question.clone(),
+                                options: gates::ask_options(options, sections),
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -383,4 +627,69 @@ pub async fn execute(
         return Err(last_err);
     }
     Ok(final_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Support profile IS the customer boundary. Whatever else changes,
+    /// a customer turn must never carry a machine tool: chat-only caps with
+    /// memory alive, headless without the scheduler banner, no skills or
+    /// plugins, and the business's own prompt VERBATIM.
+    #[test]
+    fn support_turn_is_chat_only_with_memory_and_the_business_prompt() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-turn-support-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "providers": [{ "id": "p1", "kind": "custom", "baseUrl": "http://x",
+                                 "apiKeys": ["k"], "model": "m1" }],
+                "activeProviderId": "p1",
+                "subagentModels": { "support": "p1/m1" },
+                "toolFallbacks": { "support": ["p1/m2"] }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = TurnContext {
+            data_root: dir.clone(),
+            desk: String::new(),
+            root: "/tmp/ws".into(),
+            chat_id: "soc-test".into(),
+            doc: json!({}),
+            prompt: "hi".into(),
+            images: vec![],
+            attachments: vec![],
+            skills: vec![],
+            plugins: vec![],
+            history: None,
+        };
+        let cands = assemble_candidates(
+            &ctx,
+            &TurnProfile::Support {
+                system_prompt: "SHOP PROMPT".into(),
+            },
+        )
+        .unwrap();
+        let c = &cands[0];
+        assert_eq!(c.system_prompt, "SHOP PROMPT", "the business prompt verbatim");
+        assert!(c.headless, "nobody can answer a gate");
+        assert_eq!(c.headless_banner, Some(false), "no scheduler wording");
+        assert!(c.chat_only, "plugin/media surface withheld");
+        let cap = c.cap.as_ref().expect("support carries an explicit cap");
+        assert!(!cap.read_files && !cap.write_files && !cap.run_terminal && !cap.web);
+        assert!(cap.memory, "per-customer notes stay reachable");
+        assert!(c.skills.is_empty() && c.plugins.is_empty());
+        assert!(c.custom_subagents.is_empty());
+        // The Settings → Tools "support" slot resolved as the primary model.
+        assert_eq!(c.model, "m1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -23,6 +23,8 @@ mod mcp;
 mod mcp_index;
 mod migrate;
 mod memory;
+#[path = "memory_store.rs"]
+mod memory_store;
 mod backend_light;
 mod commands;
 mod compact;
@@ -31,8 +33,10 @@ mod websearch;
 mod git;
 mod llm;
 mod media;
+mod ladder;
 mod media_gen;
 mod media_edit;
+mod model_windows;
 mod models;
 mod oauth;
 mod plans;
@@ -46,6 +50,7 @@ mod secrets;
 mod shell_env;
 mod skills;
 mod skill_router;
+mod social;
 mod subagents;
 mod hooks;
 mod state;
@@ -267,6 +272,12 @@ fn main() {
             telegram::commands::telegram_create_code,
             telegram::commands::telegram_unlink,
             telegram::commands::telegram_apply,
+            // social support bots (Settings → Social)
+            social::social_status,
+            social::social_knowledge,
+            social::social_knowledge_forget,
+            social::social_knowledge_edit,
+            social::social_business_delete,
             // open external
             commands::open_external,
             commands::open_external_chrome,
@@ -311,6 +322,20 @@ fn main() {
             // BEFORE any route or command serves the store, and before the
             // window loads, so the renderer only ever sees the DB layout.
             store::migrate_to_sqlite(app.handle());
+            // The pre-SQLite note file becomes business knowledge exactly once
+            // (the file is renamed after a successful pass), so learned answers
+            // from before the move into `business_knowledge` are not lost.
+            {
+                let root = state::get_data_root(app.handle());
+                let moved = memory_store::migrate_legacy_data(&root);
+                if moved > 0 {
+                    println!("[memory] imported {moved} legacy note(s) into business knowledge");
+                }
+            }
+            // Lazy embedding backfill: rows written before an embedding model
+            // was configured get their vector in the background. Never blocks
+            // boot, and keyword recall keeps working until it finishes.
+            memory_store::spawn_embedding_backfill(state::get_data_root(app.handle()));
             // Catch the quit routes Tauri does not drive (SIGTERM/SIGHUP), so a
             // `kill` or a logout cannot strand the Chromium tree.
             #[cfg(unix)]
@@ -385,10 +410,19 @@ fn main() {
                 // scheduler and the router run on handle-free threads and must
                 // still be able to decrypt provider keys from settings.json.
                 secrets::prime_key(app.handle());
+                // Audio converter for STT: a Telegram voice note is OGG/Opus and
+                // every provider wants WAV, so the app fetches its own ffmpeg
+                // once instead of depending on the user's machine. Warmed here,
+                // in the background, so the first voice note never waits for it.
+                media::prewarm_converter();
                 // Native schedule due-check loop (migrated from the Python
                 // sidecar's _start_schedule_loop): polls every 30s, runs due
                 // tasks headless through the native agent, records runs.
                 scheduler::start_loop(root.clone());
+                // Mirror the handle for the handle-free worker threads (bot
+                // bridges) BEFORE booting them: their "chat changed" events
+                // must reach the renderer from the very first message.
+                webmode::set_ui_app(app.handle().clone());
                 // Telegram bridge: a long-poll worker that turns Telegram
                 // messages into real agent turns. Started only when the user
                 // left it enabled, and stoppable without an app restart.

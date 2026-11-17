@@ -1,0 +1,602 @@
+/* ── Bots + users polish ─────────────────────────────────────────────────────
+   Loaded after 22 (Telegram panel) and 23 (user hub): every rule here adds a
+   new class or overrides a value set there, so deleting this file and its
+   @import in ../global.css restores the previous look. Colors come from theme
+   variables; the two platform brand colors are the only literals. */
+
+/* ═════════ Personal bots panel ═════════ */
+
+/* Setup path: three pills, the next step highlighted. */
+.telegram-steps {
+  list-style: none;
+  margin: 0;
+  padding: 2px 16px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.telegram-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 12px 4px 5px;
+  border-radius: 999px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-dim);
+  background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+
+.telegram-step-mark {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
+
+.telegram-step.current {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.telegram-step.current .telegram-step-mark {
+  background: var(--accent);
+  color: var(--on-accent, #fff);
+}
+
+.telegram-step.done .telegram-step-mark {
+  color: #2fbf71;
+  background: color-mix(in srgb, #2fbf71 22%, transparent);
+}
+
+/* One bot: platform badge + its own state line. */
+.telegram-bot-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-inline-end: 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: -4px;
+  color: #fff;
+  background: #2aabee;
+}
+.telegram-bot-badge.bale {
+  background: #2fbf71;
+}
+
+.telegram-bot-row.off .settings-row-title {
+  color: var(--text-dim);
+}
+.telegram-bot-row.off .telegram-bot-badge {
+  filter: grayscale(1);
+  opacity: 0.6;
+}
+
+.telegram-bot-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.telegram-bot-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-dim);
+  opacity: 0.6;
+}
+.telegram-bot-dot.live {
+  background: #2fbf71;
+  opacity: 1;
+}
+.telegram-bot-dot.idle {
+  background: var(--warning, #d9a514);
+  opacity: 1;
+  animation: telegram-dot-pulse 1.4s ease-in-out infinite;
+}
+@keyframes telegram-dot-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+.telegram-bot-sep {
+  opacity: 0.5;
+}
+
+/* A two-click button that has been armed reads as the dangerous one. */
+.telegram-panel .btn.armed {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, transparent);
+}
+
+/* Show / Hide beside the token field. */
+.telegram-token-toggle {
+  flex: 0 0 auto;
+  border: 0;
+  border-radius: 8px;
+  padding: 6px 9px;
+  font-size: 12px;
+  color: var(--text-dim);
+  background: transparent;
+  cursor: pointer;
+}
+.telegram-token-toggle:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+/* Positive confirmations: token identified, account linked. */
+.telegram-tested,
+.telegram-success {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #2fbf71;
+  background: color-mix(in srgb, #2fbf71 12%, transparent);
+}
+.telegram-tested {
+  margin: 8px 0 0;
+}
+.telegram-success {
+  margin: 0 16px 12px;
+}
+
+/* Pairing code: countdown + expired state. */
+.telegram-pair-expiry {
+  flex: 1 1 100%;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.telegram-pair-expiry.expired {
+  color: var(--danger);
+}
+.telegram-pair-code.expired {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+.telegram-pair-actions {
+  flex-wrap: wrap;
+}
+
+/* ═════════ User hub ═════════ */
+
+.user-desk-main:focus-visible,
+.user-hub-add:focus-visible,
+.user-hub-back:focus-visible {
+  outline: 2px solid var(--accent, #2f81c9);
+  outline-offset: 2px;
+}
+
+.user-desk.is-current .user-desk-main {
+  background: color-mix(in srgb, var(--accent, #2f81c9) 8%, var(--bg-panel, transparent));
+}
+
+.user-desk-name {
+  font-weight: 600;
+}
+
+/* Status chips live in a row under the name (they used to be pinned over the
+   card's corners, where Active / PIN / × crowded each other). */
+.user-desk-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+  min-height: 20px;
+}
+.user-desk-meta .user-desk-current {
+  position: static;
+}
+.user-desk-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  white-space: nowrap;
+  color: var(--text-dim, inherit);
+  background: color-mix(in srgb, var(--text, #fff) 8%, transparent);
+}
+
+/* The delete × is a bigger target and also shows for keyboard users. */
+.user-desk-remove {
+  width: 22px;
+  height: 22px;
+  top: -9px;
+  right: -9px;
+}
+.user-desk:focus-within .user-desk-remove {
+  opacity: 1;
+}
+
+.user-hub-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 28px 16px;
+  border: 1px dashed var(--border, #2a2a33);
+  border-radius: 12px;
+  text-align: center;
+  color: var(--text-dim, inherit);
+  font-size: 13px;
+}
+.user-hub-empty p {
+  margin: 0;
+}
+
+/* Add form: live avatar preview beside the name field. */
+.user-hub-name-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.user-hub-name-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.user-hub-name-row .user-desk-avatar {
+  flex: 0 0 auto;
+}
+
+.user-hub-color {
+  transition: transform 0.12s ease;
+}
+.user-hub-color:hover {
+  transform: scale(1.12);
+}
+.user-hub-color:focus-visible {
+  outline: 2px solid var(--accent, #2f81c9);
+  outline-offset: 2px;
+}
+.user-hub-color.picked {
+  transform: scale(1.12);
+}
+
+/* Plain notes in the delete sheet. (The old `.user-hub-check` class styled a
+   checkbox row — pointer cursor, tiny input — and was misapplied to a note.) */
+.user-hub-note {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim, inherit);
+  background: color-mix(in srgb, var(--text, #fff) 5%, transparent);
+}
+.user-hub-note.warn {
+  color: var(--danger, #ff8f93);
+  background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+}
+
+.user-hub-sheet-actions button:not(.primary):not(.danger):not(:disabled):hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+
+.user-hub-sheet {
+  animation: user-hub-sheet-in 0.14s ease-out;
+}
+@keyframes user-hub-sheet-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -47%);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .user-hub-sheet,
+  .telegram-bot-dot.idle {
+    animation: none;
+  }
+  .user-hub-color {
+    transition: none;
+  }
+}
+
+/* ═════════ Visible inputs ═════════
+   The fields sat on the card in a fill one shade off the card itself and with
+   no border, so a select, token box or prompt box was nearly invisible (both
+   the Bot and the Social tab share these classes). They now get a clearly
+   lighter fill, a real border and a focus ring. */
+/* WHY !important: the app's own field rules (12-…css) force
+   `border-color: transparent !important` on every field and paint
+   `.settings-modal input:not(…)×5` with a very high specificity — a border or a
+   plain background here simply lost. So the field is drawn the way the app
+   draws fields (a tonal fill, no border) but with a clearly stronger fill and
+   an inset ring made of box-shadow, which that rule does not touch. */
+.telegram-panel select,
+.telegram-panel input:not([type="checkbox"]):not([type="radio"]),
+.telegram-panel textarea,
+.user-hub-sheet input {
+  color: var(--text) !important;
+  background-color: color-mix(in srgb, var(--text) 11%, var(--bg-panel, var(--bg, #17171d))) !important;
+  box-shadow: none !important;
+  border-radius: 10px;
+}
+
+.telegram-panel select:hover:not(:disabled),
+.telegram-panel input:not([type="checkbox"]):not([type="radio"]):hover,
+.telegram-panel textarea:hover,
+.user-hub-sheet input:hover {
+  background-color: color-mix(in srgb, var(--text) 15%, var(--bg-panel, var(--bg, #17171d))) !important;
+}
+
+.telegram-panel select:focus,
+.telegram-panel input:not([type="checkbox"]):not([type="radio"]):focus,
+.telegram-panel textarea:focus,
+.user-hub-sheet input:focus {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #2f81c9) 22%, transparent) !important;
+}
+
+.telegram-panel input[aria-invalid="true"]:not([type="checkbox"]):not([type="radio"]) {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 28%, transparent) !important;
+}
+
+.telegram-field-row input::placeholder,
+.telegram-field-row textarea::placeholder {
+  color: color-mix(in srgb, var(--text) 50%, transparent);
+  opacity: 1;
+}
+
+/* The prompt box: full width, real padding, resizable downwards only. */
+.telegram-field-row textarea {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 120px;
+  padding: 10px 12px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  resize: vertical;
+}
+
+/* Selects draw their own chevron so the border/fill apply on WebKit too. */
+.telegram-panel select {
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 150px;
+  padding: 8px 34px 8px 12px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a0a0aa' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 12px center;
+  background-size: 12px;
+  cursor: pointer;
+}
+.telegram-panel .settings-row-control select {
+  min-width: 200px;
+}
+.telegram-panel select:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.telegram-panel select option {
+  color: var(--text);
+  background: var(--bg-panel, #17171d);
+}
+
+/* A locked row (no bot yet) dims its TEXT only: the control stays fully
+   visible instead of fading into the card with the whole row. */
+.telegram-locked {
+  opacity: 1;
+}
+.telegram-locked .settings-row-label {
+  opacity: 0.6;
+}
+
+/* ===== Compact progress chip: responsive footer =====
+   The progress chip is `flex: 0 0 auto` (never stretches) and its selector
+   `.msg-retry-inline[data-state="progress"]` is MORE specific than the generic
+   narrow-footer rule in 02-…css, so on a narrow chat pane it never dropped onto
+   its own row and painted over the usage readout ("↑ 70.7K in · ↓ 1.0K out").
+   Same wrap rule, now for the progress chip; and the bar may shrink a little
+   instead of forcing the chip wider than the row. */
+.msg-retry-inline[data-state="progress"] .msg-retry-inline-bar {
+  flex: 0 1 120px;
+  min-width: 48px;
+}
+.msg-retry-inline[data-state="progress"] .msg-retry-inline-prog {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.msg-retry-inline[data-state="progress"] .msg-retry-inline-row,
+.msg-retry-inline[data-state="progress"] .msg-retry-inline-head {
+  min-width: 0;
+  max-width: 100%;
+}
+@container msg-actions (max-width: 34rem) {
+  .msg-retry-inline[data-state="progress"] {
+    flex: 1 0 100%;
+    width: auto;
+    max-width: 100%;
+    order: -1;
+    margin-inline-start: 0;
+  }
+}
+@supports not (container-type: inline-size) {
+  @media (max-width: 860px) {
+    .msg-retry-inline[data-state="progress"] {
+      flex: 1 0 100%;
+      width: auto;
+      max-width: 100%;
+      order: -1;
+      margin-inline-start: 0;
+    }
+  }
+}
+
+/* ===== Social tab: labelled add form, segmented platform, empty state ===== */
+.social-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+}
+.social-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.social-field > input,
+.social-field > textarea,
+.social-biz-prompt > textarea,
+.social-field .telegram-field-row {
+  width: 100%;
+  box-sizing: border-box;
+}
+.social-field .telegram-field-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.social-field .telegram-field-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.telegram-panel .social-field > input,
+.telegram-panel .social-field .telegram-field-row input,
+.telegram-panel .social-field > textarea,
+.telegram-panel .social-biz-prompt > textarea {
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.telegram-panel .social-field > textarea,
+.telegram-panel .social-biz-prompt > textarea {
+  min-height: 140px;
+  resize: vertical;
+}
+.social-field-label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.social-field-label em {
+  font-style: normal;
+  font-weight: 500;
+  font-size: 11px;
+  color: var(--danger);
+}
+.social-field-count {
+  margin-inline-start: auto;
+  font-weight: 400;
+  font-size: 11px;
+  color: color-mix(in srgb, var(--text) 55%, transparent);
+}
+.social-field-hint {
+  font-size: 11.5px;
+  color: color-mix(in srgb, var(--text) 58%, transparent);
+}
+.social-field-error {
+  font-size: 11.5px;
+  color: var(--danger);
+}
+.social-link-btn {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12px;
+  color: var(--accent, #2f81c9);
+  cursor: pointer;
+}
+.social-link-btn:hover {
+  text-decoration: underline;
+}
+.social-seg {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+.social-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: color-mix(in srgb, var(--text) 70%, transparent);
+  font-size: 13px;
+  cursor: pointer;
+}
+.social-seg-btn:hover {
+  color: var(--text);
+}
+.social-seg-btn.on {
+  color: var(--text);
+  background: var(--bg-panel, #17171d);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 18%, transparent), 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+.social-form-actions,
+.social-biz-prompt-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.social-form-actions .social-field-hint,
+.social-biz-prompt-actions .social-field-hint {
+  margin-inline-end: auto;
+}
+.social-biz-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px 16px;
+}
+.social-biz-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.social-biz.off .social-biz-avatar {
+  filter: grayscale(1);
+  opacity: 0.7;
+}
+.social-empty {
+  margin: 4px 16px 12px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px dashed color-mix(in srgb, var(--text) 24%, transparent);
+}
+.social-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.social-empty-steps {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: color-mix(in srgb, var(--text) 68%, transparent);
+}

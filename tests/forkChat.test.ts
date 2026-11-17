@@ -197,6 +197,111 @@ console.log('4) the seed keeps the newest turns when the budget runs out:')
   )
 }
 
+console.log('5) forking from INSIDE folded history still carries context:')
+{
+  // The real-world breakage: compaction folds the early turns and appends the
+  // summary at the END of the chat. A fork from one of those folded messages
+  // filtered every message before the fork point away and seeded the fork with
+  // "(no earlier context)" — the whole task context was locked behind the
+  // summary that sits AFTER the fork point.
+  const s = useStore.getState()
+  const srcId = s.newChat('ask')
+  s.renameChat(srcId, 'چت طولانی')
+  s.addMessage(srcId, { role: 'user', content: 'سوال اصلی درباره ی دیتابیس' })
+  s.addMessage(srcId, { role: 'assistant', content: 'پاسخ مفصل اول' })
+  s.addMessage(srcId, { role: 'user', content: 'سوال دوم' })
+  // Shape the transcript like compactChat leaves it: every turn folded
+  // (compacted) + one live summary appended at the very end.
+  useStore.setState({
+    chats: useStore.getState().chats.map((c) =>
+      c.id === srcId
+        ? {
+            ...c,
+            messages: [
+              ...c.messages.map((m) => ({ ...m, compacted: true })),
+              {
+                id: 'sum-1',
+                role: 'system' as const,
+                content: '[Compacted earlier context] خلاصه ی کل گفتگو',
+                createdAt: Date.now(),
+              },
+            ],
+          }
+        : c,
+    ),
+  })
+  const src = useStore.getState().chats.find((c) => c.id === srcId)!
+  // Fork from the folded assistant turn (index 1): the summary sits AFTER it.
+  const forkId = useStore.getState().forkChatFromMessage(src.messages[1].id)!
+  const seed = useStore.getState().chats.find((c) => c.id === forkId)!.messages[0]
+  check(
+    'folded-history seed is not empty',
+    !seed.content.includes('(no earlier context)'),
+    seed.content,
+  )
+  check('seed carries the folded user turn', seed.content.includes('دیتابیس'), seed.content)
+  check(
+    'seed carries the folded assistant turn (the fork point)',
+    seed.content.includes('پاسخ مفصل اول'),
+    seed.content,
+  )
+  check(
+    'the live summary (after the fork point) stays out',
+    !seed.content.includes('خلاصه ی کل گفتگو'),
+    seed.content,
+  )
+
+  // A fork from the LIVE summary itself keeps the plain path: the summary is
+  // non-compacted and in range, so it is quoted normally.
+  const seed2 = forkSeedMessage(src, src.messages.length - 1)
+  check(
+    'forking from the summary quotes it',
+    seed2.content.includes('خلاصه ی کل گفتگو'),
+    seed2.content,
+  )
+}
+
+console.log('6) the folded-history fallback skips modeSwitch notices:')
+{
+  const s = useStore.getState()
+  const srcId = s.newChat('ask')
+  s.addMessage(srcId, { role: 'user', content: 'پیام اول' })
+  s.addMessage(srcId, { role: 'assistant', content: 'پاسخ اول' })
+  useStore.setState({
+    chats: useStore.getState().chats.map((c) =>
+      c.id === srcId
+        ? {
+            ...c,
+            messages: [
+              ...c.messages.map((m) => ({ ...m, compacted: true })),
+              {
+                id: 'ms-1',
+                role: 'system' as const,
+                modeSwitch: true,
+                content: '[Mode switched to Build]',
+                createdAt: Date.now(),
+              },
+            ],
+          }
+        : c,
+    ),
+  })
+  const src = useStore.getState().chats.find((c) => c.id === srcId)!
+  // Fork from the mode-switch notice: the digest must reach past it to the
+  // folded turns instead of quoting the notice or coming up empty.
+  const seed = forkSeedMessage(src, src.messages.length - 1)
+  check(
+    'modeSwitch notice is not quoted',
+    !seed.content.includes('Mode switched'),
+    seed.content,
+  )
+  check(
+    'folded turns before the notice survive',
+    seed.content.includes('پیام اول') && seed.content.includes('پاسخ اول'),
+    seed.content,
+  )
+}
+
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`)
   process.exit(1)

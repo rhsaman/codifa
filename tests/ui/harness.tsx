@@ -36,6 +36,7 @@ import { ChatPanel } from "../../src/components/Chat";
 import { PlanPanel } from "../../src/components/PlanPanel";
 import { useStore } from "../../src/lib/store";
 import { injectThemeStyles } from "../../src/lib/themes";
+import { clearSpokenChunk, publishSpokenChunk } from "../../src/lib/ttsHighlight";
 import "../../src/styles/global.css";
 
 injectThemeStyles();
@@ -314,18 +315,21 @@ function initialState(scenario: string | null) {
                   {
                     tool: "read",
                     status: "done",
+                    step: 1,
                     args: { filePath: "src/components/Chat.tsx", offset: 1, limit: 80 },
                     summary: "120 lines",
                   },
                   {
                     tool: "read",
                     status: "done",
+                    step: 1,
                     args: { filePath: "src/lib/store.ts", offset: 40, limit: 60 },
                     summary: "80 lines",
                   },
                   {
                     tool: "grep",
                     status: "done",
+                    step: 2,
                     args: { pattern: "ToolGroupView" },
                     summary: "3 matches",
                   },
@@ -341,10 +345,63 @@ function initialState(scenario: string | null) {
           }),
         ],
       };
+    case "subagent-working":
+      // A turn blocked on a sub-agent: the transcript already carries the
+      // delegation card, the status text names the child, and the footer pill
+      // must still read a plain "Working" — the child's details belong to its
+      // card, never to the pill under the message.
+      return {
+        root: "/tmp/codifa-ui-harness",
+        activeChatId: "c1",
+        chats: [
+          chat({
+            messages: [
+              {
+                id: "m1",
+                role: "user",
+                content: "check the pricing page",
+                createdAt: now,
+              },
+              {
+                id: "m2",
+                role: "assistant",
+                createdAt: now,
+                content: "",
+                streaming: true,
+                workingStartedAt: now - 20_000,
+                statusText: "Browser Navigator — open the pricing page",
+                toolActivity: [
+                  {
+                    tool: "agent__browser",
+                    status: "running",
+                    step: 1,
+                    branch: 1,
+                    args: {
+                      description: "Open the pricing page",
+                      prompt: "open https://example.com/pricing and report the tiers",
+                    },
+                    children: [
+                      {
+                        tool: "browser_navigate",
+                        status: "running",
+                        sub: true,
+                        branch: 1,
+                        args: { url: "https://example.com/pricing" },
+                      },
+                    ],
+                  },
+                ],
+                segments: [{ kind: "tool", index: 0 }],
+              },
+            ],
+          }),
+        ],
+      };
     case "retry":
-      // A sub-agent (explore) retry banner mid-turn, plus a completed tool
-      // card above it. Drives the "Sub-agent retrying (attempt N/10)" banner
-      // and proves the parent's own tool events keep it alive.
+      // A LIVE sub-agent (explore) ladder: the child is still running, so its
+      // model name and tool tally must NOT reach the footer — the footer shows
+      // the plain Working pill and the details stay on the delegation card
+      // (user request). A gave-up ladder is the separate `retry-giveup` below.
       return {
         root: "/tmp/codifa-ui-harness",
         activeChatId: "c1",
@@ -362,6 +419,8 @@ function initialState(scenario: string | null) {
                 role: "assistant",
                 createdAt: now,
                 content: "",
+                streaming: true,
+                workingStartedAt: now - 15_000,
                 toolActivity: [
                   {
                     tool: "explore",
@@ -370,8 +429,14 @@ function initialState(scenario: string | null) {
                       description: "Map the retry ladder",
                       prompt: "where is the retry ladder defined",
                     },
+                    children: [
+                      { tool: "read", status: "done" },
+                      { tool: "read", status: "done" },
+                      { tool: "grep", status: "done" },
+                    ],
                   },
                 ],
+                segments: [{ kind: "tool", index: 0 }],
                 retry: {
                   attempt: 3,
                   maxAttempts: 10,
@@ -629,6 +694,24 @@ const params = new URLSearchParams(window.location.search);
     });
     ta.dispatchEvent(ev);
     return { defaultPrevented: ev.defaultPrevented };
+  },
+  // Live spoken-sentence highlight (src/lib/ttsHighlight.ts). TTS itself needs a
+  // provider, so a driver publishes a chunk directly and asserts the painted
+  // Range instead of synthesizing audio.
+  publishSpokenChunk(owner: number, text: string) {
+    publishSpokenChunk(owner, text);
+  },
+  clearSpokenChunk() {
+    clearSpokenChunk();
+  },
+  /** The text currently painted as spoken, read back out of the registry. */
+  spokenHighlight(): string {
+    const reg = (globalThis as any).CSS?.highlights;
+    const hl = reg?.get?.("tts-sentence");
+    if (!hl) return "";
+    let out = "";
+    for (const r of hl as any) out += r.toString();
+    return out;
   },
 };
 
@@ -955,6 +1038,58 @@ if (params.get("scenario") === "schedules") {
     coder.probeSidecar = () => Promise.resolve(true);
   }
   const { SettingsModal } = await import("../../src/components/SettingsModal");
+  if (params.get("tab") === "social") {
+    // Seed ONE business plus two LEARNED rows, so the panel's "Learned from your
+    // answers" block is exercised for real: the empty hint, the count badge and
+    // the Forget path all render off this one stub.
+    const { useStore: socialStore } = await import("../../src/lib/store");
+    (socialStore as any).setState({
+      social: {
+        enabled: true,
+        bots: [
+          {
+            id: "harness-biz",
+            name: "Harness Bakery",
+            platform: "telegram",
+            token: "stub-token",
+            enabled: true,
+            systemPrompt: "You answer customers of a bakery.",
+            knowledge: "Base plan 490 toman.",
+            greeting: "",
+          },
+        ],
+      },
+    });
+    const coder = (window as unknown as { coder: Record<string, unknown> }).coder;
+    let forgotten: string[] = [];
+    coder.socialStatus = () =>
+      Promise.resolve({ enabled: true, bots: [], running: true, checkedAt: Date.now() });
+    coder.socialKnowledge = () =>
+      Promise.resolve(
+        [
+          {
+            id: "k1",
+            kind: "qa",
+            content: "Delivery inside the city is free over 300 toman.",
+            source: "owner_answer",
+            created_at: Date.now() / 1000,
+          },
+          {
+            id: "k2",
+            kind: "policy",
+            content: "We are closed on Fridays.",
+            source: "owner_command",
+            created_at: Date.now() / 1000,
+          },
+        ].filter((r) => !forgotten.includes(r.id)),
+      );
+    coder.socialKnowledgeForget = (_botId: string, id: string) => {
+      forgotten = [...forgotten, id];
+      return Promise.resolve(true);
+    };
+    // The driver asserts the visible list; expose what it forgot.
+    (window as any).__ui.socialForgotten = () => forgotten;
+  }
   root.render(
     <SettingsModal onClose={() => {}} initialTab={params.get("tab") ?? "tools"} />,
   );

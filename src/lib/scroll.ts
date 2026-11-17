@@ -72,6 +72,32 @@ export function scrollPosForFlush(
   return pinned ? atBottomScrollPos() : captured
 }
 
+/** تصمیمِ بازیابیِ ویوپورت وقتی یک پنجرهٔ چت بعد از مخفی‌بودن دوباره نمایان
+ *  می‌شود (تمامصفحه کردن/خروج از آن، جابه‌جایی با درگ، بازگشت از کوچک‌سازی).
+ *  حین مخفی‌بودن با display:none مرورگر جعبهٔ اسکرول را نابود می‌کند و
+ *  scrollTop صفر می‌شود؛ مقدار خام دیگر به جایِ مطالعه‌شده اشاره نمی‌کند.
+ *  فراخواننده در لحظهٔ جمع‌شدن جعبه به 0x0 — آخرین لحظه‌ای که معنا دارند —
+ *  لنگرِ زنده (`hiddenPos`) و وضعیت pin (`hiddenPinned`) را عکس‌برداری می‌کند
+ *  و لنگرِ ذخیره‌شده در استور را به‌عنوان جانشین می‌دهد (برای پنل‌هایی که
+ *  مخفی به دنیا آمده‌اند، مثل اجرای دوبارهٔ برنامه با تمامصفحهٔ ماندگار).
+ *  - حین مخفی‌شدن پین به پایین → دوباره پین (چیزی برای بازیابی نیست)
+ *  - اسکرول‌شده به بالا با لنگر → همان لنگر (عکسِ لحظهٔ مخفی‌شدن بر استور
+ *    مقدَّم است؛ استور می‌تواند مالِ قبل از مخفی‌شدن باشد)
+ *  - بدون لنگر → هدف null؛ مسیر بازیابیِ استاندارد به newest می‌رسد. */
+export function planScrollReveal(input: {
+  hiddenPinned: boolean
+  hiddenPos: ScrollPos | null
+  storePos: ScrollPos | null
+}): { pinBack: boolean; target: ScrollPos | null } {
+  if (input.hiddenPinned) return { pinBack: true, target: null }
+  const raw = input.hiddenPos ?? input.storePos
+  // Only a real scrolled-up anchor is restorable; atBottom/no-anchor snapshots
+  // normalize to null — the standard restore pipeline lands both on the
+  // newest messages (recordAtBottom + pin).
+  const target = raw && !raw.atBottom && raw.id ? raw : null
+  return { pinBack: false, target }
+}
+
 /** Fingerprint of a chat transcript for "did anything change while away?"
  *  comparisons. Covers a new message, a message that grew in place (streamed
  *  text or tool output appended under the SAME id — the common case for an

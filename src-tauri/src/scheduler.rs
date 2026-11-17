@@ -35,6 +35,12 @@ const ORPHAN_AFTER_SECS: f64 = RUNNING_WINDOW_SECS + 5.0 * 60.0;
 const STOP_GRACE_SECS: u64 = 5;
 /// Headless run output cap (chars), mirroring the sidecar's 8000.
 const RUN_OUTPUT_CAP: usize = 8000;
+/// The outcome contract appended to EVERY scheduled run's prompt: the model
+/// must open its final message with a machine-parsable `RUN-STATUS:` line.
+/// Without it the run status can only mean "the model said something" — a
+/// failed tool call reaches the turn as an ordinary result, so a run that died
+/// mid-task was recorded `done` as long as the model wrote a closing report.
+const RUN_STATUS_CONTRACT: &str = "\n\n---\nOUTCOME REPORT (machine-parsed — follow it exactly):\nThe FIRST line of your final message must be exactly one of:\n- `RUN-STATUS: success` — every step of the task actually completed AND you verified the end result.\n- `RUN-STATUS: partial` — real work was done, but at least one step failed or could not be verified; name what is missing.\n- `RUN-STATUS: failed` — the goal was NOT achieved (nothing published/saved/sent); say why in one line.\nA step that a tool or sub-agent reported as failed is NEVER success. A run whose report lacks this status line may be discarded as unreliable.\nEXECUTE THE TASK EXACTLY ONCE: perform each generation/publication step one time for the single chosen topic. If a gate or a tool fails, retry or fix THAT step — do not restart the task from scratch and do not generate/publish additional items (a retried run publishes duplicates on the live site and pays for the same work twice).";
 
 // --- cron parsing (mirror scheduler.py) --------------------------------------
 
@@ -352,6 +358,141 @@ fn now_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// The outcome a run's final message declared via the `RUN-STATUS:` contract
+/// (see [`RUN_STATUS_CONTRACT`]).
+struct RunStatusDecl {
+    /// The run status the declaration maps to: "done", "partial" or "error".
+    status: &'static str,
+    /// Anything the model wrote after the keyword (`RUN-STATUS: failed —
+    /// upload rejected twice`) — becomes the run's `error` line.
+    reason: Option<String>,
+    /// 0-based index of the declaration line inside the final text, so the
+    /// marker can be stripped before the text is shown in the inbox.
+    line: usize,
+}
+
+/// Map the keyword after `RUN-STATUS:` to a run status. Synonyms are accepted
+/// because the contract is enforced by prompt, not grammar — a small model on
+/// a fallback rung may paraphrase ("complete", "failure").
+fn classify_run_status_word(word: &str) -> Option<&'static str> {
+    match word {
+        "success" | "succeeded" | "complete" | "completed" | "ok" | "done" => Some("done"),
+        "partial" | "partially" | "incomplete" => Some("partial"),
+        "failed" | "failure" | "fail" | "error" => Some("error"),
+        _ => None,
+    }
+}
+
+/// Parse the `RUN-STATUS:` declaration out of a run's final text, returning
+/// the LAST match: `final_text` accumulates every text event of the turn, so
+/// the closing report — the only place the contract applies — is at the tail.
+/// Forgiving on purpose about markdown dressing (`**RUN-STATUS:**` inside bold
+/// or a fence) but strict about the keyword mapping: an unknown word is no
+/// declaration at all, never a silent success.
+fn parse_run_status(text: &str) -> Option<RunStatusDecl> {
+    // Tail-first scan: `Lines` is not double-ended, so collect first (the
+    // report is a handful of lines; the allocation is irrelevant). A line that
+    // mentions "run-status" without a USABLE declaration is skipped, not a
+    // verdict — prose about the contract must not hide an earlier marker.
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate().rev() {
+        // Strip markdown dressing first (`**RUN-STATUS:**`, fenced `` ` `` …)
+        // and match only on the plain text, so every occurrence behaves the
+        // same whether the model wrote it bold, quoted or bare.
+        let plain = line.replace(['*', '_', '`', '~'], "");
+        let lower = plain.to_lowercase();
+        // The FIRST occurrence that carries a colon is the marker; earlier
+        // prose mentions of the word are irrelevant. No colon on this line at
+        // all → look at the previous line.
+        let mut colon: Option<usize> = None;
+        let mut from = 0;
+        while let Some(m) = lower[from..].find("run-status") {
+            let after = from + m + "run-status".len();
+            if let Some(c) = lower[after..].find(':') {
+                colon = Some(after + c);
+                break;
+            }
+            from = after;
+        }
+        let colon = match colon {
+            Some(c) => c,
+            None => continue,
+        };
+        let rest = plain[colon + 1..].trim();
+        let mut parts = rest.splitn(2, |c: char| c.is_whitespace());
+        let keyword = parts
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase();
+        // Unknown word → no declaration on this line; keep scanning. It must
+        // never be read as a silent success.
+        let status = match classify_run_status_word(&keyword) {
+            Some(s) => s,
+            None => continue,
+        };
+        let reason = parts
+            .next()
+            .map(|r| r.trim_start_matches(['—', '-', '–', ':', '|', ' ']).trim())
+            .filter(|r| !r.is_empty())
+            .map(str::to_string);
+        return Some(RunStatusDecl {
+            status,
+            reason,
+            line: idx,
+        });
+    }
+    None
+}
+
+/// Remove one line (the `RUN-STATUS:` marker) from a final text before it is
+/// stored as the run's output — the inbox renders the report, the status pill
+/// already says the verdict.
+fn strip_line_at(text: &str, line_idx: usize) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.lines().enumerate() {
+        if i != line_idx {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+/// The ARTIFACT LOCATION block: where a run's generated files must land.
+///
+/// `<data_root>/media/schedule-<sid>/` follows the chat-media convention (the
+/// schedule chat's id IS `schedule-<sid>`), travels with Settings → Storage
+/// backup/restore, and survives the janitor once the retention LiveIndex
+/// knows schedule chat dirs. The project root must NEVER receive them: the
+/// Instagram task's "save under media/" pointed at the REPO because the
+/// task's `root` is the project, littering generated PNGs into the checkout.
+fn artifact_location_block(data_root: &Path, sid: &str) -> String {
+    let dir = data_root
+        .join("media")
+        .join(format!("schedule-{sid}"))
+        .display()
+        .to_string();
+    format!(
+        "\n\n---\nARTIFACT LOCATION (overrides any other instruction in this task):\nEvery file \
+         you generate for this run (images, audio, video, PDFs, exports) MUST be saved under:\n\
+         {dir}\nCreate the directory if it is missing, use descriptive filenames, and reference \
+         these absolute paths in your final report. NEVER write generated files into the task's \
+         project root or anywhere else — where the task body names another location (e.g. \
+         \u{201c}save under media/\u{201d}), THIS directory is meant.\n"
+    )
+}
+
+/// Both machine-parsed contract blocks appended to EVERY scheduled run's
+/// prompt, after the task body and the plugin block so they always have the
+/// last word.
+fn run_contracts_suffix(data_root: &Path, sid: &str) -> String {
+    format!(
+        "{RUN_STATUS_CONTRACT}{}",
+        artifact_location_block(data_root, sid)
+    )
+}
+
 /// The host timezone's offset from UTC in seconds (e.g. Tehran +12_600).
 ///
 /// This is the human time base for crons: the loop still stores epoch seconds,
@@ -427,7 +568,7 @@ fn plugin_context_block(data_root: &Path, slugs: &[String]) -> String {
 }
 
 /// All schedule tasks (mirror appstate::list_schedules, sorted by created_at).
-fn list_schedules(data_root: &Path) -> Vec<Value> {
+pub(crate) fn list_schedules(data_root: &Path) -> Vec<Value> {
     let mut out: Vec<(f64, Value)> = vec![];
     if let Ok(rd) = std::fs::read_dir(schedules_dir(data_root)) {
         for e in rd.flatten() {
@@ -558,9 +699,19 @@ fn has_recent_running(data_root: &Path, schedule_id: &str, now: f64) -> bool {
 /// (status → error).
 ///
 /// `min_age_secs` gates by the run's age: the STARTUP sweep passes 0 — no run
-/// of this process exists yet, so every stored "running" row is a leftover of
-/// a dead one — while the periodic loop passes ORPHAN_AFTER_SECS so a genuine
-/// long job is never touched.
+/// of this process exists yet, so every stored "running" row is presumed a
+/// leftover of a dead one — while the periodic loop passes ORPHAN_AFTER_SECS
+/// so a genuine long job is never touched.
+///
+/// The startup presumption is WRONG when two app instances share one data
+/// root (the desktop app and `codifa serve` are the same binary, and both
+/// were left running at once): the fresh instance's sweep closed the OTHER
+/// instance's live runs, recording "interrupted (app restarted)" over runs
+/// that were actively working (measured 16 Nov: a serve boot at 15:31 killed
+/// two in-flight runs of the still-running desktop app). So a startup-swept
+/// row that carries the pid of a LIVE foreign process is left alone — the
+/// periodic sweep is its real backstop, and a row whose pid is gone (crash)
+/// or missing (legacy) still closes.
 fn mark_orphaned_running(data_root: &Path, min_age_secs: f64) -> usize {
     let now = now_secs();
     let mut fixed = 0usize;
@@ -571,6 +722,16 @@ fn mark_orphaned_running(data_root: &Path, min_age_secs: f64) -> usize {
         let started = r.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
         if started != 0.0 && (now - started) < min_age_secs {
             continue;
+        }
+        if min_age_secs == 0.0 {
+            if let Some(pid) = r.get("pid").and_then(Value::as_u64) {
+                // Any LIVE owner keeps its run — a sibling instance's, and
+                // equally a manual run-now of this very process that happens
+                // to be in flight when ownership was taken over.
+                if pid_alive(pid as u32) {
+                    continue;
+                }
+            }
         }
         let mut fixed_run = r.clone();
         if let Some(obj) = fixed_run.as_object_mut() {
@@ -694,6 +855,24 @@ fn resolve_provider(data_root: &Path, task: &Value) -> Option<Value> {
     providers.first().cloned()
 }
 
+/// A provider failure that will NOT heal within this run's retry window, so
+/// re-walking the ladder into it (cycle 2 and 3) is guaranteed waste: an
+/// empty account resets in hours, a retired model never comes back. Matched
+/// on the verbatim error text — the rung errors arrive as provider bodies
+/// wrapped by different gateways, so both bare status codes and the phrase
+/// shapes the observed gateways emit count. A bare 429/5xx is NOT permanent:
+/// a rate limit or a blip is exactly what the extra cycles exist for.
+fn permanent_provider_error(e: &str) -> bool {
+    let l = e.to_lowercase();
+    ["401", "402", "404", "credits exhausted", "budget_exceeded",
+     "insufficient", "quota", "free period has ended", "discontinued",
+     "daily free allocation", "invalid api key", "incorrect api key",
+     "no auth", "unauthorized", "no endpoints found", "model not found",
+     "not a valid model"]
+        .iter()
+        .any(|needle| l.contains(needle))
+}
+
 /// One headless run: build an AgentRequest from the task + settings, run the
 /// native agent loop, record the run (output capped, usage accrued).
 pub async fn execute_schedule(data_root: &Path, task: Value) {
@@ -720,6 +899,15 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
             format!("{prompt}{block}")
         }
     };
+    // The run's recorded status can only be as honest as its final message: a
+    // failed tool call comes back as an ordinary result, so a turn that then
+    // writes ANY text is indistinguishable from a successful one (the
+    // Instagram task of 13 Nov died mid-publish — credits exhausted under the
+    // browser sub-agent — yet was recorded "done" with ✅ headers in the
+    // inbox). The contract below makes the model declare the outcome in a
+    // machine-parsable line; `parse_run_status` turns it into the run's real
+    // status. Appended AFTER the plugin block so it is always the last word.
+    let prompt = format!("{prompt}{}", run_contracts_suffix(data_root, &sid));
     let root = task
         .get("root")
         .and_then(Value::as_str)
@@ -752,6 +940,10 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         &json!({
             "id": run_id, "schedule_id": sid, "status": "running",
             "output": "", "started_at": started_at,
+            // Which process owns this run: the desktop app and serve share the
+            // data root, and a sibling's startup sweep must never close a run
+            // whose owner process is still alive (see mark_orphaned_running).
+            "pid": std::process::id(),
         }),
     );
 
@@ -927,6 +1119,13 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         api_key: String::new(),
         api_keys,
         root,
+        // A scheduled task always runs fresh: there is no interrupted turn of
+        // this chat to resume, and inheriting one would splice an unrelated
+        // conversation into the run.
+        restart: true,
+        // No renderer turn backs a scheduled run, so there is no interrupted
+        // turn to resume — an empty id keeps a fresh checkpoint per prompt.
+        turn_id: String::new(),
         mode: task
             .get("mode")
             .and_then(Value::as_str)
@@ -988,6 +1187,9 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         // Nor do they author skills/connectors: a schedule has no user turn
         // asking for it, so the authoring tools stay unbound.
         allow_create: false,
+        // A sub-agent may not reshape the sub-agent list either — the grant is
+        // the user's `/subagent` turn alone.
+        allow_subagents: false,
         // A scheduled run's sub-agents are never narrowed by a plugin profile:
         // the profile is chosen by an explicit delegation tool name, which only
         // an interactive turn's model emits.
@@ -1075,6 +1277,9 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         // interactive protocol's swallow-as-Ok a run that died at step 5 was
         // saved as "done" with the first narration message as its final answer.
         headless: true,
+        headless_banner: None,
+        chat_only: false,
+        max_tokens: None,
     };
 
     // Run once to know whether the chain was empty: an empty chain is the one
@@ -1084,6 +1289,62 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Reachable from the stop command for as long as this run lives.
     let _live = register_live_run(&sid, &cancel);
+
+    // --- stall watchdog -------------------------------------------------------
+    // A headless run has nobody to press Stop, and one hung step parks it
+    // forever: there is no deadline BY DESIGN (a paid plugin call must never
+    // be killed mid-flight), but "no progress AT ALL" is not a long call —
+    // it is a wedged script or a black-holed socket every other guard missed
+    // (measured 16 Nov: two in-flight runs froze mid-turn for 90 minutes
+    // with zero log lines, zero trace rows and zero checkpoint writes until
+    // the next app restart closed them as interrupted). The watchdog cancels
+    // a run whose turn produced NOTHING for this long — no step, no
+    // checkpoint write, no new rung. The turn's no-deadline rule stands:
+    // real progress resets the clock.
+    // Override with CODIFA_SCHEDULE_STALL_SECS.
+    const STALL_POLL_SECS: u64 = 20;
+    let stall_secs: u64 = std::env::var("CODIFA_SCHEDULE_STALL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(30 * 60);
+    let stalled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Epoch seconds of the last KNOWN progress. Every rung start updates it
+    // (a rung that fails in 2s must not inherit the previous rung's clock),
+    // and the watchdog folds in the turn checkpoint's mtime (per-step writes
+    // are the turn's own progress signal).
+    let last_progress = std::sync::Arc::new(std::sync::Mutex::new(now_secs()));
+    let watchdog = {
+        let wd_root = data_root.to_path_buf();
+        let wd_sid = sid.clone();
+        let wd_cancel = cancel.clone();
+        let wd_stalled = stalled.clone();
+        let wd_progress = last_progress.clone();
+        tokio::spawn(async move {
+            let cp = wd_root
+                .join("turn-checkpoint")
+                .join(format!("schedule-{wd_sid}.json"));
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(STALL_POLL_SECS)).await;
+                if wd_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let cp_secs = std::fs::metadata(&cp)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let known = cp_secs.max(*wd_progress.lock().unwrap_or_else(|e| e.into_inner()));
+                if now_secs() - known > stall_secs as f64 {
+                    wd_stalled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    wd_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
+            }
+        })
+    };
+
     // Walk the chain one rung per failure — ANY failure, whatever it names:
     // a rejected key, an unknown model, a rate limit or a dropped connection
     // all move the run to the NEXT model immediately (no same-model retries).
@@ -1094,6 +1355,11 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     const SCHEDULE_MAX_CYCLES: usize = 3;
     const SCHEDULE_CYCLE_PAUSE_SECS: u64 = 10;
     let mut tried: Vec<String> = Vec::new();
+    // Each rung's FIRST-pass error, by index: later cycles skip rungs whose
+    // failure is permanent (an exhausted account or a retired model will not
+    // heal within this walk's 10s pauses), so pass 2 retries only the
+    // plausible rungs.
+    let mut first_errors: Vec<Option<String>> = vec![None; chain.len()];
     // The most text any rung produced before failing: a mid-turn provider error
     // must still leave the work so far in the run record (the inbox shows it
     // under the error line) instead of dropping the whole turn.
@@ -1114,6 +1380,18 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     let cycles = if chain.is_empty() { 1 } else { SCHEDULE_MAX_CYCLES };
     'cycles: for cycle in 0..cycles {
         if cycle > 0 {
+            // A rung that failed PERMANENTLY on pass 1 (empty account, retired
+            // model, rejected key) will fail the same way on every pass — skip
+            // it, so pass 2 retries only the rungs that could plausibly work
+            // (rate limits, blips). When NOTHING was plausible, the extra
+            // passes are pure repetition: end the walk instead.
+            let permanent = first_errors
+                .iter()
+                .filter(|e| e.as_deref().map(permanent_provider_error).unwrap_or(false))
+                .count();
+            if permanent >= chain.len() {
+                break 'cycles;
+            }
             // The pause BETWEEN passes is the only wait in the walk. It must
             // stay stop-aware: a user pressing Stop during the pause ends the
             // run instead of leaving it parked for the full 10s.
@@ -1129,11 +1407,26 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
                 break 'cycles;
             }
         }
-        for (kind, rung_model, rung_base, rung_keys, rung_provider_id) in chain.iter() {
+        for (rung_idx, (kind, rung_model, rung_base, rung_keys, rung_provider_id)) in
+            chain.iter().enumerate()
+        {
             // A stop request ends the whole chain, not just the current rung.
             if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 break 'cycles;
             }
+            // Permanent failure on an earlier pass → not worth a second try.
+            if cycle > 0
+                && first_errors
+                    .get(rung_idx)
+                    .and_then(|e| e.as_deref())
+                    .map(permanent_provider_error)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            // The stall clock resets per RUNG, not per pass: a fresh attempt
+            // gets its own full budget.
+            *last_progress.lock().unwrap_or_else(|e| e.into_inner()) = now_secs();
             let mut rung = req.clone();
             rung.provider = kind.clone();
             rung.model = rung_model.clone();
@@ -1188,6 +1481,36 @@ model earlier in the fallback chain avoids this."
                     _ = stop_requested(&cancel) => Err("stopped by user".to_string()),
                 }
             };
+            // The watchdog fired: the turn produced NOTHING for stall_secs.
+            // TERMINAL, deliberately not a walk-to-next-rung: a stalled turn
+            // had already done its earlier steps (published drafts, paid for
+            // articles), and re-running the whole task on another model is
+            // exactly how one schedule day ended with several duplicate
+            // articles on the site. Record what the turn left behind and stop.
+            if stalled.load(std::sync::atomic::Ordering::Relaxed)
+                && !(matches!(res, Ok(())) && turn_errors.is_empty())
+            {
+                let reason = format!(
+                    "run stalled: no progress for {}m (last activity {}; turn cancelled)",
+                    (stall_secs / 60).max(1),
+                    // The checkpoint's last write says WHEN progress stopped.
+                    std::fs::metadata(
+                        data_root
+                            .join("turn-checkpoint")
+                            .join(format!("schedule-{sid}.json"))
+                    )
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .map(|t| t.elapsed().map(|e| format!("{:?} ago", e)).unwrap_or_default())
+                    .unwrap_or_else(|| "never this run".to_string())
+                );
+                eprintln!("[schedule] run {run_id} for '{sid}' {reason}");
+                if text.chars().count() > partial_text.chars().count() {
+                    partial_text = text;
+                }
+                last_error = reason;
+                break 'cycles;
+            }
             match res {
                 Ok(()) if turn_errors.is_empty() => {
                     final_text = text;
@@ -1201,6 +1524,7 @@ model earlier in the fallback chain avoids this."
                     // same models and would bury the reasons in the record.
                     if cycle == 0 {
                         tried.push(format!("{rung_model}: {e}"));
+                        first_errors[rung_idx] = Some(e.clone());
                     }
                     if text.chars().count() > partial_text.chars().count() {
                         partial_text = text;
@@ -1214,6 +1538,7 @@ model earlier in the fallback chain avoids this."
                     last_error = e.clone();
                     if cycle == 0 {
                         tried.push(format!("{rung_model}: {e}"));
+                        first_errors[rung_idx] = Some(e.clone());
                     }
                     if text.chars().count() > partial_text.chars().count() {
                         partial_text = text;
@@ -1224,11 +1549,17 @@ model earlier in the fallback chain avoids this."
             }
         }
     }
+    // The watchdog has no work after the walk (success, stop, stall or every
+    // rung exhausted) — a finished run must not let a late fire set the
+    // cancel flag again.
+    watchdog.abort();
 
     let finished = now_secs();
     // A stopped run is NEVER recorded as done, even when the turn happened to
     // finish a text before the flag was read: its text becomes the partial output.
-    let user_stopped = cancel.load(std::sync::atomic::Ordering::Relaxed);
+    // The watchdog's stall-cancel is NOT a user stop — it names its own reason.
+    let stalled_now = stalled.load(std::sync::atomic::Ordering::Relaxed);
+    let user_stopped = cancel.load(std::sync::atomic::Ordering::Relaxed) && !stalled_now;
     if user_stopped && !final_text.trim().is_empty() {
         partial_text = std::mem::take(&mut final_text);
     }
@@ -1236,7 +1567,10 @@ model earlier in the fallback chain avoids this."
         // An empty body is NEVER a success: record WHY it is empty instead of
         // "done" with no output — that read like the schedule had simply
         // produced nothing and left the inbox at a bare "No output".
-        let reason = if user_stopped {
+        let reason = if stalled_now && !last_error.is_empty() {
+            // The watchdog's verdict is the most specific thing on record.
+            last_error.clone()
+        } else if user_stopped {
             "stopped by user".to_string()
         } else if tried.len() > 1 {
             // Several rungs failed: record all the reasons.
@@ -1269,18 +1603,46 @@ model earlier in the fallback chain avoids this."
             }),
         );
     } else {
+        // The model DID write a final text — but text alone is not success:
+        // a tool failure reaches the turn as an ordinary result, so the
+        // RUN-STATUS declaration (if the model kept the contract) is the only
+        // signal that separates "published" from "died mid-publish". A run
+        // without the marker keeps the legacy "done" (older models never saw
+        // the contract).
         let mut out_text = final_text;
+        let declared = parse_run_status(&out_text);
+        let mut status = "done";
+        let mut error_line: Option<String> = None;
+        if let Some(decl) = &declared {
+            match decl.status {
+                "partial" => status = "partial",
+                "error" => {
+                    status = "error";
+                    error_line = Some(match &decl.reason {
+                        Some(r) => format!("agent reported failure: {r}"),
+                        None => "agent reported failure".to_string(),
+                    });
+                }
+                _ => {}
+            }
+            out_text = strip_line_at(&out_text, decl.line);
+        }
         if out_text.chars().count() > RUN_OUTPUT_CAP {
             out_text = out_text.chars().take(RUN_OUTPUT_CAP).collect();
         }
         eprintln!(
-            "[schedule] run {run_id} for '{sid}' finished: done, {} chars",
+            "[schedule] run {run_id} for '{sid}' finished: {}, {} chars",
+            status,
             out_text.chars().count()
         );
         save_run(
             data_root,
             &json!({
-                "id": run_id, "schedule_id": sid, "status": "done",
+                "id": run_id, "schedule_id": sid, "status": status,
+                // The declared failure travels in `error` so the inbox paints
+                // it red and the grid card says Failed/Partial like any other
+                // broken run — not a green "Done".
+                "error": error_line,
                 "output": out_text, "started_at": started_at,
                 "finished_at": finished,
             }),
@@ -1305,6 +1667,94 @@ model earlier in the fallback chain avoids this."
         );
     }
     save_schedule(data_root, fresh);
+}
+
+// --- background singleton (desktop app + serve share one data root) ----------
+
+/// `codifa serve` is the SAME binary as the desktop app running headless
+/// (main.rs destroys the window and keeps the setup hook), so both instances
+/// boot a scheduler loop AND a Telegram bridge over one `~/.codifa`. Without
+/// a single owner that meant: two due-check loops double-starting tasks, two
+/// long-pollers fighting over the same bot token ("terminated by other
+/// getUpdates request", logged every few seconds for hours — serve.log,
+/// 16 Nov), and — worst — each boot's orphan sweep closing the OTHER
+/// instance's live runs. One lock file makes exactly one instance the
+/// background owner; the other spectates and takes over only when the owner
+/// dies (pid gone) or freezes (heartbeat stale).
+const OWNER_HEARTBEAT_STALE_SECS: f64 = 90.0;
+
+#[cfg(unix)]
+pub(crate) fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // `kill(pid, 0)` succeeds for a live process we can signal; EPERM also
+    // means alive (owned by another user).
+    let rc = unsafe { libc::kill(pid as i32, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+fn background_owner_path(data_root: &Path) -> PathBuf {
+    schedules_dir(data_root).join(".owner.json")
+}
+
+/// Try to make THIS process the background owner. Returns the holder's pid
+/// when a live foreign process still owns the file (this instance must
+/// spectate), or None when this process now owns it (fresh claim, or the
+/// previous holder died / froze).
+///
+/// Two instances claiming in the same instant is the one race left: both
+/// rename over the file and both proceed. The next heartbeat tick repairs
+/// it (the loser reads the winner's pid and steps down), and the 30s due
+/// tick plus `has_recent_running` keeps that overlap from double-starting a
+/// task in practice.
+pub(crate) fn try_acquire_background_ownership(data_root: &Path) -> Option<u32> {
+    let path = background_owner_path(data_root);
+    let now = now_secs();
+    if let Some(cur) = read_json(&path) {
+        let pid = cur.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let hb = cur.get("heartbeat").and_then(Value::as_f64).unwrap_or(0.0);
+        if pid != 0 && pid == std::process::id() {
+            // Already ours. Re-writing the file on every call would churn the
+            // disk (the Telegram reconcile calls this every 3s); the heartbeat
+            // only needs to stay fresher than the staleness window.
+            if (now - hb) < OWNER_HEARTBEAT_STALE_SECS / 3.0 {
+                return None;
+            }
+        } else if pid != 0
+            && pid_alive(pid)
+            && (now - hb) < OWNER_HEARTBEAT_STALE_SECS
+        {
+            return Some(pid);
+        }
+    }
+    let _ = atomic_write_json(
+        &path,
+        &json!({"pid": std::process::id(), "started_at": now, "heartbeat": now}),
+    );
+    None
+}
+
+/// Refresh the ownership heartbeat (every due tick). False = the file now
+/// names another live process — this instance must step down.
+pub(crate) fn refresh_background_ownership(data_root: &Path) -> bool {
+    let path = background_owner_path(data_root);
+    if let Some(cur) = read_json(&path) {
+        let pid = cur.get("pid").and_then(Value::as_u64).unwrap_or(0) as u32;
+        if pid != 0 && pid != std::process::id() && pid_alive(pid) {
+            return false;
+        }
+    }
+    let _ = atomic_write_json(
+        &path,
+        &json!({"pid": std::process::id(), "heartbeat": now_secs()}),
+    );
+    true
 }
 
 // --- loop ---------------------------------------------------------------------
@@ -1374,32 +1824,76 @@ pub async fn run_due_schedules(data_root: &Path) -> usize {
 /// Runs on its own thread with a dedicated tokio runtime — the Tauri setup
 /// hook runs on the main thread where no reactor exists (tokio::spawn there
 /// panics with "there is no reactor running").
+///
+/// FOUR workers, not one: the runtime carries every schedule run, the due
+/// loop and the stall watchdogs, and a single worker let one starved/blocked
+/// task freeze ALL of them at once (measured 16 Nov: two in-flight runs
+/// stopped checkpointing within the same minute and sat frozen for 90 min
+/// until the next app restart closed them).
+///
+/// The loop only runs while THIS process owns the background lock (see
+/// `try_acquire_background_ownership`); a second instance (serve beside the
+/// desktop app) spectates and re-checks every tick, taking over when the
+/// owner's heartbeat goes stale. Orphan sweeps run ONLY in the owner — the
+/// sweep's "no run of this process exists" assumption is exactly what killed
+/// a sibling's live runs before.
 pub fn start_loop(data_root: std::path::PathBuf) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
+            .worker_threads(4)
             .enable_all()
             .build()
             .expect("scheduler runtime");
         rt.block_on(async move {
             // Small initial delay so startup can finish.
             tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-            // (Re)start: no run of THIS process exists yet, so EVERY stored
-            // "running" row is a leftover of a dead one. Close all of them —
-            // the old check only caught runs older than an hour, so rows left
-            // by a crash minutes ago spun the schedule page AND the inbox for
-            // the rest of that hour.
-            let orphans = mark_orphaned_running(&data_root, 0.0);
-            if orphans > 0 {
-                println!("[scheduler] closed {orphans} orphaned running runs");
-            }
+            let mut owner = false;
+            let mut logged_holder: u32 = 0;
             loop {
-                let _ = run_due_schedules(&data_root).await;
-                // A run outliving ORPHAN_AFTER_SECS is a hung agent loop, not
-                // a long job — settle its row too, or its spinner never stops.
-                let hung = mark_orphaned_running(&data_root, ORPHAN_AFTER_SECS);
-                if hung > 0 {
-                    println!("[scheduler] closed {hung} hung running runs");
+                if !owner {
+                    match try_acquire_background_ownership(&data_root) {
+                        None => {
+                            owner = true;
+                            logged_holder = 0;
+                            println!(
+                                "[scheduler] background ownership acquired (pid {})",
+                                std::process::id()
+                            );
+                            // Takeover sweep: the previous owner is dead or
+                            // frozen, and a fresh boot has no runs of its
+                            // own — close every stored "running" row whose
+                            // recorded pid is gone. Rows naming a LIVE
+                            // foreign process are skipped inside (they are
+                            // a sibling instance's in-flight runs).
+                            let orphans = mark_orphaned_running(&data_root, 0.0);
+                            if orphans > 0 {
+                                println!("[scheduler] closed {orphans} orphaned running runs");
+                            }
+                        }
+                        Some(holder) => {
+                            if logged_holder != holder {
+                                logged_holder = holder;
+                                eprintln!(
+                                    "[scheduler] background tasks owned by pid {holder}; \
+                                     this instance spectates"
+                                );
+                            }
+                        }
+                    }
+                }
+                if owner {
+                    if !refresh_background_ownership(&data_root) {
+                        owner = false;
+                        eprintln!("[scheduler] background ownership lost to another instance");
+                    } else {
+                        let _ = run_due_schedules(&data_root).await;
+                        // A run outliving ORPHAN_AFTER_SECS is a hung agent loop, not
+                        // a long job — settle its row too, or its spinner never stops.
+                        let hung = mark_orphaned_running(&data_root, ORPHAN_AFTER_SECS);
+                        if hung > 0 {
+                            println!("[scheduler] closed {hung} hung running runs");
+                        }
+                    }
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(POLL_SECS)).await;
             }

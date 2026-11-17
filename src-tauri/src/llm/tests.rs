@@ -262,6 +262,25 @@
     }
 
     #[test]
+    fn a_provider_declared_context_overflow_is_recognized() {
+        // The two real wordings the forced-compaction branch must catch: the
+        // OpenAI-style error code carried through a gateway (9router wraps it
+        // twice over), and the prose form in the same 400's message.
+        assert!(context_length_exceeded(
+            "9router upstream HTTP 400: {\"error\":{\"message\":\"[400]: {\\\"error\\\":\
+             {\\\"message\\\":\\\"Your request resulted in more tokens than this model's \
+             maximum context length allows.\\\",\\\"code\\\":\\\"context_length_exceeded\\\"}}\"}}"
+        ));
+        assert!(context_length_exceeded(
+            "please reduce the length of the messages or run compaction (MAXIMUM CONTEXT LENGTH)"
+        ));
+        // Transient and unrelated failures must never arm a compaction.
+        assert!(!context_length_exceeded("HTTP 429: rate limit exceeded"));
+        assert!(!context_length_exceeded("the model rejected parallel_tool_calls"));
+        assert!(!context_length_exceeded(""));
+    }
+
+    #[test]
     fn google_streams_the_openai_shape_with_its_tools() {
         // The native streaming body had no way to declare tools. The system
         // prompt tells the model to call them, so Gemini answered with

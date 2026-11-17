@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { APP_DIR, useStore, workspaceKey } from "../lib/store";
+import { APP_DIR, chatWorkspaceKey, useStore } from "../lib/store";
 export { useStore };
 import { themeById } from "../lib/themes";
 import type { Chat, Workspace } from "../types";
@@ -13,6 +13,8 @@ import { menuLeft, menuTop } from "../lib/tabBar";
 import { WindowStripCluster } from "./WindowStripCluster";
 import { useSidebarView, type SidebarView } from "../lib/sidebarView";
 import { clampSidebarWidth } from "../lib/sidebarLayout";
+import { isSocialChat } from "../lib/store/normalize";
+import { TelegramSourceBadge } from "./TelegramBadge";
 
 // The explorer is only parsed once the Files view is first shown.
 const FilesPanel = lazy(() => import("./FilesPanel").then((m) => ({ default: m.FilesPanel })));
@@ -112,6 +114,10 @@ type ChatSummary = {
   pendingPermission: { action: string; path?: string } | null;
   pendingAsk: { question: string } | null;
   firstUser: string;
+  /** `"telegram"` for bot-created chats (`tg-`/`bl-`/`soc-` ids) — drives the Social badge. */
+  source: "telegram" | "";
+  /** Social support tag for `soc-` chats: which business + reply mode. */
+  social: { botId?: string; businessName?: string; mode?: "auto" | "manual" } | null;
 };
 
 function titleOf(chat: Pick<Chat, "title" | "messages"> | ChatSummary): string {
@@ -167,7 +173,17 @@ function readOpenWorkspace(): string | null {
  * timestamp for workspaces not touched since this ordering was introduced.
  * Chats INSIDE each workspace sort by pin, then recency.
  */
-export function buildGroups<T extends { id: string; root?: string | null; updatedAt: number; createdAt: number }>(
+export function buildGroups<
+  T extends {
+    id: string;
+    root?: string | null;
+    updatedAt: number;
+    createdAt: number;
+    /** Social support tag: chats carrying it group PER BUSINESS instead of
+     *  per workspace folder — each business reads like its own workspace. */
+    social?: { botId?: string; businessName?: string } | null;
+  },
+>(
   chats: T[],
   workspaces: Workspace[],
   pinnedWorkspaces: string[],
@@ -176,7 +192,10 @@ export function buildGroups<T extends { id: string; root?: string | null; update
 ): Group<T>[] {
   const chatsByRoot = new Map<string, T[]>();
   for (const c of chats) {
-    const key = workspaceKey(c.root ?? "");
+    // A customer thread belongs to its BUSINESS bucket, not the workspace
+    // folder its row happens to carry — `social:<botId>` keys it and the
+    // business's own name labels it below.
+    const key = chatWorkspaceKey(c);
     if (!chatsByRoot.has(key)) chatsByRoot.set(key, []);
     chatsByRoot.get(key)!.push(c);
   }
@@ -232,11 +251,20 @@ export function buildGroups<T extends { id: string; root?: string | null; update
   const recency = (key: string) => lastUsedAt[key] ?? latestByKey.get(key) ?? 0;
   const leftovers = [...chatsByRoot.entries()].map(([key, list]) => {
     sortChats(list);
-    const root = list.find((c) => c.root)?.root ?? "";
+    // Social buckets label themselves after the BUSINESS, not a folder —
+    // they have no root of their own, so clicking one never activates a
+    // workspace either.
+    const isSocial = key.startsWith("social:");
+    const root = isSocial ? null : (list.find((c) => c.root)?.root ?? "");
+    const label = isSocial
+      ? list.find((c) => c.social?.businessName)?.social?.businessName || "Social"
+      : root
+        ? rootName(root)
+        : "No project";
     return {
       key,
-      label: root ? rootName(root) : "No project",
-      root: root || null,
+      label,
+      root,
       chats: list,
     };
   });
@@ -429,7 +457,7 @@ function SidebarContent({
   const chats = useStore((s) =>
     // Empty (message-less) chats are in-memory tabs only until the first
     // message is sent — never sidebar rows, never files on disk.
-    s.chats.filter((c) => (c.messageCount ?? c.messages?.length ?? 0) > 0).map((c) => ({
+    s.chats.filter((c) => (c.messageCount ?? c.messages?.length ?? 0) > 0).map((c): ChatSummary => ({
       id: c.id,
       title: c.title,
       root: c.root ?? "",
@@ -454,6 +482,8 @@ function SidebarContent({
         const m = c.messages.find((x) => x.role === "user");
         return m ? m.content.slice(0, 48) : "";
       })(),
+      source: isSocialChat(c.id) ? "telegram" : "",
+      social: (c as Chat).social ?? null,
     })),
   );
   const workspaces = useStore((s) => s.workspaces);
@@ -642,9 +672,15 @@ function SidebarContent({
   );
   const openChats = useMemo(() => {
     if (!openGroup) return [];
+    // Customer threads live ONLY in their business bucket — a workspace
+    // drill-in must never list them, even while a stale row still carries
+    // the workspace root.
+    const chats = openGroup.key.startsWith("social:")
+      ? openGroup.chats
+      : openGroup.chats.filter((c) => !c.social?.botId);
     return searching
-      ? openGroup.chats.filter((c) => matchesQuery(c, debouncedSearch))
-      : openGroup.chats;
+      ? chats.filter((c) => matchesQuery(c, debouncedSearch))
+      : chats;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openGroup, searching, debouncedSearch]);
 
@@ -1382,7 +1418,7 @@ function SidebarContent({
   const renderChatMenu = (c: ChatSummary, pos: { top: number; left: number }) => {
     const isPinnedChat = pinnedChats.includes(c.id);
     if (chatMenuMove) {
-      const currentKey = workspaceKey(c.root ?? "");
+      const currentKey = chatWorkspaceKey(c);
       const targets = groups.filter((g) => g.key !== currentKey);
       return (
         <div
@@ -1585,6 +1621,7 @@ function SidebarContent({
             >
               {prepareContent(titleOf(c), dir)}
             </span>
+            {c.source === "telegram" && <TelegramSourceBadge />}
             {hasStreaming && (
               <span
                 className="chat-item-streaming"
@@ -2093,7 +2130,14 @@ function SidebarContent({
                 : "No projects yet"}
             </div>
           )}
-          {visibleFolders.map((g) => {
+          {(() => {
+            // Businesses live in their OWN section below the workspaces — a
+            // customer thread must never read as a folder's chat.
+            const wsFolders = visibleFolders.filter((g) => !g.key.startsWith("social:"));
+            const bizFolders = visibleFolders.filter((g) => g.key.startsWith("social:"));
+            return (
+            <>
+            {wsFolders.map((g) => {
             const color = workspaceColors[g.key] || "var(--accent)";
             const isPinned = pinnedWorkspaces.includes(g.key);
             const isActive = g.key === activeWorkspaceKey;
@@ -2165,6 +2209,12 @@ function SidebarContent({
                     ) : (
                       <span className="sidebar-group-label" dir={detectDir(g.label)}>{g.label}</span>
                     )}
+                    {/* Social business bucket: a chip so it never reads as a
+                        filesystem workspace — entering it shows that
+                        business's customer threads. */}
+                    {g.key.startsWith("social:") && (
+                      <span className="sidebar-group-social">Social</span>
+                    )}
                     {isPinned && (
                       <svg
                         className="sidebar-folder-pin"
@@ -2191,7 +2241,105 @@ function SidebarContent({
                 </div>
               </div>
             );
-          })}
+            })}
+            {bizFolders.length > 0 && (
+              <div className="sidebar-biz-section" role="presentation">
+                <div className="sidebar-biz-head">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                    <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                    <circle cx="9" cy="7" r="4" />
+                    <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                  </svg>
+                  <span>Businesses</span>
+                </div>
+                {bizFolders.map((g) => {
+            const color = "var(--link)";
+            const isPinned = pinnedWorkspaces.includes(g.key);
+            const isActive = g.key === activeWorkspaceKey;
+            const isKeyboardFocus = g.key === wsFocusKey;
+            return (
+              <div
+                key={g.key}
+                data-ws-id={g.key}
+                role="listitem"
+                tabIndex={-1}
+                className={`sidebar-group sidebar-folder sidebar-biz-folder${isActive ? " active" : ""}${isKeyboardFocus ? " kbd-focus" : ""}`}
+                style={
+                  {
+                    "--ws": color,
+                  } as React.CSSProperties
+                }
+                onFocus={() => setWsFocusKey(g.key)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  document.getSelection()?.removeAllRanges();
+                  setWsMenuOpenKey(g.key);
+                  setWsMenuPos({
+                    top: menuTop(e.clientY, 226, window.innerHeight),
+                    left: menuLeft(e.clientX, 168, window.innerWidth),
+                  });
+                }}
+              >
+                <div className="sidebar-group-head">
+                  <button
+                    className="sidebar-group-toggle"
+                    onClick={() => openWorkspace(g.key)}
+                    title={g.label}
+                  >
+                    {/* People icon: a business is NOT a filesystem folder. */}
+                    <svg
+                      className="sidebar-group-icon"
+                      style={{ color }}
+                      width="17"
+                      height="17"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+                      <circle cx="9" cy="7" r="4" />
+                      <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+                      <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+                    </svg>
+                    {renamingWsKey === g.key ? (
+                      <input
+                        className="ws-rename-input"
+                        dir={dir}
+                        autoFocus
+                        value={wsRenameValue}
+                        onChange={(e) => setWsRenameValue(e.target.value)}
+                        onBlur={commitWsRename}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") commitWsRename();
+                          else if (e.key === "Escape") {
+                            setRenamingWsKey(null);
+                            setWsRenameValue("");
+                          }
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      />
+                    ) : (
+                      <span className="sidebar-group-label" dir={detectDir(g.label)}>{g.label}</span>
+                    )}
+                    {renderBadges(g)}
+                  </button>
+                  <div className="sidebar-group-actions">
+                    {renderNewChatBtn(g)}
+                  </div>
+                  {wsMenuOpenKey === g.key && wsMenuPos && renderWsMenu(g, "row", wsMenuPos)}
+                </div>
+              </div>
+            );
+            })}
+              </div>
+            )}
+            </>
+            );
+          })()}
         </div>
       )}
 

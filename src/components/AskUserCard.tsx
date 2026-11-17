@@ -84,10 +84,35 @@ export function AskUserCard({
     }
     return typeof s.activeChatId === "string" ? s.activeChatId : undefined;
   });
-  const isActive = useStore((s) => (req?.id ? s.chats.some((c) => c.pendingAsk?.id === req.id) : false));
+  // The parent passes `req` from a ONE-SHOT useStore.getState() read taken when
+  // the ask_user tool activity rendered — always BEFORE the `ask` gate event
+  // lands in the store. The message view is memoized on message fields only,
+  // so it never re-renders when chat.pendingAsk flips, and a card that trusts
+  // the prop alone stays disabled until a remount (the "switch chats away and
+  // back" workaround). Bind the owner chat's pendingAsk reactively instead:
+  // opening the gate (or any tick patch) re-renders the card in place. An
+  // ANSWERED activity never binds — a historical card must not adopt a
+  // question that is not its own.
+  const activityAnswered = activity?.status === "done" || activity?.status === "error";
+  const liveReq = useStore((s) => {
+    if (activityAnswered) return null;
+    if (req?.id) {
+      const byAsk = s.chats.find((c) => c.pendingAsk?.id === req.id);
+      if (byAsk) return byAsk.pendingAsk ?? null;
+    }
+    if (messageId) {
+      const byMsg = s.chats.find((c) => c.messages.some((m) => m.id === messageId));
+      return byMsg?.pendingAsk ?? null;
+    }
+    return null;
+  });
+  const effReq = liveReq ?? req;
+  const isLive = live || !!liveReq;
+
+  const isActive = useStore((s) => (effReq?.id ? s.chats.some((c) => c.pendingAsk?.id === effReq.id) : false));
 
   const argSections = coerceSections(activity?.args?.sections);
-  const resolvedReq: AskCardReq | null = req ?? (activity
+  const resolvedReq: AskCardReq | null = effReq ?? (activity
     ? {
         id: "",
         question: String(activity.args?.question ?? ""),
@@ -104,25 +129,25 @@ export function AskUserCard({
   const [localSelected, setLocalSelected] = useState<number[]>(() =>
     initialSelected && initialSelected.length
       ? initialSelected
-      : (req?.selected && req.selected.length ? req.selected : []),
+      : (effReq?.selected && effReq.selected.length ? effReq.selected : []),
   );
   const [localSecSel, setLocalSecSel] = useState<number[][]>(() =>
-    req?.secSelected && req.secSelected.length === sections.length
-      ? req.secSelected
+    effReq?.secSelected && effReq.secSelected.length === sections.length
+      ? effReq.secSelected
       : sections.map(() => []),
   );
   const [localSecOwn, setLocalSecOwn] = useState<boolean[]>(() =>
-    req?.secOwn && req.secOwn.length === sections.length
-      ? req.secOwn
+    effReq?.secOwn && effReq.secOwn.length === sections.length
+      ? effReq.secOwn
       : sections.map(() => false),
   );
   const [localSecFree, setLocalSecFree] = useState<string[]>(() =>
-    req?.secFreeText && req.secFreeText.length === sections.length
-      ? req.secFreeText
+    effReq?.secFreeText && effReq.secFreeText.length === sections.length
+      ? effReq.secFreeText
       : sections.map(() => ""),
   );
-  const [localOwn, setLocalOwn] = useState<boolean>(() => req?.own ?? false);
-  const [localFree, setLocalFree] = useState<string>(() => (initialFreeText ?? req?.freeText ?? ""));
+  const [localOwn, setLocalOwn] = useState<boolean>(() => effReq?.own ?? false);
+  const [localFree, setLocalFree] = useState<string>(() => (initialFreeText ?? effReq?.freeText ?? ""));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const sendingRef = useRef(false);
@@ -143,23 +168,23 @@ export function AskUserCard({
   const showFreeField = multiPart || flatFreeActive;
 
   useEffect(() => {
-    if (req?.selected) setLocalSelected(req.selected);
-  }, [JSON.stringify(req?.selected)]);
+    if (effReq?.selected) setLocalSelected(effReq.selected);
+  }, [JSON.stringify(effReq?.selected)]);
   useEffect(() => {
-    if (req?.secSelected) setLocalSecSel(req.secSelected);
-  }, [JSON.stringify(req?.secSelected)]);
+    if (effReq?.secSelected) setLocalSecSel(effReq.secSelected);
+  }, [JSON.stringify(effReq?.secSelected)]);
   useEffect(() => {
-    if (req?.secOwn) setLocalSecOwn(req.secOwn);
-  }, [JSON.stringify(req?.secOwn)]);
+    if (effReq?.secOwn) setLocalSecOwn(effReq.secOwn);
+  }, [JSON.stringify(effReq?.secOwn)]);
   useEffect(() => {
-    if (req?.secFreeText) setLocalSecFree(req.secFreeText);
-  }, [JSON.stringify(req?.secFreeText)]);
+    if (effReq?.secFreeText) setLocalSecFree(effReq.secFreeText);
+  }, [JSON.stringify(effReq?.secFreeText)]);
   useEffect(() => {
-    if (typeof req?.freeText === "string") setLocalFree(req.freeText);
-  }, [req?.freeText]);
+    if (typeof effReq?.freeText === "string") setLocalFree(effReq.freeText);
+  }, [effReq?.freeText]);
   useEffect(() => {
-    if (typeof req?.own === "boolean") setLocalOwn(req.own);
-  }, [req?.own]);
+    if (typeof effReq?.own === "boolean") setLocalOwn(effReq.own);
+  }, [effReq?.own]);
 
   // Ticking "write my own answer" reveals its field — put the caret there
   // right away. Only on a false→true transition, so a card restored with the
@@ -178,7 +203,7 @@ export function AskUserCard({
     prevSecOwn.current = localSecOwn;
   }, [JSON.stringify(localSecOwn)]);
 
-  const answered = activity?.status === "done" || activity?.status === "error";
+  const answered = activityAnswered;
   // The backend wraps the reply as "The user answered: <text>" — an English
   // prefix that scrambles a Persian line (bidi) and says nothing the card does
   // not already say. Show only the reply itself.
@@ -189,20 +214,25 @@ export function AskUserCard({
     : "";
 
   const persist = (patch: Partial<AskCardReq>) => {
-    if (live && chatId && req) {
-      useStore.getState().setChatPendingAsk(chatId, { ...req, ...patch });
+    if (!chatId || !effReq) return;
+    // Write through only while THIS gate is still the chat's open ask: a stale
+    // card whose gate was answered/stopped elsewhere must not resurrect it by
+    // persisting a tick into a cleared slot.
+    const cur = useStore.getState().chats.find((c) => c.id === chatId)?.pendingAsk;
+    if (cur && cur.id === effReq.id) {
+      useStore.getState().setChatPendingAsk(chatId, { ...cur, ...patch });
     }
   };
 
   const toggle = (i: number) => {
-    if (!isActive && !live) return;
+    if (!isActive && !isLive) return;
     const next = toggleSelected(localSelected, i);
     setLocalSelected(next);
     persist({ selected: next });
   };
 
   const toggleSection = (sec: number, i: number) => {
-    if (!isActive && !live) return;
+    if (!isActive && !isLive) return;
     const next = toggleSectionSelected(localSecSel, sec, i);
     setLocalSecSel(next);
     persist({ secSelected: next });
@@ -210,7 +240,7 @@ export function AskUserCard({
 
   /** Tick/untick the flat card's "write my own answer" option. */
   const toggleOwn = () => {
-    if (!isActive && !live) return;
+    if (!isActive && !isLive) return;
     const next = !localOwn;
     setLocalOwn(next);
     persist({ own: next });
@@ -224,7 +254,7 @@ export function AskUserCard({
   /** Tick/untick one section's "write my own answer" option. The field below it
    *  appears only while the flag is on, and only then does its text count. */
   const toggleSectionOwn = (sec: number) => {
-    if (!isActive && !live) return;
+    if (!isActive && !isLive) return;
     const next = setSectionAt(localSecOwn, sec, !localSecOwn[sec], false);
     setLocalSecOwn(next);
     persist({ secOwn: next });
@@ -238,6 +268,10 @@ export function AskUserCard({
 
   const submit = async () => {
     if (sendingRef.current) return;
+    // A card with no open gate (historical/interrupted) must not submit —
+    // with no pendingId it would "succeed" while silently CLEARING the chat's
+    // real pendingAsk, killing an unrelated open question.
+    if (!isLive && !isActive) return;
     // Multi-part: one line per section, free text trails as a final line.
     // Flat: labels first, free text last (unchanged behavior).
     const answer = multiPart
@@ -253,7 +287,14 @@ export function AskUserCard({
     try {
       const ok = pendingId ? await respondAsk(pendingId, answer) : true;
       if (ok) {
-        if (chatId) useStore.getState().setChatPendingAsk(chatId, null);
+        // Clear only if THIS gate is still the chat's open ask — a late
+        // response racing a newer gate must not clear the newer one.
+        const cur = chatId
+          ? useStore.getState().chats.find((c) => c.id === chatId)?.pendingAsk
+          : null;
+        if (chatId && (!cur || cur.id === pendingId)) {
+          useStore.getState().setChatPendingAsk(chatId, null);
+        }
       } else {
         setError(fa ? "ارسال نشد. دوباره تلاش کنید." : "Failed to send. Try again.");
       }
@@ -321,7 +362,7 @@ export function AskUserCard({
                       aria-checked={checked}
                       className={`ask-option${checked ? " selected" : ""}`}
                       onClick={() => toggleSection(si, oi)}
-                      disabled={!isActive && !live}
+                      disabled={!isActive && !isLive}
                     >
                       <span className="ask-option-mark" aria-hidden>
                         {checked ? "☑" : "☐"}
@@ -342,7 +383,7 @@ export function AskUserCard({
                 aria-checked={!!localSecOwn[si]}
                 className={`ask-option ask-option-own${localSecOwn[si] ? " selected" : ""}`}
                 onClick={() => toggleSectionOwn(si)}
-                disabled={!isActive && !live}
+                disabled={!isActive && !isLive}
               >
                 <span className="ask-option-mark" aria-hidden>
                   {localSecOwn[si] ? "☑" : "☐"}
@@ -363,7 +404,7 @@ export function AskUserCard({
                   placeholder={fa ? "پاسخ خود را بنویسید…" : "Type your answer…"}
                   onChange={(e) => changeSectionFree(si, e.target.value)}
                   onKeyDown={handleKey}
-                  disabled={!isActive && !live}
+                  disabled={!isActive && !isLive}
                   aria-label={fa ? `پاسخ شما برای ${sec.title}` : `Your answer for ${sec.title}`}
                 />
               )}
@@ -383,7 +424,7 @@ export function AskUserCard({
                   aria-checked={checked}
                   className={`ask-option${checked ? " selected" : ""}`}
                   onClick={() => toggle(i)}
-                  disabled={!isActive && !live}
+                  disabled={!isActive && !isLive}
                 >
                   <span className="ask-option-mark" aria-hidden>
                     {checked ? "☑" : "☐"}
@@ -404,7 +445,7 @@ export function AskUserCard({
               aria-checked={localOwn}
               className={`ask-option ask-option-own${localOwn ? " selected" : ""}`}
               onClick={toggleOwn}
-              disabled={!isActive && !live}
+              disabled={!isActive && !isLive}
             >
               <span className="ask-option-mark" aria-hidden>
                 {localOwn ? "☑" : "☐"}
@@ -440,7 +481,7 @@ export function AskUserCard({
               className="ask-input"
               ref={freeRef}
               rows={2}
-              autoFocus={live}
+              autoFocus={isLive}
               dir={detectDir(localFree) === "rtl" || fa ? "rtl" : "ltr"}
               value={localFree}
               placeholder={
@@ -454,7 +495,7 @@ export function AskUserCard({
               }
               onChange={(e) => changeFree(e.target.value)}
               onKeyDown={handleKey}
-              disabled={!isActive && !live}
+              disabled={!isActive && !isLive}
             />
           </div>
           )}

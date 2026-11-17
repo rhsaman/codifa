@@ -9,6 +9,11 @@
 
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Uniqueness counter for minted `tg-…` ids: timestamp alone collides when
+/// two users message in the same millisecond (a merged-conversations bug).
+static TG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::plans::workspace_slug_for_root;
 
@@ -49,7 +54,11 @@ pub fn create(
     mode: &str,
 ) -> Value {
     let ts = now_ms();
-    let id = format!("tg-{ts:x}-{:04x}", ts % 0xffff);
+    // Timestamp + process-wide counter: two users messaging in the same
+    // millisecond must never mint the same chat id (a collision would merge
+    // their conversations).
+    let seq = TG_SEQ.fetch_add(1, Ordering::SeqCst);
+    let id = format!("tg-{ts:x}-{seq:05x}");
     let owner = if user_id.trim().is_empty() {
         crate::db::default_user_id(data_root).unwrap_or_default()
     } else {

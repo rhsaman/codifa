@@ -45,7 +45,7 @@ import { ensureSidecar, peekSidecarUrl } from "../lib/api";
 import { FileChip, openWorkspaceFile } from "./FileIcon";
 import { createPortal } from "react-dom";
 import { commentFileSelection } from "../lib/fileComments";
-import { toWorkspacePath } from "../lib/fileTree";
+import { toWorkspacePath, displayToolPath } from "../lib/fileTree";
 import { selectionBarPos } from "../lib/selectionBar";
 import { bareToolName, mcpServerOf } from "../lib/mcpTools";
 import { diffPopupPos, type DiffPopPos } from "../lib/hoverCardPos";
@@ -312,8 +312,11 @@ export const ToolCallView = memo(function ToolCallView({
                 className="tool-file"
                 title={writeMore ? writeTargets.join("\n") : writePath}
               >
+                {/* Root-relative inside the workspace, full path outside it —
+                    the basename hid where an out-of-tree write landed. The
+                    title keeps the RAW path: what the Review panel resolves. */}
                 <span className="tool-file-name" dir="ltr">
-                  {writePath.split("/").pop() ?? writePath}
+                  {displayToolPath(root, writePath)}
                 </span>
               </span>
               {writeMore > 0 && (
@@ -347,10 +350,10 @@ export const ToolCallView = memo(function ToolCallView({
           </span>
         )}
         {activity.args && activity.args.path !== undefined && !isWrite && (
-          <ToolPathSpan path={String(activity.args.path)} />
+          <ToolPathSpan path={String(activity.args.path)} root={root} />
         )}
         {activity.args && activity.args.filePath !== undefined && !isWrite && (
-          <ToolPathSpan path={String(activity.args.filePath)} />
+          <ToolPathSpan path={String(activity.args.filePath)} root={root} />
         )}
         {activity.args &&
           activity.args.filePath !== undefined &&
@@ -412,7 +415,7 @@ export const ToolCallView = memo(function ToolCallView({
         {readPaths.length > 0 && (
           <>
             {readPaths.slice(0, 2).map((p, i) => (
-              <ToolPathSpan key={i} path={p} />
+              <ToolPathSpan key={i} path={p} root={root} />
             ))}
             {readPaths.length > 2 && (
               <span className="tool-path tool-more">

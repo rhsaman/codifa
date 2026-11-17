@@ -1,5 +1,28 @@
     use super::*;
 
+    /// The bundle layout: a macOS `.app` keeps resources under
+    /// `Contents/Resources`, other platforms next to the executable. Both are
+    /// searched so a shipped converter is always found (a dev build additionally
+    /// looks in the source tree, see `DEV_BIN_DIR`).
+    #[test]
+    fn the_bundled_binary_dirs_follow_the_packaged_layout() {
+        let mac = Path::new("/Applications/Codifa.app/Contents/MacOS/codifa");
+        let dirs = bin_dirs_for(mac);
+        assert!(
+            dirs.contains(&PathBuf::from("/Applications/Codifa.app/Contents/Resources/bin")),
+            "a macOS bundle keeps resources under Contents/Resources: {dirs:?}"
+        );
+        assert!(
+            dirs.contains(&PathBuf::from("/Applications/Codifa.app/Contents/MacOS/bin")),
+            "a Windows/Linux build keeps them next to the executable: {dirs:?}"
+        );
+
+        let linux = Path::new("/opt/codifa/codifa");
+        let dirs = bin_dirs_for(linux);
+        assert!(dirs.contains(&PathBuf::from("/opt/codifa/bin")), "{dirs:?}");
+        assert!(dirs.contains(&PathBuf::from("/opt/Resources/bin")), "{dirs:?}");
+    }
+
     /// Output names land in `media/`, carry the operation kind and a unique
     /// tag, and reuse the caller's stem — two trims of one clip cannot
     /// overwrite each other.

@@ -16,9 +16,11 @@ export type OtherSlot = (typeof OTHER_SLOTS)[number]
 
 /** The tool slots that can carry their own fallback list, expressed with the
  *  REAL stored keys: the "Other" row writes `compact` / `web` / `title`
- *  together, exactly like `OTHER_SLOTS`. Mirrors the slot names the Rust side
- *  reads in `tool_fallbacks`. */
-export const TOOL_FALLBACK_SLOTS = ['explore', 'vision', 'schedule', ...OTHER_SLOTS] as const
+ *  together, exactly like `OTHER_SLOTS`. `support` is the customer-support
+ *  agent's model (Settings → Social turns run on the chat's pinned model when
+ *  one exists, else THIS slot). Mirrors the slot names the Rust side reads in
+ *  `tool_fallbacks`. */
+export const TOOL_FALLBACK_SLOTS = ['explore', 'vision', 'schedule', 'support', ...OTHER_SLOTS] as const
 
 /** The wire shape for the per-tool fallback map: slot name →
  *  `["providerId/model", …]`, in list order. Rows without a provider id (or

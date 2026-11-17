@@ -287,6 +287,49 @@ console.log('4) a steer no step could carry is handed back, not erased:')
   )
 }
 
+// A turn the user stopped mid-stream used to leave NO failure marker on the
+// assistant bubble: `findFailedAssistant` found nothing, so Retry took the
+// truncate-and-restart branch — deleting the bubble and with it the turn's
+// `usage` (the context meter collapsed) and its tool timeline (every finished
+// step was redone). The Stop branch must mark the bubble interrupted so Retry
+// RESUMES it, and the backend must keep its interrupted-turn checkpoint across
+// an abort so the resume has something to continue from.
+console.log('5) a mid-turn Stop resumes instead of truncating:')
+{
+  const chatSrc = await readModuleSrc('src/components/Chat')
+  const agentSrc = await readModuleSrc('src-tauri/src/agent')
+  check(
+    'the Stop branch marks the bubble interrupted',
+    /AbortError"\)\s*\{[\s\S]{0,1400}?interrupted: true/.test(chatSrc),
+  )
+  check(
+    'the resume path is what a marked bubble takes (planRetry banner semantics)',
+    chatSrc.includes('planRetry(ch.messages, userMsg.id, "banner")'),
+  )
+  // The checkpoint may only be dropped when the turn really finished (or when
+  // the caller asked for a fresh turn) — never on cancel/timeout, or a Stop
+  // would take the resume state with it.
+  //
+  // The check has to name BOTH clear paths: `cp.clear()` was the only one it
+  // looked for, so a `clear_turn_checkpoint(...)` sitting right behind the
+  // cancel branch (the real bug — every Stop and every provider error wiped the
+  // snapshot, so Retry rebuilt the turn from the flat `history` and the context
+  // visibly shrank) slipped through green.
+  check(
+    'an aborted turn keeps its checkpoint',
+    !/cancel\.load\([\s\S]{0,400}?clear_turn_checkpoint\(/.test(agentSrc) &&
+      !/cancel\.load\([\s\S]{0,400}?cp\.clear\(\)/.test(agentSrc),
+  )
+  check(
+    'a failed provider call keeps its checkpoint for the retry',
+    !/run_stop_hooks\(&hooks, emit\);\s*\n\s*clear_turn_checkpoint\(/.test(agentSrc),
+  )
+  check(
+    'a restart request clears the stale checkpoint',
+    agentSrc.includes('if req.restart {'),
+  )
+}
+
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`)
   process.exit(1)

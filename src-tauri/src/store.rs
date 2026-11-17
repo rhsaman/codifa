@@ -178,6 +178,8 @@ pub const MACHINE_KEYS: &[&str] = &[
     "deleted_providers",
     // The bot token/config belongs to the machine, not to a user's desk.
     "telegram",
+    // The Social support bots (customer-facing; social.rs).
+    "social",
     // The data root location itself and the store's own schema version.
     "dataPath",
     // Where backups go: the backup is machine-wide (every desk's data), so
@@ -545,6 +547,16 @@ pub fn merged_settings(
     merged
 }
 
+/// The merged settings view WITH provider secrets decrypted — what every
+/// turn-assembling caller (Telegram/Social workers, scheduler) actually needs.
+/// One helper instead of each caller re-pairing `merged_settings` with
+/// `decrypt_provider_secrets`.
+pub fn merged_desk_settings(data_root: &Path, desk: &str) -> Value {
+    let mut settings = Value::Object(merged_settings(data_root, Some(desk)));
+    crate::secrets::decrypt_provider_secrets(&mut settings);
+    settings
+}
+
 #[tauri::command]
 pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
     tauri::async_runtime::spawn_blocking(move || {
@@ -647,18 +659,56 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                             .collect()
                     })
                     .unwrap_or_default();
-                match crate::db::delete_chats(&data_root, &ids, &fallback_user(&data_root)) {
-                    Ok(removed) => {
-                        // Same cascade as `save_state`'s delete branch:
-                        // traces, checkpoints, media, artifacts and plans all
-                        // die with the chat, not just its rows.
-                        for id in &removed {
-                            crate::appstate::cleanup_deleted_chat(&data_root, id);
-                        }
+                // Same cascade as `save_state`'s delete branch: traces,
+                // turn checkpoints, media, artifacts, plans and the
+                // transcript-referenced uploads/media files all die with the
+                // chat, not just its rows.
+                let removed = crate::appstate::delete_chats_full(
+                    &data_root,
+                    &ids,
+                    &fallback_user(&data_root),
+                );
+                for id in &removed {
+                    // A deleted Telegram chat must not keep the link
+                    // pointing at it: the bot's next message would
+                    // append into a dead id and silently vanish until
+                    // `/new`. Clearing the pointer makes the worker
+                    // mint a fresh chat instead.
+                    if id.starts_with("tg-") {
+                        crate::telegram::links::clear_chat_for_app_chat(&data_root, id);
                     }
-                    Err(e) => eprintln!("[store] chat delete failed: {e}"),
                 }
                 map.insert("deleted_chats".to_string(), value);
+            } else if key == "deleted_workspaces" {
+                // A workspace delete cascades too: its plan tree (once no
+                // chat leaf is left) and its vector-db index die with it, and
+                // the chats it tombstoned get a final sweep — the two writes
+                // of one persist batch can land in either order, so the
+                // workspace branch is what guarantees a chat deleted with its
+                // workspace never leaves rows or files behind.
+                let data_root = get_data_root(&app);
+                let roots: Vec<String> = value
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                // Only TOMBSTONED chats under the root may die: a workspace
+                // RENAME reports its old root here too, and a rename keeps
+                // its (re-rooted, never-tombstoned) chats.
+                let tombstones: Vec<String> = map
+                    .get("deleted_chats")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                crate::appstate::purge_workspaces(&data_root, &roots, &tombstones);
+                map.insert("deleted_workspaces".to_string(), value);
             } else {
                 // Tombstone keys and any other store keys are stored verbatim
                 // so the next write can consult them.

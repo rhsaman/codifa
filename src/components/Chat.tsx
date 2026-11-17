@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 import { RangeSlider } from "./RangeSlider";
 import { SelectionToolbar, useFloatingSelection } from "./SelectionToolbar";
 import { APP_DIR, getActiveProvider, getChatProvider, ensureChatHydrated, ensureChatTail, loadEarlierChatMessages, lspStatusFromEvent, providerApiKeys, sanitizeImageDataUrl, trimChatBodyWindow, useStore } from "../lib/store";
+import type { CustomSubagent } from "../types";
 import { api } from "../lib/fs";
 import { useVimScroll } from "../lib/useVimScroll";
 import { shouldEnterInsert, shouldLeaveInsert } from "../lib/chatNormalMode";
@@ -38,6 +39,8 @@ import {
   bottomAnchoredByUsage,
   slashBody,
   SUBCOMMANDS,
+  argOffersValues,
+  valueKindAt,
   slashCaretAt,
   slashFlagAt,
   commandFlags,
@@ -216,6 +219,7 @@ import {
   classifyScrollEvent,
   atBottomScrollPos,
   scrollPosForFlush,
+  planScrollReveal,
   messageFingerprint,
   shouldLandOnLatest,
   scrollMatchesPin,
@@ -252,12 +256,14 @@ import { FileIcon } from "./FileIcon";
 import { ModeIcon } from "./ModeIcon";
 import { ModeSelect } from "./ModeSelect";
 import { LiveVoiceBar } from "./LiveVoiceBar";
+import { TtsPlayerBar } from "./TtsPlayerBar";
 import { ProviderModelSelect } from "./ProviderModelSelect";
 import { ToolCallView } from "./ToolCallView";
-import { isDelegationTool, subagentDisplayName } from "./toolcall/naming";
+import { isDelegationTool } from "./toolcall/naming";
 import { BalanceChip } from "./BalanceChip";
 import { ChatFindBar } from "./ChatFindBar";
 import { visibleChatMessages } from "../lib/compactDedupe";
+import { footerStatusTargetId } from "../lib/footerStatusTarget";
 import { isFileDrag } from "../lib/fileDrag";
 import { useViewerTabs } from "../lib/viewerTabs";
 
@@ -267,6 +273,7 @@ import { useViewerTabs } from "../lib/viewerTabs";
 // through verbatim as planner revision feedback.
 import { LocalLiveSession, isHallucinatedTranscript, liveEditDelta, releaseWarmLiveMic, sanitizeLocalTranscript } from "../lib/localLive";
 import { analyzeClip16k, normalizeTranscript, resolveSttLanguage, sttChainError } from "../lib/stt";
+import { NOT_HEARD_NOTICE, NOT_HEARD_NOTICE_WITH_MODEL_HINT } from "../lib/voiceNotices";
 import { isHtmlTranscriptJunk, LiveVoiceSession, sanitizeTranscriptText } from "../lib/realtimeLive";
 import { buildRealtimeTarget, finalizeLiveTranscript, mergeLiveTranscript, resolveLiveMode } from "../lib/liveSession";
 import { buildLiveSpeakSuffix } from "../lib/livePrompt";
@@ -912,9 +919,20 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       load('plugin', async () => {
         const plugins = await listPlugins();
         if (Array.isArray(plugins)) {
-          // The repo a bundle came from is the only install history kept.
+          // Every install source the app already knows: the repos installed
+          // bundles came from, plus the marketplaces the user added — those are
+          // exactly what `/plugin install` and `/plugin marketplace add` take as
+          // their third word, so the popup suggests them instead of asking the
+          // user to recall an `owner/repo`.
+          const known = useStore
+            .getState()
+            .marketplaces.map((m) => m.repo.trim())
+            .filter(Boolean);
           next.repo = Array.from(
-            new Set(plugins.map((p) => p.source).filter((s): s is string => !!s)),
+            new Set([
+              ...plugins.map((p) => p.source).filter((s): s is string => !!s),
+              ...known,
+            ]),
           );
           // Slug → folder, for `/plugin update <slug>` opening a session.
           cmdArgDirsRef.current.plugin = Object.fromEntries(
@@ -944,6 +962,18 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           tasks.map((t) => [t.id, t.name ? (t.enabled ? t.name : `${t.name} (paused)`) : t.id]),
         );
         return tasks.map((t) => t.id);
+      }),
+      // Sub-agents are local settings, not a service: read the same rows the
+      // Settings tab edits, so `/subagent update <id>` completes real ids with
+      // no extra endpoint and no second source of truth.
+      load('subagent', async () => {
+        const rows = useStore.getState().customSubagents ?? [];
+        // Ids are what a pick INSERTS (`manage_subagent` resolves them); the
+        // NAME is what the row shows, the same split the task list uses.
+        cmdArgLabelsRef.current.subagent = Object.fromEntries(
+          rows.map((r) => [r.id, r.name && r.name !== r.id ? `${r.name} (${r.id})` : r.id]),
+        );
+        return rows.map((r) => r.id);
       }),
     ]);
     cmdArgValuesRef.current = next;
@@ -1168,11 +1198,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     }
     const sub = (SUBCOMMANDS[verb] ?? []).find((s) => s.name === (caret.prev[1] ?? ""));
     if (!sub) return [];
-    const kind: CmdArg | undefined = caret.index === 2 ? sub.arg : sub.rest;
-    // `url` is an install address typed WHOLE — the value list cannot hold the
-    // address the user is about to paste, so its level opens no menu and Enter
-    // submits the line instead of being swallowed by a row pick.
-    if (!kind || kind === "free" || kind === "url") return [];
+    // Every word that names something real offers its list; only `free` prose
+    // opens no menu. A landed list with no match returns no rows at all, so the
+    // popup closes instead of parking an info row on the input.
+    const kind: CmdArg | undefined = valueKindAt(caret.prev, caret.index);
+    if (!kind || !argOffersValues(kind)) return [];
     // Schedule tasks list their REAL rows here: the label is the human name
     // (paused marked), the inserted token is the id the update/run/remove
     // executors and the tool call resolve — a name would not survive them.
@@ -1183,14 +1213,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         label: labels[id] ?? id,
       }));
       if (tasks.length === 0) {
-        return [
-          {
-            key: `ensure:${verb}`,
-            label: cmdArgLoaded ? "No scheduled tasks" : "Loading…",
-            hint: verb,
-            insert: "",
-          },
-        ];
+        // A landed empty list has nothing to SUGGEST, so it returns no rows and
+        // the popup stays closed instead of parking an info row on the input.
+        return cmdArgLoaded
+          ? []
+          : [{ key: `ensure:${verb}`, label: "Loading…", hint: verb, insert: "" }];
       }
       // Tasks sort by recent USE too — the key is the full `verb sub id` path
       // a pick or a hand-typed run records — then reversed table order.
@@ -1207,23 +1234,34 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         (r) => `${verb} ${caret.prev[1] ?? ""} ${r.insert}`,
       );
     }
-    const values = (kind === "repo" ? cmdArgValues.repo : cmdArgValues[verb]) ?? [];
+    // `url` is the same install source `repo` is (`/plugin install`,
+    // `/plugin marketplace add`), so both read the repo list.
+    const values =
+      (kind === "repo" || kind === "url" ? cmdArgValues.repo : cmdArgValues[verb]) ?? [];
     // The lists load lazily and the menu opens the moment the level does, so an
     // EMPTY map here usually means "still fetching", not "nothing installed" —
     // an info row replaces the old "No matching commands" flash.
     if (values.length === 0) {
-      return [{ key: `ensure:${verb}`, label: "Loading…", hint: verb, insert: "" }];
+      // Still fetching: a row says something is coming. A list that has LANDED
+      // and is genuinely empty has nothing to offer, so the level returns no
+      // rows at all and the popup closes instead of parking a spinner — or an
+      // empty "No matching commands" box — on the input.
+      return cmdArgLoaded
+        ? []
+        : [{ key: `ensure:${verb}`, label: "Loading…", hint: verb, insert: "" }];
     }
     // `rankMatches` already drops what does not match, so a plain `includes`
-    // pre-filter here would throw a typo away before the fuzzy metric saw it.
-    // Recent-use sort like every other level: the key is the `verb sub value`
-    // path a pick or a hand-typed line records.
+    // pre-filter here would throw a typo away before the fuzzy metric saw it —
+    // and an empty result is exactly what closes the popup.
+    // A list with human labels (sub-agents) is ranked and shown by its LABEL
+    // while still inserting the token the executors and the tool resolve.
+    const labels = cmdArgLabelsRef.current[verb] ?? {};
     return bottomAnchoredByUsage(
-      rankMatches(values, caret.word, (v) => v)
+      rankMatches(values, caret.word, (v) => labels[v] ?? v)
         .map((v) => ({
           key: `val:${kind}:${v}`,
-          label: v,
-          hint: kind === "repo" ? "repo" : verb,
+          label: labels[v] ?? v,
+          hint: kind === "repo" || kind === "url" ? "repo" : verb,
           insert: v,
         }))
         .reverse(),
@@ -2427,6 +2465,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     }
     const el = scrollRef.current;
     if (!el) return;
+    // A window hidden by another window's fullscreen (display:none) measures
+    // 0x0 with scrollTop 0, which computeScrollPos reads as "at the bottom".
+    // A capture that runs while hidden (a still-pending frame, or the
+    // coder:flush-ui flush on quit/unload) would overwrite the saved viewport
+    // with atBottom.
+    if (el.clientHeight === 0 || el.clientWidth === 0) return;
     const pos = computeScrollPos(el);
     if (pos) lastScrollPosRef.current = pos;
   };
@@ -2496,6 +2540,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   const onChatScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    // Hidden (display:none — window fullscreen hides the sibling windows): the
+    // box is 0x0 and the browser has reset scrollTop to 0, so this is not a
+    // user scroll. isAtBottom reads "at bottom" for an empty box and would
+    // pin the chat and overwrite its saved viewport.
+    if (el.clientHeight === 0 || el.clientWidth === 0) return;
     // If the user scrolls away from the position the restore set, stop
     // re-anchoring (the restore is only for the initial viewport).
     // A programmatic re-anchor (the restore itself re-setting scrollTop as
@@ -2607,7 +2656,105 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     const el = scrollRef.current;
     const content = el?.firstElementChild;
     if (!el) return;
+    // Last observed box of the scroller. A window hidden by fullscreen
+    // (display:none) loses its scrollTop (reset to 0), and maximize/restore
+    // re-wraps the transcript at a new width — in both cases the raw scrollTop
+    // no longer points at what the user was reading. Snapshot the anchor at
+    // hide time (the last moment it is meaningful) and re-restore it on
+    // reveal; a pure width change keeps the last-capture re-anchor below.
+    let lastBox: { w: number; h: number } | null = null;
+    // Pre-hide viewport snapshot, captured in the same RO callback that first
+    // reports the 0x0 box. `lastScrollPosRef` is still unpoisoned at that
+    // moment (no scroll event can fire for a hidden box), while by reveal time
+    // the engine may have fired a reset scroll event that captured scrollTop 0
+    // as a fake "user scroll" — so the reveal must restore from the snapshot,
+    // never from a fresh capture.
+    let hiddenPinned = false;
+    let hiddenPos: { id: string; offset: number; atBottom: boolean } | null = null;
+    /** Re-restore the pre-hide viewport once the box is visible again.
+     *  Returns false only for the pinned-at-hide case (nothing to restore —
+     *  the caller falls through to the re-pin logic). */
+    const restoreAfterReveal = () => {
+      const storePos = chatIdRef.current
+        ? (useStore.getState().chats.find((c) => c.id === chatIdRef.current)?.scrollPos ?? null)
+        : null;
+      const plan = planScrollReveal({ hiddenPinned, hiddenPos, storePos });
+      if (plan.pinBack) {
+        // Pinned at hide: re-assert the pin (a reset scroll event fired at
+        // reveal can flip the flag off) and let the pin logic below re-anchor
+        // to the newest messages.
+        stickToBottom.current = true;
+        return false;
+      }
+      const target = plan.target;
+      if (target) {
+        const a = el.querySelector<HTMLElement>(`[data-msg-id="${target.id}"]`);
+        if (a) {
+          // Anchor still rendered: re-anchor right here, before paint — no
+          // flash of the wrong viewport. The offset was captured at hide time
+          // at the same pane width (fullscreen only hides siblings; their
+          // share is unchanged on reveal), so it stays exact even though
+          // messages streamed in BELOW the anchor while hidden.
+          const cRect = el.getBoundingClientRect();
+          const aRect = a.getBoundingClientRect();
+          const desired = el.scrollTop + (aRect.top - cRect.top - target.offset);
+          if (Math.abs(desired - el.scrollTop) > 1) setProgrammaticScroll(el, desired);
+          // Keep the settle re-anchoring active while content stabilizes.
+          restoreTargetRef.current = { id: target.id, offset: target.offset };
+          lastScrollPosRef.current = target;
+          stickToBottom.current = false;
+          return true;
+        }
+      }
+      // No anchor, or it was paged out of the rendered window while hidden
+      // (the inactive trim fired 1.5s after the hide, or streaming pushed the
+      // kept tail past the anchor): re-run the standard restore pipeline — the
+      // same one used on mount and chat switch. It grows the rendered window
+      // to include the anchor and re-anchors as content settles, or pins to
+      // the bottom for an atBottom/no-anchor snapshot.
+      stickToBottom.current = !target || target.atBottom;
+      initialScrollPosRef.current = target ?? null;
+      lastScrollPosRef.current = target ?? null;
+      restoreTargetRef.current = null;
+      restoredRef.current = false;
+      setRestoreTick((t) => t + 1);
+      return true;
+    };
     const reconcile = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      const prevBox = lastBox;
+      lastBox = { w, h };
+      if (w === 0 || h === 0) {
+        // Hiding (fullscreen toggle / drag vacate / minimize): measurements
+        // are destroyed here, but no scroll event can have fired for the
+        // hidden box yet — snapshot the live anchor and pin flag for the
+        // reveal below. Only on a visible→hidden transition: a panel that
+        // mounted already hidden has nothing to snapshot.
+        if (prevBox && prevBox.w > 0 && prevBox.h > 0) {
+          hiddenPinned = stickToBottom.current;
+          hiddenPos = lastScrollPosRef.current;
+        }
+        return;
+      }
+      if (prevBox && (prevBox.w === 0 || prevBox.h === 0)) {
+        // Became visible again after being hidden (window fullscreen toggle,
+        // drag vacate, minimize restore): the browser reset scrollTop while
+        // the box was hidden, so the raw offset no longer points at what the
+        // user was reading — restore the pre-hide snapshot.
+        if (restoreAfterReveal()) return;
+        // pinBack: fall through to the re-pin logic below.
+      } else if (
+        prevBox &&
+        prevBox.w !== w &&
+        !stickToBottom.current &&
+        !restoreTargetRef.current
+      ) {
+        const saved = lastScrollPosRef.current;
+        if (saved && !saved.atBottom && saved.id) {
+          restoreTargetRef.current = { id: saved.id, offset: saved.offset };
+        }
+      }
       // While restoring a saved viewport, re-anchor to it on every content
       // resize — images and code blocks settle after mount, so the anchor's
       // real position only stabilizes over time.
@@ -2631,7 +2778,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         restoreTargetRef.current = null;
         const atBottom = isAtBottom(el);
         if (atBottom) recordAtBottom();
-        else stickToBottom.current = false;
+        else {
+          stickToBottom.current = false;
+          // Seed the saved anchor with the restored viewport: a window the user
+          // never scrolled would otherwise have none to re-anchor to after a
+          // fullscreen hide/show.
+          syncScrollPos();
+        }
         const jumpVisible = distanceFromBottom(el) > jumpThresholdRef.current;
         setShowJump((prev) => (prev === jumpVisible ? prev : jumpVisible));
         return;
@@ -2789,6 +2942,27 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         (m) => Math.min(m.content?.length ?? 0, RENDER_CAP),
       ).length;
       if (mounted >= visible.length) return;
+      // An unpinned panel may be sitting in history this trim would delete.
+      // An INACTIVE panel trims unconditionally (shouldTrimMountedWindow), and
+      // a window fullscreen makes every other window inactive AND hidden: the
+      // message the user left off at would be unmounted and nothing re-restores
+      // it on return (restoredRef only resets on a chat switch). Trim such a
+      // panel only when its saved anchor survives in the tail that is kept; the
+      // anchor re-anchor in the resize reconcile then restores the exact spot.
+      if (!stickToBottom.current) {
+        const pos = lastScrollPosRef.current;
+        if (!pos) return;
+        if (!pos.atBottom) {
+          const kept = sliceWindow(
+            visible,
+            MSG_PAGE,
+            windowBudget(MSG_PAGE, MSG_PAGE),
+            MSG_WINDOW_MIN_KEEP,
+            (m) => Math.min(m.content?.length ?? 0, RENDER_CAP),
+          );
+          if (!kept.some((m) => m.id === pos.id)) return;
+        }
+      }
       prependAnchorRef.current = el.scrollHeight;
       setMsgLimit(MSG_PAGE);
     }, TRANSCRIPT_TRIM_DELAY_MS);
@@ -4005,6 +4179,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       plugins?: string[]
       restart?: boolean
       liveSuffix?: string
+      /** `/subagent` granted the authoring actions of `manage_subagent` for
+       *  this turn; every other caller leaves it unset. */
+      allowSubagents?: boolean
     },
     forChatId?: string,
   ) => {
@@ -4158,6 +4335,22 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           }
         }
       }
+    }
+    // Creating, editing or deleting a SUB-AGENT is `/subagent`'s work alone.
+    // Unlike the plugin gate above there is no phrasing heuristic here: prose
+    // that merely mentions sub-agents must not hand the agent the store, so the
+    // flag either arrives from the command or is inherited from one still in
+    // the recent history (a follow-up "ادامه بده" finishes the job it started).
+    let allowSubagents = overrides?.allowSubagents === true;
+    if (!allowSubagents) {
+      allowSubagents = chat.messages
+        .slice(-6)
+        .some(
+          (m) =>
+            m.role === "user" &&
+            !!m.content &&
+            /^\s*\/subagent\b/i.test(m.content),
+        );
     }
     // While the edit badge is open, the turn is rooted at the pinned folder
     // (the updated plugin/skill/connector/artifact's own directory) instead of
@@ -5312,8 +5505,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // bar hitting 100% already says it finished, and the transcript shows
           // the resulting CONTEXT SUMMARY card. Storing a notice here made the
           // success path leave a row behind that then had to fade out.
-          // Queued messages during compact are delivered only after compact ends.
-          // Epoch-guarded so an explicit Stop drops the drain.
+          // Mid-turn auto-compact lands while THIS turn is still streaming, so
+          // this drain usually no-ops: sendQueuedNext refuses live turns (its
+          // send would be dropped by the single-flight guard AFTER the item was
+          // already marked sent — the exact way compaction used to swallow
+          // queued messages). The item waits for the turn-end drain; this
+          // schedule only wins the race where the turn ends between the event
+          // and this macrotask. Epoch-guarded so an explicit Stop drops it.
           autoRetryFor(chat.id).schedule(0, () => {
             if (!sendPendingSteerNext(chat.id)) sendQueuedNext(chat.id);
           });
@@ -5333,11 +5531,23 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             event.reason ||
             "Automatic compaction failed — nothing was deleted.",
           );
-        // Drain the queue even on compact failure so no user message is lost.
-        // Epoch-guarded so an explicit Stop drops the drain.
+        // Drain the queue even on compact failure so no user message is lost —
+        // but a failed auto-compact still leaves THIS turn streaming, and
+        // sendQueuedNext refuses live turns (see the success path above): the
+        // queued item stays queued for the turn-end drain instead of being
+        // marked sent into a dropped send. Epoch-guarded so an explicit Stop
+        // drops the drain.
         autoRetryFor(chat.id).schedule(0, () => {
           if (!sendPendingSteerNext(chat.id)) sendQueuedNext(chat.id);
         });
+      } else if (event.kind === "subagents") {
+        // `manage_subagent` changed the list: adopt the rows the backend wrote
+        // so Settings → Sub-agents (and the palette's id list) match the disk
+        // without a reload. The built-ins are re-added by the setter.
+        const rows = event.items;
+        if (Array.isArray(rows)) {
+          useStore.getState().setCustomSubagents(rows as unknown as CustomSubagent[]);
+        }
       } else if (event.kind === "plan") {
         // Backend emits the authoritative merged checklist (preserves completed,
         // handles steer edits/removals). Replace — never merge stale extras back.
@@ -5708,12 +5918,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             : typeof (event as { stage?: unknown }).stage === "string"
               ? String((event as { stage?: unknown }).stage).slice(0, 120)
               : "Working";
-        // A delegation status carries the raw tool name (`agent__browser`).
-        // Show the sub-agent's own name in the Working pill instead — the
-        // user asked to see WHICH sub-agent is working, not its tool id.
-        const label = isDelegationTool(raw)
-          ? subagentDisplayName(raw, useStore.getState().customSubagents)
-          : raw;
+        // Nothing about a sub-agent rides in the footer: not the delegation
+        // tool name (`agent__browser`), not the stage word `subagent`, and not
+        // the inner events forwarded from its branch (its own tool calls). The
+        // pill reads a plain "Working" while it runs (see ChatMessage), and the
+        // child's steps are already visible on its card in the transcript.
+        const fromSubagent =
+          event.stage === "subagent" ||
+          typeof event.branch === "number" ||
+          isDelegationTool(raw);
+        const label = fromSubagent ? undefined : raw;
         const lsp = lspStatusFromEvent(event as { stage?: string; tool?: string; status?: string; summary?: string; content?: string; language?: string });
         if (lsp) {
           if (lsp.phase === "done" || lsp.phase === "error") {
@@ -5944,6 +6158,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // setting, so every chat in the project switches together.
           runMode: chatRunMode,
           chatId: chat.id,
+          // The turn's STABLE identity, not its prompt: the backend keys the
+          // interrupted-turn checkpoint on it, so a retry (or the resume after a
+          // Stop) restores the exact wire context instead of rebuilding a
+          // smaller one from `history`. `userMsg.id` survives both paths — a
+          // banner resume and a truncate-and-restart reuse the same user bubble.
+          turnId: userMsg.id,
           prompt: activeGoalForSend ? `[Active goal: ${activeGoalForSend.condition}] ${promptWithResume}` : promptWithResume,
           history,
           attachments: atts.map((a) =>
@@ -6013,6 +6233,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           skills: effectiveSkills,
           plugins: effectivePlugins,
           allowCreate,
+          allowSubagents,
           cap: getMode(s.settings, chat.editTarget ? "build" : chat.mode).capabilities,
           // Grants live on TWO levels: the session/composer state (outside
           // switch, folders, the Computer Use switch) AND this chat's
@@ -6075,10 +6296,18 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         handleEvent({ kind: "error", content: (err as Error).message });
         preserveToolActivity();
       } else {
-        // User-initiated Stop: the request was simply cancelled (no
-        // retry/resume loop). Folding the completed tool calls into content is
-        // handled by preserveToolActivity() above so the next turn knows what
-        // was already done.
+        // User-initiated Stop. Mark the bubble INTERRUPTED rather than clean:
+        // with no failure marker `findFailedAssistant` finds nothing, so the
+        // next Retry took the truncate-and-restart branch — deleting this
+        // bubble and, with it, the turn's `usage` (the context meter collapsed)
+        // and the tool timeline (the retry redid finished work). `interrupted`
+        // makes Retry RESUME this same bubble, and the backend then continues
+        // from its interrupted-turn checkpoint. Folding the completed tool
+        // calls into content is handled by preserveToolActivity() above so the
+        // next turn knows what was already done.
+        useStore.getState().updateMessage(assistantMsg.id, {
+          interrupted: true,
+        });
         preserveToolActivity();
       }
     } finally {
@@ -7511,6 +7740,75 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         );
         break;
       }
+      case "/subagent": {
+        // Sub-agents are settings, but their authoring belongs to THIS command
+        // only. `list` runs here (no turn, no tokens); create / update / delete
+        // hand the work to the agent with `allowSubagents`, the ONE flag that
+        // arms the changing actions of `manage_subagent`. An ordinary message
+        // never sets it, so the agent cannot touch the list on its own.
+        if (!ch) break;
+        const rest = v.slice(word.length).trim();
+        const usage =
+          "Usage: `/subagent list`, `/subagent create <description>`, `/subagent update <id> <change>`, `/subagent delete <id>`. Only this command may create, edit or delete a sub-agent.";
+        const [subRaw, ...tail] = rest.split(/\s+/).filter(Boolean);
+        const sub = (subRaw ?? "").toLowerCase();
+        if (!sub) {
+          s.addMessage(ch.id, { role: "assistant", content: usage });
+          break;
+        }
+        if (sub === "list") {
+          const rows = s.customSubagents ?? [];
+          s.addMessage(ch.id, {
+            role: "assistant",
+            content: rows.length
+              ? "**Sub-agents**\n\n" +
+                rows
+                  .map(
+                    (r) =>
+                      `- \`${r.id}\` — **${r.name}**: ${r.description || "No description"}`,
+                  )
+                  .join("\n")
+              : "No sub-agents yet. `/subagent create <description>` makes one.",
+          });
+          break;
+        }
+        if (sub !== "create" && sub !== "update" && sub !== "delete") {
+          s.addMessage(ch.id, { role: "assistant", content: usage });
+          break;
+        }
+        const body = tail.join(" ").trim();
+        if (!body) {
+          s.addMessage(ch.id, {
+            role: "assistant",
+            content: `${usage} Give the ${
+              sub === "create" ? "description" : "id and the change"
+            } after the sub-command.`,
+          });
+          break;
+        }
+        const created = s.addMessage(ch.id, {
+          role: "user",
+          content: prettySlashLabel(v),
+          ...(ch.mode ? { mode: ch.mode } : {}),
+        });
+        const prompts: Record<string, string> = {
+          create: `Create a sub-agent from this description: "${body}". Call manage_subagent with action "create", a short kebab-case name and a description saying WHEN to delegate to it. The prompt is the role instruction that agent runs on. Report the id it got.`,
+          update: `Edit a sub-agent: "${body}". Call manage_subagent with action "update" and send ONLY the fields that change — everything you omit keeps its current value. Report what changed.`,
+          delete: `Delete a sub-agent: "${body}". Call manage_subagent with action "delete" and the sub-agent's id. Confirm with the id you removed.`,
+        };
+        void send(
+          prompts[sub],
+          [],
+          [],
+          false,
+          created.id,
+          undefined,
+          false,
+          { allowSubagents: true },
+          ch.id,
+        );
+        break;
+      }
       case "/goal": {
         const rest = v.slice("/goal".length).trim();
         if (!ch) break;
@@ -7956,8 +8254,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     const ss = useStore.getState();
     const chatObj = ss.chats.find((c) => c.id === chatIdRef.current);
     if (!chatObj) return;
+    // A CUSTOMER (support) thread is a conversation, not a project: it carries
+    // no workspace root by design, because its bucket is `social:<botId>` and a
+    // business bucket must never become the agent's working folder. The gate
+    // below therefore refused EVERY message the owner typed in such a chat —
+    // Auto and Manual alike — which read as "I can't send anything here". The
+    // turn itself needs no root (the backend only backfills `data_root`), so a
+    // social thread sends with an empty one.
+    const isSocialChat = !!chatObj.social?.botId;
     const rootDir = chatObj.root || ss.root;
-    if (!rootDir) {
+    if (!rootDir && !isSocialChat) {
       setNoRootHint("Open a project folder first — press ⌘O to pick one.");
       setTimeout(() => setNoRootHint(""), 3000);
       return;
@@ -8701,17 +9007,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               if (st === "live") setTranscribing(false);
             },
             onError: (err) => {
-              // The engine has no UI of its own: surface what it hits (mic
+              // The engine has no UI of its own: surface what it hit (mic
               // delivering pure silence, capture producing no frames, a failed
               // transcribe) instead of swallowing it — a silent onError made
-              // dictation look alive while nothing worked.
+              // dictation look alive while nothing worked. The wording is a
+              // REPLY, not an error report: the provider's text goes to the
+              // console, the person reads that they were not heard.
+              console.warn("[voice] dictation session error:", err);
               try {
                 const id = chatIdRef.current;
-                if (id)
-                  useStore.getState().setChatCmdError(
-                    id,
-                    `Dictation error: ${err instanceof Error ? err.message : String(err)}`,
-                  );
+                if (id) useStore.getState().setChatCmdError(id, NOT_HEARD_NOTICE);
               } catch {
                 // Banner is best-effort.
               }
@@ -8897,12 +9202,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             })
             const bannerId = chatIdRef.current
             if (bannerId) {
-              useStore
-                .getState()
-                .setChatCmdError(
-                  bannerId,
-                  `ضبط قابل خواندن نبود (${blob.type || 'unknown'}) — میکروفن را بررسی و دوباره امتحان کن.`,
-                )
+              useStore.getState().setChatCmdError(bannerId, NOT_HEARD_NOTICE)
             }
             return
           }
@@ -8955,10 +9255,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // A gateway HTML error page must never land in the composer.
           // Errors surface in the banner under messages, never in the input.
           if (finalText && (isHtmlTranscriptJunk(finalText) || /<\/?[a-z]/i.test(finalText) || finalText.includes('&lt;') || finalText.includes('/_next/') || /preload|fetchpriority/i.test(finalText) || /<[a-z][^<>]*$/i.test(finalText))) {
-            console.debug("[voice] ignoring HTML junk transcription");
+            console.warn("[voice] ignoring HTML junk transcription");
             try {
               const bannerId = chatIdRef.current;
-              if (bannerId) useStore.getState().setChatCmdError(bannerId, "Transcription returned an error page — please try again.");
+              if (bannerId) useStore.getState().setChatCmdError(bannerId, NOT_HEARD_NOTICE);
             } catch {
               // Banner is best-effort.
             }
@@ -8966,10 +9266,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             // Noise gate: single-char Whisper hallucinations from background
             // noise must never reach the agent as a real turn.
             if (finalText.length < 2) {
-              console.debug("[voice] ignoring noise fragment");
+              console.warn("[voice] ignoring noise fragment");
               try {
                 const bannerId = chatIdRef.current;
-                if (bannerId) useStore.getState().setChatCmdError(bannerId, "Nothing was recognized — please try again.");
+                if (bannerId) useStore.getState().setChatCmdError(bannerId, NOT_HEARD_NOTICE);
               } catch {
                 // Banner is best-effort.
               }
@@ -8978,24 +9278,29 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               submit(finalText);
             }
           } else {
-            console.debug("[voice] empty transcription (silence/unrecognized)");
+            console.warn("[voice] empty transcription (silence/unrecognized)");
             try {
               const bannerId = chatIdRef.current;
-              if (bannerId) useStore.getState().setChatCmdError(bannerId, "Nothing was recognized — please try again.");
+              if (bannerId) useStore.getState().setChatCmdError(bannerId, NOT_HEARD_NOTICE);
             } catch {
               // Banner is best-effort.
             }
           }
         } catch (err) {
+          // EVERY rung of the STT ladder failed. The gateway's words (an HTTP
+          // status, a provider name, a JSON fragment) are for the console: the
+          // person who just spoke gets a sentence they can act on, identical to
+          // the one the messaging surfaces send.
+          console.warn("[voice] transcription chain failed:", err);
           const msg = err instanceof Error ? err.message : String(err);
-          const friendly =
-            `Voice transcription failed: ${msg}\n` +
-            (msg.includes("Failed to fetch")
-              ? "The speech provider is unreachable — check the STT provider in Settings → Media Providers."
-              : "Please try again or check your microphone connection.");
+          // A chat model parked in the transcription slot is the one failure
+          // only the OWNER can fix, so it is named instead of hidden.
+          const notice = /no stt|not a transcription|chat model/i.test(msg)
+            ? NOT_HEARD_NOTICE_WITH_MODEL_HINT
+            : NOT_HEARD_NOTICE;
           try {
             const bannerId = chatIdRef.current;
-            if (bannerId) useStore.getState().setChatCmdError(bannerId, friendly);
+            if (bannerId) useStore.getState().setChatCmdError(bannerId, notice);
           } catch {
             // Banner is best-effort.
           }
@@ -10096,10 +10401,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // value menu must not repop over the change prose the user is about to
     // write. A flag token was handled above (create only), so every word here
     // is the free change text and the palette stays closed.
+    // A landed `name` value (`update <id> `) is change prose from there on. An
+    // install source is the same: once `install <repo> ` landed, the next word
+    // is the sub-folder/free text.
     const valueLanded =
       caret.index === 2 &&
       !!subDecl &&
-      subDecl.arg === "name" &&
+      (subDecl.arg === "name" || subDecl.arg === "url") &&
       hasLandedValue(caret.prev.slice(2));
     if (valueLanded) {
       cmdPinnedRef.current = false;
@@ -10107,20 +10415,19 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       setCmdCaret(null);
       return;
     }
-    // A level-2 word belongs to the sub-command's own value menu, and level 3+
-    // to its declared `rest` — none for `update`, so after the NAME is picked
-    // the palette must CLOSE instead of sitting on an empty
+    // A level-2 word belongs to the sub-command's own value menu, and a deeper
+    // word to its declared `rest` — none for `update`, so after the NAME is
+    // picked the palette CLOSES instead of sitting on an empty
     // "No matching commands" box (the change text is typed freely there).
-    // `url` closes too: an install address is typed or pasted WHOLE — a list of
-    // known repos has nothing to offer over it, and an open palette would eat
-    // the Enter that submits the line (the reported "nothing happens").
-    const argLevel =
-      (caret.index === 2 &&
-        !!subDecl &&
-        (subDecl.arg === "name" || subDecl.arg === "repo")) ||
-      (caret.index >= 3 && !!subDecl && !!subDecl.rest && subDecl.rest !== "free");
+    // `valueKindAt` is the ONE table lookup behind both levels, so a nested
+    // group (`/plugin marketplace add <repo>`) completes its own repo list too.
+    const valueKind = valueKindAt(caret.prev, caret.index);
+    const argLevel = !!valueKind && argOffersValues(valueKind);
     const known =
       caret.index === 0 || hasSubCommands || nestedLevel || flagLevel || argLevel;
+    // A value list at its own word: the level the palette should surface on its
+    // own instead of waiting for ArrowUp.
+    const cmdValueLevel = caret.index >= 2 && argLevel;
     if (!known) {
       cmdPinnedRef.current = false;
       setCmdOpen(null);
@@ -10128,14 +10435,17 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       return;
     }
     // The command and SUB-COMMAND levels auto-open as before (`/` and
-    // `/plugin ` both show their menu at once). Levels THIRD and beyond — a
-    // value list, a nested group's verbs, the attachment flags — open ONLY by
-    // hand: ArrowUp summons the menu for the current level, so writing the
-    // value or the change prose never has a popup jump over the words. A
-    // hand-opened menu stays up while it is being filtered (pinned), until
-    // Escape, a pick, or the line leaving a known level closes it.
+    // `/plugin ` both show their menu at once). The THIRD word auto-opens too
+    // when the sub-command names a real value list (`/schedule update `,
+    // `/subagent delete `, `/plugin install `): the suggestions ARE the point of
+    // that level, so making the user press ArrowUp first hid them. Levels past
+    // it stay hand-opened — there the token is the change prose, and a popup
+    // jumping over the words being written is exactly what this guards against.
     if (caret.index <= 1) {
       cmdPinnedRef.current = false;
+    } else if (cmdValueLevel) {
+      // Keep `cmdPinnedRef` untouched: the menu stays up while it is filtered
+      // and closes on Escape, a pick, or the line leaving the level.
     } else if (!cmdPinnedRef.current) {
       setCmdOpen(null);
       setCmdCaret(null);
@@ -11159,8 +11469,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               if (chat?.ttsError) return { kind: "error", text: chat.ttsError };
               return undefined;
             })();
-            const lastVisibleId = windowed.length
-              ? windowed[windowed.length - 1].id
+            const lastVisibleId = footerStatus
+              ? footerStatusTargetId(windowed, footerStatus.kind)
               : null;
             return (
               <>
@@ -11193,11 +11503,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                           // same bubble rendered the same provider error twice
                           // (one red row for the turn, one for the chat status),
                           // which is the "two errors stay in the chat" report.
-                          footerStatus &&
-                          m.id === lastVisibleId &&
-                          !m.retry &&
-                          !m.error &&
-                          !m.interrupted
+                          footerStatus && m.id === lastVisibleId
                             ? { ...m, footerStatus }
                             : m
                         }
@@ -11247,6 +11553,60 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               retry/status slot — there are no banners above the composer. */}
             </>
           )}
+        {/* Escalated customer question waiting for THIS user (the business
+            owner) — an INLINE card at the end of the transcript, exactly like
+            the ask/permission cards. The old amber strip floated above the
+            composer and its ✓ only hid it; the card answers FOR REAL: in Auto
+            the agent turns the text into the customer's answer, in Manual the
+            text itself is delivered, and the card clears either way. */}
+        {chat.id.startsWith("soc-") && chat.social?.ownerQuestion && (
+          (() => {
+            const isManual = chat.social?.mode === "manual";
+            const fa =
+              (chat.messages ?? []).some(
+                (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
+              ) || detectDir(chat.social?.ownerQuestion?.question ?? "") === "rtl";
+            return (
+              <div className="ask-card ask-card-inline perm-card-inline" dir={fa ? "rtl" : "ltr"}>
+                <div className="ask-card-head">
+                  <span className="ask-card-icon ask-card-icon-question">?</span>
+                  <span className="ask-card-title">
+                    {fa ? "سوال مشتری در انتظار پاسخ" : "Customer question waiting"}
+                  </span>
+                  <span className={`social-owner-question-mode${isManual ? " manual" : ""}`}>
+                    {isManual ? "Manual" : "Auto"}
+                  </span>
+                </div>
+                <div className="ask-card-question" dir={fa ? "rtl" : "ltr"}>
+                  {chat.social.ownerQuestion.question}
+                </div>
+                <div className="social-owner-question-hint">
+                  {isManual
+                    ? fa
+                      ? "متن‌تان مستقیم برای همین مشتری در تلگرام/بله فرستاده می‌شود، بدون دخالت ایجنت."
+                      : "Your text is delivered to this customer in Telegram/Bale as-is, with no agent involved."
+                    : fa
+                      ? "پاسخ‌تان را در کادر پایین بنویسید و بفرستید — ایجنت آن را به پاسخ همین مشتری تبدیل می‌کند و کارت بسته می‌شود."
+                      : "Type your reply in the composer below — the agent turns it into this customer's answer and the card clears."}
+                </div>
+                {/* Display only, like the ask card: the answer is TYPED IN THE
+                    COMPOSER, so there is no submit button here. The backend
+                    clears this card the moment the reply is relayed. */}
+                <div className="social-owner-question-actions">
+                  <button
+                    type="button"
+                    className="social-owner-question-dismiss"
+                    title={fa ? "پاک کردن کارت بدون پاسخ" : "Dismiss without replying"}
+                    onClick={() => useStore.getState().clearChatOwnerQuestion(chat.id)}
+                  >
+                    {fa ? "بستن" : "Dismiss"}
+                  </button>
+                </div>
+              </div>
+            );
+          })()
+        )}
+
         {/* Pending permission gate rendered INLINE at the end of the
             conversation: the old popup anchored above the composer floated
             over the last messages; the user asked for it in the transcript,
@@ -11876,6 +12236,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           </div>
         )}
         {showLiveActive && <LiveVoiceBar state={liveState} />}
+        <TtsPlayerBar chatId={chat?.id ?? activeChatId} />
         <div className="composer-inner">
           <div className="composer-input-wrap">
             {historyOpen && (
@@ -11951,11 +12312,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 })()}
               </div>
             )}
-            {cmdOpen && (
+            {cmdOpen && filteredCmds.length > 0 && (
               <div className="mention-popup history-popup" dir="ltr" ref={cmdPopupRef}>
-                {filteredCmds.length === 0 && (
-                  <div className="mention-empty">No matching commands</div>
-                )}
                 {filteredCmds.map((c, i) => (
                   <div
                     key={c.key}
@@ -12378,7 +12736,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   rows={1}
                   dir="auto"
                   placeholder={
-                    wroot ? "Write a message…" : "Open a project folder first (⌘O)…"
+                    // A support thread has no folder and is still writable: the
+                    // old copy told the owner to open a project, which was the
+                    // visible half of the send-blocking bug above.
+                    wroot || chat?.social?.botId
+                      ? "Write a message…"
+                      : "Open a project folder first (⌘O)…"
                   }
                   ref={textareaRef}
                   value={input}
@@ -12704,6 +13067,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           </div>
         </div>
 
+        {/* The escalated-question card now lives INSIDE the transcript (above
+            this composer), so there is no banner over the composer any more. */}
+
         <div className="composer-footer">
           {/* Three zones: mode + thinking LEFT, model picker + context ring
               CENTER, live voice + dictate mic RIGHT — so every status control
@@ -12717,6 +13083,31 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 iconOnly
                 onChange={changeMode}
               />
+              {/* Customer-support thread: flip between the agent answering
+                  automatically and the owner answering by hand. The worker
+                  reads the mode fresh from the row on every customer message,
+                  so the flip applies to the very next one. */}
+              {chat.id.startsWith("soc-") && (
+                <button
+                  type="button"
+                  className={`social-mode-toggle${chat.social?.mode === "manual" ? " manual" : ""}`}
+                  onClick={() =>
+                    useStore
+                      .getState()
+                      .setChatSocialMode(
+                        chat.id,
+                        chat.social?.mode === "manual" ? "auto" : "manual",
+                      )
+                  }
+                  title={
+                    chat.social?.mode === "manual"
+                      ? "You answer this customer by hand — click to hand the thread back to the agent"
+                      : "The agent answers this customer automatically — click to take the thread over yourself"
+                  }
+                >
+                  {chat.social?.mode === "manual" ? "Manual" : "Auto"}
+                </button>
+              )}
               {provider &&
                 thinkingOptionsFor(activeThinkingLevels).length > 0 &&
                 (modelReasoning(provider, activeModel) ??
@@ -12982,13 +13373,19 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           </span>
         </div>
       </div>
-      {(quoteBar.sel || (quoteTtsBusy && quoteBar.lastSel.current)) && (
-        <SelectionToolbar
-          sel={quoteBar.sel ?? quoteBar.lastSel.current}
-          onReply={handleSelectionReply}
-          onBusyChange={setQuoteTtsBusy}
-        />
-      )}
+      {/* Portaled to <body>: the bar is position:fixed with viewport
+          coordinates, but in multi-window every .chat-window is its own
+          transformed (translateZ) + overflow:hidden layer, which becomes the
+          fixed containing block — the bar was offset/clipped out of view. */}
+      {(quoteBar.sel || (quoteTtsBusy && quoteBar.lastSel.current)) &&
+        createPortal(
+          <SelectionToolbar
+            sel={quoteBar.sel ?? quoteBar.lastSel.current}
+            onReply={handleSelectionReply}
+            onBusyChange={setQuoteTtsBusy}
+          />,
+          document.body,
+        )}
       {dragOver && (
         <div className="chat-file-drop-overlay" aria-hidden="true">
           <div className="chat-file-drop-icons">

@@ -673,11 +673,30 @@ fn render_docx_html(path: &Path) -> Result<String, String> {
 // Public entry points (dispatch by extension)
 // ---------------------------------------------------------------------------
 
-/// Read a document's text (dispatches by extension). Mirrors read_document.
-/// `max_chars` caps the returned text — 0 means the whole file; the agent's
-/// reader windows the extracted text afterwards, so it needs no cap here.
-pub fn read_document(path: &str, sheet: &str, pages: &str, max_chars: usize) -> Result<String, String> {
+/// Read a document for the file viewer, applying its independent character limit.
+/// A limit of 0 means the entire document.
+pub fn read_document_for_viewer(
+    path: &str,
+    sheet: &str,
+    pages: &str,
+    max_chars: usize,
+) -> Result<String, String> {
     let max_chars = if max_chars == 0 { usize::MAX } else { max_chars };
+    read_document_with_limit(path, sheet, pages, max_chars)
+}
+
+/// Extract the full document for the agent read tool. The tool applies its own
+/// line windows and model-result budget after extraction.
+pub fn read_document_for_tool(path: &str, sheet: &str, pages: &str) -> Result<String, String> {
+    read_document_with_limit(path, sheet, pages, usize::MAX)
+}
+
+fn read_document_with_limit(
+    path: &str,
+    sheet: &str,
+    pages: &str,
+    max_chars: usize,
+) -> Result<String, String> {
     let p = Path::new(path);
     match ext_of(path).as_str() {
         ".pdf" => read_pdf(p, pages, max_chars),
@@ -759,7 +778,7 @@ pub fn handle_doc_read(body: DocReadBody) -> Value {
         "pages" => json!({
             "error": "PDF preview is rendered natively by the viewer (asset protocol)"
         }),
-        _ => match read_document(&target_str, &sheet, &pages, body.max_chars) {
+        _ => match read_document_for_viewer(&target_str, &sheet, &pages, body.max_chars) {
             Ok(content) => json!({ "content": content }),
             Err(e) => json!({ "error": e }),
         },

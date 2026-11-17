@@ -155,11 +155,27 @@ export async function encryptSettings(raw: Settings): Promise<Settings> {
         raw.searchPlugins.map(async (p: SearchPluginConfig) => ({ ...p, apiKey: await encryptSecret(p.apiKey || '') })),
       )
     : raw.searchPlugins
-  // The bot token is a credential like any provider key: never persisted plain.
+  // The bot tokens are credentials like any provider key: never persisted
+  // plain — the flat legacy `token` AND every entry of the `bots` list.
   const telegram = raw.telegram
-    ? { ...raw.telegram, token: await encryptSecret(raw.telegram.token || '') }
+    ? {
+        ...raw.telegram,
+        token: await encryptSecret(raw.telegram.token || ''),
+        bots: await Promise.all(
+          (raw.telegram.bots ?? []).map(async (b) => ({ ...b, token: await encryptSecret(b.token || '') })),
+        ),
+      }
     : raw.telegram
-  return { ...raw, providers, searchConsole, searchPlugins, telegram }
+  // Social support tokens are credentials too.
+  const social = raw.social
+    ? {
+        ...raw.social,
+        bots: await Promise.all(
+          (raw.social.bots ?? []).map(async (b) => ({ ...b, token: await encryptSecret(b.token || '') })),
+        ),
+      }
+    : raw.social
+  return { ...raw, providers, searchConsole, searchPlugins, telegram, social }
 }
 
 /** Decrypt every secret field in settings loaded from disk. */
@@ -187,7 +203,21 @@ export async function decryptSettings(raw: Partial<Settings> & { provider?: Prov
     ? await decryptProvider(raw.provider)
     : raw.provider
   const telegram = raw.telegram
-    ? { ...raw.telegram, token: await decryptSecret(raw.telegram.token || '') }
+    ? {
+        ...raw.telegram,
+        token: await decryptSecret(raw.telegram.token || ''),
+        bots: await Promise.all(
+          (raw.telegram.bots ?? []).map(async (b) => ({ ...b, token: await decryptSecret(b.token || '') })),
+        ),
+      }
     : raw.telegram
-  return { ...raw, providers, searchConsole, searchPlugins, provider, telegram }
+  const social = raw.social
+    ? {
+        ...raw.social,
+        bots: await Promise.all(
+          (raw.social.bots ?? []).map(async (b) => ({ ...b, token: await decryptSecret(b.token || '') })),
+        ),
+      }
+    : raw.social
+  return { ...raw, providers, searchConsole, searchPlugins, provider, telegram, social }
 }

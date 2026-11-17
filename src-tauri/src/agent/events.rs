@@ -12,7 +12,10 @@ pub enum AgentEvent {
     McpLoaded { servers: Vec<String> },
     /// Emitted when a tool call STARTS — the frontend mints a running card.
     /// `id` is the provider tool_call id so the frontend can dedup/re-pair.
-    ToolStart { id: String, name: String, args: Value },
+    /// `step` is the 1-based model round (turn step) the call was issued in, so
+    /// the renderer can say how many steps a run spanned, not just how many
+    /// calls it made.
+    ToolStart { id: String, name: String, args: Value, step: u32 },
     /// Live output tail of a RUNNING `run_terminal` call, streamed every
     /// ~500 ms from the tool's reader loop (`tools::TailSink`). UI-only: the
     /// renderer folds it into the still-running card (progress bar + live
@@ -240,6 +243,10 @@ pub enum AgentEvent {
         fallback: bool,
     },
     Done { aborted: bool },
+    /// The user's sub-agent list changed through `manage_subagent`: the renderer
+    /// replaces its stored rows so Settings and the palette follow along without
+    /// a reload.
+    Subagents { rows: Value, chat_id: String },
     Error { content: String },
     /// A chat artifact was created or updated: the renderer docks a card in the
     /// transcript and can open the body in the sandboxed preview panel.
@@ -274,8 +281,9 @@ impl AgentEvent {
             }
             AgentEvent::Text { content } => json!({"kind": "text", "content": content}),
             AgentEvent::Thinking { active } => json!({"kind": "thinking", "active": active}),
-            AgentEvent::ToolStart { id, name, args } => json!({
+            AgentEvent::ToolStart { id, name, args, step } => json!({
                 "kind": "tool", "id": id, "name": name, "tool": name, "args": args,
+                "step": step,
             }),
             AgentEvent::ToolOutput { id, tail } => json!({
                 "kind": "tool_output", "id": id, "tail": tail,
@@ -362,6 +370,11 @@ impl AgentEvent {
                 "model": model,
                 "provider_id": provider_id,
                 "fallback": fallback,
+            }),
+            AgentEvent::Subagents { rows, chat_id } => json!({
+                "kind": "subagents",
+                "items": rows,
+                "chat_id": chat_id,
             }),
             AgentEvent::Done { aborted } => json!({"kind": "done", "aborted": aborted}),            AgentEvent::PlanCard { title, body } => {
                 json!({"kind": "plan_card", "title": title, "body": body})

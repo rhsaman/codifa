@@ -1,6 +1,6 @@
 import { fixZwsp, prepareContent } from '../../lib/bidi'
 import { parseDownloadProgress } from '../../lib/downloadProgress'
-import { fileBasename } from '../../lib/fileTypes'
+import { displayToolPath } from '../../lib/fileTree'
 import { reviewPathOf } from '../../lib/reviewTurn'
 import { diffStatsFromUnified, editTargetOf, isSkillTool } from '../../lib/toolActivity'
 import { useViewerTabs } from '../../lib/viewerTabs'
@@ -12,8 +12,14 @@ import { Fragment, KeyboardEvent, memo, useEffect, useLayoutEffect, useRef, useS
 import { createPortal } from 'react-dom'
 import { fmtArgValue, rowDetail } from './args'
 import { DiffPreview, useDiffPreview } from './diff'
-import { fmtTime, groupSpanMs } from './editGroup'
-import { IconCheck, IconChevron, StatusIcon, TerminalRowIcon } from './icons'
+import { fmtTime, groupSpanMs, IconSparkle } from './editGroup'
+import {
+  IconCheck,
+  IconChevron,
+  IconSteps,
+  StatusIcon,
+  TerminalRowIcon,
+} from './icons'
 import { TraceRequestBlock, TraceResponseBlock, TraceTextBlock } from './ioBlocks'
 import { activityLabel, canonicalTool, isSubagentCard, subagentDisplayName, toolIcon, useRunningClock } from './naming'
 import { FileResultLinks, InlineWebResults, MEDIA_TOOLS, MediaResultLinks, WebResultLinks, isWebRow, resultRows, webProviderLabel } from './results'
@@ -118,8 +124,22 @@ export const ToolGroupView = memo(function ToolGroupView({
     : null;
   // How many calls this run actually made. The label names only the LAST call
   // (and a batch names its own ops), so a run of 19 searches used to read as a
-  // single one; the count is the size of the whole group (user request).
+  // single one. The header no longer prints this number (user request: only the
+  // step count belongs there); it still decides whether the step counter would
+  // say anything new (several calls riding ONE round).
   const callCount = activities.length;
+  // How many TURN STEPS (model rounds) this run spanned. One round can hold
+  // several parallel calls, so this counts DISTINCT rounds, not calls (user
+  // request). A persisted trace from before `step` existed has none — then the
+  // counter is hidden rather than claiming a misleading 1.
+  const stepCount = new Set(
+    activities
+      .map(({ activity }) => activity.step)
+      .filter((s): s is number => typeof s === "number"),
+  ).size;
+  // Show the step counter whenever it says something the call count does not:
+  // more than one round, or several calls that all rode ONE round.
+  const showSteps = stepCount > 0 && (stepCount > 1 || callCount > 1);
   // The head states the run's elapsed time on the right (like the collapsed
   // and opened states of the reference UI), so the body never repeats it. The
   // clock keeps ticking while the turn is live, not only while a call runs.
@@ -155,6 +175,10 @@ export const ToolGroupView = memo(function ToolGroupView({
         {/* The button lays out LTR (text left-aligned like the rest of the
             transcript); the text inside picks its own direction, so a Persian
             line reads RTL with the chevron right after it. */}
+        {/* The MAIN agent's own mark leads its header — the ✱ that names WHO ran
+            these calls (user request). A delegation card leads with the
+            sub-agent's name pill instead, so it omits this mark. */}
+        {!subagent && <IconSparkle className="trace-head-agent" />}
         {running && (
           <span className="trace-head-dots" aria-hidden="true">
             <i />
@@ -177,12 +201,13 @@ export const ToolGroupView = memo(function ToolGroupView({
             {lastLabel}
           </span>
         )}
-        {callCount > 1 && (
+        {showSteps && (
           <span
-            className="trace-head-count"
-            title={`${callCount} tool calls in this run`}
+            className="trace-head-steps"
+            title={`${stepCount} step${stepCount === 1 ? "" : "s"} in this run`}
           >
-            {callCount}
+            <IconSteps />
+            {stepCount}
           </span>
         )}
         <span className="trace-head-text" dir="auto" title={headText}>
@@ -896,8 +921,17 @@ export const ToolSingleRow = memo(function ToolSingleRow({
 });
 
 /** Clickable file path in the tool-card head: opens the file in the side
- *  panel without toggling the card itself (stopPropagation on click/key). */
-export function ToolPathSpan({ path }: { path: string }) {
+ *  panel without toggling the card itself (stopPropagation on click/key).
+ *  The LABEL follows `displayToolPath` (root-relative inside the workspace,
+ *  full path outside it), but the OPEN always receives the RAW path —
+ *  relabelling must never change what the viewer resolves. */
+export function ToolPathSpan({
+  path,
+  root,
+}: {
+  path: string;
+  root?: string;
+}) {
   const open = (e: { stopPropagation: () => void; preventDefault?: () => void }) => {
     e.stopPropagation();
     openWorkspaceFile(path);
@@ -917,7 +951,7 @@ export function ToolPathSpan({ path }: { path: string }) {
         }
       }}
     >
-      {fileBasename(path)}
+      {displayToolPath(root, path)}
     </span>
   );
 }

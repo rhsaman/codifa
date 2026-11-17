@@ -70,6 +70,8 @@ chmod +x "$WORK/one.sh"
 JOBS_LIST="$WORK/jobs.txt"
 cat > "$JOBS_LIST" <<'EOF'
 sections|tests/sections.test.ts|-
+voiceNotices|tests/voiceNotices.test.ts|-
+ownerQuestions|tests/ownerQuestions.test.ts|-
 sidebarClusterFit|tests/sidebarClusterFit.test.ts|-
 dragReorder|tests/dragReorder.test.ts|--packages=external
 browserViewport|tests/browserViewport.test.ts|--packages=external --external:electron
@@ -103,6 +105,7 @@ marketplaceSearch|tests/marketplaceSearch.test.ts|--packages=external --external
 installTracker|tests/installTracker.test.ts|--packages=external --external:electron
 repoAddress|tests/repoAddress.test.ts|-
 cmdContext|tests/cmdContext.test.ts|-
+subagentRules|tests/subagentRules.test.ts|-
 transcribe|tests/transcribe.test.ts|--packages=external --external:electron
 voice|tests/voice.test.ts|-
 liveVoiceLease|tests/liveVoiceLease.test.ts|
@@ -118,6 +121,8 @@ compactChat|tests/compactChat.test.ts|--packages=external --external:electron
 emptyChats|tests/emptyChats.test.ts|--packages=external --external:electron
 messageWindow|tests/messageWindow.test.ts|-
 messageViewEqual|tests/messageViewEqual.test.ts|-
+footerStatusTarget|tests/footerStatusTarget.test.ts|-
+botFormat|tests/botFormat.test.ts|-
 transcriptWindow|tests/transcriptWindow.test.ts|-
 renderCap|tests/renderCap.test.ts|-
 queue-during-compact|tests/queue-during-compact.test.ts|--packages=external --external:electron
@@ -172,6 +177,7 @@ todosPanel|tests/todosPanel.ssr.test.tsx|--jsx=automatic --packages=external --e
 agentTerminals|tests/agentTerminals.test.ts|--packages=external --external:electron
 turnUsage|tests/turnUsage.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
 toolSkillCard|tests/toolSkillCard.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
+toolGroupHeader|tests/toolGroupHeader.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
 terminalPanel|tests/terminalPanel.ssr.test.tsx|--jsx=automatic --packages=external --alias:@xterm/xterm=./tests/xterm-stub.js --alias:@xterm/addon-fit=./tests/xterm-stub.js --alias:@xterm/addon-web-links=./tests/xterm-stub.js --alias:@xterm/xterm/css/xterm.css=./tests/css-stub.js --external:electron
 terminalSpawn|tests/terminalSpawn.test.ts|--jsx=automatic --packages=external --alias:@xterm/xterm=./tests/xterm-stub.js --alias:@xterm/addon-fit=./tests/xterm-stub.js --alias:@xterm/addon-web-links=./tests/xterm-stub.js --alias:@xterm/xterm/css/xterm.css=./tests/css-stub.js --external:electron
 terminalPanelClosed|tests/terminalPanelClosed.ssr.test.tsx|--jsx=automatic --packages=external --alias:@xterm/xterm=./tests/xterm-stub.js --alias:@xterm/addon-fit=./tests/xterm-stub.js --alias:@xterm/addon-web-links=./tests/xterm-stub.js --alias:@xterm/xterm/css/xterm.css=./tests/css-stub.js --external:electron
@@ -255,6 +261,7 @@ paneWidths|tests/paneWidths.test.ts|--packages=external --external:electron
 prefixState|tests/prefixState.test.ts|
 panePointer|tests/panePointer.test.ts|
 chatFind|tests/chatFind.test.ts|
+ttsHighlight|tests/ttsHighlight.test.ts|
 terminalKeys|tests/terminalKeys.test.ts|
 scrollKeys|tests/scrollKeys.test.ts|
 pluginDetail|tests/pluginDetail.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron

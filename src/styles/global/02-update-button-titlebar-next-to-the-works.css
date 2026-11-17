@@ -1774,6 +1774,15 @@ body.coder-dragging .chat-split-child {
   color: var(--on-accent);
 }
 
+/* The sentence being read aloud right now (src/lib/ttsHighlight.ts). Softer than
+   an active find match: it moves every few seconds, so a full accent fill would
+   flicker against the text instead of guiding the eye. */
+::highlight(tts-sentence) {
+  background-color: color-mix(in srgb, var(--accent) 26%, transparent);
+  color: inherit;
+  border-radius: 3px;
+}
+
 .chat-messages {
   display: flex;
   flex-direction: column;
@@ -2230,22 +2239,45 @@ body.coder-dragging .chat-split-child {
   font-variant-numeric: tabular-nums;
 }
 
-/* Compaction: a taller chip with a determinate bar as its underline. The bar
-   is absolute, so it adds height only (never width), and `direction: ltr`
-   makes it fill left→right even in an RTL footer. */
+/* Compaction: a compact chip — phase word, a short fixed-width bar, the
+   number. It never stretches (also not on a narrow footer, see the container
+   override below); `direction: ltr` makes the bar fill left→right even in an
+   RTL footer. */
 .msg-retry-inline[data-state="progress"] {
-  padding-block-end: 8px;
-  min-width: min(16rem, 100%);
+  flex: 0 0 auto;
+  width: fit-content;
+  max-width: 100%;
+}
+
+/* Bar + number travel as ONE shrink-wrapped group: the number sits right
+   against the bar's end whatever other rules do to the head's children. */
+.msg-retry-inline-prog {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin: 0;
+  direction: ltr;
+}
+
+.msg-retry-inline-prog > .msg-retry-inline-pct {
+  margin: 0;
+  /* Fixed width ("100%" fits): the group never jiggles while the number
+     grows from 9% to 10% to 100%. */
+  min-width: 4ch;
+  text-align: start;
 }
 
 .msg-retry-inline-bar {
-  position: absolute;
-  inset-inline: 12px;
-  bottom: 3px;
-  height: 2px;
+  flex: 0 0 auto;
+  position: relative;
+  width: 120px;
+  height: 4px;
   direction: ltr;
   border-radius: 999px;
   overflow: hidden;
+  background: color-mix(in srgb, var(--tone) 20%, transparent);
 }
 
 .msg-retry-inline-bar-fill {

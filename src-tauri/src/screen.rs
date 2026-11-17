@@ -397,7 +397,163 @@ fn adhoc_in_signature(macho: &[u8]) -> bool {
 }
 
 /// Every on-screen window, across all applications.
+///
+/// CoreGraphics is asked first. The System Events route below swallows every
+/// per-process error inside `try` blocks, so when the Accessibility grant is not
+/// effective for this process (typical after a re-signed build — TCC keys the
+/// grant on the code signature) it does not fail: it returns an EMPTY list, and
+/// the model was told "no visible window" for an app that was plainly open.
+/// `CGWindowListCopyWindowInfo` needs no Accessibility at all (only Screen
+/// Recording for titles), so it is the primary source and System Events is the
+/// fallback.
 pub fn windows() -> Result<Vec<Window>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        match windows_coregraphics() {
+            Ok(found) if !found.is_empty() => return Ok(found),
+            _ => {}
+        }
+    }
+    windows_system_events()
+}
+
+/// On-screen, normal-layer windows straight from the window server.
+#[cfg(target_os = "macos")]
+fn windows_coregraphics() -> Result<Vec<Window>, String> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
+        kCGWindowListOptionOnScreenOnly,
+    };
+
+    fn field(d: &CFDictionary<CFString, CFType>, key: &str) -> Option<CFType> {
+        d.find(CFString::new(key)).map(|v| (*v).clone())
+    }
+    fn text(d: &CFDictionary<CFString, CFType>, key: &str) -> String {
+        field(d, key)
+            .and_then(|v| v.downcast::<CFString>())
+            .map(|s| s.to_string())
+            .unwrap_or_default()
+    }
+    fn number(d: &CFDictionary<CFString, CFType>, key: &str) -> Option<f64> {
+        field(d, key)
+            .and_then(|v| v.downcast::<CFNumber>())
+            .and_then(|n| n.to_f64())
+    }
+
+    let list: CFArray = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )
+    .ok_or("the window server returned no window list")?;
+
+    let mut out = Vec::new();
+    for item in list.iter() {
+        // Each element is a CFDictionary describing one window.
+        let dict: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(*item as _) };
+        // Layer 0 is the normal application layer; menu bar, Dock, status items
+        // and overlays sit on other layers and are not something to capture.
+        if number(&dict, "kCGWindowLayer").unwrap_or(0.0) != 0.0 {
+            continue;
+        }
+        if number(&dict, "kCGWindowAlpha").unwrap_or(1.0) <= 0.0 {
+            continue;
+        }
+        let Some(bounds) = field(&dict, "kCGWindowBounds")
+            .and_then(|v| v.downcast::<CFDictionary>())
+        else {
+            continue;
+        };
+        let bounds: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(bounds.as_concrete_TypeRef()) };
+        let (Some(x), Some(y), Some(w), Some(h)) = (
+            number(&bounds, "X"),
+            number(&bounds, "Y"),
+            number(&bounds, "Width"),
+            number(&bounds, "Height"),
+        ) else {
+            continue;
+        };
+        if w < 1.0 || h < 1.0 || x + w <= 0.0 || y + h <= 0.0 {
+            continue;
+        }
+        let app = text(&dict, "kCGWindowOwnerName");
+        if app.is_empty() {
+            continue;
+        }
+        out.push(Window {
+            app,
+            title: text(&dict, "kCGWindowName"),
+            x,
+            y,
+            width: w,
+            height: h,
+        });
+    }
+    Ok(out)
+}
+
+/// What each window source sees, for the `list_screens` answer when the list
+/// comes back empty: the model and the user get facts to act on instead of a
+/// bare "No visible windows found".
+pub fn window_diagnostics() -> String {
+    let mut s = format!(
+        "Diagnostics: screen_recording={}, accessibility={}\n",
+        screen_recording_allowed(),
+        accessibility_allowed()
+    );
+    s.push_str(&format!("process: {}\n", bundle_identity()));
+    #[cfg(target_os = "macos")]
+    {
+        s.push_str(&cg_raw_summary());
+        s.push('\n');
+        match windows_coregraphics() {
+            Ok(v) => s.push_str(&format!("CoreGraphics kept {} window(s) after filtering\n", v.len())),
+            Err(e) => s.push_str(&format!("CoreGraphics error: {e}\n")),
+        }
+    }
+    match windows_system_events() {
+        Ok(v) => s.push_str(&format!("System Events returned {} window(s)\n", v.len())),
+        Err(e) => s.push_str(&format!("System Events error: {e}\n")),
+    }
+    s
+}
+
+/// Unfiltered CoreGraphics view: how many entries, and which apps own them.
+#[cfg(target_os = "macos")]
+fn cg_raw_summary() -> String {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::string::CFString;
+    use core_graphics::window::{copy_window_info, kCGNullWindowID, kCGWindowListOptionOnScreenOnly};
+
+    let Some(list) = copy_window_info(kCGWindowListOptionOnScreenOnly, kCGNullWindowID) else {
+        return "CGWindowList returned null".to_string();
+    };
+    let mut owners: Vec<String> = Vec::new();
+    for item in list.iter().take(300) {
+        let dict: CFDictionary<CFString, CFType> =
+            unsafe { CFDictionary::wrap_under_get_rule(*item as _) };
+        if let Some(name) = dict
+            .find(CFString::new("kCGWindowOwnerName"))
+            .map(|v| (*v).clone())
+            .and_then(|v| v.downcast::<CFString>())
+        {
+            owners.push(name.to_string());
+        }
+    }
+    owners.sort();
+    owners.dedup();
+    format!("CGWindowList: {} entries; owners: {}", list.len(), owners.join(", "))
+}
+
+/// Windows through System Events (needs the Accessibility permission).
+fn windows_system_events() -> Result<Vec<Window>, String> {
     let script = concat!(
         "set out to \"\"\n",
         "tell application \"System Events\"\n",
@@ -478,6 +634,7 @@ fn parse_windows(raw: &str) -> Vec<Window> {
 /// user had on top. Best effort: a window that refuses to raise is still worth
 /// cropping, so the caller reports rather than fails.
 pub fn raise(app: &str, title: &str) -> Result<(), String> {
+    let app_name = app;
     let app = applescript_literal(app);
     let title = applescript_literal(title);
     let script = format!(
@@ -489,7 +646,15 @@ pub fn raise(app: &str, title: &str) -> Result<(), String> {
          \x20 end try\n\
          end tell",
     );
-    osascript(&script).map(|_| ())
+    // System Events needs Accessibility; when it refuses, plain activation
+    // still brings the app forward, which is all a capture needs.
+    osascript(&script).map(|_| ()).or_else(|_| {
+        osascript(&format!(
+            "tell application \"{}\" to activate",
+            applescript_literal(app_name)
+        ))
+        .map(|_| ())
+    })
 }
 
 /// Move the cursor.

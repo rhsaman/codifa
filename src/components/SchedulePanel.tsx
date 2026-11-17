@@ -24,10 +24,11 @@ export function formatNextRunFa(nextRun: number | null | undefined, nowRef?: Dat
   return `${d.toLocaleDateString("en-US")} ${hm}`;
 }
 
-/** Display status of a run (done/error/running). */
+/** Display status of a run (done/error/partial/running). */
 export function runStatusFa(status: ScheduleRun["status"]): string {
   if (status === "done") return "Done";
   if (status === "error") return "Failed";
+  if (status === "partial") return "Partial";
   return "Running";
 }
 

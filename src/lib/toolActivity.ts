@@ -204,6 +204,7 @@ export function makeToolActivity(event: SidecarEvent): ToolActivity {
       (typeof event.call_id === "number" ? event.call_id : undefined),
     sub: event.sub,
     branch: typeof event.branch === "number" ? event.branch : undefined,
+    step: typeof event.step === "number" ? event.step : undefined,
     model: event.model || undefined,
     // The backend ships the structured web rows (`results`) on the tool_result
     // event. Carrying them over at creation time means a card that is created
@@ -246,6 +247,7 @@ function mergeReEmit(existing: ToolActivity, incoming: ToolActivity): ToolActivi
     // to top-level cards in the chat, and the Explore panel showed "No tool
     // calls". The branch must survive re-emits.
     branch: incoming.branch ?? existing.branch,
+    step: incoming.step ?? existing.step,
     // Narration is appended by its own helper; a re-emit must never wipe it.
     narration: incoming.narration ?? existing.narration,
     narrationParts: incoming.narrationParts ?? existing.narrationParts,
@@ -805,6 +807,23 @@ export function applyToolOutputEvent(
   };
   const out = fold(activities);
   return changed ? out : activities;
+}
+
+/**
+ * True while a delegation card is still running — i.e. the turn is blocked
+ * waiting for a sub-agent's report.
+ *
+ * The footer's Working pill reads a plain "Working" then: the sub-agent's own
+ * steps (its tool calls, its name) belong to its card in the transcript, not to
+ * the pill under the message.
+ */
+export function hasRunningSubagent(
+  activities: ToolActivity[] | undefined,
+): boolean {
+  if (!activities || activities.length === 0) return false;
+  return activities.some(
+    (a) => a.status === "running" && isDelegationTool(a.tool),
+  );
 }
 
 /**

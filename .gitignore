@@ -32,6 +32,9 @@ release/
 out/
 .vite/
 src-tauri/target/
+# Vendored media binaries (fetched by `npm run vendor:ffmpeg`, ~50 MB each):
+# shipped inside the bundle, never committed.
+src-tauri/bin/
 src-tauri/gen/schemas/
 *.blockmap
 

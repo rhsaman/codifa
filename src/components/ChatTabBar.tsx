@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { APP_DIR, useStore, workspaceKey } from "../lib/store";
+import { APP_DIR, chatWorkspaceKey, useStore } from "../lib/store";
 import { detectDir, prepareContent } from "../lib/bidi";
 import { collectChatIds } from "../lib/chatTree";
 import { copyToClipboard } from "../lib/clipboard";
@@ -19,6 +19,8 @@ import {
 } from "../lib/tabBar";
 import { TabListButton, CloseTabsIcon, type TabListSection } from "./TabListMenu";
 import { ChatRenameInput, normalizeRenameValue } from "./ChatRenameInput";
+import { TelegramSourceBadge } from "./TelegramBadge";
+import { isSocialChat } from "../lib/store/normalize";
 import { buildGroups } from "./Sidebar";
 
 function CloseIcon() {
@@ -267,6 +269,8 @@ export function ChatTabBar() {
         : null,
       pendingAsk: c.pendingAsk ? { question: c.pendingAsk.question } : null,
       unread: s.unreadChats.includes(c.id),
+      // Telegram-originated chat (`tg-…` id) — icon-only Social mark on the tab.
+      telegram: isSocialChat(c.id),
       // Context-menu fields (same actions as the sidebar's chat menu).
       root: c.root ?? "",
       createdAt: c.createdAt,
@@ -320,7 +324,7 @@ export function ChatTabBar() {
   );
   const menuChat = menuChatId ? chats.find((c) => c.id === menuChatId) ?? null : null;
   const menuTargets = menuChat
-    ? menuGroups.filter((g) => g.key !== workspaceKey(menuChat.root))
+    ? menuGroups.filter((g) => g.key !== chatWorkspaceKey(menuChat))
     : [];
 
   // Keep the active tab visible when the bar overflows (many open tabs).
@@ -483,6 +487,7 @@ export function ChatTabBar() {
                 pendingAsk={meta.pendingAsk}
               />
             )}
+            {meta?.telegram && <TelegramSourceBadge iconOnly />}
             {!meta?.streaming &&
               !meta?.pendingPermission &&
               !meta?.pendingAsk &&

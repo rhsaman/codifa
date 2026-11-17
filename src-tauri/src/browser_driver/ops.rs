@@ -1,4 +1,5 @@
 use super::*;
+use crate::browser::capture;
 
 pub(super) fn ref_of(args: &Value) -> Option<usize> {
     if let Some(n) = args["ref"].as_u64() {
@@ -1249,6 +1250,10 @@ pub(super) fn op_tabs(d: &mut Driver, args: &Value) -> Result<Value, String> {
         .map(|a| {
             a.iter()
                 .filter(|t| t["type"].as_str() == Some("page"))
+                // The browser is shared by every chat: only THIS chat's own
+                // pages are listed, selectable or closable. Without this a
+                // chat could list, switch to and close another chat's tabs.
+                .filter(|t| hooks::owns(&d.chat, t["targetId"].as_str().unwrap_or_default()))
                 .cloned()
                 .collect()
         })
@@ -1355,16 +1360,11 @@ pub(super) fn op_screenshot(d: &mut Driver, args: &Value) -> Result<Value, Strin
     };
     let mut path = String::new();
     let mut size = 0usize;
-    for quality in [SHOT_JPEG_QUALITY, SHOT_JPEG_FALLBACK_QUALITY] {
-        let params = match &clip {
-            Some(clip) => json!({
-                "format": "jpeg",
-                "quality": quality,
-                "captureBeyondViewport": true,
-                "clip": clip,
-            }),
-            None => json!({"format": "jpeg", "quality": quality}),
-        };
+    for quality in [
+        capture::CAPTURE_JPEG_QUALITY,
+        capture::CAPTURE_JPEG_FALLBACK_QUALITY,
+    ] {
+        let params = capture::capture_params(clip.as_ref(), quality);
         let res = {
             let conn = &d.conn;
             conn.call("Page.captureScreenshot", params)?
@@ -1379,11 +1379,11 @@ pub(super) fn op_screenshot(d: &mut Driver, args: &Value) -> Result<Value, Strin
         size = std::fs::metadata(&path)
             .map(|m| m.len() as usize)
             .unwrap_or(0);
-        if size <= SHOT_MAX_BYTES {
+        if size <= capture::CAPTURE_MAX_BYTES {
             break;
         }
     }
-    if size > SHOT_MAX_BYTES {
+    if size > capture::CAPTURE_MAX_BYTES {
         let _ = std::fs::remove_file(&path);
         return Err(format!(
             "the page is too large to attach even at the lowest quality ({size} bytes): call it \
@@ -1402,32 +1402,8 @@ fn full_page_clip(d: &Driver) -> Result<Value, String> {
         let conn = &d.conn;
         conn.call("Page.getLayoutMetrics", json!({}))?
     };
-    // `cssContentSize` is the CSS-pixel box; `contentSize` is the same box in
-    // device pixels on older Chrome. Prefer the CSS one and fall back, so a
-    // full-page clip is never a 1x1 crop.
-    let size = if layout["cssContentSize"]["height"].as_f64().unwrap_or(0.0) > 0.0 {
-        &layout["cssContentSize"]
-    } else {
-        &layout["contentSize"]
-    };
-    Ok(full_page_box(
-        size["width"].as_f64().unwrap_or(0.0),
-        size["height"].as_f64().unwrap_or(0.0),
-    ))
-}
-
-/// Clip geometry for a `width`x`height` page: the whole page at 1:1 while it
-/// fits in `FULL_PAGE_MAX_PX`, uniformly scaled down past that.
-pub(super) fn full_page_box(width: f64, height: f64) -> Value {
-    let w = width.max(1.0);
-    let h = height.max(1.0);
-    let longest = w.max(h);
-    let scale = if longest > FULL_PAGE_MAX_PX as f64 {
-        FULL_PAGE_MAX_PX as f64 / longest
-    } else {
-        1.0
-    };
-    json!({"x": 0.0, "y": 0.0, "width": w, "height": h, "scale": scale})
+    let (width, height) = capture::metrics_size(&layout);
+    Ok(capture::page_box(width, height))
 }
 
 pub(super) fn op_status(d: &mut Driver) -> Result<Value, String> {
@@ -1460,6 +1436,7 @@ pub fn run(op: &str, args: &Value, chat_id: &str) -> Result<String, String> {
     // A mutating action may start a navigation; the post-action snapshot below
     // must describe the page AFTER it settles. Captured before the dispatch.
     let before_load = with_driver(&chat, |d| {
+        sync_viewport(d);
         Ok(d.conn.load_count.load(Ordering::Relaxed))
     })
     .unwrap_or(0);

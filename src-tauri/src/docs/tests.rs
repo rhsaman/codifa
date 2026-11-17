@@ -32,7 +32,7 @@
         }
         zip.finish().unwrap();
 
-        let text = read_document(&path.to_string_lossy(), "", "", 0).unwrap();
+        let text = read_document_for_viewer(&path.to_string_lossy(), "", "", 0).unwrap();
         assert!(text.contains("PPTX: 2 slide(s)"), "{text}");
         assert!(
             text.contains("=== slide 1 ===") && text.contains("Quarterly numbers"),
@@ -90,16 +90,17 @@
     }
 
     #[test]
-    fn text_read_truncates_at_the_cap_and_honors_a_bigger_one() {
-        let path = std::env::temp_dir().join(format!("codifa-doc-cap-{}.md", std::process::id()));
-        std::fs::write(&path, "x".repeat(50)).unwrap();
-        // Small cap: cut with the marker — the viewer's page size behaviour.
-        let capped = read_text_file(&path, 10).unwrap();
-        assert!(capped.ends_with("[truncated at 10 chars]"));
-        // Cap >= the char count: the whole file comes back, marker-free —
-        // what the viewer relies on for long READMEs.
-        let full = read_text_file(&path, 50).unwrap();
-        assert_eq!(full, "x".repeat(50));
+    fn viewer_limit_does_not_truncate_agent_document_extraction() {
+        let path = std::env::temp_dir().join(format!("codifa-doc-independence-{}.txt", std::process::id()));
+        let expected = "x".repeat(50);
+        std::fs::write(&path, &expected).unwrap();
+
+        let viewer_text = read_document_for_viewer(&path.to_string_lossy(), "", "", 10).unwrap();
+        assert!(viewer_text.ends_with("[truncated at 10 chars]"));
+
+        let tool_text = read_document_for_tool(&path.to_string_lossy(), "", "").unwrap();
+        assert_eq!(tool_text, expected);
+
         std::fs::remove_file(&path).ok();
     }
 
@@ -149,7 +150,7 @@
 
         let clean = dir.join("clean.pdf");
         std::fs::write(&clean, minimal_pdf("Hello trailing junk")).unwrap();
-        let clean_text = read_document(&clean.to_string_lossy(), "", "", 0).unwrap();
+        let clean_text = read_document_for_viewer(&clean.to_string_lossy(), "", "", 0).unwrap();
         assert!(clean_text.contains("Hello trailing junk"), "{clean_text}");
 
         let junked = dir.join("junked.pdf");
@@ -158,7 +159,7 @@
             b"<!DOCTYPE html><html><body>downloaded by a web form</body></html>\n",
         );
         std::fs::write(&junked, bytes).unwrap();
-        let text = read_document(&junked.to_string_lossy(), "", "", 0).unwrap();
+        let text = read_document_for_viewer(&junked.to_string_lossy(), "", "", 0).unwrap();
         assert!(
             text.contains("Hello trailing junk"),
             "appended HTML must not make the PDF unreadable: {text}"

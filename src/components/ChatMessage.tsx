@@ -25,7 +25,7 @@ import { fixArrowDirections, rehypeArrows } from "../lib/arrowDir";
 import { rehypeLtrIslands, isolateLtrRuns, dirByText } from "../lib/ltrIslands";
 import { copyToClipboard } from "../lib/clipboard";
 import { dedupDocPaths, extractInlinePathParts, filePathFromHref, isDocPath, looksLikeFilePath, splitPathLine } from "../lib/fileTypes";
-import { editTargetOf } from "../lib/toolActivity";
+import { editTargetOf, hasRunningSubagent } from "../lib/toolActivity";
 import { FileChip, FileIcon, openWorkspaceFile } from "./FileIcon";
 import { RENDER_CAP, fmtSize } from "../lib/renderCap";
 import { fmtClock, fmtClockFull, fmtClockTime, fmtMonthDay, fmtElapsed, isToday } from "../lib/time";
@@ -148,12 +148,13 @@ export { SummaryBlock } from './message/bubbles'
 export { UserMessageBubble } from './message/bubbles'
 export { editQueuedText } from './message/bubbles'
 export { isCaptionCandidate } from './message/bubbles'
+export { isMidRunNarration } from './message/bubbles'
 export { summaryPreviewText } from './message/bubbles'
 
-import { QueuedCollapsibleText, SegSteerBubble, SummaryBlock, UserMessageBubble, isCaptionCandidate } from './message/bubbles'
+import { QueuedCollapsibleText, SegSteerBubble, SummaryBlock, UserMessageBubble, isCaptionCandidate, isMidRunNarration } from './message/bubbles'
 import { PlanDocCard } from './message/doccard'
 import { MarkdownProse } from './message/markdown'
-import { ALWAYS_VISIBLE_TOOLS, InlineRetryLine, ThinkingIndicator, subRetryInfo, textTabTitle } from './message/thinking'
+import { ALWAYS_VISIBLE_TOOLS, InlineRetryLine, ThinkingIndicator, isLiveSubagentRetry, subRetryInfo, textTabTitle } from './message/thinking'
 
 import { DocFileChips } from './message/shared'
 import { PREPARED_CACHE_MAX } from './message/shared'
@@ -416,8 +417,15 @@ export function renderSegments(
         !ALWAYS_VISIBLE_TOOLS.has(nextActivity.tool) &&
         !isSubagentCard(nextActivity);
 
+      // A run is already accumulating (calls above this text) and another
+      // groupable call follows: whatever sits here is the model talking BETWEEN
+      // its own calls, so the caption SHAPE gate does not apply — a paragraph
+      // of findings leaked out as chat prose and split one run into two cards
+      // (user request: narration must not escape the tool group).
+      const midRun = pending.length > 0 && !!nextIsGroupable;
+
       if (
-        isCaptionCandidate(seg.text) &&
+        (midRun ? isMidRunNarration(seg.text) : isCaptionCandidate(seg.text)) &&
         (nextIsGroupable ||
           // A short line still streaming AFTER the run's calls with no
           // follow-up call yet: the model talking BETWEEN calls. Hold it as
@@ -484,9 +492,18 @@ export function renderSegments(
       flush(true);
       wrapTrace();
       flushEdits();
-      const ownerChat = useStore
-        .getState()
-        .chats.find((c) => c.messages.some((m) => m.id === message.id));
+      // An ANSWERED card must never adopt the chat's CURRENT pendingAsk: this
+      // one-shot getState() snapshot is taken at render time, so after a
+      // remount every historical ask card in the transcript would otherwise
+      // render the open gate's question as its own. Only a still-open ask
+      // (activity not answered yet) gets the live req; a card that mounts
+      // before its gate opens re-binds reactively inside AskUserCard.
+      const askAnswered = activity.status === "done" || activity.status === "error";
+      const ownerChat = askAnswered
+        ? null
+        : useStore
+            .getState()
+            .chats.find((c) => c.messages.some((m) => m.id === message.id));
       const liveReq = ownerChat?.pendingAsk ?? null;
       nodes.push(
         <AskUserCard
@@ -562,7 +579,7 @@ export const ChatMessageView = memo(
   const modeLabelStr = useStore((s) =>
     message.mode ? getMode(s.settings, message.mode).label : "",
   );
-  const { status: ttsStatus, toggle: ttsToggle, stop: ttsStop } = useTtsPlayback();
+  const { status: ttsStatus, owner: ttsOwner, toggle: ttsToggle, stop: ttsStop } = useTtsPlayback();
 
   const modeLabel = (_id: string) => modeLabelStr;
 
@@ -712,13 +729,38 @@ export const ChatMessageView = memo(
     if (referenced) return null;
   }
 
+  // A live sub-agent ladder is a WAIT, not a notice: the child's model name and
+  // tool tally belong to its card, so the footer shows the Working pill and the
+  // retry row is suppressed entirely (user request). A gave-up ladder still
+  // renders — that is a real failure with a Retry button.
+  const subagentWait =
+    !!message.retry && isLiveSubagentRetry(message.retry, message.toolActivity);
+
   // The footer carries exactly ONE status at a time. When the notice row is up
   // (an error, an interrupted reply, a retry/compaction status), the send clock
   // and the turn stopwatch are hidden: next to a failure they read as a second,
   // unrelated status — and a stopped run's duration says nothing useful about
   // the error the user is trying to read.
+  // A running compaction blocks the whole turn, so its progress outranks the
+  // message's own retry/error/interrupted notice in the one footer slot.
+  const compactStatus =
+    message.footerStatus?.kind === "compact" ? message.footerStatus : null;
+  const footerRetryOf = (
+    fs: NonNullable<ChatMessage["footerStatus"]>,
+  ): NonNullable<ChatMessage["retry"]> => ({
+    attempt: fs.attempt ?? 1,
+    maxAttempts: 1,
+    delay: 0,
+    reason: fs.text,
+    gaveUp: fs.kind === "error",
+    inline: true,
+    status: fs.kind !== "error",
+    // Progress field rides through so the row can render a determinate bar
+    // instead of parsing the text back.
+    percent: fs.percent,
+  });
   const hasFooterNotice = !!(
-    message.retry ||
+    (message.retry && !subagentWait) ||
     (message.error && !message.streaming) ||
     message.interrupted ||
     message.footerStatus
@@ -739,6 +781,7 @@ export const ChatMessageView = memo(
     <div
       className={`msg ${isUser ? "user" : ""} ${message.error ? "error" : ""}`}
       data-msg-id={message.id}
+      data-tts-owner={ttsOwner}
       data-is-summary={isSummary ? "true" : undefined}
     >
       {/* Role line: assistant/tool modes keep their label; USER messages drop
@@ -980,17 +1023,18 @@ export const ChatMessageView = memo(
               interrupted reply, and chat-level footer status (compaction
               progress). The pending notice TAKES THE PLACE of the Working pill
               (showing both said the same thing twice). */}
-          {message.retry ||
+          {(message.retry && !subagentWait) ||
           (message.error && !message.streaming) ||
           message.interrupted ||
           message.footerStatus ? (
             <InlineRetryLine
               sub={
-                message.retry
+                message.retry && !compactStatus
                   ? subRetryInfo(message.retry, message.toolActivity)
                   : undefined
               }
               retry={
+                (compactStatus ? footerRetryOf(compactStatus) : null) ??
                 message.retry ??
                 (message.error && !message.streaming
                   ? {
@@ -1014,21 +1058,11 @@ export const ChatMessageView = memo(
                         gaveUp: true,
                         inline: true,
                       }
-                    : {
-                        attempt: message.footerStatus!.attempt ?? 1,
-                        maxAttempts: 1,
-                        delay: 0,
-                        reason: message.footerStatus!.text,
-                        gaveUp: message.footerStatus!.kind === "error",
-                        inline: true,
-                        status: message.footerStatus!.kind !== "error",
-                        // Progress field rides through so the row can render a
-                        // determinate bar instead of parsing the text back.
-                        percent: message.footerStatus!.percent,
-                      })
+                    : footerRetryOf(message.footerStatus!))
               }
               onManualRetry={
-                message.retry || message.error || message.interrupted
+                !compactStatus &&
+                (message.retry || message.error || message.interrupted)
                   ? onResume
                     ? () => onResume(message.id)
                     : undefined
@@ -1038,7 +1072,10 @@ export const ChatMessageView = memo(
               }
             />
           ) : (
-            message.streaming &&
+            // A suppressed live sub-agent ladder leaves the stream flag on its
+            // own, so the pill also stays up for it — otherwise the footer would
+            // go blank exactly while the turn waits on the child.
+            (message.streaming || subagentWait) &&
             // ONE indicator instance for every phase, so the timer never resets:
             // it always counts from the turn's workingStartedAt. The label is the
             // live status when there is one (LSP / tool status) and "Working"
@@ -1048,9 +1085,14 @@ export const ChatMessageView = memo(
               <ThinkingIndicator
                 thinking={!!message.thinkingActive}
                 label={
-                  lspStatusLabel(message.lspStatus) ||
-                  message.statusText ||
-                  "Working"
+                  // A running sub-agent is a WAIT, not a detail: the pill reads a
+                  // plain "Working" and the child's own steps stay on its card in
+                  // the transcript instead of leaking into the footer.
+                  hasRunningSubagent(message.toolActivity)
+                    ? "Working"
+                    : lspStatusLabel(message.lspStatus) ||
+                      message.statusText ||
+                      "Working"
                 }
                 startedAt={message.workingStartedAt}
               />

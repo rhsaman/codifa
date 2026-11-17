@@ -26,6 +26,11 @@ const MARKETPLACE_TTL_DAYS: u64 = 30;
 /// The `chats.pre-sqlite/` archive the schemaVersion 3 migration leaves for
 /// rollback. A week on the DB layout means the rollback path is dead weight.
 const PRE_SQLITE_TTL_DAYS: u64 = 7;
+/// The `memory/` folder the pre-SQLite memory import leaves behind: the notes
+/// themselves are in `codifa.db` (imported at boot and then renamed to
+/// `memories.jsonl.migrated`), so after the same week the rollback copy is
+/// dead weight — a folder nothing writes to and nothing reads.
+const LEGACY_MEMORY_TTL_DAYS: u64 = 7;
 /// Crash litter: the atomic writers (`store::write_document`,
 /// `plans::atomic_write`, …) leave a `*.tmp<pid>…` file behind only when the
 /// process dies mid-write, so anything older than a day is debris.
@@ -58,6 +63,15 @@ const CHECKPOINT_MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// (a handful of directory listings plus a `stat` per trace file), so twice a
 /// day costs nothing and keeps a long-running session honest.
 const JANITOR_INTERVAL: Duration = Duration::from_secs(12 * 3600);
+
+/// The interrupted-turn snapshots (`turn-checkpoint/<chat>.json`).
+///
+/// `TurnCheckpoint::clear` drops one on every terminal exit of a turn, so what
+/// is left here belongs to a turn the process never finished (a crash, a killed
+/// app) or to a chat deleted while one was running. Nothing else ever names
+/// these files, so without this sweep they accumulate for the life of the data
+/// root — and each one carries a whole wire transcript.
+const TURN_CHECKPOINT_TTL_HOURS: u64 = 24;
 
 fn now() -> SystemTime {
     SystemTime::now()
@@ -384,6 +398,21 @@ fn read_live_index(data_root: &Path) -> Option<LiveIndex> {
             idx.ids.insert(crate::store::safe_id(id));
         }
     }
+    // Scheduled-task chats are NOT rows in the chats table: a scheduled turn
+    // is headless and leaves only its run record behind. Yet the scheduler
+    // still writes chat-shaped dirs for them — `media/schedule-<id>` (the
+    // ARTIFACT LOCATION contract sends generated files there; the backup must
+    // be able to restore them) and `plan/…/schedule-<id>`. Without these ids
+    // here the orphan sweep ages every schedule's media dir out 24h after its
+    // newest write — deleting generated images the user asked to keep.
+    for task in crate::scheduler::list_schedules(data_root) {
+        if let Some(id) = task.get("id").and_then(|v| v.as_str()) {
+            let chat = format!("schedule-{id}");
+            idx.ids.insert(chat.clone());
+            idx.ids.insert(crate::plans::safe_file(&chat, "chat"));
+            idx.ids.insert(crate::store::safe_id(&chat));
+        }
+    }
     Some(idx)
 }
 
@@ -398,6 +427,24 @@ fn dir_is_empty(dir: &Path) -> bool {
 /// tree goes.
 fn sweep_pre_sqlite_chats(root: &Path, ttl: Duration) -> usize {
     let dir = root.join("chats.pre-sqlite");
+    if !dir.is_dir() {
+        return 0;
+    }
+    let stale = newest_mtime(&dir)
+        .map(|m| now().duration_since(m).map(|age| age > ttl).unwrap_or(false))
+        .unwrap_or(false);
+    usize::from(stale && std::fs::remove_dir_all(&dir).is_ok())
+}
+
+/// The `memory/` folder of the pre-SQLite layout.
+///
+/// `memory_store::migrate_legacy` folds `memories.jsonl` into `codifa.db` and
+/// renames the file to `memories.jsonl.migrated`; nothing else ever writes to
+/// this folder. What is left is an already-imported leftover, so the whole
+/// folder goes once it has aged past its window instead of sitting in the data
+/// root for the life of the install.
+fn sweep_legacy_memory(root: &Path, ttl: Duration) -> usize {
+    let dir = root.join("memory");
     if !dir.is_dir() {
         return 0;
     }
@@ -537,6 +584,7 @@ pub fn run_sweep(data_root: &Path) -> String {
     let run_ttl = Duration::from_secs(SCHEDULE_RUN_TTL_DAYS * 24 * 3600);
     let cache_ttl = Duration::from_secs(MARKETPLACE_TTL_DAYS * 24 * 3600);
     let tmp_ttl = Duration::from_secs(TMP_FILE_TTL_HOURS * 3600);
+    let turn_ckpt_ttl = Duration::from_secs(TURN_CHECKPOINT_TTL_HOURS * 3600);
     let grace = Duration::from_secs(ORPHAN_GRACE_HOURS * 3600);
     let browser_grace = Duration::from_secs(OLD_BROWSER_GRACE_HOURS * 3600);
 
@@ -547,6 +595,7 @@ pub fn run_sweep(data_root: &Path) -> String {
     let (capped, freed) = cap_checkpoints(&data_root.join("checkpoints"));
     let uploads = sweep_files(&data_root.join("uploads"), upload_ttl);
     let tmp = sweep_stale_tmp_files(data_root, tmp_ttl);
+    let turn_ckpts = sweep_files(&data_root.join("turn-checkpoint"), turn_ckpt_ttl);
     let term_logs = sweep_files_ext(&data_root.join("terminal-logs"), term_ttl, "log");
     let runs = sweep_files(&data_root.join("schedules").join("runs"), run_ttl);
     let market = sweep_files(&data_root.join("cache"), cache_ttl);
@@ -556,6 +605,12 @@ pub fn run_sweep(data_root: &Path) -> String {
     // window (the DB has held every chat for that long by then).
     let pre_sqlite_ttl = Duration::from_secs(PRE_SQLITE_TTL_DAYS * 24 * 3600);
     let pre_sqlite = sweep_pre_sqlite_chats(data_root, pre_sqlite_ttl);
+    // The pre-SQLite memory folder is the same kind of leftover: the notes are
+    // in the DB, so only the renamed file is left.
+    let legacy_memory = sweep_legacy_memory(
+        data_root,
+        Duration::from_secs(LEGACY_MEMORY_TTL_DAYS * 24 * 3600),
+    );
     // Orphan sweeps only run when the live chat index is actually readable: an
     // unknown index must never read as "no chats live".
     let (plans, chat_dirs) = match read_live_index(data_root) {
@@ -570,9 +625,11 @@ pub fn run_sweep(data_root: &Path) -> String {
     format!(
         "retention sweep: {traces} trace files, {checkpoints} checkpoint chats, \
 {capped} capped checkpoints ({} MB freed), {uploads} uploads, {tmp} temp debris, \
+{turn_ckpts} abandoned turn snapshots, \
 {term_logs} terminal logs, {runs} schedule runs, {market} marketplace caches, \
 {browsers} old browsers, {dead} dead dirs, \
-{pre_sqlite} pre-sqlite archives, {plans} orphan plans, {chat_dirs} orphan chat dirs removed",
+{pre_sqlite} pre-sqlite archives, {legacy_memory} legacy memory folders, \
+{plans} orphan plans, {chat_dirs} orphan chat dirs removed",
         freed / (1024 * 1024)
     )
 }
@@ -587,6 +644,12 @@ pub fn start_janitor(data_root: PathBuf) {
     std::thread::spawn(move || loop {
         let summary = run_sweep(&data_root);
         println!("[{summary}]");
+        // The WAL only checkpoints when SQLite decides to. A long session that
+        // appends messages never gets there on its own: on a real profile the
+        // side file had grown to 16 MB beside a 44 MB database, so every plain
+        // copy of `codifa.db` (a backup zip, a data-root move) was incomplete
+        // and a crash had that much more to replay. Fold it back once per sweep.
+        crate::db::checkpoint(&data_root);
         std::thread::sleep(JANITOR_INTERVAL);
     });
 }

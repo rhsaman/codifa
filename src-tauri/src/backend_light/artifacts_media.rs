@@ -114,6 +114,26 @@ pub(super) async fn media_file(State(st): State<AppState>, Query(q): Query<Media
         .and_then(read_ok)
         .or_else(|_| {
             crate::media_gen::resolve_media_input(ws_root, &data_root, "", &q.path).and_then(read_ok)
+        })
+        .or_else(|_miss| {
+            // A virtual-shaped path (`media/<file>`) the DATA root does not
+            // hold may live inside a registered workspace's media/ folder —
+            // the agent saves with ITS workspace as cwd (`screencapture
+            // media/screenshot.png`), and a hand-written or legacy ref names
+            // no chat slug. Try every KNOWN root (exactly the set a caller
+            // with `root=` may already name), each containment-checked by
+            // resolve_safe inside resolve_media_input.
+            if !q.path.trim().trim_start_matches('/').starts_with("media/") {
+                return Err("not a media-path candidate".to_string());
+            }
+            for r in crate::appstate::known_workspace_roots(std::path::Path::new(&data_root)) {
+                if let Ok(p) = crate::media_gen::resolve_media_input(&r, &data_root, "", &q.path) {
+                    if let Ok(ok) = read_ok(p) {
+                        return Ok(ok);
+                    }
+                }
+            }
+            Err(format!("no such media file in any known workspace: {}", q.path))
         });
     let (abs, bytes) = match served {
         Ok(ok) => ok,

@@ -6,6 +6,10 @@
 // explore left "Provider rate limit (2/10) — retrying…" frozen on screen for
 // the rest of the turn, while the agent carried on working normally.
 //
+// The second half guards the terminal case: a ladder that GAVE UP also has to
+// leave the footer once its verdict reached the parent turn, or its error text
+// stayed pinned under the message forever.
+//
 // Run: node tests/retryRetired.test.ts
 import { retryRetiredByEvent } from '../src/lib/retry.ts'
 
@@ -59,8 +63,38 @@ console.log('2) رویدادهای دیگر وسط تلاش → بنر باید 
 console.log('3) بنر ترمینال باید بماند (دکمه Retry از بین نرود):')
 {
   const ev = { kind: 'tool_result', tool: 'explore' }
-  check('gaveUp → پاک نشود', retryRetiredByEvent(live({ gaveUp: true }), ev) === false)
   check('watchdog → پاک نشود', retryRetiredByEvent(live({ watchdog: true }), ev) === false)
+}
+
+console.log('3الف) نردبان ساب‌ایجنت که تسلیم شده → با نتیجهٔ همان ابزار پاک شود:')
+{
+  // باگ گزارش‌شده: متن خطای ساب‌ایجنت ("failed …") در فوتر وضعیت می‌ماند و
+  // نمی‌رفت، چون بنرِ gaveUp برای همیشه دست‌نزدنی بود. تصمیمِ نردبان از قبل به
+  // والد رسیده است (نتیجهٔ خودِ ابزار explore)، پس فوتر باید پاک شود.
+  const ev = { kind: 'tool_result', tool: 'explore' }
+  check(
+    'gaveUp + result خود explore → پاک شود',
+    retryRetiredByEvent(live({ gaveUp: true }), ev) === true,
+  )
+  check(
+    'gaveUp + شروع دوبارهٔ همان ابزار → بماند (هنوز نتیجه‌ای نیست)',
+    retryRetiredByEvent(live({ gaveUp: true }), { kind: 'tool', tool: 'explore' }) === false,
+  )
+  check(
+    'gaveUp + result ابزار دیگر → بماند',
+    retryRetiredByEvent(live({ gaveUp: true }), {
+      kind: 'tool_result',
+      tool: 'write_file',
+    }) === false,
+  )
+  check(
+    'gaveUp + رویداد نستد داخل خود ساب‌ایجنت → بماند',
+    retryRetiredByEvent(live({ gaveUp: true }), {
+      kind: 'tool_result',
+      tool: 'explore',
+      sub: true,
+    }) === false,
+  )
 }
 
 console.log('3ب) خط fallback زنده است → مثل هر خط زنده‌ای بازنشسته شود:')

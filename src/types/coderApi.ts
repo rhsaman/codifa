@@ -11,6 +11,21 @@ export interface FileEntry {
   path: string
 }
 
+/** One personal remote-control bot (Telegram or Bale). The bridge runs ONE
+ *  long-poll worker per enabled entry — both platforms can be live at once.
+ *  `token` is encrypted at rest by `secrets.ts`, exactly like the flat
+ *  pre-multi-bot `token` above. */
+export interface TelegramBotEntry {
+  id: string
+  platform: 'telegram' | 'bale'
+  token: string
+  enabled: boolean
+  /** Bot `@name` reported by getMe — per bot, feeds the deep link. */
+  username?: string
+  /** Bot API origin override for a self-hosted Bot API server. */
+  apiBase?: string
+}
+
 export interface TelegramSettings {
   /** Whether the background long-poll worker runs. */
   enabled: boolean
@@ -20,6 +35,58 @@ export interface TelegramSettings {
   token: string
   /** Bot API origin override for a self-hosted Bot API server. */
   apiBase: string
+  /** The personal bots list. Empty = migrate the flat block above on read. */
+  bots?: TelegramBotEntry[]
+}
+
+/** One customer-support bot (Settings → Social): a business's name, its bot
+ *  token and the system prompt the owner wrote (mandatory — the Codifa
+ *  persona must never reach a customer). `token` encrypts at rest like the
+ *  personal bots'. */
+export interface SocialBotEntry {
+  id: string
+  name: string
+  platform: 'telegram' | 'bale'
+  token: string
+  enabled: boolean
+  /** The desk this business was created under — customer chats are owned by
+   *  that user and appear in its sidebar. */
+  desk?: string
+  username?: string
+  systemPrompt: string
+  /** Business knowledge base (products, prices, policies — free text). The
+   *  support turn retrieves the relevant slice against the customer's words. */
+  knowledge?: string
+  /** What a customer gets when they open the bot (`/start`). That is a platform
+   *  COMMAND, so it is answered from the bot layer and never reaches the model;
+   *  empty falls back to a welcome naming the business. */
+  greeting?: string
+}
+
+/** The machine-level `social` settings block. */
+export interface SocialSettings {
+  /** Master switch: off pauses EVERY support bot's poller at once. Absent =
+   *  on, so installs saved before the switch keep working. */
+  enabled: boolean
+  bots: SocialBotEntry[]
+}
+
+/** Connection state of the Social bridge, reported by the backend. */
+export interface SocialStatusInfo {
+  enabled: boolean
+  bots: { id: string; name: string; platform: string; enabled: boolean }[]
+  running: boolean
+  checkedAt: number
+}
+
+/** One row the business LEARNED: an owner answer that passed the privacy
+ *  filter, or an explicit save. `source` says which, `kind` is policy/qa/fact. */
+export interface LearnedKnowledgeRow {
+  id: string
+  kind: string
+  content: string
+  source: string
+  created_at: number
 }
 
 /** Connection state of the Telegram bridge, reported by the backend. */
@@ -40,6 +107,8 @@ export interface TelegramStatusInfo {
   running: boolean
   botUsername: string
   links: TelegramLinkInfo[]
+  /** Per-bot rows for the settings panel (the supervisor's reconciled set). */
+  bots?: { id: string; platform: string; enabled: boolean }[]
   checkedAt: number
 }
 
@@ -109,9 +178,9 @@ export interface CoderApi {
    *  the web bridge answers a single always-signed-in desk instead. */
   usersList?(): Promise<UserInfo[]>
   usersAdd?(name: string, color?: string): Promise<UserInfo | null>
-  /** `deleteFiles` (opt-in, the hub asks with an unchecked checkbox) also
-   *  deletes the registered workspace FOLDERS from disk. */
-  usersRemove?(userId: string, deleteFiles?: boolean): Promise<boolean>
+  /** Deletes the desk's app data only. The registered workspace FOLDERS on
+   *  disk (the user's real project code) are never touched. */
+  usersRemove?(userId: string): Promise<boolean>
   usersSetPin?(userId: string, pin: string | null): Promise<boolean>
   usersVerifyPin?(userId: string, pin: string): Promise<boolean>
   currentUser?(): Promise<UserInfo | null>
@@ -119,10 +188,28 @@ export interface CoderApi {
   probeSidecar(): Promise<boolean>
   secretsGetKey(): Promise<string>
   telegramStatus(): Promise<TelegramStatusInfo>
-  telegramTestToken(token: string): Promise<{ ok: boolean; username: string; name: string; id: number | null }>
+  telegramTestToken(
+    token: string,
+    platform?: 'telegram' | 'bale',
+    apiBase?: string,
+  ): Promise<{ ok: boolean; username: string; name: string; id: number | null }>
   /** `targetUser` binds the code to ONE desk; omitted, the account gets a
-   *  brand-new desk named after its Telegram username. */
-  telegramCreateCode(targetUser?: string | null): Promise<{ code: string; url: string; username: string }>
+   *  brand-new desk named after its Telegram username. `platform` picks the
+   *  deep-link host (t.me / ble.ir) the code is delivered through. */
+  telegramCreateCode(
+    targetUser?: string | null,
+    platform?: 'telegram' | 'bale',
+  ): Promise<{ code: string; url: string; username: string }>
+  socialStatus(): Promise<SocialStatusInfo>
+  /** Rows this business learned (owner answers + explicit saves), oldest last. */
+  socialKnowledge?(botId: string): Promise<LearnedKnowledgeRow[]>
+  /** Forget ONE learned row. The owner's own click is the authority. */
+  socialKnowledgeForget?(botId: string, id: string): Promise<boolean>
+  /** Delete a whole business — its bot, its customer threads and its knowledge.
+   *  Resolves with how many customer threads went with it. */
+  socialBusinessDelete?(botId: string): Promise<number>
+  /** Rewrite one learned row in place: nearly-right text is fixed, not retyped. */
+  socialKnowledgeEdit?(botId: string, id: string, content: string): Promise<void>
   telegramUnlink(userId: string): Promise<{ ok: boolean; links: TelegramLinkInfo[] }>
   telegramApply(): Promise<TelegramStatusInfo>
   getEnv(key: string): Promise<string | null>

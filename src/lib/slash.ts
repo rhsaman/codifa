@@ -32,6 +32,36 @@ export const MAX_COMMAND_USAGE = 20
  *  `free` — prose the model reads; nothing to complete. */
 export type ArgKind = 'name' | 'repo' | 'url' | 'free'
 
+/** Does a word of this kind have a LIST the palette can suggest from?
+ *
+ *  `free` is prose — the line carries a description, so nothing to offer.
+ *  `name` is an existing record (a plugin, a document, a task, a sub-agent) and
+ *  `repo`/`url` are both an install source, so all three name something the app
+ *  can enumerate. The palette uses this ONE rule for every third word, so a
+ *  new sub-command inherits the behaviour instead of needing its own branch. */
+export function argOffersValues(kind: ArgKind | undefined): boolean {
+  return kind === 'name' || kind === 'repo' || kind === 'url'
+}
+
+/** The kind of value the caret's own word expects, read off the command table.
+ *
+ *  ONE rule for every word of the line, so a sub-command that declares a value
+ *  inherits the popup instead of needing a branch in the composer:
+ *  `index === 2` is `sub.arg`, deeper words are its `rest`, and a nested group
+ *  (`/plugin marketplace add <repo>`) declares its own words one level down —
+ *  `add`'s `arg` is the FOURTH word of that line, not the third. */
+export function valueKindAt(prev: string[], index: number): ArgKind | undefined {
+  const sub = (SUBCOMMANDS[prev[0] ?? ''] ?? []).find((s) => s.name === (prev[1] ?? ''))
+  if (!sub) return undefined
+  const nested = sub.sub ?? []
+  const leaf = nested.length > 0 ? nested.find((s) => s.name === (prev[2] ?? '')) : undefined
+  const base = leaf ?? sub
+  const depth = leaf ? 3 : 2
+  if (index === depth) return base.arg
+  if (index > depth) return base.rest
+  return undefined
+}
+
 /** One sub-command of a slash command. */
 export interface SubCommand {
   name: string
@@ -90,6 +120,12 @@ export const SUBCOMMANDS: Record<string, SubCommand[]> = {
     { name: 'update', hint: 'Edit a scheduled task', arg: 'name' },
     { name: 'run', hint: 'Run a task now', arg: 'name' },
     { name: 'remove', hint: 'Delete a scheduled task', arg: 'name' },
+  ],
+  subagent: [
+    { name: 'list', hint: 'List the user sub-agents', arg: 'free' },
+    { name: 'create', hint: 'Create a sub-agent from a description', arg: 'free' },
+    { name: 'update', hint: 'Edit a sub-agent\u2019s prompt, tools or description', arg: 'name' },
+    { name: 'delete', hint: 'Delete a sub-agent', arg: 'name' },
   ],
   goal: [{ name: 'clear', hint: 'Clear the current goal', arg: 'free' }],
 }

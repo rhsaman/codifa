@@ -154,3 +154,129 @@
         assert!(!run_file.exists());
         let _ = fs::remove_dir_all(&root);
     }
+
+/// The full chat-delete cascade: DB rows, trace log, interrupted-turn
+/// checkpoint, the chat's media folder, loose media files its transcript
+/// referenced and transcript-referenced uploads — while a file another chat
+/// still shares (and one nobody referenced) survive.
+#[test]
+fn deleting_a_chat_dies_everywhere_on_disk() {
+    let root = tmp_root("cascade");
+    let pid = std::process::id();
+    let c1 = format!("cascade-c1-{pid}");
+    let c2 = format!("cascade-c2-{pid}");
+    let uid = crate::db::default_user_id(&root).unwrap();
+    let chat_body = |id: &str, content: &str| {
+        json!({
+            "id": id, "title": id, "root": "/tmp/ws", "mode": "build",
+            "model": "m", "providerId": "p", "createdAt": 1.0, "updatedAt": 1.0,
+            "messages": [{"id": "m1", "role": "user", "content": content, "createdAt": 1.0}],
+            "hydrated": true,
+        })
+    };
+    crate::db::upsert_chat(&root, &chat_body(&c1, "see /uploads/report.pdf and media/shot.png"), &uid).unwrap();
+    crate::db::upsert_chat(&root, &chat_body(&c2, "again /uploads/report.pdf"), &uid).unwrap();
+
+    fs::create_dir_all(root.join("uploads")).unwrap();
+    fs::write(root.join("uploads/report.pdf"), b"pdf").unwrap();
+    fs::create_dir_all(root.join("media")).unwrap();
+    fs::write(root.join("media/shot.png"), b"png").unwrap();
+    fs::write(root.join("media/untouched.png"), b"png").unwrap();
+    // The per-chat disk artifacts the cascade must reach.
+    fs::create_dir_all(root.join("turn-checkpoint")).unwrap();
+    fs::write(root.join("turn-checkpoint").join(format!("{c1}.json")), b"{}").unwrap();
+    fs::create_dir_all(root.join("traces")).unwrap();
+    fs::write(root.join("traces").join(format!("{c1}.jsonl")), "{}").unwrap();
+    let slug = crate::media_gen::chat_media_slug(&c1);
+    fs::create_dir_all(root.join("media").join(&slug)).unwrap();
+    fs::write(root.join("media").join(&slug).join("gen.png"), b"png").unwrap();
+
+    let removed = delete_chats_full(&root, &[c1.clone()], &uid);
+    assert_eq!(removed, vec![c1.clone()]);
+    assert!(!root.join("traces").join(format!("{c1}.jsonl")).exists(), "trace dies");
+    assert!(!root.join("turn-checkpoint").join(format!("{c1}.json")).exists(), "turn checkpoint dies");
+    assert!(!root.join("media").join(&slug).exists(), "chat media folder dies");
+    assert!(!root.join("media/shot.png").exists(), "loose media file only this chat referenced dies");
+    assert!(root.join("uploads/report.pdf").exists(), "upload still referenced by c2 survives");
+    assert!(root.join("media/untouched.png").exists(), "a file no transcript referenced survives");
+    // c1's rows are gone; c2 untouched.
+    assert!(crate::db::chat_body(&root, &c1, None, None).unwrap().is_none());
+    assert!(crate::db::chat_body(&root, &c2, None, None).unwrap().is_some());
+
+    // The shared upload dies with its LAST referencing chat.
+    let removed = delete_chats_full(&root, &[c2.clone()], &uid);
+    assert_eq!(removed, vec![c2.clone()]);
+    assert!(!root.join("uploads/report.pdf").exists(), "shared upload dies with the last chat referencing it");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// The workspace-delete cascade: only app data under the data root dies.
+/// The project folder on disk is NEVER touched, and a workspace RENAME
+/// (which reports its old root here without tombstoning its chats) keeps
+/// its chats alive.
+#[test]
+fn deleting_a_workspace_purges_only_app_data() {
+    let root = tmp_root("ws-cascade");
+    let pid = std::process::id();
+    // A REAL folder for the project root, so survival is provable.
+    let ws = std::env::temp_dir().join(format!("codifa-ws-del-{pid}"));
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("src.rs"), "fn main() {}").unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+    let slug = crate::plans::workspace_slug_for_root(&ws_str);
+
+    let uid = crate::db::default_user_id(&root).unwrap();
+    let alive = format!("ws-alive-{pid}");
+    let dead = format!("ws-dead-{pid}");
+    let chat_body = |id: &str| {
+        json!({
+            "id": id, "title": id, "root": ws_str, "mode": "build",
+            "model": "m", "providerId": "p", "createdAt": 1.0, "updatedAt": 1.0,
+            "messages": [{"id": "m1", "role": "user", "content": "hi", "createdAt": 1.0}],
+            "hydrated": true,
+        })
+    };
+    crate::db::upsert_chat(&root, &chat_body(&alive), &uid).unwrap();
+    crate::db::upsert_chat(&root, &chat_body(&dead), &uid).unwrap();
+
+    // The workspace's plan tree: one leaf per chat, plus the vector-db index.
+    fs::create_dir_all(root.join("plan").join(&slug).join(&alive)).unwrap();
+    fs::create_dir_all(root.join("plan").join(&slug).join(&dead)).unwrap();
+    fs::write(root.join("plan").join(&slug).join(&alive).join("plan.md"), "# p").unwrap();
+    fs::create_dir_all(root.join("vector-db")).unwrap();
+    fs::write(root.join("vector-db").join(format!("{slug}-idx.sqlite")), "x").unwrap();
+
+    // A RENAME reports the old root with NO tombstones: every chat survives.
+    purge_workspaces(&root, &[ws_str.clone()], &[]);
+    assert!(crate::db::chat_body(&root, &alive, None, None).unwrap().is_some());
+    assert!(crate::db::chat_body(&root, &dead, None, None).unwrap().is_some());
+    assert!(root.join("plan").join(&slug).join(&alive).exists(), "a rename keeps the plan tree");
+    assert!(ws.join("src.rs").exists(), "a rename never touches the project folder");
+
+    // A real delete tombstones its chats: the tombstoned one dies, the
+    // (hypothetically re-rooted) non-tombstoned one survives, and once the
+    // dead chat's plan leaf is gone the tree dies with the workspace.
+    purge_workspaces(&root, &[ws_str.clone()], &[dead.clone()]);
+    assert!(crate::db::chat_body(&root, &alive, None, None).unwrap().is_some(), "a non-tombstoned chat survives");
+    assert!(crate::db::chat_body(&root, &dead, None, None).unwrap().is_none(), "the tombstoned chat dies");
+    assert!(root.join("plan").join(&slug).join(&alive).exists(), "the surviving chat's plan leaf stays");
+    let vdb_left: Vec<_> = std::fs::read_dir(root.join("vector-db"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(vdb_left.is_empty(), "the workspace's vector-db index dies: {vdb_left:?}");
+    assert!(ws.join("src.rs").exists(), "the project folder is NEVER deleted");
+    assert!(ws.join("src.rs").exists());
+
+    // The last chat leaf is what keeps the tree alive; with it gone (its own
+    // chat delete already ran cleanup), the tree is prunable.
+    let _ = fs::remove_dir_all(root.join("plan").join(&slug).join(&alive));
+    purge_workspace_files(&root, &ws_str);
+    assert!(!root.join("plan").join(&slug).exists(), "the emptied plan tree dies with the workspace");
+
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&ws);
+}

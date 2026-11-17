@@ -79,6 +79,7 @@ const RUN_MODE_SECTIONS: Array<{
 
 import { MarketplaceEditor, PluginBundleEditor, PluginEditor } from './settings/marketEditor'
 import { TelegramPanel } from './settings/TelegramPanel'
+import { SocialPanel } from './settings/SocialPanel'
 import { FallbackRows, MediaFallbackList, MediaProviderSelect, fetchProviderModels, sameRows } from './settings/media'
 import { CARD_BATCH, CTX_STEPS, ContextSizeSlider, GripDots, SEARCH_ENGINE_KINDS, ThinkingBar, ToolSlotRow, formatCtxTokens, isProviderConfigured, nearestCtxStep, providerHue, skillKey, toolModelLabel, toolModelTarget, useMainModel } from './settings/rows'
 import { PLACEHOLDER_SKILL_NAMES, SkillFilesEditor, isPlaceholderSkillName, resolveSkillName, skillMeta, skillTitleFallback, withSkillName } from './settings/skillEditor'
@@ -255,7 +256,7 @@ export function SettingsModal({
     return d
   })
 
-  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram'>(initialTab as any || 'providers')
+  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram' | 'social'>(initialTab as any || 'providers')
   // `initialTab` is a mount-time snapshot, so a shortcut fired while the modal
   // is ALREADY mounted (the sidebar footer glyphs) could not move the tab. The
   // store value is reactive: follow it whenever it CHANGES.
@@ -1257,11 +1258,24 @@ export function SettingsModal({
     },
     {
       id: 'telegram',
-      label: 'Telegram',
+      label: 'Bot',
       group: 'App',
       icon: (
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
           <rect x="6" y="2" width="12" height="20" rx="2.5" /><path d="M10 18.5h4" />
+        </svg>
+      ),
+    },
+    {
+      id: 'social',
+      label: 'Social',
+      group: 'App',
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
+          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
         </svg>
       ),
     },
@@ -2581,6 +2595,17 @@ export function SettingsModal({
               onFallbacks={(rows) => setToolFallbacks('schedule', rows)}
             />
             <ToolSlotRow
+              agent="support"
+              label="Customer support"
+              desc="Model for the Social support bots (Settings → Social): answers customers in chat-only turns. A chat whose composer pinned its own model wins; empty = this slot, else the main model."
+              model={subagentModels.support || ''}
+              level={subagentThinking.support || 'none'}
+              onSelectModel={setSubagentModel}
+              onSelectLevel={setSubagentThinking}
+              fallbacks={toolFallbacks.support ?? []}
+              onFallbacks={(rows) => setToolFallbacks('support', rows)}
+            />
+            <ToolSlotRow
               agent="other"
               label="Other"
               desc="Small side tasks: the context-compaction summariser, the web-search result distiller and the chat-title generator. One model for all three."
@@ -2743,6 +2768,7 @@ export function SettingsModal({
         )}
 
         {tab === 'telegram' && <TelegramPanel />}
+        {tab === 'social' && <SocialPanel />}
 
         {tab === 'general' && (
         <>

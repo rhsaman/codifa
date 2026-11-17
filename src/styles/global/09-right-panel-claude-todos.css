@@ -1355,6 +1355,14 @@
   background: color-mix(in srgb, var(--danger, #e5484d) 10%, transparent);
 }
 
+/* Partial: کار واقعی انجام شده ولی مدل اعلام کرده یک مرحله مانده/شکسته —
+ * کهربایی، نه سبز Done و نه قرمز Failed. */
+.schedule-inbox-status.partial {
+  color: var(--warning, #d9a514);
+  border-color: color-mix(in srgb, var(--warning, #d9a514) 35%, transparent);
+  background: color-mix(in srgb, var(--warning, #d9a514) 10%, transparent);
+}
+
 .schedule-inbox-status.running {
   color: var(--thinking);
   border-color: color-mix(in srgb, var(--thinking) 35%, transparent);

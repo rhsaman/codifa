@@ -125,5 +125,25 @@ export function TerminalRowIcon() {
   );
 }
 
+/** Staircase — the COUNT of steps (model rounds) a run spanned. A stair
+ *  reads as "how far the run walked", not as another tool. */
+export function IconSteps() {
+  return (
+    <svg
+      width="11"
+      height="11"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3 20h4v-4h5v-4h5V8h4" />
+    </svg>
+  );
+}
+
 /** Extract a clean host label (e.g. "github.com") from a URL for the
  *  favicon + source chip. Falls back to the raw URL when it can't parse. */

@@ -697,6 +697,17 @@
   height: 14px;
 }
 
+/* Social (Telegram) mark on chat tabs: icon only, no chip background —
+   the tab row is too tight for the labeled pill the sidebar shows. */
+.tab-bar.chat-tabs .chat-item-src {
+  margin-inline-start: 0;
+  margin-inline-end: 3px;
+  padding: 0;
+  background: none;
+  line-height: 1;
+  opacity: 0.85;
+}
+
 .tab-bar.chat-tabs .editor-tab-close:hover {
   transform: none;
   box-shadow: none;
@@ -2260,7 +2271,9 @@
   flex-direction: row;
   direction: ltr;
   align-items: center;
-  gap: 1px;
+  /* Icon-bearing chips (chat prose now opts in): a hairline of air between
+     the type icon and the path — 1px welded them together. */
+  gap: 4px;
   background: none;
   border: 0;
   padding: 0 2px;
@@ -2276,6 +2289,11 @@
   vertical-align: middle;
   text-align: start;
   max-width: 100%;
+}
+
+.file-chip .file-icon-svg {
+  /* The icon never compresses when a long path fills the chip's max-width. */
+  flex: 0 0 auto;
 }
 
 .file-chip:hover {

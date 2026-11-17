@@ -34,6 +34,7 @@ import type {
   SearchPluginKind,
   Settings,
   SttFallback,
+  SocialSettings,
   TelegramSettings,
   TtsFallback,
   MediaFallback,
@@ -48,6 +49,7 @@ import type {
 } from '../types'
 import { normalizeRunMode } from '../types'
 import type { LiveVoiceState } from './liveVoiceState'
+import { ownerQuestionKey } from './ownerQuestions'
 
 /** Fixed direction of the app CHROME (Persian-first, the old RTL/LTR toggle
  *  was removed). Message text direction is decided per message from its own
@@ -57,6 +59,9 @@ export const APP_DIR: 'rtl' = 'rtl'
 
 /** Max persisted inbox seen ids — newest win, so the badge store stays bounded. */
 export const MAX_SCHEDULE_RUNS_SEEN = 500
+
+/** Same bound for read owner questions: newest win, oldest dropped. */
+export const MAX_OWNER_QUESTIONS_SEEN = 500
 
 /** Normalize the persisted per-workspace persona map: unknown values fall back
  *  to the general-purpose default, unknown keys are dropped. Pure for test. */
@@ -77,6 +82,15 @@ export function normalizeScheduleRunsSeen(raw: unknown): string[] {
     if (typeof v === 'string' && v.trim()) out.push(v)
   }
   return [...new Set(out)].slice(-MAX_SCHEDULE_RUNS_SEEN)
+}
+/** Normalize persisted read-question keys to a bounded list. Pure for test. */
+export function normalizeOwnerQuestionsSeen(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const out: string[] = []
+  for (const v of raw) {
+    if (typeof v === 'string' && v.trim()) out.push(v)
+  }
+  return [...new Set(out)].slice(-MAX_OWNER_QUESTIONS_SEEN)
 }
 
 /** Words a chat title may show — the title prompt asks the model for the same budget. */
@@ -230,6 +244,7 @@ export function defaultCustomSubagents(): CustomSubagent[] {
         '',
         'HOW TO WORK',
         '- Start with browser_navigate for a URL. Its result already carries the page summary and fresh refs: read it. Do NOT call browser_snapshot again right after a navigate unless the result has no page data.',
+        '- A page that needs NO login, NO JavaScript and NO interaction (docs, articles, API JSON) is cheaper through your fetch_url tool — urls:[…] reads SEVERAL pages in ONE call, one section each. Keep the browser for what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOOKS.',
         '- Re-snapshot only when the page changed in a way the last result does not show, or when the refs you need went stale. A plain browser_snapshot on an unchanged page returns a short "unchanged" note, not the page again: trust it and keep the refs you already have. Pass full=true only for a deliberate re-read.',
         '- Complete the WHOLE delegated task in this run, including its verification. Do not stop after a partial step expecting a follow-up call.',
         '- Before an IRREVERSIBLE action (post, publish, send, upload, delete, pay), check the current state and make sure it did not already happen. If a tool call was cut off, verify the result before repeating it.',
@@ -727,8 +742,8 @@ function writeSettingsNow(s: ReturnType<typeof useStore.getState>): Promise<unkn
   if (!s.settingsHydrated || persistSuspended) return Promise.resolve()
   const seq = ++persistSeq
   return (async () => {
-    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
-    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
     if (seq !== persistSeq) return
     await api.storeSet('settings', payload)
   })()
@@ -829,7 +844,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
   // as well — this is the path the quit flush uses, and the active snapshot
   // must match the live top-level fields at that moment.
   persistWorkspaceBuckets(s)
-  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
   const seq = ++persistSeq
   const writes: Promise<unknown>[] = [
     (async () => {
@@ -845,7 +860,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
     // Encrypt API keys / OAuth secrets before they reach settings.json on disk.
     writes.unshift(
       (async () => {
-        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
         if (seq !== persistSeq) return
         await api.storeSet('settings', payload)
       })(),
@@ -1367,6 +1382,16 @@ interface State {
   /** Telegram bridge config (bot token, bot name, on/off, voice replies). */
   telegram: TelegramSettings
   setTelegram: (patch: Partial<TelegramSettings>) => void
+  /** Social support bots (Settings → Social): one entry per business. */
+  social: SocialSettings
+  setSocial: (patch: Partial<SocialSettings>) => void
+  /** Flip ONE customer thread between agent-auto and owner-manual replies. */
+  setChatSocialMode: (id: string, mode: 'auto' | 'manual') => void
+  /** A BOT message landed in a chat the user is not looking at — the steady
+   *  green dot, exactly like an in-app turn finishing in the background. */
+  markChatUnreadFromBridge: (id: string) => void
+  /** Dismiss the escalated-question banner (the owner handled it by phone). */
+  clearChatOwnerQuestion: (id: string) => void
   setSttProviderId: (id: string) => void
   setSttModel: (m: string) => void
   setSttFallbacks: (f: SttFallback[]) => void
@@ -1699,6 +1724,10 @@ interface State {
   /** شناسه اجراهای دیده‌شده (برای بج نوتیفیکیشن Inbox؛ session-scoped). */
   scheduleRunsSeen: string[]
   markScheduleRunsSeen: (ids: string[]) => void
+  /** کلید سؤال‌های پشتیبانی که صاحب کسب‌وکار خوانده است (`<chatId>:<at>`) —
+   *  سؤال خوانده‌شده دیگر در اینباکس نمی‌نشیند. */
+  ownerQuestionsSeen: string[]
+  markOwnerQuestionSeen: (key: string) => void
   setOutsideAllowed: (allowed: boolean) => void
   /** Add a per-folder outside-workspace grant ("Always allow" on the per-folder
    *  permission dialog). Idempotent; session-scoped like outsideAllowed. */
@@ -1970,6 +1999,64 @@ export function reloadChatBody(id: string): Promise<void> {
   })
 }
 
+/** Refresh the chats INDEX from the backend — merge-only, debounced.
+ *
+ *  The bot bridges (Telegram/Bale, later Social) create chat rows OUTSIDE the
+ *  renderer: without this a chat opened from the phone stays invisible until
+ *  the app restarts, because `load()` runs at sign-in and nothing else
+ *  re-reads the index. Rows already in memory keep their live body state
+ *  (draft, hydration, streaming); only their light metadata is refreshed, and
+ *  a chat whose agent is streaming right now is left completely alone so a
+ *  stale disk heartbeat can never clobber the live transcript.
+ */
+let reloadIndexTimer: ReturnType<typeof setTimeout> | null = null
+export function reloadChatIndex(): void {
+  if (reloadIndexTimer) clearTimeout(reloadIndexTimer)
+  reloadIndexTimer = setTimeout(() => {
+    reloadIndexTimer = null
+    void (async () => {
+      // The hub is open (no desk signed in): `resetDeskState` wiped the chats
+      // and sign-in re-runs `load()` — merging here would skip that scoping.
+      if (!useStore.getState().loaded) return
+      try {
+        const rows = await api.storeGet<Chat[]>('chats')
+        if (!Array.isArray(rows) || rows.length === 0) return
+        useStore.setState((s) => {
+          const fresh = new Map(rows.map((r) => [r.id, r]))
+          let next = s.chats.map((c) => {
+            const row = fresh.get(c.id)
+            if (!row) return c
+            // `social` rides the index row's `extra` and is NOT part of the
+            // transcript, so it merges even mid-stream: a customer thread's
+            // `ownerQuestion` (raised by `ask_owner`) and its reply mode must
+            // reach the Inbox the moment they change, not after the turn ends.
+            const social = row.social ?? c.social
+            if (chatIsStreaming(c)) return social === c.social ? c : { ...c, social }
+            return {
+              ...c,
+              social,
+              title: row.title || c.title,
+              updatedAt: Math.max(c.updatedAt, row.updatedAt ?? 0),
+              messageCount: row.messageCount ?? c.messageCount,
+              firstUser: row.firstUser ?? c.firstUser,
+            }
+          })
+          // Append rows the renderer has never seen — the phone opened a new
+          // chat. Index-only: the body pages in through `chatGet` on open.
+          const known = new Set(next.map((c) => c.id))
+          const added = rows
+            .filter((r) => !known.has(r.id))
+            .map((r) => ({ ...r, messages: [], hydrated: false }) as Chat)
+          if (added.length) next = [...next, ...added]
+          return { chats: next }
+        })
+      } catch {
+        /* Backend miss: keep the current index rather than flickering. */
+      }
+    })()
+  }, 800)
+}
+
 /** Load ONE page above the current window. Returns how many messages landed.
  *  Called from the transcript's scroll-to-top / "Load earlier" path. */
 export function loadEarlierChatMessages(
@@ -2136,6 +2223,26 @@ export function workspaceKey(root: string): string {
   return root || '__none__'
 }
 
+/** Prefix of a BUSINESS bucket key (`social:<botId>`), as opposed to a
+ *  filesystem workspace folder. */
+export const SOCIAL_KEY_PREFIX = 'social:'
+
+/** The bucket a CHAT belongs to — the single truth the sidebar, the tab bar and
+ *  every per-workspace view snapshot must agree on.
+ *
+ *  A customer-support thread owns a `social:<botId>` bucket: its own business,
+ *  never the workspace folder its row may still carry. Every other chat
+ *  belongs to its root's workspace. Keying chats by `root` alone (the old
+ *  behaviour) dropped business threads into a project's tab strip AND offered
+ *  project chats inside a business bucket. */
+export function chatWorkspaceKey(c: {
+  social?: { botId?: string } | null
+  root?: string | null
+}): string {
+  const bot = c.social?.botId
+  return bot ? `${SOCIAL_KEY_PREFIX}${bot}` : workspaceKey(c.root ?? '')
+}
+
 /** One workspace's live chat-area layout. The store's top-level view fields
  *  mirror the ACTIVE workspace's snapshot; inactive snapshots live in
  *  `workspaceViews` and are restored by `switchWorkspace`. */
@@ -2204,7 +2311,10 @@ function workspaceRootForKey(
 ): string {
   const ws = s.workspaces.find((w) => w.key === key)
   if (ws) return ws.root ?? ''
-  const chat = s.chats.find((c) => workspaceKey(c.root ?? '') === key)
+  // A business bucket is not a filesystem folder: it must never become the
+  // agent's workspace root.
+  if (key.startsWith(SOCIAL_KEY_PREFIX)) return ''
+  const chat = s.chats.find((c) => chatWorkspaceKey(c) === key)
   if (chat) return chat.root ?? ''
   return key === '__none__' ? '' : key
 }
@@ -2223,7 +2333,12 @@ function sanitizeWorkspaceView(
   key: string,
   fallbackLayout: ChatLayout,
 ): WorkspaceViewSnapshot {
-  const owned = chats.filter((c) => workspaceKey(c.root ?? '') === key)
+  // Each chat belongs to exactly ONE bucket (`chatWorkspaceKey`): a business
+  // thread to its business, everything else to its workspace folder. A view
+  // therefore owns only the chats whose bucket it IS — that is what keeps a
+  // project's tabs free of customer threads and a business' tabs free of
+  // project chats.
+  const owned = chats.filter((c) => chatWorkspaceKey(c) === key)
   const valid = new Set(owned.map((c) => c.id))
   const base = view ?? emptyWorkspaceView(fallbackLayout)
   const newest =
@@ -2520,7 +2635,8 @@ export const useStore = create<State>((set, get) => ({
   liveProviderId: '',
   liveModel: '',
   liveVoice: '',
-  telegram: { enabled: false, botUsername: '', token: '', apiBase: '' },
+  telegram: { enabled: false, botUsername: '', token: '', apiBase: '', bots: [] },
+  social: { enabled: true, bots: [] },
   liveVoiceChatId: null,
   liveVoiceState: 'idle',
   recentModels: [],
@@ -2599,6 +2715,15 @@ export const useStore = create<State>((set, get) => ({
   scheduleRunsSeen: [],
   markScheduleRunsSeen: (ids) => {
     set((s) => ({ scheduleRunsSeen: [...new Set([...s.scheduleRunsSeen, ...ids])].slice(-MAX_SCHEDULE_RUNS_SEEN) }))
+    get().persist()
+  },
+  ownerQuestionsSeen: [],
+  markOwnerQuestionSeen: (key) => {
+    if (!key) return
+    if (get().ownerQuestionsSeen.includes(key)) return
+    set((s) => ({
+      ownerQuestionsSeen: [...new Set([...s.ownerQuestionsSeen, key])].slice(-MAX_OWNER_QUESTIONS_SEEN),
+    }))
     get().persist()
   },
   isStreaming: false,
@@ -2947,13 +3072,13 @@ export const useStore = create<State>((set, get) => ({
       !!bundleActive &&
       (knownWorkspaceKeys.has(bundleActive) ||
         bundleActive === '__none__' ||
-        loadedChats.some((c) => workspaceKey(c.root ?? '') === bundleActive))
+        loadedChats.some((c) => chatWorkspaceKey(c) === bundleActive))
+    const activeChat = loadedChats.find((c) => c.id === activeId)
     const activeWorkspaceKey = bundleIsUsable
       ? bundleActive
-      : workspaceKey(
-          loadedChats.find((c) => c.id === activeId)?.root ??
-            (typeof raw.root === 'string' ? raw.root : ''),
-        )
+      : activeChat
+        ? chatWorkspaceKey(activeChat)
+        : workspaceKey(typeof raw.root === 'string' ? raw.root : '')
     const legacyView: WorkspaceViewSnapshot = {
       activeChatId: activeId,
       openChatIds,
@@ -2982,7 +3107,7 @@ export const useStore = create<State>((set, get) => ({
     // another profile/key was active) so the bundle cannot grow forever.
     for (const key of Object.keys(workspaceViews)) {
       if (key !== '__none__' && !knownWorkspaceKeys.has(key)) {
-        const hasChats = loadedChats.some((c) => workspaceKey(c.root ?? '') === key)
+        const hasChats = loadedChats.some((c) => chatWorkspaceKey(c) === key)
         if (!hasChats) delete workspaceViews[key]
       }
     }
@@ -3138,6 +3263,30 @@ export const useStore = create<State>((set, get) => ({
           apiBase: typeof o.apiBase === 'string' ? o.apiBase.trim() : '',
         }
       })(),
+      // Same tolerance for the Social block: a partial object from an older
+      // settings.json must never break the load.
+      social: (() => {
+        const s0 = (raw as Record<string, unknown>).social
+        if (typeof s0 !== 'object' || s0 === null) return { enabled: true, bots: [] }
+        const o = s0 as Record<string, unknown>
+        return {
+          // Absent field = on: an older settings.json must not silently pause
+          // every support bot after the update.
+          enabled: o.enabled !== false,
+          bots: Array.isArray(o.bots)
+            ? (o.bots as Record<string, unknown>[]).map((b) => ({
+                id: typeof b.id === 'string' ? b.id : '',
+                name: typeof b.name === 'string' ? b.name : '',
+                platform: b.platform === 'bale' ? ('bale' as const) : ('telegram' as const),
+                token: typeof b.token === 'string' ? b.token : '',
+                enabled: b.enabled === true,
+                desk: typeof b.desk === 'string' ? b.desk : undefined,
+                username: typeof b.username === 'string' ? b.username : undefined,
+                systemPrompt: typeof b.systemPrompt === 'string' ? b.systemPrompt : '',
+              }))
+            : [],
+        }
+      })(),
       subagentModels: (() => {
         if (typeof raw.subagentModels !== 'object' || raw.subagentModels === null) return {};
         // One Tools → "Other" row stores ONE model under compact / web / title,
@@ -3235,6 +3384,9 @@ export const useStore = create<State>((set, get) => ({
       pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? raw.pinnedWorkspaces : [],
       pinnedChats: Array.isArray(raw.pinnedChats) ? raw.pinnedChats : [],
       scheduleRunsSeen: normalizeScheduleRunsSeen((raw as { scheduleRunsSeen?: unknown }).scheduleRunsSeen),
+      ownerQuestionsSeen: normalizeOwnerQuestionsSeen(
+        (raw as { ownerQuestionsSeen?: unknown }).ownerQuestionsSeen,
+      ),
       workspaces,
       activeWorkspaceKey,
       workspaceViews,
@@ -3799,6 +3951,44 @@ export const useStore = create<State>((set, get) => ({
     set({ liveProviderId: (id ?? '').trim() })
     get().persist()
   },
+  setSocial: (patch) => {
+    set((s) => ({ social: { ...s.social, ...patch } }))
+    get().persist()
+  },
+
+  setChatSocialMode: (id, mode) => {
+    set((s) => ({
+      chats: s.chats.map((c) =>
+        c.id === id ? { ...c, social: { ...(c.social ?? {}), mode } } : c,
+      ),
+    }))
+    // The worker reads the mode from the DB row on every customer message, so
+    // the flip must reach disk like a rename does.
+    void get().persist()
+  },
+
+  markChatUnreadFromBridge: (id) => {
+    // Same contract as updateMessage's completion path: only when the chat is
+    // NOT the one on screen, deduped, cleared by the existing open paths.
+    if (useStore.getState().activeChatId === id) return
+    set((s) =>
+      s.unreadChats.includes(id) ? s : { unreadChats: [...s.unreadChats, id] },
+    )
+  },
+
+  clearChatOwnerQuestion: (id) => {
+    set((s) => ({
+      chats: s.chats.map((c) =>
+        c.id === id && c.social
+          ? { ...c, social: { ...c.social, ownerQuestion: undefined } }
+          : c,
+      ),
+    }))
+    // The row's social tag is the source of truth (the worker cleared it too
+    // when the reply was relayed) — persist like a rename does.
+    void get().persist()
+  },
+
   setTelegram: (patch) => {
     set((s) => ({ telegram: { ...s.telegram, ...patch } }))
     get().persist()
@@ -4240,18 +4430,18 @@ export const useStore = create<State>((set, get) => ({
   deleteWorkspace: (key) => {
     // Same lifecycle cleanup as deleteChat, for every chat of the workspace.
     const doomed = get()
-      .chats.filter((c) => workspaceKey(c.root ?? '') === key)
+      .chats.filter((c) => chatWorkspaceKey(c) === key)
       .map((c) => c.id)
     for (const id of doomed) {
       abortChatStream(get().chatAborts[id])
       historyStacks.delete(id)
     }
     set((s) => {
-      const chats = s.chats.filter((c) => workspaceKey(c.root ?? '') !== key)
+      const chats = s.chats.filter((c) => chatWorkspaceKey(c) !== key)
       const workspaces = s.workspaces.filter((w) => w.key !== key)
       const doomedIds = new Set(
         s.chats
-          .filter((c) => workspaceKey(c.root ?? '') === key)
+          .filter((c) => chatWorkspaceKey(c) === key)
           .map((c) => c.id),
       )
       const pinnedWorkspaces = s.pinnedWorkspaces.filter((k) => k !== key)
@@ -4268,10 +4458,10 @@ export const useStore = create<State>((set, get) => ({
         workspaceViews[k] = sanitizeWorkspaceView(view, chats, k, s.chatLayout)
       }
       const deletedChatIds = s.chats
-        .filter((c) => workspaceKey(c.root ?? '') === key)
+        .filter((c) => chatWorkspaceKey(c) === key)
         .map((c) => c.id)
       const deletedWorkspaceRoots = s.chats
-        .filter((c) => workspaceKey(c.root ?? '') === key)
+        .filter((c) => chatWorkspaceKey(c) === key)
         .map((c) => c.root ?? '')
 
       if (s.activeWorkspaceKey !== key) {
@@ -4305,7 +4495,7 @@ export const useStore = create<State>((set, get) => ({
       // its snapshotted tabs. With none left, the chat area becomes empty.
       const candidates = new Set<string>()
       for (const w of workspaces) candidates.add(w.key)
-      for (const c of chats) candidates.add(workspaceKey(c.root ?? ''))
+      for (const c of chats) candidates.add(chatWorkspaceKey(c))
       const fallbackKey =
         [...candidates].sort(
           (a, b) => (workspaceLastUsedAt[b] ?? 0) - (workspaceLastUsedAt[a] ?? 0),
@@ -4374,7 +4564,7 @@ export const useStore = create<State>((set, get) => ({
     const nextRoot = trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') : trimmed
     const nextKey = workspaceKey(nextRoot)
     const prev = get().workspaces.find((w) => w.key === key)
-    const prevRoot = prev?.root ?? get().chats.find((c) => workspaceKey(c.root ?? '') === key)?.root ?? ''
+    const prevRoot = prev?.root ?? get().chats.find((c) => chatWorkspaceKey(c) === key)?.root ?? ''
     // مسیر یکسان (فقط تفاوت اسلش انتهایی) → فقط root را نرمال کن.
     if (nextKey === key) {
       set((s) => ({
@@ -4382,7 +4572,7 @@ export const useStore = create<State>((set, get) => ({
           w.key === key ? { ...w, root: nextRoot || null } : w,
         ),
         chats: s.chats.map((c) =>
-          workspaceKey(c.root ?? '') === key
+          chatWorkspaceKey(c) === key
             ? { ...c, root: nextRoot || undefined, updatedAt: Date.now() }
             : c,
         ),
@@ -4392,7 +4582,7 @@ export const useStore = create<State>((set, get) => ({
       return key
     }
     // ورک‌اسپیس مبدأ ناشناخته → مثل ساخت جدید رفتار کن تا گم نشود.
-    if (!prev && get().chats.every((c) => workspaceKey(c.root ?? '') !== key)) {
+    if (!prev && get().chats.every((c) => chatWorkspaceKey(c) !== key)) {
       get().createWorkspace(nextRoot)
       return nextKey
     }
@@ -4428,7 +4618,7 @@ export const useStore = create<State>((set, get) => ({
       }
       delete workspaceRunModes[key]
       const chats = s.chats.map((c) =>
-        workspaceKey(c.root ?? '') === key
+        chatWorkspaceKey(c) === key
           ? { ...c, root: nextRoot || undefined, updatedAt: Date.now() }
           : c,
       )
@@ -4519,9 +4709,23 @@ export const useStore = create<State>((set, get) => ({
 
   setActiveChat: (id) => {
     const target = get().chats.find((c) => c.id === id)
-    if (target && workspaceKey(target.root ?? '') !== get().activeWorkspaceKey) {
-      get().switchWorkspace(workspaceKey(target.root ?? ''))
+    if (target && chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+      get().switchWorkspace(chatWorkspaceKey(target))
     }
+    // Opening the customer thread IS reading its escalated question: it leaves
+    // the inbox panel and the dock badge right here, so the owner never has to
+    // dismiss a card they already looked at. Done inside the set() below (not by
+    // calling markOwnerQuestionSeen) because this is the CLICK PATH — that
+    // action persists synchronously, which is the lag the comment at the end of
+    // this reducer exists to avoid.
+    const openedQuestion = target?.social?.ownerQuestion?.question?.trim()
+    const openedKey = openedQuestion
+      ? ownerQuestionKey({
+          chatId: id,
+          at: target?.social?.ownerQuestion?.at ?? 0,
+          question: openedQuestion,
+        })
+      : null
     set((s) => {
       const openChatIds = s.openChatIds.includes(id) ? s.openChatIds : [...s.openChatIds, id]
       persistOpenState(openChatIds, id)
@@ -4555,6 +4759,10 @@ export const useStore = create<State>((set, get) => ({
         chatLayout,
         // Opening a chat clears its green "new message" dot.
         unreadChats: s.unreadChats.filter((cid) => cid !== id),
+        ownerQuestionsSeen:
+          openedKey && !s.ownerQuestionsSeen.includes(openedKey)
+            ? [...s.ownerQuestionsSeen, openedKey].slice(-MAX_OWNER_QUESTIONS_SEEN)
+            : s.ownerQuestionsSeen,
       }
     })
     // Switching chats changes only TRANSIENT state: activeChatId and
@@ -4575,8 +4783,8 @@ export const useStore = create<State>((set, get) => ({
     // Chats belong to a workspace: opening one from anywhere (search, tab
     // list, sidebar of another project) activates its workspace first so the
     // tab bar and window layout are that workspace's view.
-    if (workspaceKey(target.root ?? '') !== get().activeWorkspaceKey) {
-      get().switchWorkspace(workspaceKey(target.root ?? ''))
+    if (chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+      get().switchWorkspace(chatWorkspaceKey(target))
     }
     set((s) => {
       if (!s.chats.some((c) => c.id === id)) return {}
@@ -4713,8 +4921,8 @@ export const useStore = create<State>((set, get) => ({
   openInWindow: (id) => {
     const target = get().chats.find((c) => c.id === id)
     if (!target) return
-    if (workspaceKey(target.root ?? '') !== get().activeWorkspaceKey) {
-      get().switchWorkspace(workspaceKey(target.root ?? ''))
+    if (chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+      get().switchWorkspace(chatWorkspaceKey(target))
     }
     set((s) => {
       if (!s.chats.some((c) => c.id === id)) return {}
@@ -4813,8 +5021,8 @@ export const useStore = create<State>((set, get) => ({
 
   focusWindow: (id) => {
     const target = get().chats.find((c) => c.id === id)
-    if (target && workspaceKey(target.root ?? '') !== get().activeWorkspaceKey) {
-      get().switchWorkspace(workspaceKey(target.root ?? ''))
+    if (target && chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+      get().switchWorkspace(chatWorkspaceKey(target))
     }
     set((s) => {
       if (!s.chats.some((c) => c.id === id)) return {}
@@ -5034,6 +5242,15 @@ export const useStore = create<State>((set, get) => ({
     if (ids.length < 2 && !st.windowFullscreenId) return
     const next = toggleFullscreenId(st.windowFullscreenId, target)
     persistWindowFullscreen(next)
+    // Entering fullscreen hides every other chat window with display:none,
+    // which destroys their scroll boxes (scrollTop resets to 0). Ask every
+    // mounted panel to push its LIVE viewport into the store NOW — before the
+    // hide applies, while measurements are still valid — so the reveal-side
+    // re-restore has the real pre-hide anchor (and a quit while fullscreen
+    // persists the right viewports).
+    if (next && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('coder:flush-ui'))
+    }
     if (next && st.activeChatId !== next) {
       const openChatIds = st.openChatIds.includes(next) ? st.openChatIds : [...st.openChatIds, next]
       persistOpenState(openChatIds, next)
@@ -5229,8 +5446,10 @@ export const useStore = create<State>((set, get) => ({
       const chat = s.chats.find((c) => c.id === id)
       if (!chat) return {}
       const nextRoot = root ?? ''
-      const prevKey = workspaceKey(chat.root ?? '')
-      const nextKey = workspaceKey(nextRoot)
+      // A customer thread is owned by its BUSINESS bucket, so both keys stay
+      // `social:<botId>` and a root change never migrates it into a project.
+      const prevKey = chatWorkspaceKey(chat)
+      const nextKey = chatWorkspaceKey({ ...chat, root: nextRoot })
       const chats = s.chats.map((c) =>
         c.id === id ? { ...c, root: nextRoot || undefined, updatedAt: Date.now() } : c,
       )

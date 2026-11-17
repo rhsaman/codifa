@@ -10,7 +10,6 @@ use axum::Json;
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
-use crate::plans::workspace_slug_for_root;
 
 // --- small file helpers (mirror state_db.py) --------------------------------
 
@@ -242,14 +241,37 @@ pub struct StateSaveBody {
     pub deleted_workspaces: Option<Vec<String>>,
 }
 
-/// Best-effort cleanup when a chat is deleted: its trace log, checkpoints,
-/// every generated image/video (the chat's whole media folder — the user
-/// asked for media to die WITH the chat, completely), its artifacts, and its
-/// plan folders. Plans live under `plan/<workspace>/<chat>/` keyed by the
-/// sanitized chat id as the leaf, so the (small) plan tree is scanned for it.
+/// Best-effort cleanup when a chat is deleted: its trace log, its interrupted
+/// turn checkpoint, checkpoints, every generated image/video (the chat's whole
+/// media folder — the user asked for media to die WITH the chat, completely),
+/// its artifacts, and its plan folders. Plans live under
+/// `plan/<workspace>/<chat>/` keyed by the sanitized chat id as the leaf, so
+/// the (small) plan tree is scanned for it.
+///
+/// The trace log gets BOTH spellings in BOTH candidate roots: the trace writer
+/// sanitizes with `_` while everything here uses `safe_file`'s `-`, and it
+/// resolves its root from `CODER_DATA_DIR` (falling back to ~/.codifa) while
+/// the cascade gets the app's data root — a moved data root must not leave the
+/// log behind, so both roots and both stems are removed.
 pub(crate) fn cleanup_deleted_chat(data_root: &Path, cid: &str) {
     let safe = safe_file(cid, "chat");
-    let _ = std::fs::remove_file(data_root.join("traces").join(format!("{safe}.jsonl")));
+    let mut stems = vec![safe.clone()];
+    let trace_stem = crate::trace::sanitize(cid);
+    if trace_stem != safe {
+        stems.push(trace_stem);
+    }
+    let mut trace_dirs = vec![data_root.join("traces")];
+    if let Some(dir) = crate::trace::traces_dir() {
+        if !trace_dirs.contains(&dir) {
+            trace_dirs.push(dir);
+        }
+    }
+    for dir in &trace_dirs {
+        for stem in &stems {
+            let _ = std::fs::remove_file(dir.join(format!("{stem}.jsonl")));
+        }
+    }
+    let _ = std::fs::remove_file(data_root.join("turn-checkpoint").join(format!("{safe}.json")));
     let _ = std::fs::remove_dir_all(data_root.join("checkpoints").join(&safe));
     let _ = std::fs::remove_dir_all(data_root.join("media").join(&safe));
     let _ = std::fs::remove_dir_all(data_root.join("artifacts").join(&safe));
@@ -257,6 +279,123 @@ pub(crate) fn cleanup_deleted_chat(data_root: &Path, cid: &str) {
         for ws in ws_dirs.flatten() {
             let _ = std::fs::remove_dir_all(ws.path().join(&safe));
         }
+    }
+}
+
+/// Delete the disk copies of the files the doomed chats' transcripts
+/// referenced: imported attachments under `uploads/` and loose generated
+/// files sitting directly under `media/` (the per-chat `media/<slug>/` folder
+/// already went with the chat). A file a surviving transcript still mentions
+/// is kept — uploads and media names are shared across chats, so the check
+/// runs against what is LEFT in the DB after the doomed rows died.
+///
+/// `refs` comes from `db::chat_file_refs` and must be collected BEFORE the
+/// chat rows die; only names with an extension are honored (see there).
+pub(crate) fn delete_chat_refs_from_disk(data_root: &Path, refs: &[String]) {
+    for name in refs {
+        if !name.contains('.') || crate::db::file_name_referenced(data_root, name) {
+            continue;
+        }
+        for base in ["uploads", "media"] {
+            let p = data_root.join(base).join(name);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// The full chat-delete lifecycle for one batch of ids: snapshot the disk
+/// references while the transcripts still exist, drop the DB rows, then run
+/// the whole filesystem cascade. Returns the ids that actually died so the
+/// caller can run its own per-id extras (the Telegram link pointer).
+pub fn delete_chats_full(data_root: &Path, ids: &[String], user_id: &str) -> Vec<String> {
+    delete_chats_full_impl(data_root, ids, Some(user_id))
+}
+
+fn delete_chats_full_impl(data_root: &Path, ids: &[String], user: Option<&str>) -> Vec<String> {
+    let refs = crate::db::chat_file_refs(data_root, ids);
+    let removed = match user {
+        Some(u) => crate::db::delete_chats(data_root, ids, u),
+        None => crate::db::delete_chats_unscoped(data_root, ids),
+    };
+    match removed {
+        Ok(r) => {
+            for cid in &r {
+                // A deleted chat can never answer its popups again, so the
+                // blocked turn's gate is released (the task and the whole
+                // message history it is holding drops instead of parking).
+                crate::agent::forget_chat(cid);
+                cleanup_deleted_chat(data_root, cid);
+                // A customer thread's notes belong to that customer: the thread
+                // is gone, so the private memory it wrote goes with it.
+                let _ = crate::memory_store::forget_chat(data_root, cid);
+            }
+            delete_chat_refs_from_disk(data_root, &refs);
+            r
+        }
+        Err(e) => {
+            eprintln!("[appstate] chat delete failed: {e}");
+            vec![]
+        }
+    }
+}
+
+/// The workspace-level leftovers of a deleted workspace: its plan tree (only
+/// once no chat's plan folder is left inside — the per-chat cascade removed
+/// the dead chats' leaves) and the vector-db index files keyed by its slug.
+/// The index dies unconditionally: after a RENAME the old slug's index is
+/// unreachable dead data (lookups go through the new slug), and after a real
+/// delete nothing may keep it.
+pub(crate) fn purge_workspace_files(data_root: &Path, root: &str) {
+    let slug = crate::plans::workspace_slug_for_root(root);
+    let plan_ws = data_root.join("plan").join(&slug);
+    if plan_ws.is_dir() {
+        let alive = std::fs::read_dir(&plan_ws)
+            .map(|rd| rd.flatten().any(|e| e.path().is_dir()))
+            .unwrap_or(false);
+        if !alive {
+            // No chat leaf remains — an empty tree (plus .DS_Store noise) dies.
+            let _ = std::fs::remove_dir_all(&plan_ws);
+        }
+    }
+    let vdb = data_root.join("vector-db");
+    if let Ok(files) = std::fs::read_dir(&vdb) {
+        for f in files.flatten() {
+            if f.file_name().to_string_lossy().starts_with(&slug) {
+                let _ = if f.path().is_dir() {
+                    std::fs::remove_dir_all(f.path())
+                } else {
+                    std::fs::remove_file(f.path())
+                };
+            }
+        }
+    }
+}
+
+/// The workspace-delete cascade, shared by the store's `deleted_workspaces`
+/// branch and the legacy save_state path.
+///
+/// `tombstones` is the doc's accumulated `deleted_chats` list. A workspace
+/// RENAME also reports its old root here — and a rename keeps its chats
+/// (re-rooted, never tombstoned) — so only tombstoned chats under the root
+/// may die. They are caught up unscoped (a desk may have deleted a workspace
+/// whose rows still carry another desk's user_id) because with the root gone
+/// the chat belongs to nothing.
+pub fn purge_workspaces(data_root: &Path, roots: &[String], tombstones: &[String]) {
+    for root in roots {
+        if !tombstones.is_empty() {
+            let doomed: Vec<String> = crate::db::chat_ids_by_roots(data_root, root)
+                .into_iter()
+                .filter(|id| tombstones.contains(id))
+                .collect();
+            if !doomed.is_empty() {
+                delete_chats_full_impl(data_root, &doomed, None);
+            }
+        }
+        purge_workspace_files(data_root, root);
+        // Workspace notes are owned by the root they were written under.
+        let _ = crate::memory_store::forget_workspace(data_root, root);
     }
 }
 
@@ -314,20 +453,15 @@ pub fn save_state(data_root: &Path, body: StateSaveBody) -> Response {
         }
     }
     if let Some(deleted) = &body.deleted_chats {
-        // The DB rows die here; a deleted chat can never answer its popups
-        // again, so the blocked turn's gate is released first (the task and
-        // the whole message history it is holding drops instead of parking).
+        // The DB rows AND the whole per-chat filesystem cascade die here; the
+        // blocked turn's gate is released first (the task and the whole
+        // message history it is holding drops instead of parking).
         let ids: Vec<String> = deleted.to_vec();
-        if let Ok(removed) = crate::db::delete_chats(
+        delete_chats_full(
             data_root,
             &ids,
             &crate::db::default_user_id(data_root).unwrap_or_default(),
-        ) {
-            for cid in &removed {
-                crate::agent::forget_chat(cid);
-                cleanup_deleted_chat(data_root, cid);
-            }
-        }
+        );
     }
     if let Some(chats) = &body.chats {
         let uid = crate::db::default_user_id(data_root).unwrap_or_default();
@@ -336,24 +470,20 @@ pub fn save_state(data_root: &Path, body: StateSaveBody) -> Response {
         }
     }
     if let Some(workspaces) = &body.deleted_workspaces {
-        // Best-effort vector-db cleanup for removed workspaces (the sidecar's
-        // per-workspace sqlite files live under vector-db/).
-        for root in workspaces {
-            let slug = workspace_slug_for_root(root);
-            let vdb = data_root.join("vector-db");
-            if let Ok(files) = std::fs::read_dir(&vdb) {
-                for f in files.flatten() {
-                    let name = f.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(&slug) {
-                        let _ = if f.path().is_dir() {
-                            std::fs::remove_dir_all(f.path())
-                        } else {
-                            std::fs::remove_file(f.path())
-                        };
-                    }
-                }
-            }
-        }
+        // The legacy path has no user context, so the tombstone filter reads
+        // the doc's accumulated `deleted_chats` off settings.json (the same
+        // document the store keeps its machine keys in).
+        let tombstones = read_json(&data_root.join("settings.json"))
+            .and_then(|doc| doc.get("deleted_chats").cloned())
+            .and_then(|v| v.as_array().cloned())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let roots: Vec<String> = workspaces.to_vec();
+        purge_workspaces(data_root, &roots, &tombstones);
     }
     Json(json!({ "ok": true })).into_response()
 }
@@ -745,6 +875,18 @@ pub async fn chat_title(
     Json(body): Json<TitleBody>,
 ) -> Response {
     let _ = &st;
+    let (title, usage, error) = generate_chat_title(&body).await;
+    match title {
+        Some(t) => Json(json!({ "title": t, "usage": usage })).into_response(),
+        None => Json(json!({ "title": Value::Null, "usage": usage, "error": error }))
+            .into_response(),
+    }
+}
+
+/// The shared title ladder behind the HTTP route — the bot workers (Telegram,
+/// Bale, Social) call this SAME function so a phone-created chat is titled
+/// exactly like a desktop one. Returns `(title, usage, first_error)`.
+pub(crate) async fn generate_chat_title(body: &TitleBody) -> (Option<String>, Value, String) {
     // The Tools → "Other" model group: `title`, `compact` and `web` share ONE
     // settings row, so the picked model may be stored under any of them.
     // Reading only the `title` key left the group's model unused (settings
@@ -921,7 +1063,7 @@ pub async fn chat_title(
                                 }
                             }
                         }
-                        return Json(json!({ "title": title, "usage": usage })).into_response();
+                        return (Some(title), usage, String::new());
                     }
                     // Log which candidate replied empty: without this the chat
                     // simply stayed on "New chat" and nothing said which model in
@@ -955,7 +1097,7 @@ pub async fn chat_title(
     // The whole chain failed. Say so loudly: the renderer only reads
     // title/usage, so a silent failure looked like "the model produced nothing".
     eprintln!("[title] all candidates failed: {first_error}");
-    Json(json!({ "title": Value::Null, "usage": usage, "error": first_error })).into_response()
+    (None, usage, first_error)
 }
 
 /// Words kept in a generated chat title. The sidebar is one short line, and a

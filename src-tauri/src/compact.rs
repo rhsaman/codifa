@@ -175,7 +175,13 @@ fn estimate_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
 }
 
-fn recent_tail_budget(ctx: usize, max_output: usize, reserved: Option<usize>) -> usize {
+/// The verbatim tail a compact keeps, as a fraction of the usable window.
+///
+/// `pub(crate)` so the mid-turn auto-compaction applies the SAME fraction to
+/// its own tail split instead of deriving a second number — the same
+/// one-number rule `resolve_compact_window` already serves for the window
+/// itself (a private literal there once made the two paths disagree).
+pub(crate) fn recent_tail_budget(ctx: usize, max_output: usize, reserved: Option<usize>) -> usize {
     let usable = usable_tokens(ctx, max_output, reserved);
     // opencode keeps roughly half the window for the verbatim tail.
     usable * 40 / 100

@@ -185,7 +185,185 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
     tokio::spawn(async move {
         let tx_err = tx.clone();
         let done_flag = turn_done;
+        // SOCIAL owner-message routing FIRST — the semantics of a message the
+        // owner types in a `soc-…` chat depend on the thread's mode:
+        //   • MANUAL  = the owner replying BY HAND: NO agent turn at all — the
+        //     raw text goes straight to the customer, then the stream ends.
+        //   • AUTO    = the owner GUIDING the agent: the turn runs with the
+        //     OWNER as the audience and NOTHING is relayed — the customer only
+        //     ever hears from the agent when THEY write.
+        // (A personal `tg-…` chat below keeps its answer relay.)
+        // Set when an AUTO `soc-` turn answers a CUSTOMER: its text is relayed.
+        let mut relay_soc_answer = false;
+        if req.chat_id.starts_with("soc-") {
+            let info = crate::db::chat_body(
+                std::path::Path::new(&req.data_root),
+                &req.chat_id,
+                None,
+                None,
+            )
+            .ok()
+            .flatten();
+            let mode = info
+                .as_ref()
+                .and_then(|b| {
+                    b.get("social")
+                        .and_then(|s0| s0.get("mode"))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "auto".into());
+            if mode == "manual" {
+                let text = req.prompt.trim().to_string();
+                // A manual reply is whatever the owner wrote AND attached: the
+                // composer's files are part of the answer, not decoration.
+                let files: Vec<String> = req
+                    .images
+                    .iter()
+                    .chain(req.attachments.iter())
+                    .cloned()
+                    .collect();
+                if !text.is_empty() || !files.is_empty() {
+                    // ONE shared path with the messaging surfaces, so a reply
+                    // typed here and a reply typed on the phone behave alike:
+                    // words + files relayed, then the banner cleared.
+                    let path = std::path::Path::new(&req.data_root).to_path_buf();
+                    let chat = req.chat_id.clone();
+                    tokio::spawn(async move {
+                        crate::social::owner_support_answer_with(
+                            &path,
+                            &chat,
+                            &text,
+                            Vec::new(),
+                            files,
+                            false,
+                        )
+                        .await;
+                    });
+                }
+                let done = agent::AgentEvent::Done { aborted: false }.to_json();
+                let _ = tx_err.send(Ok(axum::body::Bytes::from(format!(
+                    "data: {done}\n\n"
+                ))));
+                done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            // AUTO has TWO jobs, and WHICH one this message is depends on
+            // whether an escalation is waiting:
+            //   • a pending `ownerQuestion` = the owner is ANSWERING that
+            //     customer: the agent turns their words into the customer's
+            //     reply, it is relayed below, and the card clears.
+            //   • no pending question = the owner is COACHING their agent
+            //     (knowledge, tone, policy). That is a PRIVATE conversation:
+            //     nothing is relayed, so the customer never sees the owner's
+            //     words and the agent can be steered from the app at will.
+            // Relaying every AUTO message made the app unusable for coaching —
+            // the owner had no way to say anything to the agent alone.
+            let answering_customer = info
+                .as_ref()
+                .and_then(|b| b.get("social"))
+                .and_then(|s0| s0.get("ownerQuestion"))
+                .is_some();
+            relay_soc_answer = answering_customer;
+            let (cname, cphone) = info
+                .as_ref()
+                .and_then(|b| b.get("social").and_then(Value::as_object))
+                .map(|s0| {
+                    (
+                        s0.get("customerName")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        s0.get("customerPhone")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                    )
+                })
+                .unwrap_or(("", ""));
+            if !answering_customer {
+                // Private coaching: the owner is the audience, so the turn is a
+                // conversation with them and its text stays in the app.
+                req.system_suffix = format!(
+                    "The person typing is the BUSINESS OWNER — your operator, NOT a customer. \
+They are coaching you about this support thread: their message is a PRIVATE instruction and \
+the CUSTOMER NEVER SEES IT. Answer the owner directly, in their language, as their assistant: \
+explain what you would tell the customer, confirm the policy or fact you will follow, and say \
+when you have taken it on board. Do NOT write a customer-facing reply and do NOT greet anyone. \
+The customer on this thread: {} (phone {}, provided by the platform — NEVER ask for it).",
+                    cname, cphone
+                );
+                req.prompt = format!(
+                    "[PRIVATE COACHING FROM THE BUSINESS OWNER — the customer does not see this]: {}",
+                    req.prompt
+                );
+            } else {
+                // The reply is DELIVERED to the customer, so it must read as one:
+                // written for them, and never mentioning the owner's instructions.
+                // A thread that already has an assistant reply was greeted once —
+                // opening every later answer with «سلام» reads as if the agent had
+                // forgotten the conversation.
+                let already_answered = info
+                    .as_ref()
+                    .and_then(|b| b.get("messages"))
+                    .and_then(Value::as_array)
+                    .map(|msgs| {
+                        msgs.iter()
+                            .any(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
+                    })
+                    .unwrap_or(false);
+                req.system_suffix = format!(
+                    "The person typing is the BUSINESS OWNER, not the customer. Treat their message \
+as guidance for the customer on this thread: YOUR REPLY IS SENT TO THE CUSTOMER as their \
+answer — write it in the customer's language, addressed to the customer, and never mention \
+that the owner instructed you. The customer on this thread: {} (phone {}, provided by the \
+platform — NEVER ask for it).{}",
+                    cname,
+                    cphone,
+                    if already_answered {
+                        " This conversation is ALREADY UNDER WAY and you have greeted this customer \
+before: do NOT open with a greeting (no «سلام», no «خوش آمدید») — answer only what the owner \
+just told you to convey."
+                    } else {
+                        ""
+                    }
+                );
+                req.prompt = format!(
+                    "[OWNER GUIDANCE — answer the customer with this in mind]: {}",
+                    req.prompt
+                );
+            }
+        }
+        // A turn on a Telegram-originated (`tg-…`) chat must reach the phone
+        // too: accumulate the streamed text here and hand the finished answer
+        // to the bot after the turn lands. Only DESKTOP turns enter through
+        // this endpoint (Telegram turns run via turn::execute, the scheduler
+        // calls run_turn directly), so an answer is never relayed twice.
+        let relay_acc = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let relay_aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A gate the owner ANSWERED during this turn (the agent confirmed a
+        // customer-facing answer with them) marks the final answer as
+        // DELIVERABLE: guidance-only turns stay in the app, confirmed ones go
+        // to the customer.
+        let gated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let acc = std::sync::Arc::clone(&relay_acc);
+        let aborted_flag = std::sync::Arc::clone(&relay_aborted);
+        let gated_flag = std::sync::Arc::clone(&gated);
         let mut emit = move |ev: &agent::AgentEvent| {
+            match ev {
+                agent::AgentEvent::Text { content } => {
+                    if let Ok(mut buf) = acc.lock() {
+                        buf.push_str(content);
+                    }
+                }
+                agent::AgentEvent::Ask { .. } | agent::AgentEvent::Permission { .. } => {
+                    gated_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                // A Stop button press: the partial text must NOT reach the
+                // phone — the user explicitly ended the turn early.
+                agent::AgentEvent::Done { aborted: true } => {
+                    aborted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
             let line = format!("data: {}\n\n", ev.to_json());
             let _ = tx.send(Ok(axum::body::Bytes::from(line)));
         };
@@ -199,6 +377,32 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
             // on top of the real error.
             let done = agent::AgentEvent::Done { aborted: false }.to_json();
             let _ = tx_err.send(Ok(axum::body::Bytes::from(format!("data: {done}\n\n"))));
+        } else if (req.chat_id.starts_with("tg-") || relay_soc_answer)
+            && !relay_aborted.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // A personal-bot (`tg-…`) chat: the answer reaches the owner's
+            // phone. A `soc-…` AUTO turn is the opposite direction — its answer
+            // belongs to the CUSTOMER, so it goes through the Social relay and
+            // clears the escalated-question card (MANUAL never gets here: the
+            // raw owner text was already relayed before the turn).
+            let text = relay_acc
+                .lock()
+                .map(|buf| buf.trim().to_string())
+                .unwrap_or_default();
+            if !text.is_empty() {
+                let root = req.data_root.clone();
+                let chat = req.chat_id.clone();
+                let to_customer = relay_soc_answer;
+                tokio::spawn(async move {
+                    let path = std::path::Path::new(&root);
+                    if to_customer {
+                        crate::social::relay_answer_to_customer(path, &chat, &text).await;
+                        crate::social::finish_owner_answer(path, &chat, &text);
+                    } else {
+                        crate::telegram::relay_app_answer(path, &chat, &text).await;
+                    }
+                });
+            }
         }
         done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
     });

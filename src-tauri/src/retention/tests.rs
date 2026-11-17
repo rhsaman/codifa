@@ -205,6 +205,25 @@
         fs::remove_dir_all(&root).ok();
     }
 
+    /// The pre-SQLite `memory/` folder holds only the renamed, already-imported
+    /// note file: a fresh one stays, an aged one takes the whole folder with it.
+    #[test]
+    fn legacy_memory_folder_swept_after_ttl() {
+        let root = tmp_dir("legacymemory");
+        let dir = root.join("memory");
+        fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("memories.jsonl.migrated");
+        fs::write(&marker, "{}").unwrap();
+        let ttl = Duration::from_secs(7 * 24 * 3600);
+
+        assert_eq!(sweep_legacy_memory(&root, ttl), 0, "a fresh import is kept for rollback");
+        assert!(dir.exists());
+        backdate(&marker, 8);
+        assert_eq!(sweep_legacy_memory(&root, ttl), 1);
+        assert!(!root.join("memory").exists());
+        fs::remove_dir_all(&root).ok();
+    }
+
     /// No readable chat index (the DB will not open): the orphan sweeps must
     /// be skipped entirely — "unknown index" must never read as "nothing is
     /// live" and age out a live chat's media or plans.
@@ -299,3 +318,46 @@
         assert!(row.exists(), "row files belong to the terminal pruner, not this sweep");
         fs::remove_dir_all(&root).ok();
     }
+
+#[test]
+fn abandoned_turn_snapshots_are_swept() {
+    // `TurnCheckpoint::clear` drops a snapshot on every terminal exit, so what is
+    // left belongs to a turn the process never finished. Nothing else names these
+    // files: without the sweep each one carries a whole wire transcript forever.
+    let dir = tmp_dir("turn-checkpoint");
+    let fresh = dir.join("live-chat.json");
+    let stale = dir.join("crashed-chat.json");
+    let stale_tmp = dir.join("crashed-chat.json.tmp");
+    for p in [&fresh, &stale, &stale_tmp] {
+        fs::write(p, "{\"messages\":[]}").unwrap();
+    }
+    backdate(&stale, 2);
+    backdate(&stale_tmp, 2);
+
+    let ttl = Duration::from_secs(TURN_CHECKPOINT_TTL_HOURS * 3600);
+    assert_eq!(sweep_files(&dir, ttl), 2);
+    assert!(fresh.exists(), "a turn still running keeps its snapshot");
+    assert!(!stale.exists());
+    assert!(!stale_tmp.exists(), "a half-written snapshot is debris too");
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn live_index_marks_schedule_chat_dirs_live() {
+    let root = tmp_dir("schedlive");
+    live_index_fixture(&root);
+    // A schedule task on disk whose chat id exists NOWHERE in the DB: its
+    // media/plan dirs must still count as live, or the orphan sweep deletes
+    // generated artifacts 24h after the last run wrote them.
+    fs::create_dir_all(root.join("schedules")).unwrap();
+    fs::write(
+        root.join("schedules").join("sch-live1.json"),
+        serde_json::json!({ "id": "sch-live1", "name": "t" }).to_string(),
+    )
+    .unwrap();
+    let idx = read_live_index(&root).expect("db fixture present");
+    assert!(idx.knows("schedule-sch-live1"));
+    assert!(idx.knows(&crate::plans::safe_file("schedule-sch-live1", "chat")));
+    assert!(idx.knows(&crate::store::safe_id("schedule-sch-live1")));
+    fs::remove_dir_all(&root).ok();
+}

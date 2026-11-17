@@ -94,7 +94,7 @@ pub(super) fn file_window_upto(
         // A document is bounded by its EXTRACTED text, not its container: the
         // native reader has no character/page cap, so `offset` continues
         // straight through a long PDF/DOCX/PPTX.
-        let content = crate::docs::read_document(&abs.to_string_lossy(), "", "", 0)?;
+        let content = crate::docs::read_document_for_tool(&abs.to_string_lossy(), "", "")?;
         for line in content.lines() {
             total += 1;
             if total <= start || lines.len() >= limit {

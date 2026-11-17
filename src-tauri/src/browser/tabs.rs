@@ -30,11 +30,55 @@ pub(super) fn ensure_tab(chat: &str) -> Result<Tab, String> {
         viewport: DEFAULT_VIEWPORT,
         last_used: Instant::now(),
     };
+    claim(chat, &tab.target_id);
     if let Ok(mut tabs) = TABS.lock() {
         tabs.retain(|(k, _)| k != chat);
         tabs.push((chat.to_string(), tab.clone()));
     }
     Ok(tab)
+}
+
+/// Record that `target` belongs to `chat` (idempotent).
+pub(super) fn claim(chat: &str, target: &str) {
+    if let Ok(mut owned) = OWNED.lock() {
+        if !owned.iter().any(|(c, t)| c == chat && t == target) {
+            owned.push((chat.to_string(), target.to_string()));
+        }
+    }
+}
+
+/// Does `target` belong to `chat` — directly, or as a popup one of the chat's
+/// own pages opened? Another chat's pages (and their popups) are never owned.
+pub(super) fn owns(chat: &str, target: &str) -> bool {
+    let Ok(owned) = OWNED.lock() else {
+        return false;
+    };
+    if owned.iter().any(|(c, t)| c == chat && t == target) {
+        return true;
+    }
+    drop(owned);
+    match popup_root_of(target) {
+        Some(root) => OWNED
+            .lock()
+            .map(|o| o.iter().any(|(c, t)| c == chat && *t == root))
+            .unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Forget a chat's ledger and hand back the targets it held, so the caller can
+/// close every page the chat opened — not just its current tab.
+pub(super) fn release(chat: &str) -> Vec<String> {
+    let Ok(mut owned) = OWNED.lock() else {
+        return Vec::new();
+    };
+    let mine: Vec<String> = owned
+        .iter()
+        .filter(|(c, _)| c == chat)
+        .map(|(_, t)| t.clone())
+        .collect();
+    owned.retain(|(c, _)| c != chat);
+    mine
 }
 
 /// True when a target still exists in the browser.
@@ -159,11 +203,16 @@ pub(super) fn adopt(chat: &str) -> Option<Tab> {
             return registered;
         }
     }
-    let claimed: Vec<String> = TABS
+    let mut claimed: Vec<String> = TABS
         .lock()
         .ok()
         .map(|t| t.iter().map(|(_, x)| x.target_id.clone()).collect())
         .unwrap_or_default();
+    // Pages a chat left behind (new/select) are still THAT chat's: adopting one
+    // would put another chat's browsing into this chat's panel.
+    if let Ok(owned) = OWNED.lock() {
+        claimed.extend(owned.iter().map(|(_, t)| t.clone()));
+    }
     let popups: Vec<String> = POPUPS
         .lock()
         .ok()
@@ -193,6 +242,7 @@ pub(super) fn adopt(chat: &str) -> Option<Tab> {
         viewport,
         last_used: Instant::now(),
     };
+    claim(chat, &tab.target_id);
     if let Ok(mut tabs) = TABS.lock() {
         tabs.retain(|(k, _)| k != chat);
         tabs.push((chat.to_string(), tab.clone()));
@@ -430,6 +480,17 @@ pub(super) fn reap_idle_tabs() {
             json!({"targetId": target}),
         )]);
         drop_frame(target);
+        // Close every OTHER page this chat opened too: the registry only knew
+        // its current tab, so the rest kept their renderers until app exit.
+        for extra in release(chat) {
+            if &extra != target {
+                let _ = cdp_browser_batch(vec![(
+                    "Target.closeTarget",
+                    json!({"targetId": extra}),
+                )]);
+                drop_frame(&extra);
+            }
+        }
         crate::browser_driver::forget(chat);
     }
     // If that was the last tab, start the browser's own timeout now so the
@@ -472,6 +533,11 @@ pub(super) fn close_tab(chat: &str) -> bool {
     TABS.lock()
         .ok()
         .map(|mut tabs| tabs.retain(|(k, _)| k != chat));
+    for extra in release(chat) {
+        if !targets.contains(&extra) {
+            targets.push(extra);
+        }
+    }
     restart_idle_clock_if_unused();
     // One batch per target: an "already gone" target arrives as a
     // transport-shaped error that would stop a merged batch short, and a

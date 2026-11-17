@@ -7,6 +7,8 @@
 // route yet). Silence dead-code on the streaming half until the route lands.
 #![allow(dead_code)]
 
+pub mod embeddings;
+
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashMap;

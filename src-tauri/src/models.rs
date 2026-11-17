@@ -673,14 +673,6 @@ fn is_multi_vendor_catalog(models: &[ModelRow]) -> bool {
 
 // ---------- models.dev catalog ----------
 
-fn models_dev_cache() -> &'static Mutex<Option<(Instant, Value)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
-}
-
-/// Fetch (and cache) the models.dev catalog. Never fails: a network blip
-/// returns the last good catalog or an empty object, so model listing still
-/// works without metadata.
 /// Whole-response timeout for the models.dev catalog (see the const above).
 /// Override with `CODIFA_MODELS_DEV_TIMEOUT_SECS` on a slow link.
 fn models_dev_timeout_secs() -> u64 {
@@ -691,30 +683,124 @@ fn models_dev_timeout_secs() -> u64 {
         .unwrap_or(MODELS_DEV_TIMEOUT_SECS_DEFAULT)
 }
 
-async fn models_dev_catalog(client: &reqwest::Client) -> Value {
-    if let Ok(guard) = models_dev_cache().lock() {
-        if let Some((at, data)) = guard.as_ref() {
-            if at.elapsed() < Duration::from_secs(MODELS_DEV_CACHE_SECS) {
-                return data.clone();
+/// Last good catalog in memory: `(fetched_at, catalog)`.
+fn models_dev_cache() -> &'static Mutex<Option<(Instant, Value)>> {
+    static CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Single-flight guard for the catalog download. The ONE background task that
+/// is fetching holds it; the request path only `try_lock`s to decide "spawn a
+/// refresher" vs "one is already running — answer with what we have". A std
+/// Mutex cannot be held across an await, so the fetch guard is tokio's.
+fn models_dev_fetch_guard() -> &'static tokio::sync::Mutex<()> {
+    static GUARD: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    GUARD.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// `<data root>/cache/models-dev.json` — the disk copy of the catalog.
+fn catalog_disk_path() -> Option<std::path::PathBuf> {
+    crate::state::current_data_root().map(|root| root.join("cache").join("models-dev.json"))
+}
+
+/// Seed the in-memory catalog from the disk copy, once, at router startup.
+///
+/// The catalog used to live ONLY in memory, so every process start began with
+/// a cold cache and that boot's first `/models` answers carried no catalog
+/// metadata at all (the download had to finish first). A disk copy turns boot
+/// #2 and every boot after into an instantly warm cache — the network fetch
+/// then only ever runs as a background refresh, never in the response path.
+pub fn warm_catalog_from_disk() {
+    // Already warm (or the cache lock is poisoned and must not be clobbered
+    // blind): leave whatever is in memory alone.
+    if models_dev_cache().lock().map(|g| g.is_some()).unwrap_or(true) {
+        return;
+    }
+    let Some(path) = catalog_disk_path() else { return };
+    let Ok(bytes) = std::fs::read(&path) else { return };
+    let Ok(data) = serde_json::from_slice::<Value>(&bytes) else { return };
+    // Keep the file's mtime as fetched_at so the 1h TTL ages the disk copy the
+    // same way it ages a network fetch: a day-old file is served warm but is
+    // also flagged for the next background refresh.
+    let at = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|m| m.elapsed().ok())
+        .and_then(|age| Instant::now().checked_sub(age))
+        .unwrap_or_else(Instant::now);
+    if let Ok(mut g) = models_dev_cache().lock() {
+        *g = Some((at, data));
+    }
+}
+
+/// Write the fresh catalog to the disk copy. Off-thread (a ~6MB serialize has
+/// no business stalling a tokio worker); best-effort like every cache write.
+fn persist_catalog_to_disk(data: Value) {
+    std::thread::spawn(move || {
+        let Some(path) = catalog_disk_path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Write-then-rename: a crash mid-write must not leave a truncated
+        // catalog behind (the seeder above would then read garbage — its
+        // from_slice failure just means "no seed", but why keep the risk).
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(mut f) = std::fs::File::create(&tmp) {
+            if serde_json::to_writer(&mut f, &data).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
             }
         }
-    }
-    if let Ok(res) = client
+    });
+}
+
+/// The network half of the catalog fetch: bounded by the whole-response
+/// timeout, `None` on any failure (the caller keeps its last good copy).
+async fn fetch_models_dev(client: &reqwest::Client) -> Option<Value> {
+    let res = client
         .get(MODELS_DEV_API)
         .timeout(Duration::from_secs(models_dev_timeout_secs()))
         .send()
         .await
-    {
-        if res.status().is_success() {
-            if let Ok(data) = res.json::<Value>().await {
-                if data.is_object() {
-                    if let Ok(mut guard) = models_dev_cache().lock() {
-                        *guard = Some((Instant::now(), data.clone()));
-                    }
-                    return data;
-                }
-            }
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let data = res.json::<Value>().await.ok()?;
+    if data.is_object() { Some(data) } else { None }
+}
+
+/// The catalog, from cache. NEVER blocks on the network.
+///
+/// The catalog is ONE ~6MB document that on a slow link needs tens of seconds
+/// to download. Every app start fires one `/models` per provider row
+/// CONCURRENTLY (the renderer's startup refresh), so a fetch awaited inline in
+/// each request meant up to N simultaneous 6MB copies — that is what froze the
+/// app's first minute: every model list, model test and chat turn queued
+/// behind them on the same link. So: a fresh cache answers instantly; a cold
+/// or stale one answers with the last good copy (or nothing) and hands the
+/// download to a single background task, whose result serves the NEXT call —
+/// and, via the disk copy, the next boot.
+async fn models_dev_catalog(client: &reqwest::Client) -> Value {
+    if let Some((at, data)) = models_dev_cache().lock().ok().and_then(|g| g.clone()) {
+        if at.elapsed() < Duration::from_secs(MODELS_DEV_CACHE_SECS) {
+            return data;
         }
+    }
+    // Cold or stale: spawn the refresher only if none is running (try_lock;
+    // the guard moves into the task and releases when the download ends).
+    if let Ok(guard) = models_dev_fetch_guard().try_lock() {
+        let client = client.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            if let Some(data) = fetch_models_dev(&client).await {
+                if let Ok(mut g) = models_dev_cache().lock() {
+                    *g = Some((Instant::now(), data.clone()));
+                }
+                persist_catalog_to_disk(data);
+            }
+            // A failed fetch keeps the last good copy: the next stale read
+            // spawns a fresh attempt (bounded by real /models traffic).
+        });
     }
     models_dev_cache()
         .lock()
@@ -1218,9 +1304,12 @@ pub async fn list_models(Query(q): Query<ModelsQuery>) -> Response {
             q.base_url.as_str()
         };
         if is_local_endpoint(probe_base) && rows.iter().any(|r| r.context.is_none()) {
+            // THREE requests total, once per call: the probe endpoints are
+            // URL-static, so the per-row loop only scans the cached payloads.
+            let probe = LocalCtxProbe::fetch(&client, probe_base).await;
             for row in rows.iter_mut() {
                 if row.context.is_none() {
-                    if let Some(ctx) = local_model_ctx(&client, probe_base, &row.id).await {
+                    if let Some(ctx) = probe.ctx_for(&row.id) {
                         row.context = Some(ctx);
                     }
                 }
@@ -1265,16 +1354,48 @@ async fn send_list(
 }
 
 /// Default `n_ctx` from llama.cpp's `/props`, then LM Studio's native API.
-async fn local_model_ctx(client: &reqwest::Client, base_url: &str, model_id: &str) -> Option<i64> {
-    let root = server_root(base_url);
-    if let Ok(res) = client
-        .get(format!("{root}/props"))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-    {
-        if let Ok(data) = res.json::<Value>().await {
-            if let Some(n) = data
+///
+/// One probe bundle per `/models` call, not per row: all three requests are
+/// URL-static (the model id is only a lookup key into the same payloads), so
+/// a 659-row gateway listing spent one `/api/v1/models` round trip PER
+/// unenriched row here — hundreds of sequential calls against a server that
+/// answered each in ~1.4s, long after the catalog itself had answered. Fetch
+/// the three payloads once and resolve every row from them.
+struct LocalCtxProbe {
+    props: Option<Value>,
+    single: Option<Value>,
+    list: Option<Value>,
+}
+
+impl LocalCtxProbe {
+    async fn fetch(client: &reqwest::Client, base_url: &str) -> Self {
+        let root = server_root(base_url);
+        let get = |path: &str, secs: u64| {
+            let url = format!("{root}{path}");
+            async move {
+                let res = client
+                    .get(url)
+                    .timeout(Duration::from_secs(secs))
+                    .send()
+                    .await
+                    .ok()?;
+                if !res.status().is_success() {
+                    return None;
+                }
+                res.json::<Value>().await.ok()
+            }
+        };
+        Self {
+            props: get("/props", 10).await,
+            single: get("/api/v1/model", 5).await,
+            list: get("/api/v1/models", 5).await,
+        }
+    }
+
+    /// The context window `model_id` resolves to across the three payloads.
+    fn ctx_for(&self, model_id: &str) -> Option<i64> {
+        if let Some(props) = &self.props {
+            if let Some(n) = props
                 .get("default_generation_settings")
                 .and_then(|s| s.get("n_ctx"))
                 .and_then(Value::as_i64)
@@ -1284,66 +1405,48 @@ async fn local_model_ctx(client: &reqwest::Client, base_url: &str, model_id: &st
                 }
             }
         }
-    }
-    let ctx_keys = ["context_length", "max_seq_len", "n_ctx"];
-    let extract = |mut obj: Value| -> Option<i64> {
-        if let Some(inner) = obj.get("data").cloned() {
-            if inner.is_object() {
-                obj = inner;
+        let ctx_keys = ["context_length", "max_seq_len", "n_ctx"];
+        let extract = |mut obj: Value| -> Option<i64> {
+            if let Some(inner) = obj.get("data").cloned() {
+                if inner.is_object() {
+                    obj = inner;
+                }
             }
-        }
-        if let Some(n) = first_int(&obj, &ctx_keys) {
-            return Some(n);
-        }
-        first_int(obj.get("model_info").unwrap_or(&Value::Null), &ctx_keys)
-    };
-    if !model_id.is_empty() {
-        if let Ok(res) = client
-            .get(format!("{root}/api/v1/model"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
-            if res.status().is_success() {
-                if let Ok(data) = res.json::<Value>().await {
-                    if let Some(n) = extract(data) {
-                        if n > 0 {
-                            return Some(n);
-                        }
+            if let Some(n) = first_int(&obj, &ctx_keys) {
+                return Some(n);
+            }
+            first_int(obj.get("model_info").unwrap_or(&Value::Null), &ctx_keys)
+        };
+        // The single-model endpoint was only ever consulted for a named id.
+        if !model_id.is_empty() {
+            if let Some(single) = &self.single {
+                if let Some(n) = extract(single.clone()) {
+                    if n > 0 {
+                        return Some(n);
                     }
                 }
             }
         }
-    }
-    if let Ok(res) = client
-        .get(format!("{root}/api/v1/models"))
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-    {
-        if res.status().is_success() {
-            if let Ok(data) = res.json::<Value>().await {
-                let mut models = data.get("data").cloned().unwrap_or(Value::Null);
-                if !models.is_array() {
-                    models = Value::Array(vec![models]);
-                }
-                for m in models.as_array().cloned().unwrap_or_default() {
-                    if !model_id.is_empty()
-                        && m.get("id").and_then(Value::as_str) != Some(model_id)
-                        && m.get("model_key").and_then(Value::as_str) != Some(model_id)
-                    {
-                        continue;
-                    }
-                    if let Some(n) = extract(m) {
-                        if n > 0 {
-                            return Some(n);
-                        }
-                    }
+        let Some(list) = &self.list else { return None };
+        let mut models = list.get("data").cloned().unwrap_or(Value::Null);
+        if !models.is_array() {
+            models = Value::Array(vec![models]);
+        }
+        for m in models.as_array().cloned().unwrap_or_default() {
+            if !model_id.is_empty()
+                && m.get("id").and_then(Value::as_str) != Some(model_id)
+                && m.get("model_key").and_then(Value::as_str) != Some(model_id)
+            {
+                continue;
+            }
+            if let Some(n) = extract(m) {
+                if n > 0 {
+                    return Some(n);
                 }
             }
         }
+        None
     }
-    None
 }
 
 #[cfg(test)]

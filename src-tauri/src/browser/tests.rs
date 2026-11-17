@@ -36,6 +36,66 @@
     }
 
     #[test]
+    fn a_tall_page_is_scaled_down_into_one_readable_picture() {
+        // A short page is clipped 1:1 (nothing is lost), a very tall one is scaled
+        // so its longest edge lands on the cap instead of shipping a file no
+        // vision encoder reads.
+        let short = capture::page_box(1280.0, 900.0);
+        assert_eq!(short["scale"].as_f64(), Some(1.0), "{short}");
+        assert_eq!(short["height"].as_f64(), Some(900.0), "{short}");
+
+        let tall = capture::page_box(1280.0, 20_000.0);
+        let scale = tall["scale"].as_f64().unwrap_or(0.0);
+        assert!(scale > 0.0 && scale < 1.0, "{tall}");
+        assert_eq!(
+            (tall["height"].as_f64().unwrap_or(0.0) * scale).round() as u32,
+            capture::FULL_PAGE_MAX_PX,
+            "{tall}"
+        );
+        // A page that reports no size still yields a usable box, never a 0x0 crop.
+        let empty = capture::page_box(0.0, 0.0);
+        assert_eq!(empty["width"].as_f64(), Some(1.0), "{empty}");
+    }
+
+    #[test]
+    fn a_capture_asks_for_a_clip_only_when_the_whole_page_is_wanted() {
+        // The panel's frame and the agent's picture share these params: a bare
+        // request must stay clip-free (so it cannot crop the viewport), and a
+        // full-page one must opt into capturing beyond it.
+        let frame = capture::capture_params(None, capture::CAPTURE_JPEG_QUALITY);
+        assert!(frame.get("clip").is_none(), "{frame}");
+        assert_eq!(
+            frame["quality"].as_u64(),
+            Some(capture::CAPTURE_JPEG_QUALITY as u64),
+            "{frame}"
+        );
+
+        let clip = capture::page_box(1280.0, 900.0);
+        let full = capture::capture_params(Some(&clip), capture::CAPTURE_JPEG_FALLBACK_QUALITY);
+        assert_eq!(full["captureBeyondViewport"], true, "{full}");
+        assert_eq!(
+            full["quality"].as_u64(),
+            Some(capture::CAPTURE_JPEG_FALLBACK_QUALITY as u64),
+            "{full}"
+        );
+        assert_eq!(full["clip"], clip, "{full}");
+    }
+
+    #[test]
+    fn layout_metrics_prefer_the_css_box_and_survive_a_missing_one() {
+        let css = serde_json::json!({
+            "cssContentSize": {"width": 1280.0, "height": 900.0},
+            "contentSize": {"width": 2560.0, "height": 1800.0},
+        });
+        assert_eq!(capture::metrics_size(&css), (1280.0, 900.0));
+        // Older Chrome answers with `contentSize` only — the fallback keeps the
+        // full-page clip from collapsing into a 1x1 crop.
+        let legacy = serde_json::json!({"contentSize": {"width": 1280.0, "height": 900.0}});
+        assert_eq!(capture::metrics_size(&legacy), (1280.0, 900.0));
+        assert_eq!(capture::metrics_size(&serde_json::json!({})), (0.0, 0.0));
+    }
+
+    #[test]
     fn operations_report_a_down_session_instead_of_panicking() {
         for v in [
             screenshot("no-such-chat-xyz"),

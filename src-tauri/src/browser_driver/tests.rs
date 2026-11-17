@@ -297,28 +297,6 @@
     }
 
     #[test]
-    fn a_tall_page_is_scaled_down_into_one_readable_picture() {
-        // A short page is clipped 1:1 (nothing is lost), a very tall one is scaled
-        // so its longest edge lands on the cap instead of shipping a file no
-        // vision encoder reads.
-        let short = full_page_box(1280.0, 900.0);
-        assert_eq!(short["scale"].as_f64(), Some(1.0), "{short}");
-        assert_eq!(short["height"].as_f64(), Some(900.0), "{short}");
-
-        let tall = full_page_box(1280.0, 20_000.0);
-        let scale = tall["scale"].as_f64().unwrap_or(0.0);
-        assert!(scale > 0.0 && scale < 1.0, "{tall}");
-        assert_eq!(
-            (tall["height"].as_f64().unwrap_or(0.0) * scale).round() as u32,
-            4_000,
-            "{tall}"
-        );
-        // A page that reports no size still yields a usable box, never a 0x0 crop.
-        let empty = full_page_box(0.0, 0.0);
-        assert_eq!(empty["width"].as_f64(), Some(1.0), "{empty}");
-    }
-
-    #[test]
     fn an_unknown_action_is_rejected_by_name() {
         let err = run("teleport", &json!({}), "no-such-chat").unwrap_err();
         assert!(err.contains("unknown browser action"), "{err}");

@@ -1,8 +1,10 @@
 /**
  * Helpers for fetching a provider's live model list and persisting it
- * into the store. Used by the auto-fetch in `App.tsx` startup and can
- * be reused elsewhere (e.g. by SettingsModal) so the merge logic lives
- * in exactly one place.
+ * into the store. Called ONLY from the explicit "Fetch models" handler on a
+ * provider row in Settings (SettingsModal::fetchModelsNow) — the app does
+ * NOT auto-fetch at startup: the picker reads the persisted catalog, and a
+ * boot-time refresh for every provider once stalled the app's first minute
+ * on slow links (see the removed effect in App.tsx).
  *
  * Kept in its own file (instead of inside `ProviderModelSelect.tsx`)
  * so it can be unit-tested without pulling in React/zustand at the

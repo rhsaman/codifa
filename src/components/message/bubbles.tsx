@@ -561,6 +561,28 @@ export function isCaptionCandidate(text: string): boolean {
   return true;
 }
 
+/** Hard ceiling for narration that rides INSIDE a run it interrupted. Larger
+ *  than `CAPTION_MAX_CHARS` on purpose: the model's findings between two calls
+ *  are longer than a one-line "let me check X", yet they are still mid-run
+ *  talk, not the reply. */
+export const NARRATION_MAX_CHARS = 1200;
+
+/** Narration BETWEEN two calls of one run — the shape gate above is relaxed,
+ *  because such text can never be the turn's answer (a call follows it).
+ *
+ *  Only a fenced code block still forces it out: a caption row renders as
+ *  markdown prose, and a run of shell/JSON would be mangled there. Everything
+ *  else — a paragraph of findings, a short list — belongs inside the card next
+ *  to the calls it talks about, instead of splitting one run into two cards
+ *  with floating prose between them. */
+export function isMidRunNarration(text: string): boolean {
+  const t = text.trim();
+  if (!t) return false;
+  if (t.includes("```")) return false;
+  if (t.length > NARRATION_MAX_CHARS) return false;
+  return true;
+}
+
 /** Unit-tested helper (trace card identity pattern): direct key inspection —
  *  keeps trace card identity stable during streaming — without
  *  needing a render. */

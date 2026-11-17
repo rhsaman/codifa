@@ -24,38 +24,68 @@ pub fn telegram_status(app: AppHandle) -> Value {
     status(&root(&app))
 }
 
-/// Verify a bot token against Telegram and report the bot's identity. The
-/// caller stores it (encrypted) afterwards.
+/// Verify a bot token against ITS platform and report the bot's identity. The
+/// caller stores it (encrypted) afterwards. `platform`/`api_base` name the
+/// bot entry being tested (Telegram default; Bale for the compatible clone).
 #[tauri::command]
-pub async fn telegram_test_token(app: AppHandle, token: String) -> Result<Value, String> {
-    let data_root = root(&app);
-    let base = super::api_base(&super::config(&data_root));
+pub async fn telegram_test_token(
+    app: AppHandle,
+    token: String,
+    platform: Option<String>,
+    api_base: Option<String>,
+) -> Result<Value, String> {
+    let _ = &app;
+    let p = super::platform::Platform::parse(platform.as_deref().unwrap_or(""));
+    let base = api_base
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| p.default_api_base().to_string());
     let api = Api::new(&token, &base);
     let me = api.get_me().await?;
     Ok(json!({
         "ok": true,
+        "platform": p.as_str(),
         "username": me.get("username").and_then(Value::as_str).unwrap_or_default(),
         "name": me.get("first_name").and_then(Value::as_str).unwrap_or_default(),
         "id": me.get("id").cloned().unwrap_or(Value::Null),
     }))
 }
 
-/// Mint a one-time connection code and the `t.me` link that carries it.
+/// Mint a one-time connection code and the deep link that carries it — on the
+/// bot's OWN platform (t.me / ble.ir), since a Bale code must open in Bale.
 #[tauri::command]
-pub fn telegram_create_code(app: AppHandle, target_user: Option<String>) -> Result<Value, String> {
+pub fn telegram_create_code(
+    app: AppHandle,
+    target_user: Option<String>,
+    platform: Option<String>,
+) -> Result<Value, String> {
     let data_root = root(&app);
-    let username = super::config(&data_root)
-        .get("botUsername")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let platform = super::platform::Platform::parse(platform.as_deref().unwrap_or(""));
+    // The deep link must carry the username of a bot on THIS platform: the
+    // first saved entry that matches, else the legacy block-level name.
+    let username = super::personal_bots(&super::config(&data_root))
+        .iter()
+        .filter(|b| {
+            super::platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
+                == platform
+        })
+        .filter_map(|b| b.get("username").and_then(Value::as_str).map(String::from))
+        .next()
+        .or_else(|| {
+            super::config(&data_root)
+                .get("botUsername")
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_default();
     if username.trim().is_empty() {
         return Err("اول توکن ربات را ذخیره کنید".into());
     }
+    let host = platform.link_host();
     let code = links::create_code(&data_root, target_user.as_deref())?;
     Ok(json!({
         "code": code,
-        "url": format!("https://t.me/{username}?start={code}"),
+        "url": format!("https://{host}/{username}?start={code}"),
         "username": username,
     }))
 }

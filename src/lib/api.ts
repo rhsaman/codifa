@@ -831,6 +831,12 @@ export interface StreamParams {
   /** Renderer-side chat id — the backend stores plans per chat under
    *  <data>/plan/<workspace>/<chat-id>/plan.md. */
   chatId?: string
+  /** Stable identity of THIS turn (the user message id). The backend keys its
+   *  interrupted-turn checkpoint on it, so a retry resumes the SAME wire context
+   *  instead of rebuilding a smaller one from `history`. Omit only where no turn
+   *  exists (a test, a headless caller): the backend then falls back to the
+   *  prompt, which a retry rewrites. */
+  turnId?: string
   history: Array<{
     role: string
     content: string
@@ -895,6 +901,10 @@ export interface StreamParams {
    *  of its internal `plugin` tool (there is no standalone skill/connector
    *  authoring tool and no `/plugin create` command outside this gate). */
   allowCreate?: boolean
+  /** `/subagent` granted the authoring actions of the `manage_subagent` tool.
+   *  Every ordinary message sends false, so the agent cannot create, edit or
+   *  delete a sub-agent outside that command. */
+  allowSubagents?: boolean
   /** Per-mode tool capabilities sent to the backend for tool gating. */
   cap?: ModeCapabilities
   /** User pre-approved outside-workspace access for this session/workspace. */
@@ -1116,6 +1126,7 @@ export async function streamChat(
           run_mode: params.runMode ?? 'chat',
           prompt: params.prompt,
           chat_id: params.chatId ?? '',
+          turn_id: params.turnId ?? '',
           history: params.history,
           attachments: params.attachments ?? [],
           images: params.images ?? [],
@@ -1134,6 +1145,8 @@ export async function streamChat(
           skills: params.skills ?? [],
           plugins: params.plugins ?? [],
           allow_create: params.allowCreate ?? false,
+          // The ONE gate on sub-agent authoring: only `/subagent` arms it.
+          allow_subagents: params.allowSubagents ?? false,
           // Omitted as `null` (not `{}`) when the caller sends nothing: the
           // backend then derives the table from `mode`, whereas an empty object
           // would deserialize to the permissive default and disarm the gate.

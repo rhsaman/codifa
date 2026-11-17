@@ -311,6 +311,21 @@ export function toWorkspacePath(root: string | undefined, path: string): string 
   return path.slice(dir.length + 1)
 }
 
+/** The path a TOOL CARD displays: a file inside the workspace shows
+ *  root-relative ("src/a.rs"), a file OUTSIDE it shows its full path — the
+ *  basename-only rows never said where an out-of-tree read/write landed.
+ *
+ *  DISPLAY ONLY: callers must keep opening the RAW path they got from args —
+ *  `openWorkspaceFile`/fsRead resolve a relative path against the workspace
+ *  root themselves, so feeding them the relabelled string must never happen.
+ *  (Already-relative paths pass through unchanged here, so relabelling them
+ *  is a no-op — the rule protects the absolute-inside ones.) */
+export function displayToolPath(root: string | undefined, path: string): string {
+  if (!path) return path
+  if (isInWorkspace(root, path)) return toWorkspacePath(root, path)
+  return path
+}
+
 /** True when `path` belongs to the workspace: relative paths always do (git and
  *  the tools report them relative to the root), absolute ones only when they sit
  *  under it. Absolute paths outside the workspace reach these surfaces because

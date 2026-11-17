@@ -98,6 +98,10 @@ windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_
 # the only scroll constructor Rust can call (the other one is variadic).
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.23.2", features = ["highsierra"] }
+# Window enumeration for the `computer` tool reads CGWindowListCopyWindowInfo
+# (needs no Accessibility grant, unlike System Events); these are the CF types
+# its result is made of. 0.9 is the version core-graphics 0.23 already links.
+core-foundation = "0.9"
 
 # Release profile tuned for an 8 GB machine.
 #

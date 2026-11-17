@@ -104,25 +104,65 @@ it. When you changed an existing file, say concisely what changed and stop; neve
 whole file only to prove an edit landed. ";
 
 /// Ask-mode rule for a CODE turn (the shared tail below carries the output shape).
-const CODE_ASK_RULE: &str = "This turn is ASK mode: read-only AND short. Answer the question itself in the \
+///
+/// The inspection list is dynamic: a sub-agent that owns a piece of it (see
+/// `TerminalClaims`) has that piece removed, so the mode rule never promises
+/// shell work the backend refuses on this turn. With no claims the list is
+/// byte-identical to the shipped const this function replaced.
+fn code_ask_rule(claims: &schemas::TerminalClaims) -> String {
+    let mut rule = format!(
+        "This turn is ASK mode: read-only AND short. Answer the question itself in the \
 first sentence, in plain words, in 2-4 short lines — no preamble, no headings, no numbered \
 steps, no checklist, and never paste an explore report or raw tool output. Expand ONLY when \
 the user asks for more (\"explain more\", \"why\", \"step by step\", \"جزئیات\"): then go deeper \
 but stay simple — short sentences, one concrete example, exact file:line. You cannot write \
 or edit anything here, but READING IS OPEN: files through `explore`, and the shell for any \
-inspection (du/df/ps/lsof, git status/diff/log, builds, tests, typecheck) — only a command \
-that would change the workspace is refused. Describe a needed change as file + the exact old \
-text -> new text and say that Build mode applies it. ";
+inspection ({}) — only a command \
+that would change the workspace is refused.",
+        inspection_list(claims)
+    );
+    if claims.any() {
+        rule.push_str(" A piece a sub-agent owns (SUB-AGENTS section) is refused in the shell \
+here as well — delegate it to the owning `agent__*` tool.");
+    }
+    rule.push_str(" Describe a needed change as file + the exact old text -> new text and say \
+that Build mode applies it. ");
+    rule
+}
 
 /// Ask-mode rule for a CHAT turn: no code-change instructions, because the
 /// question may have nothing to do with the workspace at all.
-const CHAT_ASK_RULE: &str = "This turn is ASK mode: read-only AND short. Answer the question itself in the \
+fn chat_ask_rule(claims: &schemas::TerminalClaims) -> String {
+    let rule = format!(
+        "This turn is ASK mode: read-only AND short. Answer the question itself in the \
 first sentence, in plain words, in 2-4 short lines — no preamble, no headings, no numbered \
 steps, no checklist, and never paste a research report or raw tool output. Expand ONLY when \
 the user asks for more (\"explain more\", \"why\", \"step by step\", \"جزئیات\"): then go deeper \
 but stay simple — short sentences, one concrete example. You cannot write or edit anything \
-here, but READING IS OPEN: files, and the shell for any inspection (du/df/ps/lsof, git \
-status/diff/log) — only a command that would change the workspace is refused. ";
+here, but READING IS OPEN: files, and the shell for any inspection ({}) — only a command \
+that would change the workspace is refused. ",
+        inspection_list(claims)
+    );
+    rule
+}
+
+/// The inspection enumeration the read-only mode rules quote. A category a
+/// sub-agent owns this turn leaves the list — the gate refuses it, and a rule
+/// that still promised it would send the model into a refused call.
+fn inspection_list(claims: &schemas::TerminalClaims) -> String {
+    let mut parts: Vec<&str> = vec!["du/df/ps/lsof"];
+    if !claims.git {
+        parts.push("git status/diff/log");
+    }
+    if !claims.builds {
+        parts.push("builds");
+    }
+    if !claims.tests {
+        parts.push("tests");
+        parts.push("typecheck");
+    }
+    parts.join(", ")
+}
 
 /// Output-shape tail shared by both ask personas: a chart beats an ASCII dump,
 /// and a real fork belongs in `ask_user`, not in a bulleted question.
@@ -177,7 +217,12 @@ ONLY the backend, a build, config, docs or tests that never render anything has 
 /// while the very next ask->ask turn of the same size hit 94.6%. Keeping the
 /// constant text first and the volatile tail last makes the switch cost the
 /// tail only.
-pub(super) fn default_system_prompt(run_mode: &str, mode: &str, root: &str) -> String {
+pub(super) fn default_system_prompt(
+    run_mode: &str,
+    mode: &str,
+    root: &str,
+    claims: &schemas::TerminalClaims,
+) -> String {
     // The upper-level persona: `code` is the engineering agent; ANYTHING else
     // (an absent field from an older client, `chat`) is the general-purpose one.
     let code = run_mode == "code";
@@ -229,7 +274,11 @@ Skip it only for a trivial single-step change.\n\
         // Same shape for both personas, different SUBJECT: a code ask describes a
         // change, a chat ask just answers — it may have nothing to do with the
         // workspace at all.
-        let ask_rule = if code { CODE_ASK_RULE } else { CHAT_ASK_RULE };
+        let ask_rule = if code {
+            code_ask_rule(claims)
+        } else {
+            chat_ask_rule(claims)
+        };
         format!("{ask_rule}{ASK_TAIL}")
     } else if mode == "plan" {
         // Plan's whole deliverable IS prose, so an unbounded plan sprawls exactly
@@ -248,11 +297,18 @@ Skip it only for a trivial single-step change.\n\
         if !code {
             CHAT_PLAN_RULE.to_string()
         } else {
+            let list = inspection_list(claims);
+            let claim_note = if claims.any() {
+                " A piece a sub-agent owns (SUB-AGENTS section) is refused in the shell here \
+as well — delegate it to the owning `agent__*` tool."
+            } else {
+                ""
+            };
             format!(
                 "{coding_rules}This turn is READ-ONLY: write_file/edit_file are not bound and the shell refuses \
 anything that would change the workspace (writing into a file, sed -i, rm/mv/cp, git \
 commit, package installs), so describe changes instead of applying them — inspection is \
-otherwise wide open (du/df/ps/lsof, git status/diff/log, builds, tests, typecheck). The \
+otherwise wide open ({list}).{claim_note} The \
 deliverable is a plan the USER can understand, not a note to yourself: one '## Plan' \
 heading, then one line per step, in the user's language — name the file it touches, then \
 say in plain words WHAT that step changes and WHY it is needed, written so that someone \
@@ -274,6 +330,37 @@ to switch to Build mode to apply it."
             .to_string()
     } else {
         CHAT_PLAN_RULE.to_string()
+    };
+    // Terminal-work ownership: a reachable sub-agent whose own text claims a
+    // category of the terminal-only list takes that piece out of the static
+    // wording, so the cached body never promises work the backend refuses on
+    // this turn. With no claims every string below is byte-identical to the
+    // shipped text, so the prefix cache sees exactly the old bytes.
+    let work_list = schemas::terminal_work_list(claims, " and ");
+    let work_phrase = if work_list.is_empty() {
+        "listing and measuring (ls, du, df, ps, lsof)".to_string()
+    } else {
+        format!("listing and measuring (ls, du, df, ps, lsof), {work_list}")
+    };
+    let ownership_note = if claims.any() {
+        "\nA piece the SUB-AGENTS section below OWNS (its own text claims the work) is not \
+terminal work: the backend refuses it in the shell — delegate that piece to the owning \
+agent's `agent__*` tool.\n"
+    } else {
+        ""
+    };
+    let test_layers = if claims.tests {
+        "- TEST IN LAYERS, cheapest verdict first: right after an edit, read the language \
+server's diagnostics (free, no build); the suite itself is the test sub-agent's job — \
+delegate it (SUB-AGENTS below) instead of running it here; and build the release profile \
+once, at the end. Re-running the full suite after a one-line fix buys no information and \
+re-sends this whole conversation for it.\n"
+    } else {
+        "- TEST IN LAYERS, cheapest verdict first: right after an edit, read the language \
+server's diagnostics (free, no build); then run ONLY the test covering what you \
+changed; run the whole suite once that is green; and build the release profile once, \
+at the end. Re-running the full suite after a one-line fix buys no information and \
+re-sends this whole conversation for it.\n"
     };
     format!(
         "You are Codifa, an agent inside the user's desktop app. \
@@ -329,19 +416,29 @@ whose arguments come from the previous result keeps a step of its own. \
 When several lookups or edits are already determined, fire them ALL in the SAME \
 reply — only a call whose ARGUMENTS come from the previous result (the next probe, \
 the next edit target) justifies a step of its own.\n\
+- A CHAIN of dependent commands is ONE invocation too — `&&` in ONE `run_terminal` \
+so it stops at the first failure and comes back as one block (the `run_terminal` \
+schema carries the mechanics; this is the SPLIT the schema cannot express). The \
+split is the ARGUMENTS, not the count: independent commands ride ONE `commands:[…]` \
+array, dependent ones ONE shell string joined by `&&`.\n\
 - After EVERY successful `edit_file`: the result carries the language server's \
 diagnostics for that file whenever a server is warm (it runs NO build). Read them \
 and fix what they name — only run your own build/typecheck when they are absent, \
 because a manual typecheck is a whole extra round you did not need.\n\
-The terminal is for work only the terminal can do: listing and measuring (ls, du, \
-df, ps, lsof), builds, tests and git — plus anything outside the workspace. Reading \
+{test_layers}The terminal is for work only the terminal can do: {work_phrase} — plus anything \
+outside the workspace.{ownership_note} Reading \
 a WORKSPACE file or locating files is not that work, and the backend REFUSES it: a \
 file's contents come from `read`, a search from `grep`, a symbol from \
-`find_symbol`/`lsp_*` — and a broad hunt is ONE `explore` delegation. In practice \
+`find_symbol`/`lsp_*` — and a broad hunt is ONE `explore` delegation. A WEB page's \
+text is `fetch_url` the same way (urls:[…] reads SEVERAL pages in ONE call): \
+`curl`/`wget` that dump or pipe a page's text are refused too, so never scrape \
+pages in the shell — curl stays for downloads (-o), status/header probes and \
+authenticated/API requests. In practice \
 ONLY these shapes are refused, so pick the native tool FIRST instead of spending a \
 round: `cat`/`sed -n`/`head`/`tail`/`less` on a file under the workspace root is \
 `read`; `find`/`fd`/`tree`/`rg`/`grep -r`/`ls <unknown dir>` is `grep`/`glob`/\
-`find_symbol`. A command that PIPES another command's output through `grep`/`tail` \
+`find_symbol`; a `curl -s <url>`/`curl … | python3` page dump is `fetch_url`. \
+A command that PIPES another command's output through `grep`/`tail` \
 is NOT refused (`cargo test 2>&1 | grep -E 'test result'` inspects a build), and \
 neither is a read of a path outside the workspace. Measured on real traces, three \
 such calls per heavy turn were refused AFTER a whole round had already been spent \

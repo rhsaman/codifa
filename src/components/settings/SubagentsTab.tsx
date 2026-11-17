@@ -8,6 +8,11 @@ import {
   useStore,
 } from '../../lib/store'
 import { providerHue } from './rows'
+import {
+  kindForSubagentTools,
+  slugifySubagent,
+  uniqueSubagentId,
+} from '../../lib/subagents'
 
 /** How a saved row is labelled. The capability is DERIVED from the tools, not
  *  picked in a separate "Kind" field: adding browser_* makes a browser agent,
@@ -68,12 +73,7 @@ function displayTool(tool: string): string {
  *  apps; any `browser_*` tool owns live pages; everything else is the
  *  read-only research set. This keeps Settings free of a separate Kind picker
  *  while still giving the backend the kind it gates on. */
-function kindForTools(tools: string[]): NonNullable<CustomSubagent['kind']> {
-  const names = tools.map((tool) => tool.trim().toLowerCase().replace(/[\s-]+/g, '_'))
-  if (names.includes('computer')) return 'computer'
-  if (names.some((name) => name.startsWith('browser_'))) return 'browser'
-  return 'research'
-}
+const kindForTools = kindForSubagentTools
 
 /** What an empty tools list means in practice. The backend applies these
  *  defaults, so the card can show them instead of a blank row. */
@@ -119,15 +119,10 @@ function blank(id: string): CustomSubagent {
   return { id, name: '', description: '', prompt: '', tools: [], plugins: [], kind: 'research' }
 }
 
-/** A stable, tool-name-safe id. The backend exposes `agent__<slug>`, so the id
- *  must survive the same slugging `delegation_tool_name` does. */
-function slugify(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 48)
-}
+/** A stable, tool-name-safe id, derived from the name exactly like the
+ *  backend's `agent_slug`. Kept as a local alias for the shared rule so an
+ *  existing draft edit keeps its original id. */
+const slugify = slugifySubagent
 
 /** One agent as a card in the same visual language as Settings → Plugins:
  *  avatar, name + origin line, a count pill, a clamped description, a capped
@@ -270,7 +265,7 @@ export function SubagentsTab() {
     if (!name || !prompt) return
     // The id is derived from the NAME so `agent__<id>` reads well to the model;
     // an edit keeps the original id so an in-flight chat still resolves it.
-    let id = isNew ? slugify(name) || draft.id : draft.id
+    let id = isNew ? uniqueSubagentId(name, rows) || draft.id : draft.id
     if (isNew && isBuiltinSubagent(id)) {
       // A user agent may not shadow a shipped one.
       const base = `${id}_custom`

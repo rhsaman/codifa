@@ -120,11 +120,10 @@ console.log('2) الگوی واقعی داده‌ها: caption، ابزار، ca
   check('کپشن دوم عنوان سرِ گروه است', html.includes('حالا فایل دوم را می‌خوانم'))
 }
 
-console.log('3) محدودیت کپشن: متن بلند/چندخطی بین ابزارها → prose بیرون از گروه:')
+console.log('3) متن بلند/چندخطی بین دو ابزار → narration داخل همان گروه (ران نمی‌شکند):')
 {
-  // فقط جواب‌های کوتاه داخل گروه ابزار می‌مانند؛ متنِ بلند (بیش از ۲۶۰
-  // کاراکتر) محتوای واقعی است و باید مثل prose معمولی بیرونِ گروه رندر شود —
-  // وگرنه پاسخ ایجنت داخل کارت گروه گیر می‌کند.
+  // متن بین دو فراخوانیِ یک ران هرگز جواب نهایی نیست (بعدش ابزار می‌آید)، پس
+  // سقف طول/خطِ کپشن شاملش نمی‌شود (کاربر: narration نباید بیرون گروه نشت کند).
   const long = 'این یک متن روایی خیلی طولانی است که مدل قبل از جست‌وجوی بعدی می‌نویسد. '.repeat(6)
   const msg = makeMessage(
     [
@@ -135,12 +134,12 @@ console.log('3) محدودیت کپشن: متن بلند/چندخطی بین ا�
     ['grep', 'grep'],
   )
   const html = renderToString(<ChatMessageView message={msg} />)
-  check('به‌عنوان prose رندر شد (بیرون گروه)', html.includes('markdown-body'))
-  check('داخل سرِ گروه نرفت', !html.includes('trace-head-caption'))
-  check('ران شکست (دو کارت trace جدا)', (html.match(/tool-trace/g) || []).length === 2)
-  check('متن بلند نمایش داده شد', html.includes('این یک متن روایی خیلی طولانی'))
+  check('یک گروه واحد ماند (ران نشکست)', (html.match(/tool-trace/g) || []).length === 1)
+  check('به‌عنوان prose بیرون نرفت', !html.includes('markdown-body'))
+  check('به‌عنوان کپشن سرِ گروه رندر شد', html.includes('trace-head-text'))
+  check('متن بلند داخل گروه هست', html.includes('این یک متن روایی خیلی طولانی'))
 
-  // متن کوتاه در مجموع کاراکتر ولی بیش از ۲ خط → باز هم prose (سقف خط).
+  // متن چندخطی (>۲ خط) هم بین دو ابزار narration است، نه پروز.
   const multiline = 'خط اول\nخط دوم\nخط سوم'
   const msg2 = makeMessage(
     [
@@ -151,8 +150,25 @@ console.log('3) محدودیت کپشن: متن بلند/چندخطی بین ا�
     ['grep', 'grep'],
   )
   const html2 = renderToString(<ChatMessageView message={msg2} />)
-  check('متن چندخطی (>۲ خط) هم prose شد', html2.includes('markdown-body'))
-  check('چندخطی داخل گروه نرفت', !html2.includes('trace-head-caption'))
+  check('چندخطی هم بیرون نرفت', !html2.includes('markdown-body'))
+  check('چندخطی داخل گروه ماند', html2.includes('trace-head-text'))
+}
+
+console.log('3ج) متن بلندِ آخرِ ران و بدون فراخوانی بعدی → همچنان prose (جواب نهایی):')
+{
+  // انتهای ران: متن بعد از آخرین ابزار می‌تواند جواب نهایی باشد، پس سقف
+  // کپشن برمی‌گردد و متن بلند به‌صورت پروز بیرونِ گروه می‌ماند.
+  const answer = 'این جواب نهایی است و باید کامل بیرون کارت دیده شود. '.repeat(8)
+  const msg = makeMessage(
+    [
+      { kind: 'tool', index: 0 },
+      { kind: 'text', text: answer },
+    ],
+    ['grep'],
+  )
+  const html = renderToString(<ChatMessageView message={msg} />)
+  check('جواب بلند پایانی prose شد', html.includes('markdown-body'))
+  check('متن جواب کامل است', html.includes('این جواب نهایی است و باید کامل بیرون کارت'))
 }
 
 console.log('3ب) متن حاوی بلوک کد (```) → محتوای واقعی، نه narration:')

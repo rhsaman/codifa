@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { speakTextStream, splitTtsSentences, type SpeakProviderOpts } from './api'
 import { createChunkPlayer, type ChunkPlayer } from './ttsPlayback'
+import { clearSpokenChunk, publishSpokenChunk } from './ttsHighlight'
 import { planDisplay } from './planDoc'
 import type { ChatMessage } from '../types'
 import { fixZwsp, stripBidiMarks } from './bidi'
 import type { LiveVoiceState } from './liveVoiceState'
+import { AUDIO_UNAVAILABLE_NOTICE } from './voiceNotices'
 
 export type TtsStatus = 'idle' | 'loading' | 'speaking' | 'paused'
 
@@ -18,6 +20,8 @@ export type TtsStatus = 'idle' | 'loading' | 'speaking' | 'paused'
 let activePlayer: ChunkPlayer | null = null
 let activeOwner = -1
 let activeStatus: TtsStatus = 'idle'
+/** خلاصه‌ی متنی که الان خوانده می‌شود — برای نوار پخش بالای کامپوزر. */
+let activeExcerpt = ''
 let nextOwnerId = 0
 // توالی درخواست پخش: هر playTts یک شناسه یکتا می‌گیرد. fetch قبلیِ همان مالک
 // (کلیک تند پلی/استاپ روی یک پیام) با همین شناسه کهنه تشخیص داده و دور ریخته
@@ -62,13 +66,23 @@ export function friendlyTtsError(err: unknown): string {
   if (msg.includes('402') || msg.includes('429') || lower.includes('quota') || lower.includes('insufficient') || lower.includes('rate limit'))
     return 'سهمیه TTS تمام شده یا محدود شد — اعتبار/پلن پروایدر را بررسی کنید'
   if (msg.includes('remote speech synthesis failed') || msg.includes('speech synthesis failed'))
-    return `ساخت صدا ناموفق بود — ${msg}`
+    // The gateway's own wording (`…failed (502)`) names HTTP plumbing nobody
+    // listening asked about. The text answer is already on screen, so the banner
+    // says what they have and what they can do.
+    return AUDIO_UNAVAILABLE_NOTICE
   return msg.length > 300 ? `${msg.slice(0, 300)}…` : msg
 }
 
-/** وضعیت فعلی پخش سراسری (برای تست و دیباگ). */
-export function getTtsSnapshot(): { status: TtsStatus; owner: number } {
-  return { status: activeStatus, owner: activeOwner }
+/** خلاصه‌ی یک‌خطی متن در حال پخش: فاصله‌ها جمع می‌شود و از ۷۲ نویسه فراتر
+ *  نمی‌رود. متن ورودی از speakableMessageText می‌آید (مارک‌داون از قبل برهته). */
+function excerptOf(text: string): string {
+  const t = (text ?? '').replace(/\s+/g, ' ').trim()
+  return t.length > 72 ? `${t.slice(0, 72)}…` : t
+}
+
+/** وضعیت فعلی پخش سراسری (برای تست و دیباگ و نوار پخش بالای کامپوزر). */
+export function getTtsSnapshot(): { status: TtsStatus; owner: number; excerpt: string } {
+  return { status: activeStatus, owner: activeOwner, excerpt: activeExcerpt }
 }
 
 /** اشتراک در تغییر وضعیت پخش سراسری؛ خروجی تابع لغو اشتراک است. */
@@ -94,6 +108,9 @@ function stopTtsGlobal() {
     activePlayer.stop()
     activePlayer = null
   }
+  // The spoken sentence is no longer audible: drop its highlight with the audio.
+  clearSpokenChunk()
+  activeExcerpt = ''
   activeOwner = -1
   if (activeStatus !== 'idle') {
     activeStatus = 'idle'
@@ -452,6 +469,7 @@ export async function playTts(
   activeSeq = seq
   activeOwner = owner
   activeStatus = 'loading'
+  activeExcerpt = excerptOf(text)
   notifyTts()
   // Normalize single opts or primary+fallback chain into a chain.
   const chain = toTtsChain(opts)
@@ -463,6 +481,27 @@ export async function playTts(
   const sentences = packSpeechChunks(normalizeSpeechChunks(splitTtsSentences(spokenForm(text))))
   // متن خیلی کوتاه: همان مسیر تک‌فایل قبلی (بدون صف).
   const queue = sentences.length > 1 ? sentences : sentences.length === 1 ? sentences : [text]
+  // Verbatim sentences for the live highlight. The queue holds the SPOKEN form,
+  // whose Latin-to-Persian rewrites never appear in the bubble, so the display
+  // text is split on its own and mapped onto the queue by position: packing can
+  // merge queue entries, so the two counts differ and the index is scaled.
+  const displayChunks = splitTtsSentences(text)
+  // The display text goes through the SAME merge/pack steps as the spoken
+  // queue: when the counts agree the chunks line up one-to-one, so the
+  // highlight is exactly the sentence being read. Only when the spoken-form
+  // rewrite changed the chunking does the scaled index below approximate.
+  const alignedDisplay = packSpeechChunks(normalizeSpeechChunks(displayChunks))
+  const displayAt = (i: number): string =>
+    alignedDisplay.length === queue.length
+      ? alignedDisplay[i]
+      : displayChunks.length === 0
+        ? ''
+        : displayChunks[
+            Math.min(
+              displayChunks.length - 1,
+              Math.floor((i * displayChunks.length) / Math.max(1, queue.length)),
+            )
+          ]
   // NOTE: local sentences are NOT merged into batches anymore. The Persian
   // G2P strips punctuation, so the backend cannot see sentence boundaries
   // inside a merged batch and its natural pacing (~120 ms gap) landed
@@ -495,7 +534,17 @@ export async function playTts(
       if (activeSeq !== seq || controller.signal.aborted) return
       // جمله خالی (پروایدر هیچ بایتی نداد): رد شو تا صف گیر نکند.
       if (blob.size === 0) continue
-      await player.enqueue(blob)
+      // Highlight the sentence as it becomes audible, not when its fetch started:
+      // a prefetched chunk may still be several sentences away from the speaker.
+      // The composer playback bar rides the same beat: its excerpt tracks the
+      // sentence actually being heard (karaoke), not the whole answer's head.
+      const shown = displayAt(i)
+      await player.enqueue(blob, () => {
+        if (activeSeq !== seq) return
+        activeExcerpt = excerptOf(shown)
+        publishSpokenChunk(owner, shown)
+        notifyTts()
+      })
       if (activeSeq !== seq || controller.signal.aborted) return
       if (!playedAny) {
         playedAny = true
@@ -583,6 +632,7 @@ export async function playTtsStream(
   activeSeq = seq
   activeOwner = owner
   activeStatus = 'loading'
+  activeExcerpt = excerptOf(stripMarkdownForTts(source.snapshot().text ?? ''))
   notifyTts()
   const chain = toTtsChain(opts)
   const fetchOne = (sentence: string, signal: AbortSignal): Promise<Blob> =>
@@ -595,6 +645,8 @@ export async function playTtsStream(
   // Chunks ready to speak, in order. The stream is append-only, so an index
   // stays valid: text is only ever ADDED to this list, never re-chunked.
   const queue: string[] = []
+  /** Verbatim (unspoken) chunk text per queue index, for the live highlight. */
+  const displayQueue: string[] = []
   /** Stripped text already handed to `queue` — everything before it is spoken. */
   let committed = ''
   // Trailing, not-yet-punctuated run: spoken once it stops growing, so a short
@@ -636,12 +688,22 @@ export async function playTtsStream(
         if (speaksTail) readyEnd = full.length
       }
       if (readyEnd > committed.length) {
-        queue.push(
-          ...packSpeechChunks(
-            normalizeSpeechChunks(splitTtsSentences(spokenForm(full.slice(committed.length, readyEnd)))),
-            queue.length === 0,
-          ),
+        const fresh = full.slice(committed.length, readyEnd)
+        const packed = packSpeechChunks(
+          normalizeSpeechChunks(splitTtsSentences(spokenForm(fresh))),
+          queue.length === 0,
         )
+        queue.push(...packed)
+        // The highlight needs the DISPLAY text: `spokenForm` rewrites Latin
+        // tokens into Persian letters that never appear in the bubble. Packing
+        // can merge several sentences into one chunk, so when the counts differ
+        // the display sentence is re-joined to keep them index-aligned.
+        const displayParts = splitTtsSentences(fresh)
+        if (packed.length === displayParts.length) {
+          displayQueue.push(...displayParts)
+        } else {
+          displayQueue.push(...packed.map(() => displayParts.join(' ')))
+        }
         committed = full.slice(0, readyEnd)
         tailText = ''
         tailSince = Date.now()
@@ -668,7 +730,13 @@ export async function playTtsStream(
         failStreak = 0
         played++
         if (blob.size === 0) continue
-        await player.enqueue(blob)
+        const shown = displayQueue[played - 1] ?? ''
+        await player.enqueue(blob, () => {
+          if (stale()) return
+          activeExcerpt = excerptOf(shown)
+          publishSpokenChunk(owner, shown)
+          notifyTts()
+        })
         if (stale()) return
         if (!playedAny) {
           playedAny = true
@@ -824,7 +892,9 @@ export function useTtsPlayback() {
   // unmount مالک، ویس خودش را قطع می‌کند؛ unmount غیرمالک اثری ندارد.
   useEffect(() => () => stopTts(idRef.current), [])
 
-  return { status, play, stop, toggle, pause, resume }
+  // `owner` goes to the renderer so the live highlight can scope itself to the
+  // bubble being read (`data-tts-owner`) instead of the whole document.
+  return { status, owner: myId, play, stop, toggle, pause, resume }
 }
 
 /**

@@ -176,13 +176,31 @@ console.log('۱) پخش ویس جدید، ویس قبلی را قطع می‌ک�
   const p1 = playTts('متن اول', opts, 1)
   await sleep(10)
   check('حین پخش اول: speaking', getTtsSnapshot().status === 'speaking')
+  check('خلاصه‌ی متن در حال پخش برای نوار پخش: متن اول', getTtsSnapshot().excerpt === 'متن اول', getTtsSnapshot())
   const first = MockAudio.instances[0]
   const p2 = playTts('متن دوم', opts, 2)
+  await sleep(10)
+  check('خلاصه با پخش جدید عوض شد: متن دوم', getTtsSnapshot().excerpt === 'متن دوم', getTtsSnapshot())
   await Promise.all([p1, p2])
   check('ویس اول pause شد', first?.paused === true, first)
   check('دو Audio ساخته شد (اولی قطع‌شده)', MockAudio.instances.length === 2)
   check('بعد از پایان صف: idle', getTtsSnapshot().status === 'idle', getTtsSnapshot())
+  check('بعد از پایان صف خلاصه هم پاک شد', getTtsSnapshot().excerpt === '', getTtsSnapshot())
   stopTts()
+}
+
+console.log('۱-ب) خلاصه‌ی نوار پخش بالای کامپوزر: فاصله‌ها جمع و متن بلند بریده می‌شود:')
+{
+  MockAudio.instances = []
+  const long = 'سلام   دنیا\n\n' + 'الف'.repeat(100)
+  const p = playTts(long, opts, 30)
+  // خلاصه همان لحظه‌ی شروع پخش (قبل از اولین await) تنظیم می‌شود.
+  const ex = getTtsSnapshot().excerpt
+  check('فاصله‌ها جمع شد', !ex.includes('  ') && !ex.includes('\n'), ex)
+  check('متن بلند به ۷۲ نویسه + … بریده شد', ex.length === 73 && ex.endsWith('…'), ex)
+  stopTts()
+  await p
+  check('بعد از استاپ خلاصه پاک شد', getTtsSnapshot().excerpt === '', getTtsSnapshot())
 }
 
 console.log('۲) استاپ غیرمالک، ویس فعال را نمی‌کشد:')

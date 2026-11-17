@@ -114,11 +114,12 @@ const slots: Record<string, ToolFallback[]> = {
 };
 check("every tool slot can carry a fallback list", TOOL_FALLBACK_SLOTS.includes("explore"));
 check(
-  // Four Tools ROWS: explore / vision / schedule / "Other", the last of which
-  // writes its one list under all three of its keys — exactly like the row.
-  "the fallback slots mirror the four Tools rows",
-  TOOL_FALLBACK_SLOTS.length === 3 + OTHER_SLOTS.length &&
-    (["explore", "vision", "schedule"] as const).every((s) => TOOL_FALLBACK_SLOTS.includes(s)) &&
+  // Five Tools ROWS: explore / vision / schedule / support / "Other", the last
+  // of which writes its one list under all three of its keys — exactly like
+  // the row.
+  "the fallback slots mirror the five Tools rows",
+  TOOL_FALLBACK_SLOTS.length === 4 + OTHER_SLOTS.length &&
+    (["explore", "vision", "schedule", "support"] as const).every((s) => TOOL_FALLBACK_SLOTS.includes(s)) &&
     OTHER_SLOTS.every((s) => TOOL_FALLBACK_SLOTS.includes(s)),
   TOOL_FALLBACK_SLOTS,
 );

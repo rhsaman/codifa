@@ -310,19 +310,31 @@ pub async fn transcribe(
         .to_string();
     let mut last = String::from("STT failed");
     let mut tried: Vec<String> = Vec::new();
-    for target in &ladder {
-        match transcribe_rung(target, &bytes, &lang).await {
-            Ok(text) => return Ok(text),
-            Err(e) => {
-                // Every rung's own error is kept: returning only the last one
-                // hid a working fallback behind an unrelated final failure.
-                tried.push(format!("{} model={}: {e}", target.base_url, target.model));
-                last = e;
+    // Same ladder the tool slots walk (`crate::ladder`): one try per rung, the
+    // next rung on failure, and only after the WHOLE ladder failed does the
+    // walk pause and start again from the first rung.
+    let passes = crate::ladder::passes(ladder.len());
+    for pass in 0..passes {
+        if pass > 0 {
+            crate::ladder::sleep(crate::ladder::BACKOFF_MS).await;
+            // Every pass tries the same rungs, so only the last pass's reasons
+            // are reported.
+            tried.clear();
+        }
+        for target in &ladder {
+            match transcribe_rung(target, &bytes, &lang).await {
+                Ok(text) => return Ok(text),
+                Err(e) => {
+                    // Every rung's own error is kept: returning only the last one
+                    // hid a working fallback behind an unrelated final failure.
+                    tried.push(format!("{} model={}: {e}", target.base_url, target.model));
+                    last = e;
+                }
             }
         }
     }
     Err(format!(
-        "{last}\n\nهمه‌ی {} سرویس تبدیل گفتار شکست خوردند:\n{}",
+        "{last}\n\nهمه‌ی {} سرویس تبدیل گفتار شکست خوردند ({passes} دور):\n{}",
         tried.len(),
         tried.join("\n")
     ))
@@ -394,6 +406,34 @@ pub fn mime_of(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_bare_file_name_resolves_from_the_workspace_media() {
+        let root = std::env::temp_dir().join(format!("tg-media-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("media")).unwrap();
+        std::fs::write(ws.join("media").join("screenshot.png"), b"png").unwrap();
+        // The exact reply shape the phone report showed: a bare name, no
+        // scheme, no backticks — the terminal-made capture sat in the
+        // workspace's media/ folder and never reached the phone.
+        let files = answer_files(
+            &root,
+            "desk",
+            "c1",
+            &ws.to_string_lossy(),
+            "\u{622}\u{645}\u{627}\u{62f}\u{647} \u{627}\u{633}\u{62a}: screenshot.png",
+        );
+        assert_eq!(files.len(), 1);
+        assert!(files[0].ends_with("ws/media/screenshot.png"), "{:?}", files);
+
+        // Liberal extraction, strict resolution: prose and version numbers
+        // never turn into uploads, and a name with no file behind it stays
+        // text.
+        assert!(answer_files(&root, "desk", "c1", &ws.to_string_lossy(), "\u{646}\u{633}\u{62e}\u{647} 3.5 \u{648} v1.2 \u{647}\u{633}\u{62a}").is_empty());
+        assert!(answer_files(&root, "desk", "c1", &ws.to_string_lossy(), "missing.png \u{627}\u{6cc}\u{646}\u{62c}\u{627} \u{646}\u{6cc}\u{633}\u{62a}").is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// The answer a phone receives must not contain a `codifa-media://` link:
     /// Telegram cannot open that scheme, so it stayed a dead link and the user
@@ -642,19 +682,84 @@ fn resolve_ref(data_root: &Path, desk: &str, chat_id: &str, token: &str) -> Vec<
 /// Telegram cannot open a `codifa-media://` reference, so a reply that only
 /// named one left the phone with a link that does nothing. These are the files
 /// that get attached beside the text instead.
-pub fn answer_files(data_root: &Path, desk: &str, chat_id: &str, text: &str) -> Vec<PathBuf> {
+pub fn answer_files(
+    data_root: &Path,
+    desk: &str,
+    chat_id: &str,
+    workspace_root: &str,
+    text: &str,
+) -> Vec<PathBuf> {
+    fn push_file(out: &mut Vec<PathBuf>, cand: PathBuf) {
+        if cand.is_file() && !out.contains(&cand) {
+            out.push(cand);
+        }
+    }
     let mut out: Vec<PathBuf> = Vec::new();
     for token in refs_of(text) {
         for cand in resolve_ref(data_root, desk, chat_id, &token) {
             if cand.is_file() {
-                if !out.contains(&cand) {
-                    out.push(cand);
-                }
+                push_file(&mut out, cand);
                 break;
             }
         }
     }
+    // Bare names ("... گرفته شد و آماده است: screenshot.png") resolve against
+    // the places a telegram turn's files actually land: this chat's media
+    // folder, the desk's uploads, the workspace the link operates on (plus its
+    // media/ subfolder — terminal-made captures usually sit there) and the
+    // desk's other registered roots. A token only attaches when one candidate
+    // really exists, so prose and version numbers never become uploads.
+    for name in bare_file_names(text) {
+        let mut cands: Vec<PathBuf> = vec![
+            crate::media_gen::chat_media_dir(&data_root.to_string_lossy(), chat_id).join(&name),
+            uploads_dir(data_root, desk).join(&name),
+        ];
+        let ws = workspace_root.trim();
+        if !ws.is_empty() {
+            let ws = Path::new(ws);
+            cands.push(ws.join(&name));
+            cands.push(ws.join("media").join(&name));
+        }
+        for w in desk_roots(data_root, desk) {
+            cands.push(w.join(&name));
+            cands.push(w.join("media").join(&name));
+        }
+        for cand in cands {
+            push_file(&mut out, cand);
+        }
+    }
     out
+}
+
+/// Bare file names an answer mentions in passing. Extraction is deliberately
+/// liberal — a token only ever becomes an attachment when it resolves to a
+/// real file — but the shape is strict: a `name.ext` with a 2-12 char
+/// alphanumeric extension, so versions ("3.5", "v1.2") and prose never match.
+fn bare_file_names(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for token in text.split(|c: char| !(c.is_alphanumeric() || c == '.' || c == '-' || c == '_')) {
+        let t = token.trim_matches(|c: char| c == '.' || c == '-' || c == '_');
+        if !looks_like_file_name(t) || out.iter().any(|x| x == t) || out.len() >= 24 {
+            continue;
+        }
+        out.push(t.to_string());
+    }
+    out
+}
+
+fn looks_like_file_name(t: &str) -> bool {
+    if t.len() < 4 || t.len() > 128 || !t.contains('.') || t.starts_with('.') {
+        return false;
+    }
+    match t.rsplit_once('.') {
+        Some((stem, ext)) => {
+            !stem.is_empty()
+                && (2..=12).contains(&ext.len())
+                && ext.chars().all(|c| c.is_ascii_alphanumeric())
+                && stem.chars().any(|c| c.is_alphanumeric())
+        }
+        None => false,
+    }
 }
 
 /// The answer with `codifa-media://` references reduced to bare file names.
@@ -803,10 +908,19 @@ pub async fn synthesize(
         );
     }
     let mut last = String::from("TTS failed");
-    for (target, voice) in &ladder {
-        match synthesize_rung(target, voice, text).await {
-            Ok(out) => return Ok(out),
-            Err(e) => last = e,
+    // Same ladder walk as every other provider chain (`crate::ladder`): a
+    // failing rung hands the text to the next one, and only a fully failed
+    // ladder pauses and starts over from the first rung.
+    let passes = crate::ladder::passes(ladder.len());
+    for pass in 0..passes {
+        if pass > 0 {
+            crate::ladder::sleep(crate::ladder::BACKOFF_MS).await;
+        }
+        for (target, voice) in &ladder {
+            match synthesize_rung(target, voice, text).await {
+                Ok(out) => return Ok(out),
+                Err(e) => last = e,
+            }
         }
     }
     Err(last)

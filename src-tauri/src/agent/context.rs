@@ -89,13 +89,34 @@ pub(crate) fn provider_context_window(
 /// report. So the backend tries the same maps the renderer uses, then
 /// [`DEFAULT_CONTEXT_WINDOW`].
 pub(super) fn effective_context_window(req: &AgentRequest) -> usize {
-    if req.context_window > 0 {
-        return req.context_window as usize;
+    let resolved = if req.context_window > 0 {
+        req.context_window as usize
+    } else {
+        // Same resolution order as the renderer's `modelContextWindow`: the
+        // manual override (custom models) first, then the map filled from
+        // `/models`.
+        provider_context_window(&req.providers, &req.provider_id, &req.model)
+            .unwrap_or(DEFAULT_CONTEXT_WINDOW)
+    };
+    // Clamp by the window the PROVIDER itself demonstrated: a
+    // `context_length_exceeded` rejection is ground truth that the configured
+    // number (the renderer's, a gateway's `/models` metadata, or the default)
+    // overstates what this gateway actually serves. Without the clamp the
+    // trigger's threshold sat above the REAL window and the turn hard-failed
+    // before any compaction (traced Nov 16: a model 400-ing at ~67k while the
+    // maps said 200k). The bound is learned per (provider_id, model) — nothing
+    // is named here — and clears itself when a served call bills more than it,
+    // so an upgraded window is never punished forever. The store resolves from
+    // THIS request's data root, the same rule every turn-level store uses.
+    let data_root = if req.data_root.trim().is_empty() {
+        native_data_root()
+    } else {
+        req.data_root.clone()
+    };
+    match crate::model_windows::learned_window_cap(&data_root, &req.provider_id, &req.model) {
+        Some(cap) => resolved.min(cap),
+        None => resolved,
     }
-    // Same resolution order as the renderer's `modelContextWindow`: the manual
-    // override (custom models) first, then the map filled from `/models`.
-    provider_context_window(&req.providers, &req.provider_id, &req.model)
-        .unwrap_or(DEFAULT_CONTEXT_WINDOW)
 }
 
 /// Output budget for the auto-compaction summary.
@@ -172,12 +193,13 @@ pub(super) fn subagent_idle_secs() -> u64 {
             .unwrap_or(SUBAGENT_ATTEMPT_IDLE_SECS)
     })
 }
-/// Lowered from 300: an explore attempt that goes completely silent for two
-/// minutes is wedged, not thinking (reasoning-heavy models are not used for
-/// explore), and every extra silent minute is a minute before the ladder moves
-/// to the next fallback model. The LSP heartbeat still extends a cold start up
-/// to the hard ceiling (idle + 120s).
-pub(super) const SUBAGENT_ATTEMPT_IDLE_SECS: u64 = 120;
+/// Lowered from 300, then from 120: a sub-agent attempt that goes completely
+/// silent for a minute is wedged, not thinking (reasoning-heavy models are not
+/// used for explore), and every extra silent minute is a minute before the
+/// ladder moves to the next fallback model. The LSP heartbeat still extends a
+/// cold start up to the hard ceiling (idle + 120s). Override with
+/// `CODIFA_SUBAGENT_IDLE_SECS` when a machine needs more room.
+pub(super) const SUBAGENT_ATTEMPT_IDLE_SECS: u64 = 60;
 
 /// Wall-clock budget for one sub-agent attempt: `(soft, hard)` seconds.
 ///
@@ -245,6 +267,109 @@ pub(super) const LLM_TRACE_PROMPT_CAP: usize = 8_000;
 /// round-trip crawl — the #1 cause of slow explore turns.
 pub(crate) const MODEL_RESULT_CAP: usize = 16_000;
 
+/// How much wider the cap gets for the ONE retry of a lookup that already came
+/// back cut (see [`LookupWidening`]).
+///
+/// A cut result is the only repeat that is not waste: the model was told "the
+/// rest did not fit", asked for the SAME lookup again, and the repeat guard
+/// answered with a pointer to the very text that was too short — a round spent
+/// to learn nothing (traced: one truncated read re-requested three times in a
+/// turn, then abandoned). Re-running it once at 4x delivers the payload in that
+/// same round instead.
+pub(crate) const WIDENED_RESULT_FACTOR: usize = 4;
+
+/// The ONE turn's record of cut/widened lookups.
+///
+/// Owned by the turn, never a process global. A sub-agent runs CONCURRENTLY with
+/// the turn that delegated it, so a shared list let the child's start wipe the
+/// parent's entitlement mid-round (the widening then silently did not fire), or
+/// let the child spend the parent's — a behaviour that depended only on timing.
+///
+/// A key lands in `truncated` when its model-facing result was CUT by the cap and
+/// is dropped from it once it has been widened, so a lookup widens at most once
+/// per turn.
+#[derive(Default)]
+pub(super) struct LookupWidening {
+    truncated: Vec<String>,
+    widened: Vec<String>,
+    read_truncated: Vec<ReadWidening>,
+    read_widened: Vec<String>,
+}
+
+struct ReadWidening {
+    selector: String,
+    exact_key: String,
+    resume_offset: u64,
+}
+
+impl LookupWidening {
+    /// Records that `key`'s result was cut, so a repeat of it may be widened once.
+    pub(super) fn note_cut(&mut self, key: &str) {
+        // Already widened once: offering a second widening would loop (each retry
+        // truncates again and would queue another), so it stays a plain repeat.
+        if self.widened.iter().any(|k| k == key) {
+            return;
+        }
+        if !self.truncated.iter().any(|k| k == key) {
+            self.truncated.push(key.to_string());
+        }
+    }
+
+    /// True when this call is the WIDENED retry of a lookup cut earlier.
+    ///
+    /// Also consumes the entitlement: the same lookup widens once, never twice.
+    pub(super) fn take(&mut self, key: &str) -> bool {
+        let Some(i) = self.truncated.iter().position(|k| k == key) else {
+            return false;
+        };
+        self.truncated.remove(i);
+        self.widened.push(key.to_string());
+        true
+    }
+
+    /// Records a cut `read` and the exact continuation point advertised to the model.
+    pub(super) fn note_read_cut(&mut self, selector: &str, exact_key: &str, resume_offset: u64) {
+        if self.read_widened.iter().any(|key| key == selector)
+            || self.read_truncated.iter().any(|entry| entry.selector == selector)
+        {
+            return;
+        }
+        self.read_truncated.push(ReadWidening {
+            selector: selector.to_string(),
+            exact_key: exact_key.to_string(),
+            resume_offset,
+        });
+    }
+
+    /// Consumes the sole widening for an identical read or its advertised continuation.
+    pub(super) fn take_read_retry(
+        &mut self,
+        selector: &str,
+        exact_key: &str,
+        offset: u64,
+    ) -> bool {
+        let Some(index) = self.read_truncated.iter().position(|entry| {
+            entry.selector == selector
+                && (entry.exact_key == exact_key || offset == entry.resume_offset)
+        }) else {
+            return false;
+        };
+        self.read_truncated.remove(index);
+        self.read_widened.push(exact_key.to_string());
+        true
+    }
+
+    /// True when this exact read call is currently being served as a widened retry.
+    pub(super) fn is_read_widened(&self, exact_key: &str) -> bool {
+        self.read_widened.iter().any(|key| key == exact_key)
+    }
+
+    /// True when `key` is currently being served as a widened retry.
+    pub(super) fn is_widened(&self, key: &str) -> bool {
+        self.widened.iter().any(|k| k == key)
+    }
+}
+
 /// Cap on the unified diff appended to an edit's MODEL-facing result.
 ///
 /// Measured over 125 traced `edit_file` calls: the diff p50 is 1_660 chars,
@@ -274,13 +399,23 @@ pub(super) const EXPLORE_REPORT_CAP: usize = 40_000;
 pub(super) const SUBAGENT_FOLD_RESULT_CHARS: usize = 4_000;
 
 /// Slice of a tool's stored prose result (`resultText`) echoed into the history
-/// recap for ordinary tools.
-pub(super) const RECAP_RESULT_CHARS: usize = 400;
+/// recap for ordinary tools. This recap is the ONLY copy of a past result a
+/// later request can see: the wire history is rebuilt from the frontend store
+/// every turn, and that projection (`historyPayload.ts`) carries the same slice.
+/// At 400 chars a read/grep finding arrived as a one-line teaser, so the next
+/// turn could not answer from it and re-ran the lookup — the reported "context
+/// keeps shrinking" loop. Sized like SUBAGENT_FOLD_RESULT_CHARS: a result IS
+/// the finding.
+pub(super) const RECAP_RESULT_CHARS: usize = 4_000;
 /// Same slice for an explore/task report. That report is the main agent's ONLY
 /// view of the code, so the recap must carry it at (near) full length —
 /// otherwise the next turn receives a short digest, cannot answer from it, and
 /// re-delegates the very same question.
 pub(super) const RECAP_EXPLORE_CHARS: usize = 8_000;
+/// Slice of each `results[].content` row echoed into the recap. These rows are
+/// the per-hit payload of a search/lookup (file, line, excerpt), so 400 chars
+/// cut the excerpt off mid-line and the next turn saw hits it could not use.
+pub(super) const RECAP_RESULT_ROW_CHARS: usize = 1_000;
 
 /// In-turn elision: rounds this fresh are NEVER touched by fold_stale_tool_results.
 pub(super) const MAIN_FOLD_KEEP_ROUNDS: usize = 2;
@@ -674,7 +809,7 @@ pub(super) fn history_recap(m: &Value) -> String {
                         if !c.trim().is_empty() {
                             line.push_str(&format!(
                                 "\n    {}",
-                                c.chars().take(400).collect::<String>()
+                                c.chars().take(RECAP_RESULT_ROW_CHARS).collect::<String>()
                             ));
                         }
                     }

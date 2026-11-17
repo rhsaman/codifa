@@ -325,10 +325,24 @@ export function InlineRetryLine({
           {shownLabel}
         </span>
         {progressPct !== null && (
-          // The number sits in the head; the determinate bar is drawn as the
-          // chip's own bottom edge (below), so it adds height, not width, and
-          // cannot crowd the clock/timer beside the footer.
-          <span className="msg-retry-inline-pct">{progressPct}%</span>
+          // A short fixed-width mini bar between the phase word and the number:
+          // the whole compaction row stays a few words wide instead of a
+          // full-width underline.
+          <span className="msg-retry-inline-prog">
+            <span
+              className="msg-retry-inline-bar"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct}
+            >
+              <span
+                className="msg-retry-inline-bar-fill"
+                style={{ width: `${progressPct}%` }}
+              />
+            </span>
+            <span className="msg-retry-inline-pct">{progressPct}%</span>
+          </span>
         )}
       </span>
       {counting && (
@@ -389,20 +403,6 @@ export function InlineRetryLine({
         </button>
       )}
       </span>
-      {progressPct !== null && (
-        <span
-          className="msg-retry-inline-bar"
-          role="progressbar"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={progressPct}
-        >
-          <span
-            className="msg-retry-inline-bar-fill"
-            style={{ width: `${progressPct}%` }}
-          />
-        </span>
-      )}
     </span>
   );
 }
@@ -427,6 +427,21 @@ export function subRetryInfo(
       ? exploreToolCounts(run).map((c) => `${c.label} ×${c.count}`)
       : [],
   };
+}
+
+/** True when a ladder is a LIVE sub-agent status line — the child is still
+ *  running, so its model name and tool tally must NOT reach the footer: the
+ *  footer reads the plain "Working" pill instead and those details stay on the
+ *  delegation card in the transcript (user request).
+ *
+ *  A gave-up ladder is NOT live: its error sentence and Retry button stay in
+ *  the footer, since that is the only place a terminal failure is actionable. */
+export function isLiveSubagentRetry(
+  retry: NonNullable<ChatMessage["retry"]>,
+  toolActivity: ChatMessage["toolActivity"],
+): boolean {
+  if (retry.gaveUp === true) return false;
+  return subRetryInfo(retry, toolActivity) !== undefined;
 }
 
 export function localWords(s: string): number {

@@ -70,6 +70,9 @@ export interface ToolActivity {
    *  branch's sub-agent events under ITS OWN explore card instead of dumping
    *  every branch into one card. */
   branch?: number
+  /** 1-based model round (turn step) this call ran in, when the backend sent
+   *  one. The trace header counts the DISTINCT steps a group spans. */
+  step?: number
   /** The sub-agent's own narration ("now opening the profile…"), folded from
    *  branch-tagged text events. UI-only: it never enters the parent model's
    *  history, and the chat card shows the latest line while the side panel
@@ -388,6 +391,26 @@ export interface Chat {
    *  threshold; set from the context popover's slider for THIS chat only. */
   compactAtPercent?: number
   root?: string
+  /** Social support chat tag (`soc-…` ids): which business bot + customer
+   *  owns this thread and its reply mode (auto = the agent answers, manual =
+   *  only the owner). Merged back from the row's `extra` on every read. */
+  social?: {
+    botId?: string
+    businessName?: string
+    platform?: string
+    customerId?: number
+    customerName?: string
+    /** The platform-shared phone number (request_contact), never typed. */
+    customerPhone?: string
+    /** A question the agent escalated to the OWNER — shows the banner until
+     *  the owner's reply is relayed (or the banner is dismissed). */
+    ownerQuestion?: { question: string; at?: number }
+    /** This thread belongs to the OWNER themselves: a linked messaging account
+     *  talking to its own bot. The agent must never treat them as a customer
+     *  (nor escalate a question back to them). */
+    isOwner?: boolean
+    mode?: 'auto' | 'manual'
+  }
   /** Open "editing" badge (see ChatEditTarget): while set, sends go to this
    *  folder in Build mode until the user closes the badge. The chat's mode is
    *  forced to "build" for the whole session (so retries, resume and the

@@ -36,13 +36,19 @@ check('commands.tsx lists the composer commands', appCommands.length > 0)
 check('slash.rs publishes a menu', menuCommands.length > 0)
 
 console.log('2) Every agent command is reachable from the phone:')
+// /artifact is desktop-side: reachable by TYPING it, deliberately not on the
+// phone's / menu (documents are managed in the app, not on a phone).
+const MENU_ONLY_DESKTOP = new Set(['artifact'])
 for (const name of appCommands) {
+  if (MENU_ONLY_DESKTOP.has(name)) continue
   check(`/${name} is in the Telegram menu`, menuCommands.includes(name))
 }
 
 console.log('3) Telegram accepts every published entry:')
 // One invalid row makes the Bot API reject the WHOLE call, which leaves the
 // menu empty — the / menu would then show nothing at all.
+// /artifact is deliberately NOT published (typing it still works) — the
+// built-in table carries 16 rows.
 check('16 commands published', menuCommands.length === 16)
 check(
   'all names match [a-z0-9_] and fit 32 chars',

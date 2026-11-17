@@ -275,7 +275,22 @@ pub(super) fn fold_with(
         } else {
             (result_budget, false)
         };
-        let Some(content) = m["content"].as_str().map(String::from) else { continue };
+        let Some(mut content) = m["content"].as_str().map(String::from) else { continue };
+        // A stale build/test log is EVIDENCE OF A VERDICT, not data: its head is
+        // compiler noise, while the lines that decide the next step (the
+        // failures, their file:line spans and the final `test result:` line) are
+        // scattered through it. Head-folding a log therefore keeps exactly the
+        // useless part and drops the answer, so compact it to its verdict lines
+        // FIRST and let the budget checks below run on the result.
+        if let Some(compacted) = compact_build_log(meta, &content) {
+            // Count the saving HERE: the compaction usually leaves the result
+            // under `eligible_below`, so the head-fold below `continue`s and its
+            // own accounting never runs — the bytes would come off the wire but
+            // the fold's own report would claim it saved nothing.
+            removed_chars += content.chars().count().saturating_sub(compacted.chars().count());
+            content = compacted;
+            m["content"] = json!(content);
+        }
         let old_chars = content.chars().count();
         // Outside the old zone the marker means "already folded" — idempotent
         // skip. Inside it the marker is RE-truncated down to the short stub.
@@ -344,7 +359,13 @@ pub(super) fn fold_with(
         };
         for c in calls.iter_mut() {
             let Some(f) = c.get_mut("function") else { continue };
-            if f["name"].as_str() != Some("edit_file") { continue; }
+            // A WRITER is either of the two call names, and both are trimmed by
+            // this one pass. Traced on a build turn, `write_file` carried a whole
+            // file body per call and kept it on the wire to the end of the turn,
+            // so trimming `edit_file` alone left the larger half of the waste in
+            // place.
+            let Some(tool) = f["name"].as_str().map(str::to_string) else { continue };
+            if tool != "edit_file" && tool != "write_file" { continue; }
             let Some(raw) = f["arguments"].as_str() else { continue };
             let old_chars = raw.chars().count();
             if old_chars <= result_budget { continue; }
@@ -356,12 +377,26 @@ pub(super) fn fold_with(
             // still knows WHICH file an earlier round touched) intact.
             let Ok(mut parsed) = serde_json::from_str::<Value>(raw) else { continue };
             let mut shrunk = false;
-            for field in ["old_string", "new_string"] {
-                let Some(body) = parsed[field].as_str() else { continue };
-                if body.chars().count() <= result_budget { continue; }
-                let head: String = body.chars().take(result_budget).collect();
-                parsed[field] = json!(format!("{head}\n{MAIN_FOLD_MARKER}"));
-                shrunk = true;
+            if tool == "edit_file" {
+                for field in ["old_string", "new_string"] {
+                    shrunk |= shrink_arg_field(&mut parsed, field, result_budget);
+                }
+                // The multi-entry form: edits:[{path, old_string, new_string}].
+                if let Some(edits) = parsed.get_mut("edits").and_then(|v| v.as_array_mut()) {
+                    for e in edits.iter_mut() {
+                        for field in ["old_string", "new_string"] {
+                            shrunk |= shrink_arg_field(e, field, result_budget);
+                        }
+                    }
+                }
+            } else {
+                shrunk |= shrink_arg_field(&mut parsed, "content", result_budget);
+                // The multi-file form: files:[{path, content}].
+                if let Some(files) = parsed.get_mut("files").and_then(|v| v.as_array_mut()) {
+                    for file in files.iter_mut() {
+                        shrunk |= shrink_arg_field(file, "content", result_budget);
+                    }
+                }
             }
             if !shrunk { continue; }
             let new_args = parsed.to_string();
@@ -371,6 +406,85 @@ pub(super) fn fold_with(
         }
     }
     (removed_chars, folded)
+}
+
+/// Shrink ONE string field of a parsed call in place: keep its head, append the
+/// fold marker. Returns true when it actually shrank.
+///
+/// Only a STRING FIELD is touched, never the raw argument text: the provider
+/// re-parses `arguments` on every later round-trip, so a head-truncated JSON
+/// fragment 400s the turn, while a shrunk field keeps the object valid and the
+/// call's identity (`path`) intact.
+fn shrink_arg_field(obj: &mut Value, field: &str, budget: usize) -> bool {
+    let Some(body) = obj.get(field).and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if body.chars().count() <= budget {
+        return false;
+    }
+    let head: String = body.chars().take(budget).collect();
+    obj[field] = json!(format!("{head}\n{MAIN_FOLD_MARKER}"));
+    true
+}
+
+/// A log smaller than this is already cheap enough to leave alone.
+const BUILD_LOG_COMPACT_MIN_CHARS: usize = 4_000;
+/// Hard ceiling on the verdict lines kept from one log.
+const BUILD_LOG_KEEP_MAX_LINES: usize = 60;
+/// Prefix of the compacted-log marker; also the idempotence guard.
+const BUILD_LOG_MARKER: &str = "[… build/test log compacted";
+
+/// True when a line carries a VERDICT or a location the next step acts on.
+fn build_log_verdict_line(line: &str) -> bool {
+    let l = line.trim_start();
+    l.starts_with("error")
+        || l.starts_with("warning: unused")
+        || l.starts_with("failures:")
+        || l.starts_with("FAILED")
+        || l.starts_with("-->")
+        || l.contains("test result:")
+        || l.contains("panicked at")
+        || l.contains("assertion failed")
+}
+
+/// Compact a stale build/test log to the lines that decide the next step.
+///
+/// Returns `None` when the result is not a shell log, is already compacted, is
+/// small enough, or when the verdict lines are most of it (then a fold saves
+/// nothing and the full log is worth more than a lossy summary).
+pub(super) fn compact_build_log(meta: Option<&(String, String)>, content: &str) -> Option<String> {
+    let (name, _) = meta?;
+    if name != "run_terminal" {
+        return None;
+    }
+    let total_chars = content.chars().count();
+    if total_chars < BUILD_LOG_COMPACT_MIN_CHARS || content.contains(BUILD_LOG_MARKER) {
+        return None;
+    }
+    let mut verdicts: Vec<&str> = Vec::new();
+    for line in content.lines() {
+        if build_log_verdict_line(line) {
+            verdicts.push(line);
+        }
+    }
+    if verdicts.is_empty() {
+        return None;
+    }
+    // Judge the RATIO on ALL verdict lines, before the output cap: capping first
+    // would make a log of nothing but errors look mostly-noise and compact it
+    // into a lossy copy of itself.
+    let kept_chars: usize = verdicts.iter().map(|l| l.chars().count() + 1).sum();
+    if kept_chars * 2 > total_chars {
+        return None;
+    }
+    verdicts.truncate(BUILD_LOG_KEEP_MAX_LINES);
+    Some(format!(
+        "{BUILD_LOG_MARKER}: {} lines -> {} verdict lines. The rest was compiler \
+progress output; re-run the command if a line you need is missing.]\n{}",
+        content.lines().count(),
+        verdicts.len(),
+        verdicts.join("\n")
+    ))
 }
 
 /// Main-agent entry point: two kept rounds, the main budgets and the main
@@ -442,6 +556,45 @@ pub(super) fn fold_oversized_search_results(
     )
 }
 
+/// Cheap pre-filter for the fold probe: does the transcript carry a stale round
+/// with ANY foldable bulk at all? The probe itself clones the transcript and
+/// prices every candidate, so a transcript with nothing oversized skips it.
+///
+/// Only rounds OLDER than `keep_rounds` count. The earlier version counted any
+/// oversized round, so the two newest rounds kept the whole-history probe alive
+/// on EVERY request of a tool-heavy turn, even though `fold_with` then copied
+/// that history just to find there was nothing it was allowed to touch.
+pub(super) fn fold_candidates_present(messages: &[Value], keep_rounds: usize) -> bool {
+    let rounds: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m["role"] == "assistant"
+                && m.get("tool_calls").and_then(|t| t.as_array()).is_some_and(|a| !a.is_empty())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if rounds.len() <= keep_rounds {
+        return false;
+    }
+    let cut = rounds[rounds.len() - keep_rounds];
+    messages[..cut].iter().any(|m| {
+        (m["role"] == "tool"
+            && m["content"].as_str().is_some_and(|c| {
+                c.len() > FOLD_OVERSIZED_RESULT_CHARS && !c.contains(MAIN_FOLD_MARKER)
+            }))
+            || (m["role"] == "assistant"
+                && m.get("tool_calls").and_then(|t| t.as_array()).is_some_and(|calls| {
+                    calls.iter().any(|c| {
+                        matches!(c["function"]["name"].as_str(), Some("edit_file" | "write_file"))
+                            && c["function"]["arguments"].as_str().is_some_and(|a| {
+                                a.len() > MAIN_FOLD_RESULT_CHARS && !a.contains(MAIN_FOLD_MARKER)
+                            })
+                    })
+                }))
+    })
+}
+
 /// Length of the prefix of `history` (messages WITHOUT the system prompt) that a
 /// mid-turn compaction may fold into a summary — 0 when nothing is safely
 /// foldable.
@@ -458,6 +611,100 @@ pub(super) fn fold_prefix_len(history: &[Value]) -> usize {
     } else {
         cut - 1
     }
+}
+
+/// Split the EXEMPTED tail block when the block alone is the bulk of the prompt.
+///
+/// [`fold_prefix_len`] keeps the whole last assistant block verbatim (its
+/// message, its tool results, the trailing user turns) so every `tool` reply
+/// stays with the call that produced it. That exemption is also why one
+/// auto-compact ran TWICE (traced Nov 16, `traces/mwie5pq3`): a turn starting
+/// right after a heavy block (~172k tokens of results) folded only the small
+/// head (220k → 181k est), stayed past the trigger threshold, billed one
+/// full-price model call (189k in) and re-triggered on the very next step —
+/// the second compact folded exactly the block the first had to leave alone.
+///
+/// The block's OLDER results are not in-flight data: the newest ones stay
+/// verbatim up to `budget` (the manual path's tail fraction — the SAME number
+/// [`crate::compact::recent_tail_budget`] keeps), the rest move into the
+/// summarizer's `older`, and the kept assistant's `tool_calls` are pruned to
+/// the results that survived. A call whose result was folded would 400 as an
+/// orphan — when results fold, the call list shrinks with them (same contract
+/// as `clean_tail` on the manual path).
+///
+/// `tail[0]` is the assistant (`fold_prefix_len` guarantees the tail STARTS at
+/// one). The assistant itself is never folded and the trailing user messages —
+/// the live prompt — always stay, so the kept side is always a valid wire: it
+/// starts at an assistant entry and keeps every surviving call paired with its
+/// result. The NEWEST result is kept even when it alone exceeds `budget`,
+/// matching the manual tail walk's first-message rule: it is what the next
+/// model call acts on.
+///
+/// Returns `(folded, kept)`: `folded` are the leading messages that move into
+/// the summarizer's `older` (chronological order), `kept` the verbatim
+/// remainder. An empty `folded` means the block already fits — the pair is
+/// then the input unchanged.
+pub(super) fn split_oversized_tail(tail: &[Value], budget: usize) -> (Vec<Value>, Vec<Value>) {
+    if tail.len() < 2 {
+        return (Vec::new(), tail.to_vec());
+    }
+    // Trailing user messages are the live prompt: unconditional keep.
+    let mut users = 0usize;
+    while users < tail.len() - 1
+        && tail[tail.len() - 1 - users]["role"].as_str() == Some("user")
+    {
+        users += 1;
+    }
+    let tools_end = tail.len() - users;
+    // Backward walk over the tool region: the NEWEST result is always kept,
+    // older ones while they fit the budget. The walk never reaches the
+    // assistant (index 0): it breaks at the first message that does not fit,
+    // and index 0 is only visited when everything fit.
+    let mut kept_tokens = estimate_message_tokens(&tail[0])
+        + tail[tools_end..]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<usize>();
+    let mut keep_from = tools_end;
+    for i in (1..tools_end).rev() {
+        let est = estimate_message_tokens(&tail[i]);
+        if keep_from != tools_end && kept_tokens + est > budget {
+            break;
+        }
+        kept_tokens += est;
+        keep_from = i;
+    }
+    let folded: Vec<Value> = tail[1..keep_from].to_vec();
+    if folded.is_empty() {
+        return (Vec::new(), tail.to_vec());
+    }
+    // Prune the kept assistant's tool_calls to the results that survived, so
+    // no kept call points at a result only the summary now holds.
+    let kept_ids: std::collections::HashSet<&str> = tail[keep_from..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    let mut kept: Vec<Value> = Vec::with_capacity(tail.len() - keep_from);
+    let mut anchor = tail[0].clone();
+    if let Some(calls) = anchor.get("tool_calls").and_then(|t| t.as_array()).cloned() {
+        let survivors: Vec<Value> = calls
+            .iter()
+            .filter(|tc| tc["id"].as_str().is_some_and(|id| kept_ids.contains(id)))
+            .cloned()
+            .collect();
+        if survivors.len() != calls.len() {
+            let obj = anchor.as_object_mut().expect("assistant is an object");
+            if survivors.is_empty() {
+                obj.remove("tool_calls");
+            } else {
+                obj.insert("tool_calls".to_string(), Value::Array(survivors));
+            }
+        }
+    }
+    kept.push(anchor);
+    kept.extend(tail[keep_from..].iter().cloned());
+    (folded, kept)
 }
 
 pub(super) fn compact_subagent_messages(messages: &mut Vec<Value>, ctx: usize) {

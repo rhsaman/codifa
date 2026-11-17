@@ -404,6 +404,25 @@ pub(super) fn rejects_parallel_tool_calls(status: u16, body: &str) -> bool {
     status == 400 && body.to_ascii_lowercase().contains("parallel_tool_calls")
 }
 
+/// Whether the provider itself declared the prompt longer than the model's REAL
+/// context window (`context_length_exceeded` / "maximum context length").
+///
+/// This is ground truth about the window, not a transient fault, so it is
+/// deliberately NOT fed to [`should_fall_back`]: no fallback model can fix a
+/// wire that is too long for THIS one, and retrying the same wire can only
+/// reproduce the same 400. Two traced shapes reach it with the prompt far past
+/// a window the auto-compaction trigger never believed it crossed: the
+/// configured window can be larger than what the gateway actually serves
+/// (9router's free flash tier 400-ed at ~67k on a turn whose previous call had
+/// been billed 66.6k), and the exempted in-flight tail can hold most of the
+/// prompt (a compaction that could only shave 1.6k of a 342k prompt). The
+/// caller must fold the history first — exactly what the provider's own advice
+/// ("Please reduce the length of the messages or run compaction") says.
+pub fn context_length_exceeded(err: &str) -> bool {
+    let e = err.trim().to_ascii_lowercase();
+    e.contains("context_length_exceeded") || e.contains("maximum context length")
+}
+
 /// Whether a failed model call means "THIS model cannot serve us", i.e. the only
 /// case where trying the next configured fallback is the right move.
 ///

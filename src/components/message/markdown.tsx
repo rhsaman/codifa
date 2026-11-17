@@ -1,6 +1,7 @@
 import { fixArrowDirections, rehypeArrows } from '../../lib/arrowDir'
 import { detectDir } from '../../lib/bidi'
 import { extractInlinePathParts, filePathFromHref, looksLikeFilePath, splitPathLine } from '../../lib/fileTypes'
+import { FILE_REF_TAG, rehypeFilePathChips } from '../../lib/proseFilePathChips'
 import { handleLinkClick, splitTextByUrls } from '../../lib/link'
 import { rehypeLtrIslands } from '../../lib/ltrIslands'
 import { FileChip } from '../FileIcon'
@@ -90,7 +91,7 @@ export const mdComponents = {
       }
       if (looksLikeFilePath(text)) {
         const { path, line } = splitPathLine(text);
-        return <FileChip path={path} line={line} display={text} />;
+        return <FileChip icon path={path} line={line} display={text} />;
       }
       // Composite spans ("Edit fs.ts src/lib/ +49") keep their single pill:
       // the path inside becomes a clickable FileChip while the surrounding
@@ -103,7 +104,7 @@ export const mdComponents = {
               typeof p === "string" ? (
                 p
               ) : (
-                <FileChip key={i} path={p.path} line={p.line} display={p.display} />
+                <FileChip key={i} icon path={p.path} line={p.line} display={p.display} />
               ),
             )}
           </code>
@@ -145,6 +146,7 @@ export const mdComponents = {
           : href;
       return (
         <FileChip
+          icon
           path={fileRef.path}
           line={fileRef.line}
           display={String(label)}
@@ -173,6 +175,23 @@ export const mdComponents = {
   pre: (props: React.HTMLAttributes<HTMLPreElement>) => (
     <CodeBlock {...props} />
   ),
+  // Bare file paths the model wrote WITHOUT backticks: rehypeFilePathChips
+  // swaps them for this element mid-prose, and it renders as the same
+  // icon-bearing FileChip a code-span path gets. Clicks go through FileChip's
+  // own open handler, so they resolve exactly like every other chip.
+  [FILE_REF_TAG]: (props: any) => {
+    const path = String(props.path ?? "");
+    if (!path) return <code>{props.children}</code>;
+    const n = Number(props.line);
+    return (
+      <FileChip
+        icon
+        path={path}
+        line={Number.isFinite(n) && n > 0 ? n : undefined}
+        display={String(props.display ?? path)}
+      />
+    );
+  },
   table: ({
     node: _node,
     ...props
@@ -184,9 +203,15 @@ export const mdComponents = {
 };
 
 export const PROSE_REMARK_PLUGINS = [remarkGfm];
-// rehypeArrows FIRST (it claims the arrows and isolates their operands),
-// then the LTR islands for numbers / Latin word runs / mixed phrases.
-export const PROSE_REHYPE_PLUGINS = [rehypeArrows, rehypeLtrIslands];
+// rehypeArrows FIRST (it claims the arrows and isolates their operands), then
+// the bare-path chips (clean text, before the islands add invisible marks the
+// path matcher would have to see through), then the LTR islands for numbers /
+// Latin word runs / mixed phrases.
+export const PROSE_REHYPE_PLUGINS = [
+  rehypeArrows,
+  rehypeFilePathChips,
+  rehypeLtrIslands,
+];
 
 /** react-markdown blanks the href of every scheme it does not know, which
  *  killed `file://` citations before the `a` override could turn them into

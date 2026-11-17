@@ -213,7 +213,7 @@ async fn tavily(
 /// the hits" entry point (the engine chain itself lives there).
 #[allow(dead_code)]
 pub async fn search(plugins: &[Value], query: &str, max: usize) -> Result<String, String> {
-    let (hits, _engine) = search_with_engine(plugins, query, max).await?;
+    let (hits, _engine) = search_with_engine(plugins, query, max, None).await?;
     Ok(serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()))
 }
 
@@ -226,6 +226,7 @@ pub async fn search_with_engine(
     plugins: &[Value],
     query: &str,
     max: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<Value>, String), String> {
     let q = query.trim();
     if q.is_empty() {
@@ -240,24 +241,43 @@ pub async fn search_with_engine(
         return Err("no web-search engine is enabled (Settings → Plugins)".into());
     }
     let client = crate::llm::http_client();
+    // The engine chain is walked as FULL PASSES, like the tool-model ladder
+    // (`crate::ladder`): one try per engine, a failure hands the query to the
+    // next enabled engine immediately, and only after the whole chain failed
+    // does the walk pause and start over from the FIRST engine.
+    let passes = crate::ladder::passes(ordered.len());
     let mut failures: Vec<String> = Vec::new();
-    for p in ordered {
-        let kind = p["kind"].as_str().unwrap_or_default();
-        let label = p["label"].as_str().unwrap_or(kind);
-        let attempt = match kind {
-            "duckduckgo" => duckduckgo(&client, q, max).await,
-            "tavily" => tavily(&client, p["apiKey"].as_str().unwrap_or_default(), q, max).await,
-            other => Err(format!("unknown engine {other:?}")),
-        };
-        match attempt {
-            // Report the engine that actually answered: a fallback may have
-            // served this query, and the chat card badges that one.
-            Ok(hits) => return Ok((hits, kind.to_string())),
-            Err(e) => failures.push(format!("{label}: {e}")),
+    for pass in 0..passes {
+        if pass > 0 {
+            match cancel {
+                Some(flag) => crate::ladder::pause(flag, crate::ladder::BACKOFF_MS).await,
+                None => crate::ladder::sleep(crate::ladder::BACKOFF_MS).await,
+            }
+            if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+                break;
+            }
+            // Only the LAST pass's reasons are reported: every pass tries the
+            // same engines, so earlier copies would just repeat themselves.
+            failures.clear();
+        }
+        for p in &ordered {
+            let kind = p["kind"].as_str().unwrap_or_default();
+            let label = p["label"].as_str().unwrap_or(kind);
+            let attempt = match kind {
+                "duckduckgo" => duckduckgo(&client, q, max).await,
+                "tavily" => tavily(&client, p["apiKey"].as_str().unwrap_or_default(), q, max).await,
+                other => Err(format!("unknown engine {other:?}")),
+            };
+            match attempt {
+                // Report the engine that actually answered: a fallback may have
+                // served this query, and the chat card badges that one.
+                Ok(hits) => return Ok((hits, kind.to_string())),
+                Err(e) => failures.push(format!("{label}: {e}")),
+            }
         }
     }
     Err(format!(
-        "every web-search engine failed — {}",
+        "every web-search engine failed after {passes} pass(es) — {}",
         failures.join("; ")
     ))
 }
@@ -676,8 +696,9 @@ pub async fn search_with_pages(
     query: &str,
     max: usize,
     auto_fetch: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(Vec<Value>, Vec<(String, String)>, String), String> {
-    let (hits, engine) = search_with_engine(plugins, query, max).await?;
+    let (hits, engine) = search_with_engine(plugins, query, max, cancel).await?;
     let n = auto_fetch.min(hits.len()).min(WEB_SEARCH_AUTO_FETCH_MAX);
     if n == 0 {
         return Ok((hits, Vec::new(), engine));

@@ -41,6 +41,11 @@ pub fn public_url() -> Option<String> {
 /// web surface (`/web/*`, `/ws/terminal`) and the built frontend.
 pub fn serve(app: tauri::AppHandle) -> Result<(), String> {
     let data_root = get_data_root(&app);
+    // Seed the models.dev catalog from its disk copy BEFORE the first request
+    // can arrive (see models::warm_catalog_from_disk): boot #2+ starts with a
+    // warm catalog instead of re-downloading 6MB before any model list carries
+    // context windows and pricing.
+    crate::models::warm_catalog_from_disk();
     let (host, port) = match crate::webmode::active() {
         Some(cfg) => (cfg.host.clone(), cfg.port),
         None => ("127.0.0.1".to_string(), 0),

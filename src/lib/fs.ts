@@ -59,8 +59,8 @@ export const api = {
   usersList: () => window.coder.usersList?.() ?? Promise.resolve([]),
   usersAdd: (name: string, color?: string) =>
     window.coder.usersAdd?.(name, color) ?? Promise.resolve(null),
-  usersRemove: (userId: string, deleteFiles?: boolean) =>
-    window.coder.usersRemove?.(userId, deleteFiles) ?? Promise.resolve(false),
+  usersRemove: (userId: string) =>
+    window.coder.usersRemove?.(userId) ?? Promise.resolve(false),
   usersSetPin: (userId: string, pin: string | null) =>
     window.coder.usersSetPin?.(userId, pin) ?? Promise.resolve(false),
   usersVerifyPin: (userId: string, pin: string) =>

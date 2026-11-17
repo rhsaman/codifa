@@ -12,6 +12,8 @@ import type {
   OpResult,
   SearchMatch,
   TelegramLinkInfo,
+  LearnedKnowledgeRow,
+  SocialStatusInfo,
   TelegramStatusInfo,
   TerminalSessionInfo,
   UpdateInfo,
@@ -48,24 +50,39 @@ const bridge: CoderApi = {
   secretsGetKey: () => invoke<string>('secrets_get_key'),
   getEnv: (key) => invoke<string | null>('get_env', { key }),
   telegramStatus: () => invoke<TelegramStatusInfo>('telegram_status'),
-  telegramTestToken: (token: string) =>
+  telegramTestToken: (token: string, platform?: 'telegram' | 'bale', apiBase?: string) =>
     invoke<{ ok: boolean; username: string; name: string; id: number | null }>('telegram_test_token', {
       token,
+      // Explicit nulls: a Tauri command's Option params must be present.
+      platform: platform ?? null,
+      apiBase: apiBase ?? null,
     }),
-  telegramCreateCode: (targetUser?: string | null) =>
+  telegramCreateCode: (targetUser?: string | null, platform?: 'telegram' | 'bale') =>
     invoke<{ code: string; url: string; username: string }>('telegram_create_code', {
       targetUser: targetUser ?? null,
+      platform: platform ?? null,
     }),
   telegramUnlink: (userId: string) =>
     invoke<{ ok: boolean; links: TelegramLinkInfo[] }>('telegram_unlink', { userId }),
   telegramApply: () => invoke<TelegramStatusInfo>('telegram_apply'),
+  socialStatus: () => invoke<SocialStatusInfo>('social_status'),
+  /** What this business LEARNED (owner answers + explicit saves). */
+  socialKnowledge: (botId: string) =>
+    invoke<LearnedKnowledgeRow[]>('social_knowledge', { botId }),
+  socialKnowledgeForget: (botId: string, id: string) =>
+    invoke<boolean>('social_knowledge_forget', { botId, id }),
+  /** Delete a whole business: bot entry, customer threads, knowledge, customers. */
+  socialBusinessDelete: (botId: string) =>
+    invoke<number>('social_business_delete', { botId }),
+  /** Rewrite one learned row in place (the owner's own correction). */
+  socialKnowledgeEdit: (botId: string, id: string, content: string) =>
+    invoke<void>('social_knowledge_edit', { botId, id, content }),
   // Multi-user desks. Explicit nulls: a Tauri command's Option params must be
   // present in the payload, a missing key is rejected.
   usersList: () => invoke<UserInfo[]>('users_list'),
   usersAdd: (name, color) =>
     invoke<UserInfo | null>('users_add', { name, color: color ?? null }),
-  usersRemove: (userId, deleteFiles) =>
-    invoke<boolean>('users_remove', { userId, deleteFiles: deleteFiles ?? null }),
+  usersRemove: (userId) => invoke<boolean>('users_remove', { userId }),
   usersSetPin: (userId, pin) =>
     invoke<boolean>('users_set_pin', { userId, pin: pin ?? null }),
   usersVerifyPin: (userId, pin) => invoke<boolean>('users_verify_pin', { userId, pin }),

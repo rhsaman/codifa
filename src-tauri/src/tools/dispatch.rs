@@ -14,7 +14,7 @@ pub fn dispatch_with_data_root(
     permit: Option<&Value>,
     data_root: Option<&str>,
 ) -> Result<String, String> {
-    dispatch_bounded(root, name, args, permit, data_root)
+    dispatch_bounded(root, name, args, permit, data_root, None)
 }
 
 /// The dispatch every caller ends up in, whatever spawned it (main agent,
@@ -23,14 +23,83 @@ pub fn dispatch_with_data_root(
 /// There is no headless/interactive distinction here on purpose: one budget
 /// ([`MAX_TERMINAL_TIMEOUT_SECS`]) covers every foreground wait, so a scheduled
 /// run and a chat turn can never disagree about how long work may take.
+///
+/// `chat_id` is the TURN's chat, when the caller knows one: the memory tools
+/// scope a customer-support chat (`soc-…`) to that CUSTOMER instead of the
+/// workspace, so each customer's thread keeps its own notes.
 pub fn dispatch_bounded(
     root: &str,
     name: &str,
     args: &Value,
     permit: Option<&Value>,
     data_root: Option<&str>,
+    chat_id: Option<&str>,
 ) -> Result<String, String> {
-    dispatch_bounded_with(root, name, args, permit, data_root, None)
+    dispatch_bounded_with(root, name, args, permit, data_root, None, chat_id)
+}
+
+/// The business an owner's explicit knowledge command applies to: the id or
+/// name they passed, else the desk's ONLY business. Two businesses without a
+/// name is refused instead of guessed — knowledge must never land on the
+/// wrong shop.
+fn owner_business(root: &std::path::Path, asked: &str) -> Result<String, String> {
+    let asked = asked.trim();
+    let known = crate::memory_store::list_businesses(root)?;
+    if !asked.is_empty() {
+        if let Some((id, _)) = known.iter().find(|(id, name)| id == asked || name == asked) {
+            return Ok(id.clone());
+        }
+        // An unknown id is the owner naming a NEW business on purpose.
+        crate::memory_store::ensure_business(root, asked, asked)?;
+        return Ok(asked.to_string());
+    }
+    match known.len() {
+        0 => Err("no business is configured yet — add its support bot first".into()),
+        1 => Ok(known[0].0.clone()),
+        _ => Err(format!(
+            "several businesses exist ({}); name one in the `business` argument",
+            known
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The business + customer a customer-support thread speaks for.
+fn customer_scope(data_root: &str, chat_id: &str) -> Option<(String, String)> {
+    let body = crate::db::chat_body(std::path::Path::new(data_root), chat_id, None, None)
+        .ok()
+        .flatten()?;
+    let soc = body.get("social")?;
+    let bot = soc.get("botId").and_then(Value::as_str).filter(|v| !v.is_empty())?;
+    let customer = soc
+        .get("customerId")
+        .map(|v| {
+            v.as_i64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_owned))
+                .unwrap_or_default()
+        })
+        .filter(|v| !v.is_empty())?;
+    let business = crate::memory_store::business_for_bot(std::path::Path::new(data_root), bot)
+        .ok()
+        .flatten()?;
+    Some((business, customer))
+}
+
+/// The memory scope one chat writes to: a support thread belongs to a CUSTOMER
+/// (one phone number, both channels), everything else to its workspace.
+fn chat_memory_scope(data_root: Option<&str>, chat_id: Option<&str>, memory_project: &str) -> crate::memory_store::Scope {
+    if let (Some(dr), Some(id)) = (data_root, chat_id) {
+        if id.starts_with("soc-") {
+            if let Some((business_id, customer_id)) = customer_scope(dr, id) {
+                return crate::memory_store::Scope::Customer { business_id, customer_id };
+            }
+        }
+    }
+    crate::memory::workspace_scope(memory_project)
 }
 
 /// Same as [`dispatch_bounded`], with an optional [`TailSink`] for the
@@ -45,7 +114,17 @@ pub fn dispatch_bounded_with(
     permit: Option<&Value>,
     data_root: Option<&str>,
     on_tail: Option<&TailSink>,
+    chat_id: Option<&str>,
 ) -> Result<String, String> {
+    // Per-customer memory scope: a customer-support chat (`soc-…`) keeps its
+    // notes under the CUSTOMER's key instead of the workspace's, so every
+    // customer's thread remembers its own history. Memory is the one tool a
+    // chat-only support turn may call, and it is the agent's own bookkeeping —
+    // never a machine surface.
+    let memory_project = match chat_id {
+        Some(id) if id.starts_with("soc-") => format!("soc::{id}"),
+        _ => root.to_string(),
+    };
     // One number for every wait this dispatch may block on.
     let ceiling = MAX_TERMINAL_TIMEOUT_SECS;
     let s = |k: &str| args[k].as_str().unwrap_or_default().to_string();
@@ -455,7 +534,7 @@ into one union — those lines are all above; do NOT re-read them]"
                     let mut failed: Vec<String> = Vec::new();
                     for (file, items) in groups {
                         let sub = json!({ "path": file, "edits": Value::Array(items) });
-                        match dispatch_bounded(root, "edit_file", &sub, permit, data_root) {
+                        match dispatch_bounded(root, "edit_file", &sub, permit, data_root, chat_id) {
                             // Reuse the single-file result verbatim: it already
                             // carries the partial-success wording and the
                             // post-edit diagnostics for its own file.
@@ -485,16 +564,45 @@ into one union — those lines are all above; do NOT re-read them]"
                 // `true`: plugin trees live under ~/.codifa — traced batch edits
                 // there died on "path escapes project root".
                 let target = resolve_safe(root, &path, true, permit)?;
+                // A MISSING file is no longer a bare OS error. Traced
+                // (mvxsy14e): the model sent `old_string:""` against a not-yet-
+                // existing fold_tests.rs and got "No such file or directory
+                // (os error 2)" — no word said a file can be BORN here, so a
+                // round went to re-guessing the call shape. The rule (same as
+                // the single-file `edit_file`): an entry with an empty
+                // old_string CREATES the file (new_string = whole content);
+                // anything else on a missing file refuses in words.
+                let exists = target.exists();
+                if !exists
+                    && !edits
+                        .iter()
+                        .any(|e| e["old_string"].as_str().unwrap_or_default().is_empty())
+                {
+                    return Err(format!(
+                        "cannot edit {path}: the file does not exist. Create it first — \
+                         `write_file` with the whole content, or ONE edit_file whose \
+                         old_string is \"\" and new_string is the whole content."
+                    ));
+                }
                 // Same size guard as the single-edit path below. Without it the
                 // batch form read (and then copied 1-2 more times via
                 // replace/replacen) an arbitrarily large file — a multi-GB
                 // allocation that froze the UI, while the single-edit form
                 // correctly refused with "file too large to edit safely".
-                let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
-                if meta.len() as usize > MAX_READ_BYTES {
-                    return Err("file too large to edit safely".into());
+                if exists {
+                    let meta = fs::metadata(&target).map_err(|e| e.to_string())?;
+                    if meta.len() as usize > MAX_READ_BYTES {
+                        return Err("file too large to edit safely".into());
+                    }
                 }
-                let mut content = read_editable_text(&target)?;
+                let mut content = if exists {
+                    read_editable_text(&target)?
+                } else {
+                    String::new()
+                };
+                // Set by the creation entry below: a file born mid-batch has no
+                // text for later old_strings to match.
+                let mut created = false;
                 // ONE bad entry must not throw away the good ones. Measured on
                 // the live corpus: 8 of 84 batch edits failed this way and each
                 // cost a median of 2 extra rounds (18 rounds total, 4 of them a
@@ -513,7 +621,34 @@ into one union — those lines are all above; do NOT re-read them]"
                     let new = item["new_string"].as_str().unwrap_or_default();
                     let all = item["replace_all"].as_bool().unwrap_or(false);
                     if old.is_empty() {
-                        failures.push(format!("edit {}/{}: old_string is empty", idx + 1, edits.len()));
+                        if exists {
+                            failures.push(format!(
+                                "edit {}/{}: old_string is empty but {path} already exists — an empty old_string only CREATES a missing file; send the exact text to replace (or write_file to overwrite)",
+                                idx + 1,
+                                edits.len()
+                            ));
+                        } else if created {
+                            failures.push(format!(
+                                "edit {}/{}: old_string is empty but the file was already created by an earlier edit in this batch — creating takes exactly ONE entry",
+                                idx + 1,
+                                edits.len()
+                            ));
+                        } else {
+                            // The creation form: new_string becomes the file's
+                            // whole content (same rule as the single-file
+                            // `edit_file` below).
+                            content = new.to_string();
+                            created = true;
+                            applied += 1;
+                        }
+                        continue;
+                    }
+                    if created {
+                        failures.push(format!(
+                            "edit {}/{}: old_string not found — this file was CREATED by an earlier empty-old_string entry in this batch; put the whole content in that one creation instead",
+                            idx + 1,
+                            edits.len()
+                        ));
                         continue;
                     }
                     if old == new {
@@ -533,11 +668,25 @@ into one union — those lines are all above; do NOT re-read them]"
                         continue;
                     }
                     if occ > 1 && !all {
-                        failures.push(format!(
-                            "edit {}/{}: old_string appears {occ} times — make it unique",
-                            idx + 1,
-                            edits.len()
-                        ));
+                        if old.trim().is_empty() {
+                            // A blank-line anchor cannot be disambiguated by
+                            // MORE blank lines, and the traced attempt
+                            // (`"\n\n"`, 466 matches in a 10,787-line test
+                            // file) burned every entry of its batch on it. Name
+                            // the real fix; the site windows below still show
+                            // where the blank spots sit.
+                            failures.push(format!(
+                                "edit {}/{}: old_string is whitespace-only and matches {occ} blank-line spots — adding more blank lines cannot make it unique; include the adjacent NON-blank line(s) in old_string",
+                                idx + 1,
+                                edits.len()
+                            ));
+                        } else {
+                            failures.push(format!(
+                                "edit {}/{}: old_string appears {occ} times — make it unique",
+                                idx + 1,
+                                edits.len()
+                            ));
+                        }
                         if hint.is_none() {
                             hint = Some(ambiguous_hint(&content, old));
                         }
@@ -547,10 +696,29 @@ into one union — those lines are all above; do NOT re-read them]"
                     applied += 1;
                 }
                 if applied > 0 {
+                    // A created file may bring its own directory (traced: the
+                    // model's `fold_tests.rs` sat under an existing dir, but a
+                    // nested `new_pkg/mod.rs` would not) — fs::write does not
+                    // make parents.
+                    if created {
+                        if let Some(parent) = target.parent() {
+                            fs::create_dir_all(parent)
+                                .map_err(|e| format!("cannot create parent dir: {e}"))?;
+                        }
+                    }
                     fs::write(&target, &content).map_err(|e| format!("cannot write file: {e}"))?;
                 }
                 let suffix = hint.unwrap_or_default();
                 if failures.is_empty() {
+                    if created {
+                        return Ok(format!(
+                            "Successfully created {path} ({} bytes, {} edit{} applied).{}",
+                            content.len(),
+                            edits.len(),
+                            if edits.len() == 1 { "" } else { "s" },
+                            post_edit_diagnostics(root, &path, permit)
+                        ));
+                    }
                     return Ok(format!(
                         "Successfully edited {path} ({} edits applied).{}",
                         edits.len(),
@@ -559,6 +727,15 @@ into one union — those lines are all above; do NOT re-read them]"
                 }
                 if applied == 0 {
                     return Err(format!("no edit applied to {path}. {}{suffix}", failures.join("; ")));
+                }
+                if created {
+                    return Ok(format!(
+                        "PARTIAL creation of {path}: written with {applied}/{} edits; {} failed and were NOT applied — send ONLY the failed one(s) next, copying the text as it is in the file AFTER these edits: {}{suffix}{}",
+                        edits.len(),
+                        failures.len(),
+                        failures.join("; "),
+                        post_edit_diagnostics(root, &path, permit)
+                    ));
                 }
                 return Ok(format!(
                     "PARTIAL edit of {path}: {applied}/{} edits were applied and WRITTEN; {} failed and were NOT applied — send ONLY the failed one(s) next, copying the text as it is in the file AFTER these edits: {}{suffix}{}",
@@ -732,26 +909,228 @@ ceiling; clamped to {timeout}s (long jobs must use background=true)"
             if mid.is_empty() {
                 return Err("delete_memory requires memory_id (the id from search_memory)".into());
             }
-            Ok(if crate::memory::delete(mid) {
+            // Scoped delete: a note is only removable from the scope that owns
+            // it, so a support thread can never delete another customer's row.
+            let scope = chat_memory_scope(data_root, chat_id, &memory_project);
+            let gone = match data_root {
+                Some(dr) => crate::memory::delete_scoped(std::path::Path::new(dr), mid, &scope).unwrap_or(false),
+                None => crate::memory::delete_scoped_compat(mid, &memory_project),
+            };
+            Ok(if gone {
                 format!("deleted memory {mid}")
             } else {
                 format!("no memory with id {mid}")
             })
         }
+        "save_knowledge" => {
+            // EXPLICIT owner command only. The tool is absent from every
+            // customer-support turn's schema, so reaching here already means
+            // the owner asked for it in their own thread.
+            if chat_id.map(|id| id.starts_with("soc-")).unwrap_or(false) {
+                return Err("save_knowledge runs only in the owner's own chat".into());
+            }
+            let Some(dr) = data_root else {
+                return Err("business knowledge storage is unavailable in this context".into());
+            };
+            let content = s("content");
+            if content.trim().is_empty() {
+                return Err("save_knowledge requires the text to save".into());
+            }
+            if crate::memory_store::answer_has_customer_data(&content, "", "", "", None) {
+                return Err("not saved: this mentions a specific customer. Business knowledge \
+must be general (products, prices, policies, tone) — put customer details in that \
+customer's own thread instead."
+                    .into());
+            }
+            let root = std::path::Path::new(dr);
+            let business_id = owner_business(root, &s("business"))?;
+            let kind = s("kind");
+            let id = crate::memory_store::save_knowledge(root, &business_id, &kind, &content, "owner_command")?;
+            // Vector-searchable in THIS session: the row just written is the one
+            // the next customer question will hit, so it must not wait for a restart.
+            crate::memory_store::spawn_embedding_backfill(root.to_path_buf());
+            Ok(format!("Saved business knowledge ({id})."))
+        }
         "save_memory" => {
             let t = s("memory_type");
             let mtype: &str = if t.is_empty() { "long_term" } else { &t };
-            let rec = crate::memory::add(&s("content"), mtype, root);
-            Ok(rec.to_string())
+            let scope = chat_memory_scope(data_root, chat_id, &memory_project);
+            let rec = match data_root {
+                Some(dr) => crate::memory::add_scoped(std::path::Path::new(dr), &s("content"), mtype, &scope, "agent"),
+                None => Ok(crate::memory::add(&s("content"), mtype, &memory_project)),
+            };
+            Ok(rec.unwrap_or_else(|e| serde_json::json!({"error": e})).to_string())
         }
         "search_memory" => {
             let limit = args["max_results"].as_u64().unwrap_or(15) as usize;
-            let hits = crate::memory::search(&s("query"), root, limit);
-            if hits.is_empty() {
+            let query = s("query");
+            // A customer-support thread recalls BOTH its own private notes and
+            // the business's shared knowledge; a support thread's scope filter
+            // runs BEFORE scoring, so no other business's rows are reachable.
+            let merged: Vec<Value> = match (data_root, chat_id) {
+                (Some(dr), Some(id)) if id.starts_with("soc-") => {
+                    let root = std::path::Path::new(dr);
+                    let (business, customer) = match customer_scope(dr, id) {
+                        Some((b, c)) => (Some(b), Some(c)),
+                        None => (None, None),
+                    };
+                    crate::memory_store::recall(
+                        root,
+                        &query,
+                        business.as_deref(),
+                        customer.as_deref(),
+                        None,
+                        limit,
+                    )
+                    .unwrap_or_default()
+                }
+                _ => crate::memory::search(&query, &memory_project, limit),
+            };
+            let mut merged = merged;
+            merged.sort_by(|a, b| {
+                let sa = a["score"].as_f64().unwrap_or(0.0);
+                let sb = b["score"].as_f64().unwrap_or(0.0);
+                sb.total_cmp(&sa)
+            });
+            merged.truncate(limit.max(1));
+            if merged.is_empty() {
                 Ok("no matching memories".into())
             } else {
-                Ok(serde_json::to_string(&hits).unwrap_or_else(|_| "[]".into()))
+                Ok(serde_json::to_string(&merged).unwrap_or_else(|_| "[]".into()))
             }
+        }
+        // Customer-support escalation: the agent hands what it cannot answer
+        // to the business OWNER. The question rides the chat's social tag —
+        // the desktop shows a banner over the composer — and the model is
+        // told to close its turn with a polite wait message, which the relay
+        // delivers to the customer. The owner's reply is relayed back AND
+        // taught to the business (see social.rs's relay path).
+        "ask_owner" => {
+            let Some(id) = chat_id else {
+                return Err("ask_owner runs only inside a chat turn".into());
+            };
+            if !id.starts_with("soc-") {
+                return Err("ask_owner runs only in customer-support chats".into());
+            }
+            let Some(dr) = data_root else {
+                return Err("ask_owner requires a data root".into());
+            };
+            let path = std::path::Path::new(dr);
+            let question = s("question").trim().to_string();
+            if question.is_empty() {
+                return Err("ask_owner requires a non-empty question".into());
+            }
+            let Some(body) = crate::db::chat_body(path, id, None, None).ok().flatten() else {
+                return Err("chat not found".into());
+            };
+            // A thread that belongs to the OWNER themselves (a linked account
+            // messaging its own bot) has nobody to escalate to: asking them a
+            // question about their own message is nonsense.
+            if body
+                .get("social")
+                .and_then(|s0| s0.get("isOwner"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                return Ok("The person on this thread IS the business owner (a linked account \
+using their own bot), not a customer. Do not escalate: answer them directly and briefly."
+                    .into());
+            }
+            let mut social = body
+                .get("social")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            social.insert("ownerQuestion".into(), json!({ "question": question, "at": at }));
+            crate::db::patch_chat(path, id, &json!({ "social": Value::Object(social) }))?;
+            // Push the question to the owner's personal bots (Telegram/Bale,
+            // when configured) with the customer's name and phone.
+            crate::social::notify_owner_bots(path, id, &question);
+            // With no remote-control bot configured, the SUPPORT bot itself
+            // carries the question to the owner's linked accounts — the
+            // customer is told "forwarded", so it must actually arrive.
+            crate::social::notify_owner_via_support_bot(path, id, &question);
+            // The banner appears when the turn's transcript change reaches the
+            // renderer (the worker emits the usual chat-changed event).
+            Ok("Question delivered to the owner on the desktop AND their messaging apps. NOW END YOUR TURN: write a SHORT polite message to the customer — in THEIR language — saying their question was forwarded to the owner and they will get an answer soon. Do not answer it yourself.".into())
+        }
+        // The owner's privilege: search across the business's customer
+        // threads (phone numbers, purchase intents, summaries…). Denied to
+        // customers twice over — the chat_only schema strip AND the
+        // read_files cap.
+        "search_customers" => {
+            let Some(dr) = data_root else {
+                return Err("search_customers requires a data root".into());
+            };
+            let path = std::path::Path::new(dr);
+            let desk = crate::db::current_user_id(path);
+            let query = s("query").trim().to_string();
+            if query.is_empty() {
+                return Err("search_customers requires a query".into());
+            }
+            let rows = crate::db::search_customer_messages(path, &desk, &query, 25)?;
+            if rows.is_empty() {
+                return Ok("no customer-chat matches".into());
+            }
+            let mut out =
+                String::from("Customer chat matches (chatId | customer | role | excerpt):\n");
+            for r in &rows {
+                out.push_str(&format!(
+                    "- {} | {} | {} | {}\n",
+                    r["chatId"].as_str().unwrap_or("?"),
+                    r["customer"].as_str().unwrap_or("?"),
+                    r["role"].as_str().unwrap_or("?"),
+                    r["excerpt"].as_str().unwrap_or("")
+                ));
+            }
+            Ok(out)
+        }
+        "read_customer_chat" => {
+            let Some(dr) = data_root else {
+                return Err("read_customer_chat requires a data root".into());
+            };
+            let id = s("chatId");
+            if !id.starts_with("soc-") {
+                return Err("read_customer_chat expects a customer chat id (soc-…)".into());
+            }
+            let Some(body) =
+                crate::db::chat_body(std::path::Path::new(dr), &id, None, None).ok().flatten()
+            else {
+                return Err("customer chat not found".into());
+            };
+            if body.get("social").and_then(Value::as_object).is_none() {
+                return Err("that chat is not a customer thread".into());
+            }
+            let who = body
+                .get("social")
+                .and_then(|s0| s0.get("customerName"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let msgs = body
+                .get("messages")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let tail = msgs
+                .iter()
+                .rev()
+                .take(60)
+                .collect::<Vec<_>>();
+            let mut out = format!("Customer chat {id} ({who}) — {} messages:\n", msgs.len());
+            for m in tail.iter().rev() {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("?");
+                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                let mut shown: String = text.chars().take(600).collect();
+                if shown.len() < text.len() {
+                    shown.push('…');
+                }
+                out.push_str(&format!("{role}: {shown}\n"));
+            }
+            Ok(out)
         }
         // The plugin is the ONLY unit the agent loads: one call returns every
         // skill body, the connector inventory and the script/command list.
@@ -1013,7 +1392,7 @@ ceiling; clamped to {timeout}s (long jobs must use background=true)"
                 out.push_str(&format!("\n=== {label} ===\n"));
                 // Same-depth recursion through the WITH variant so a terminal
                 // op's output still streams live through `on_tail`.
-                match dispatch_bounded_with(root, &tool, &sub_args, permit, data_root, on_tail) {
+                match dispatch_bounded_with(root, &tool, &sub_args, permit, data_root, on_tail, chat_id) {
                     Ok(r) => out.push_str(&r),
                     Err(e) => out.push_str(&format!("ERROR: {e}")),
                 }

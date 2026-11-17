@@ -165,6 +165,23 @@ pub fn consume_code(
         eprintln!("[telegram] could not bind the telegram account to {local}");
         return false;
     }
+    // The account switched desks (a re-link that picked a different target):
+    // its chats must follow, or they stay owned by the old desk and vanish
+    // from the sidebar — the sidebar lists only the signed-in desk's chats.
+    // (The old desk's telegram binding was already cleared by the UPDATE
+    // above; the desk row itself stays, deletions are the UserHub's job.)
+    let old_desk = existing
+        .get("user")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !old_desk.trim().is_empty() && old_desk != local {
+        match crate::db::reassign_chats(data_root, &old_desk, &local) {
+            Ok(n) if n > 0 => eprintln!("[telegram] moved {n} chat(s) from {old_desk} to {local}"),
+            Ok(_) => {}
+            Err(e) => eprintln!("[telegram] chat reassignment {old_desk} → {local} failed: {e}"),
+        }
+    }
     let mut link = json!({
         "telegram_user_id": user_id,
         "chat_id": chat_id,
@@ -300,6 +317,41 @@ pub fn remove_for_user(data_root: &Path, user_id: &str) -> Result<(), String> {
     write_doc(data_root, &doc)
 }
 
+/// The Telegram chat id an account talks through, for the app chat
+/// `app_chat_id` — the reverse lookup of the link's `chat` field. Used when a
+/// reply typed in the DESKTOP must reach the phone the conversation started on.
+pub fn telegram_chat_of(data_root: &Path, app_chat_id: &str) -> Option<i64> {
+    let doc = read_doc(data_root);
+    let links = doc.get("links")?.as_object()?;
+    links
+        .values()
+        .find(|l| l.get("chat").and_then(Value::as_str) == Some(app_chat_id))
+        .and_then(|l| l.get("chat_id").and_then(Value::as_i64))
+}
+
+/// Forget the link's active app chat: the chat was deleted from the desktop,
+/// so the next Telegram message must mint a fresh one instead of vanishing
+/// into a dead chat id (`append` on a missing row is a silent no-op). True
+/// when some link actually pointed at it.
+pub fn clear_chat_for_app_chat(data_root: &Path, app_chat_id: &str) -> bool {
+    let mut doc = read_doc(data_root);
+    let mut touched = false;
+    if let Some(links) = doc.get_mut("links").and_then(Value::as_object_mut) {
+        for link in links.values_mut() {
+            if link.get("chat").and_then(Value::as_str) == Some(app_chat_id) {
+                if let Some(o) = link.as_object_mut() {
+                    o.insert("chat".into(), json!(""));
+                }
+                touched = true;
+            }
+        }
+    }
+    if touched {
+        let _ = write_doc(data_root, &doc);
+    }
+    touched
+}
+
 /// Revoke one account (or every account when `user_id` is empty).
 pub fn remove(data_root: &Path, user_id: &str) -> Result<(), String> {
     let mut doc = read_doc(data_root);
@@ -314,4 +366,96 @@ pub fn remove(data_root: &Path, user_id: &str) -> Result<(), String> {
         None => {}
     }
     write_doc(data_root, &doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Re-linking the account to a DIFFERENT desk must carry its chats over:
+    /// the sidebar only lists the signed-in desk's chats, so chats left on the
+    /// old desk become invisible the moment the account changes identity —
+    /// the exact "my Telegram chats are gone from the app" report.
+    #[test]
+    fn relinking_to_another_desk_moves_the_chats() {
+        let dir = std::env::temp_dir().join(format!("codifa-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let main = crate::db::default_user_id(&dir).unwrap();
+
+        // First pairing: a code with NO target → its own desk (legacy default),
+        // the way the account is paired today.
+        let code = create_code(&dir, None).unwrap();
+        assert!(consume_code(&dir, &code, 1, 555, "tester"));
+        let old = get(&dir, 1)
+            .unwrap()
+            .get("user")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        // A chat the old desk owns — today's telegram-chat situation.
+        let doc = crate::telegram::chat::create(&dir, "/tmp/ws", &old, "t", "", "", "build");
+        let chat_id = doc
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+
+        // Re-link with an explicit target = the main desk: the chats follow.
+        let code = create_code(&dir, Some(&main)).unwrap();
+        assert!(consume_code(&dir, &code, 1, 555, "tester"));
+        assert_eq!(
+            get(&dir, 1).unwrap().get("user").and_then(Value::as_str),
+            Some(main.as_str())
+        );
+        let moved = crate::db::chat_body(&dir, &chat_id, None, None)
+            .unwrap()
+            .expect("the chat row exists");
+        assert_eq!(
+            moved.get("userId").and_then(Value::as_str),
+            Some(main.as_str()),
+            "the chat now belongs to the new desk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reverse lookup and the delete-time cleanup agree: a link whose
+    /// `chat` points at a deleted desktop chat must forget it, so the next
+    /// Telegram message mints a fresh chat instead of vanishing into a dead
+    /// chat id.
+    #[test]
+    fn deleting_the_active_chat_clears_the_link() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-links-clear-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let code = create_code(&dir, None).unwrap();
+        assert!(consume_code(&dir, &code, 2, 777, "tester"));
+
+        let doc = crate::telegram::chat::create(&dir, "/tmp/ws", "", "t", "", "", "build");
+        let chat_id = doc
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        update(&dir, 2, serde_json::json!({ "chat": chat_id })).unwrap();
+
+        assert_eq!(telegram_chat_of(&dir, &chat_id), Some(777));
+        assert_eq!(telegram_chat_of(&dir, "tg-missing"), None);
+
+        assert!(clear_chat_for_app_chat(&dir, &chat_id));
+        // The link survives — only its active chat pointer is dropped.
+        assert!(is_linked(&dir, 2));
+        assert_eq!(
+            get(&dir, 2).unwrap().get("chat").and_then(Value::as_str),
+            Some(""),
+            "the next message must create a fresh chat"
+        );
+        // A second clear is a no-op, and unrelated chats never touch the link.
+        assert!(!clear_chat_for_app_chat(&dir, &chat_id));
+        assert!(!clear_chat_for_app_chat(&dir, "tg-other"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

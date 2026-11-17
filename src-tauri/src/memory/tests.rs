@@ -1,76 +1,29 @@
-    use super::*;
-
-    fn isolated(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("codifa-mem-test-{name}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("CODER_DATA_DIR", &dir);
-        dir
-    }
-
-    /// Serialize tests that mutate CODER_DATA_DIR (set_var is process-global
-    /// and parallel tests would otherwise race on the shared env). Public so
-    /// the trace tests (which also mutate the env) share the same lock —
-    /// two separate locks would deadlock.
-    pub(crate) static DATA_DIR_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn add_dedupes_and_searches() {
-        let _env = DATA_DIR_LOCK.lock();
-        let dir = isolated("dedup");
-        assert_eq!(add("uses uv add for python packages", "long_term", "/w")["ok"], json!(true));
-        // Near-duplicate: the new note's normalized text is a substring of an
-        // existing note in the same project (same direction as Python).
-        let dup = add("uses uv add for python", "long_term", "/w");
-        assert_eq!(dup["skipped"], json!("duplicate"));
-        // Different project is a separate note.
-        assert_eq!(add("uses uv add for python packages", "long_term", "/other")["ok"], json!(true));
-
-        let hits = search("python packages", "/w", 15);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0]["score"], json!(0.9));
-        assert_eq!(hits[0]["project_id"], json!("/w"));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn empty_and_unknown_type_are_handled() {
-        let _env = DATA_DIR_LOCK.lock();
-        let dir = isolated("types");
-        assert!(add("   ", "long_term", "/w").get("error").is_some());
-        // Unknown type falls back to long_term.
-        let rec = add("note about rust", "bogus", "/w");
-        assert_eq!(rec["ok"], json!(true));
-        let hits = search("rust", "/w", 15);
-        assert_eq!(hits[0]["memory_type"], json!("long_term"));
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn add_truncates_on_char_boundary() {
-        let _env = DATA_DIR_LOCK.lock();
-        let dir = isolated("utf8");
-        // Multi-byte Persian text longer than MAX_CONTENT must not panic.
-        let long_fa = "مهاجرت به تائوری".repeat(400);
-        let rec = add(&long_fa, "long_term", "/w");
-        assert_eq!(rec["ok"], json!(true));
-        let hits = search("مهاجرت", "/w", 15);
-        assert_eq!(hits.len(), 1);
-        let stored = hits[0]["content"].as_str().unwrap();
-        assert!(stored.chars().count() <= MAX_CONTENT + 1);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn delete_removes_only_target() {
-        let _env = DATA_DIR_LOCK.lock();
-        let dir = isolated("delete");
-        add("alpha note", "long_term", "/w");
-        let rec = add("beta note", "long_term", "/w");
-        let mid = rec["memory"].as_str().unwrap().to_string();
-        assert!(delete(&mid));
-        assert!(!delete(&mid));
-        let hits = search("note", "/w", 15);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0]["content"], json!("alpha note"));
-        let _ = fs::remove_dir_all(dir);
-    }
+use super::*;
+use crate::memory_store::Scope;
+use serde_json::json;
+use std::{path::PathBuf,sync::Mutex};
+pub(crate) static DATA_DIR_LOCK:Mutex<()>=Mutex::new(());
+fn root(n:&str)->PathBuf{let p=std::env::temp_dir().join(format!("codifa-memory-{n}-{}",std::process::id()));let _=std::fs::remove_dir_all(&p);std::fs::create_dir_all(&p).unwrap();p}
+fn ws(s:&str)->Scope{Scope::Workspace{workspace_id:s.into()}}
+#[test]fn adds_dedupes_and_searches(){let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("search");let v=add_scoped(&r,"uv manages python packages","long_term",&ws("/w"),"test").unwrap();assert_eq!(v["ok"],json!(true));assert!(add_scoped(&r,"uv manages python packages","long_term",&ws("/w"),"test").unwrap()["skipped"].is_string());assert_eq!(search_scoped(&r,"python packages",&ws("/w"),15).unwrap().len(),1);assert!(search_scoped(&r,"python",&ws("/else"),15).unwrap().is_empty());let _=std::fs::remove_dir_all(&r);}
+#[test]fn knowledge_isolated_by_business(){let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("knowledge");crate::memory_store::ensure_business(&r,"business:one","One").unwrap();crate::memory_store::ensure_business(&r,"business:two","Two").unwrap();crate::memory_store::save_knowledge(&r,"business:one","fact","Ships Fridays","owner").unwrap();assert!(crate::memory_store::recall(&r,"Fridays",Some("business:two"),None,None,10).unwrap().is_empty());let _=std::fs::remove_dir_all(&r);}
+#[test]fn scope_owner_deletion_and_phone_normalization(){let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("delete");let v=add_scoped(&r,"private details","long_term",&ws("/a"),"test").unwrap();let mid=v["memory"].as_str().unwrap();assert!(!delete_scoped(&r,mid,&ws("/b")).unwrap());assert!(delete_scoped(&r,mid,&ws("/a")).unwrap());assert_eq!(crate::memory_store::normalize_phone("+1 (555) 010-20"),"155501020");let _=std::fs::remove_dir_all(&r);}
+#[test]fn one_phone_is_one_customer_across_channels(){let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("customer-phone");crate::memory_store::ensure_business(&r,"business:one","One").unwrap();let tg=crate::memory_store::resolve_customer(&r,"business:one","telegram","111","+1 (555) 010-20","ali").unwrap();let bale=crate::memory_store::resolve_customer(&r,"business:one","bale","999","155501020","").unwrap();assert_eq!(tg,bale,"the same phone is the same person, whichever channel they write from");let other=crate::memory_store::resolve_customer(&r,"business:one","telegram","112","+1 (555) 010-21","sara").unwrap();assert_ne!(tg,other);assert!(crate::memory_store::resolve_customer(&r,"business:one","telegram","113","","anon").is_err(),"a channel id alone identifies nobody");let _=std::fs::remove_dir_all(&r);}
+#[test]fn a_thread_deletion_drops_the_note_an_unresolved_owner_answer_left(){
+    let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("forget-chat");
+    let key=crate::memory_store::thread_workspace("soc-9");
+    add_scoped(&r,"kept privately","long_term",&ws(&key),"owner_answer").unwrap();
+    crate::memory_store::forget_chat(&r,"soc-9").unwrap();
+    assert!(crate::memory_store::search(&r,"privately",&ws(&key),10).unwrap().is_empty(),"the thread's own key dies with the thread");
+    let _=std::fs::remove_dir_all(&r);
+}
+#[test]fn customer_data_filter_is_closed_world(){
+    let _g=DATA_DIR_LOCK.lock().unwrap();
+    assert!(crate::memory_store::answer_has_customer_data("Pay you back later","","","",None),"second person speaks TO one customer");
+    assert!(crate::memory_store::answer_has_customer_data("سفارش ۱۲۳۴ آماده است","","","",None),"a numbered order belongs to one customer, in any digit shape");
+    assert!(crate::memory_store::answer_has_customer_data("Invoice #7 is paid","","","",None),"punctuation between keyword and number must not hide it");
+    assert!(crate::memory_store::answer_has_customer_data("reach @ali tomorrow","","ali","",None),"a handle is caught with or without its @");
+    assert!(!crate::memory_store::answer_has_customer_data("youtube tutorials are on our site","","","",None),"a word CONTAINING you is not second person");
+    assert!(!crate::memory_store::answer_has_customer_data("پلن پایه ۴۹۰ تومان است","","","",None),"a price is general business knowledge");
+}
+#[test]fn long_multibyte_text_is_cut_without_panicking(){let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("utf8");let long="🙂".repeat(12_000);let v=add_scoped(&r,&long,"long_term",&ws("/utf"),"test").unwrap();assert_eq!(v["saved"],json!(true),"a cut inside a multi-byte char must not panic");let _=std::fs::remove_dir_all(&r);}

@@ -280,6 +280,103 @@ pub(super) fn shell_targets(cmd: &str) -> Vec<String> {
 /// `grep`, that failed on the same path, and one answer was billed twice
 /// (MEASURED: 14 of 33 traced refusals named such a path).
 ///
+/// Whether a shell command LOCATES files through something other than the
+/// obvious verbs — an interpreter one-liner, or `git`'s own tree search.
+///
+/// [`is_file_search_command`] covers the direct forms (`grep`, `rg`, `find`,
+/// `fd`, `locate`, `tree`, `glob`, `ls`). Once those are refused, the SAME
+/// question comes back one level down: a `python3 -c` / `node -e` script that
+/// walks the tree, or `git ls-files`. It is one more round per attempt, bought
+/// with the same re-sent conversation, so the long-search gate has to see it.
+///
+/// Deliberately a SEPARATE predicate: outside that gate a script that happens to
+/// read a file is ordinary work and must keep working. This only answers "would
+/// this command look for files", never "may this command run".
+pub(super) fn is_indirect_search_command(cmd: &str) -> bool {
+    // Interpreters that can walk the tree in ONE line: `python3 -c`, `node -e`,
+    // `perl -e`, `ruby -e`. `awk`/`sed` are deliberately NOT here — outside the
+    // long-search gate a log transform (`sed 's/x//g' /tmp/win.log`) is ordinary
+    // work, and a `sed`/`awk` over a WORKSPACE file is already refused by the
+    // file-read gate above.
+    const INTERPRETERS: [&str; 8] = [
+        "bun", "deno", "node", "perl", "php", "python", "python3", "ruby",
+    ];
+    // `git`'s own discovery verbs: `git grep` searches contents, `git ls-files`
+    // lists paths. Everything else `git` does (`status`, `diff`, `log`, `add`,
+    // `commit`) is real work and stays allowed.
+    const GIT_SEARCHES: [&str; 2] = ["grep", "ls-files"];
+    // Only a command that OWNS its input can be the search — the same rule the
+    // direct gate follows. `cargo test 2>&1 | node tally.js` inspects a build the
+    // model just ran; refusing it would bill the answer twice. `shell_stages` is
+    // the shared quote-aware tokeniser, so a `|` inside a script body is never a
+    // stage boundary.
+    shell_stages(cmd)
+        .iter()
+        .filter(|stage| stage.owns_input)
+        .any(|stage| {
+            // Same prefix pass as the direct gate: assignments and `cd <dir>`
+            // vanish, so `cd src-tauri && python3 -c …` is judged on the command
+            // it runs.
+            let mut i = 0;
+            while i < stage.words.len() {
+                let w = stage.words[i].as_str();
+                if w == "export" || is_shell_assignment(w) {
+                    i += 1;
+                    continue;
+                }
+                if w == "cd" {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            match stage.words.get(i).map(String::as_str) {
+                // An interpreter is a walk only when its PROGRAM is inline: a
+                // script FILE (`python3 /tmp/trace_gate.py`) is a program this
+                // gate cannot read, and refusing it burned a round on a run
+                // whose whole job was reading trace JSONL. `deno eval` is the
+                // subcommand form of the same one-liner.
+                Some(verb) if INTERPRETERS.contains(&verb) => {
+                    let rest = &stage.words[i + 1..];
+                    (verb == "deno" && rest.first().is_some_and(|w| w == "eval"))
+                        || rest.iter().any(|w| {
+                            w == "--eval"
+                                || w == "--print"
+                                || (w.starts_with('-')
+                                    && !w.starts_with("--")
+                                    && w[1..].chars().any(|c| matches!(c, 'c' | 'e' | 'r')))
+                        })
+                }
+                Some("git") => stage
+                    .words
+                    .get(i + 1)
+                    .is_some_and(|s| GIT_SEARCHES.contains(&s.as_str())),
+                _ => false,
+            }
+        })
+}
+
+/// Every shell statement a `run_terminal` call carries: the singular `command`
+/// plus each entry of the batched `commands:[…]` form.
+///
+/// ONE accessor on purpose. Both search gates read only `command`, and that key
+/// is EMPTY in the batched shape, so the same lookup walked straight back in:
+/// traced, `commands:["… ls -la …", "… find . -name '*.rs'"]` came back `ok`
+/// after the gate had already closed on the un-batched form.
+pub(super) fn terminal_commands<'a>(
+    args: &'a serde_json::Value,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::once(args["command"].as_str().unwrap_or_default())
+        .chain(
+            args["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str),
+        )
+        .filter(|c| !c.trim().is_empty())
+}
+
 /// `ls` is deliberately NOT in the list: listing a directory (and measuring it
 /// with `du`/`df`) reads what the caller already knows about, it is not a
 /// search, and a read-only mode must be able to see the disk. The user's rule
@@ -737,6 +834,211 @@ pub(super) fn workspace_file_read(cmd: &str, root: &str) -> bool {
     false
 }
 
+/// `curl`/`wget` — the two verbs whose job is fetching a body over HTTP.
+const WEB_FETCH_VERBS: [&str; 2] = ["curl", "wget"];
+
+/// Programs a page dump gets PIPED INTO for slicing (`curl … | python3 -c`),
+/// the exact shape `fetch_url` replaces: the shell round reads a whole page
+/// only to regex half of it away. An EXECUTOR (`sh`/`bash`) instead runs the
+/// stream — the installer pipe — which fetch_url cannot do and stays allowed.
+const TEXT_PROCESSOR_VERBS: [&str; 17] = [
+    "python", "python3", "node", "nodejs", "ruby", "perl", "php", "jq", "grep", "egrep",
+    "fgrep", "awk", "gawk", "sed", "tr", "cut", "perl5",
+];
+
+/// Long flags that make a curl/wget call something `fetch_url` cannot stand in
+/// for — a download to a file, a header/status probe, or an authenticated /
+/// non-GET / API request. The gate stands down for any call carrying one.
+const WEB_FETCH_ESCAPE_LONG: &[&str] = &[
+    "head", "output", "output-document", "remote-name", "remote-name-all",
+    "remote-header-name", "request",
+    "data", "data-raw", "data-binary", "data-urlencode", "data-ascii", "json", "form",
+    "form-string", "upload-file", "header", "user", "proxy", "proxy-user", "proxytunnel",
+    "config", "cookie", "cookie-jar", "cert", "key", "cacert", "capath", "cert-type",
+    "key-type", "pass", "netrc", "netrc-file", "spider", "server-response", "digest",
+    "ntlm", "negotiate", "anyauth",
+];
+
+/// Long flags whose VALUE arrives in the NEXT word (not `--flag=value`).
+const WEB_FETCH_VALUE_LONG: &[&str] = &[
+    "output", "remote-name", "request", "data", "data-raw", "data-binary",
+    "data-urlencode", "data-ascii", "form", "form-string", "upload-file", "header",
+    "user", "proxy", "proxy-user", "config", "cookie", "cookie-jar", "cert", "key",
+    "cacert", "capath", "cert-type", "key-type", "pass", "netrc-file",
+    "output-document",
+];
+
+/// Short-flag CHARACTERS with the same escape meaning (curl clusters flags:
+/// `-sLo out` is `-s -L -o out`). `I` head, `o`/`O` output file, `X` method,
+/// `d`/`F`/`T` payload, `H` header, `u` user, `x` proxy, `K` config, `c`/`b`
+/// cookies, `E` cert, `n` netrc, `j`/`J` remote header name, `p` proxy tunnel.
+const WEB_FETCH_ESCAPE_CHARS: [char; 18] = [
+    'I', 'o', 'O', 'X', 'd', 'F', 'T', 'H', 'u', 'x', 'K', 'c', 'b', 'E', 'n', 'j', 'J', 'p',
+];
+
+/// True when the command fetches a WEB PAGE and prints its body to stdout —
+/// the work `fetch_url` exists for (SEVERAL pages ride ONE `urls:[…]` call, the
+/// result is bounded and paged by offset, and it renders the fetch card).
+///
+/// Allowed through: a body SAVED to a file (`-o out`, `-O`, `curl … > f` — the
+/// gate reads a bare non-URL positional as the redirect target the tokenizer
+/// dropped), a probe (`-I`, `-o /dev/null -w '%{http_code}'`, `--spider`), an
+/// authenticated/API request (`-H`/`-d`/`-X`/`-u`), and the installer pipe
+/// (`curl … | sh` — the next stage RUNS the stream, it does not read it).
+pub(super) fn web_page_read(cmd: &str) -> bool {
+    // A `for p in …; do curl …; done` body arrives as the statement
+    // `do curl …` — the shell keywords (and the wrappers that change nothing
+    // about what the command reads) must be skipped before the verb match, or
+    // every loop-carried scrape escapes the gate.
+    const KEYWORD_PREFIXES: [&str; 7] = ["do", "then", "else", "sudo", "time", "nice", "nohup"];
+    let stages = shell_stages(cmd);
+    for (i, stage) in stages.iter().enumerate() {
+        // Only a stage that OWNS its input can be the fetch: `grep curl file`
+        // names the verb in another job's arguments (mvrv45fv taught the
+        // search gate this — same rule here).
+        if !stage.owns_input {
+            continue;
+        }
+        let mut idx = 0;
+        while stage
+            .words
+            .get(idx)
+            .is_some_and(|w| KEYWORD_PREFIXES.contains(&w.as_str()))
+        {
+            idx += 1;
+        }
+        let Some(verb) = stage.words.get(idx) else {
+            continue;
+        };
+        if !WEB_FETCH_VERBS.contains(&verb.as_str()) {
+            continue;
+        }
+        if !web_body_reaches_stdout(&stage.words, verb) {
+            continue;
+        }
+        // Piped into an EXECUTOR → the installer shape, not a page read.
+        if let Some(next) = stages.get(i + 1) {
+            if let Some(next_verb) = next.words.first() {
+                if matches!(next_verb.as_str(), "sh" | "bash" | "zsh" | "dash" | "ash" | "sudo" | "doas") {
+                    continue;
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// True when the fetch's BODY would reach stdout (the tool result) instead of a
+/// file. The DEFAULTS differ: curl prints the body unless told otherwise (any
+/// escape flag opts the call out), wget saves a file unless told to write
+/// stdout (`-qO-`, `-O-`, `-O -`, `--output-document=-`) — so only those wget
+/// forms count as a dump.
+fn web_body_reaches_stdout(words: &[String], verb: &str) -> bool {
+    let is_curl = verb == "curl";
+    let mut escaped = !is_curl;
+    let mut skip_next = false;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if skip_next {
+            skip_next = false;
+            i += 1;
+            continue;
+        }
+        if w == "--" {
+            break; // everything after is positional (URLs)
+        }
+        if let Some(long) = w.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            let attached_value = long.contains('=');
+            if WEB_FETCH_ESCAPE_LONG.contains(&name) {
+                if matches!(name, "output" | "output-document") {
+                    // `-o -` / `--output=-` / `--output /dev/stdout` still dump.
+                    let value = long
+                        .split_once('=')
+                        .map(|(_, v)| v.to_string())
+                        .or_else(|| {
+                            words
+                                .get(i + 1)
+                                .map(|v| v.trim_matches(['"', '\'']).to_string())
+                        });
+                    let dumping = matches!(value.as_deref().unwrap_or_default(), "-" | "/dev/stdout");
+                    if dumping {
+                        return true;
+                    }
+                    escaped = true;
+                    if !attached_value {
+                        skip_next = true; // the file name
+                    }
+                    i += 1;
+                    continue;
+                }
+                escaped = true;
+                if !attached_value && WEB_FETCH_VALUE_LONG.contains(&name) {
+                    skip_next = true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if w.starts_with('-') && w.len() >= 2 {
+            let cluster: Vec<char> = w[1..].chars().collect();
+            for (ci, c) in cluster.iter().enumerate() {
+                if !WEB_FETCH_ESCAPE_CHARS.contains(c) {
+                    continue;
+                }
+                // An `o`/`O` at the CLUSTER END takes the next word as its
+                // file/log name; an `O` followed by `-` inside a cluster is
+                // wget's `-O-` (stdout) — the one short form that must NOT
+                // count as a save. For wget the same next-word check applies
+                // to a cluster-end `O` (`-O -` dumps, `-O f.zip` saves).
+                let next_char = cluster.get(ci + 1).copied();
+                if next_char == Some('-') {
+                    return true; // `-qO-` / `-O-` — stdout
+                }
+                if next_char.is_none() {
+                    let target = words
+                        .get(i + 1)
+                        .map(|v| v.trim_matches(['"', '\'']).to_string())
+                        .unwrap_or_default();
+                    if matches!(c, 'o' | 'O')
+                        && (target == "-" || target == "/dev/stdout")
+                    {
+                        return true;
+                    }
+                    if matches!(c, 'o' | 'O') {
+                        skip_next = true; // the file name
+                    }
+                }
+                escaped = true;
+            }
+            i += 1;
+            continue;
+        }
+        // A bare word: an http(s) URL is the fetch target; anything path-like
+        // (`/tmp/x`, `./out`, `~/d`) is the redirect target whose `>` the
+        // tokenizer dropped — a SAVED body, not a dumped one — EXCEPT
+        // `/dev/stdout`, which is the dump wearing a path. An ATTACHED
+        // redirect (`>page.html`) survives tokenization as one word and is a
+        // save the same way. A bare `$u` (the for-loop variable) stays a URL:
+        // curl takes URLs positionally.
+        if w == "/dev/stdout" {
+            return true;
+        }
+        if w.starts_with('/')
+            || w.starts_with("./")
+            || w.starts_with("../")
+            || w.starts_with('~')
+            || w.contains('>')
+        {
+            escaped = true;
+        }
+        i += 1;
+    }
+    !escaped
+}
+
 /// Areas the terminal may read without any shim: codifa's own config tree
 /// (plugins, skills, traces — the plugin workflows live here and no native
 /// tool can reach them) and the OS temp areas. The read and search shields
@@ -835,5 +1137,110 @@ pub(super) fn is_research_command(cmd: &str, root: &str) -> bool {
         let program = first.rsplit('/').next().unwrap_or(first);
         VERIFY_PROGRAMS.contains(&program)
     })
+}
+
+/// The terminal-work category a command belongs to, when it is one of the
+/// categories the static prompt enumerates as terminal work: `tests`, `builds`
+/// or `git`. Pure classification — whether the category is OWNED by a
+/// sub-agent this turn is the caller's decision (`TerminalClaims`).
+///
+/// Only a stage that OWNS its input decides, exactly like the search gate:
+/// `cargo test 2>&1 | tail -5` is a test run whose `tail` stage is plumbing.
+/// Known limitation, shared with `VERIFY_PROGRAMS`: a command wrapped in
+/// `sh -c '…'` / `timeout 30 cargo test` classifies as its wrapper program,
+/// not its payload.
+pub(super) fn terminal_work_category(cmd: &str) -> Option<&'static str> {
+    shell_stages(cmd)
+        .into_iter()
+        .filter(|stage| stage.owns_input)
+        .find_map(|stage| stage_category(&stage.words))
+}
+
+/// Classify ONE owning stage by its program + first arguments. Conservative by
+/// design: an unmatched program returns None and the gate never fires on it.
+fn stage_category(words: &[String]) -> Option<&'static str> {
+    // Skip leading environment assignments (`FOO=1 cargo test`) so the program
+    // is still found; anything else before it has no matcher here.
+    let mut it = words.iter().filter(|w| !w.contains('='));
+    let program = it.next()?.trim_matches('\'').trim_matches('"');
+    let program = program.rsplit('/').next().unwrap_or(program);
+    let args: Vec<String> = it
+        .map(|w| w.trim_matches('\'').trim_matches('"').to_string())
+        .collect();
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let arg_is = |set: &[&str]| args.iter().any(|a| set.contains(&a.as_str()));
+    let arg_has = |set: &[&str]| {
+        args.iter().any(|a| {
+            set.iter().any(|s| {
+                a == s || a.strip_prefix(s).is_some_and(|rest| rest.starts_with(':'))
+            })
+        })
+    };
+    match program {
+        "cargo" => match sub {
+            "test" | "nextest" => Some("tests"),
+            "build" => Some("builds"),
+            _ => None,
+        },
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            if sub == "test" || arg_has(&["test", "tests", "e2e"]) {
+                Some("tests")
+            } else if arg_has(&["build"]) {
+                Some("builds")
+            } else {
+                None
+            }
+        }
+        "npx" => {
+            if arg_is(&["vitest", "jest", "mocha", "playwright", "cypress", "pytest"]) {
+                Some("tests")
+            } else {
+                None
+            }
+        }
+        "vitest" | "jest" | "mocha" | "playwright" | "cypress" | "pytest" | "ctest" => {
+            Some("tests")
+        }
+        "python" | "python3" => {
+            if args.windows(2).any(|w| w[0] == "-m" && (w[1] == "pytest" || w[1] == "unittest")) {
+                Some("tests")
+            } else {
+                None
+            }
+        }
+        "go" => match sub {
+            "test" => Some("tests"),
+            "build" => Some("builds"),
+            _ => None,
+        },
+        "mvn" => match sub {
+            "test" | "verify" => Some("tests"),
+            "package" => Some("builds"),
+            _ => None,
+        },
+        "gradle" | "gradlew" => match sub {
+            "test" | "check" => Some("tests"),
+            _ => None,
+        },
+        "make" => {
+            let target = args.iter().find(|a| !a.starts_with('-')).map(String::as_str);
+            match target {
+                Some("test") | Some("check") | Some("spec") => Some("tests"),
+                Some("build") | Some("compile") => Some("builds"),
+                _ => None,
+            }
+        }
+        "dotnet" | "swift" | "mix" | "rake" => match sub {
+            "test" | "spec" => Some("tests"),
+            _ => None,
+        },
+        "tsc" | "esbuild" | "webpack" => Some("builds"),
+        "vite" => match sub {
+            "build" => Some("builds"),
+            _ => None,
+        },
+        "git" if !sub.is_empty() => Some("git"),
+        _ => None,
+    }
 }
 

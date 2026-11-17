@@ -352,7 +352,21 @@ export function retryRetiredByEvent(
   event: { kind?: string; tool?: string; sub?: boolean; branch?: number },
 ): boolean {
   if (!retry || !retry.agent) return false
-  if (retry.gaveUp === true || retry.watchdog === true) return false
+  if (retry.watchdog === true) return false
+  if (retry.gaveUp === true) {
+    // A sub-agent ladder that gave up must not strand a manual Retry button in
+    // the footer: its verdict reaches the parent turn as the delegation tool's
+    // OWN result, and the parent carries on from there. Retiring the row on
+    // that result is what clears the footer — leaving it up asked the user to
+    // press a button for work nobody was waiting on any more.
+    const owner = (retry.tool ?? '').trim()
+    return (
+      event.kind === 'tool_result' &&
+      event.sub !== true &&
+      !!owner &&
+      (event.tool ?? '').trim() === owner
+    )
+  }
   // PROOF OF RECOVERY: the sub-agent's own tool call (read/grep/glob) in the
   // SAME branch means its model answered again, so the retry is over — a
   // fallback row included (its "next model" is demonstrably working). Waiting

@@ -65,6 +65,23 @@ impl Driver {
     }
 }
 
+/// Give the driver's CDP session the SAME emulated viewport the panel shows.
+///
+/// `Emulation.setDeviceMetricsOverride` is scoped to one CDP session. The panel's
+/// sessions carry the tab's size, the driver's did not — so the page was laid
+/// out at the browser's native width while the panel's frames were captured at
+/// the emulated one, and the Browser pane showed a page filling only part of the
+/// frame with black beside it. Re-applied before every op because the panel can
+/// resize the tab at any time.
+pub(super) fn sync_viewport(d: &Driver) {
+    if let Some((w, h)) = hooks::viewport(&d.chat) {
+        let _ = d.conn.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}),
+        );
+    }
+}
+
 pub(super) fn eval_on(conn: &CdpConn, expr: &str, await_promise: bool) -> Result<Value, String> {
     let res = conn.call(
         "Runtime.evaluate",

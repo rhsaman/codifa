@@ -26,16 +26,19 @@ use tauri::{AppHandle, Emitter, Manager};
 /// repeated backups never overwrite each other).
 const BACKUP_STEM: &str = "codifa-backup";
 
-/// Data-root folders never packed: the user excluded trace / checkpoint /
-/// memory, and the rest is re-creatable state (a fresh browser profile is
-/// spawned on demand, the vector db re-indexes, `cache/` is a TTL cache).
+/// Data-root folders never packed: the user excluded trace / checkpoint, and
+/// the rest is re-creatable state (a fresh browser profile is spawned on
+/// demand, the vector db re-indexes, `cache/` is a TTL cache). `memory/` is
+/// EXCLUDED because it is the PRE-SQLITE note file: the notes themselves are
+/// user data and they live in `codifa.db` (which IS packed), so the folder only
+/// holds a renamed leftover after the one-time import.
 const EXCLUDED_DIRS: &[&str] = &[
     "traces",
     "checkpoints",
-    "memory",
     "cache",
     "browser-profile",
     "vector-db",
+    "memory",
     // The pre-SQLite body archive the v3 migration left for rollback: it dies
     // with the janitor's TTL anyway, and packing it doubles every backup for
     // a week for no restore value.

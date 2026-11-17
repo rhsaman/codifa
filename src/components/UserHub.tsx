@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/fs'
 import { resetDeskState, useStore } from '../lib/store'
 import type { UserInfo } from '../types'
@@ -18,13 +18,19 @@ const COLORS = ['#e5484d', '#e19b2c', '#3f9d55', '#2f81c9', '#8e6bd6', '#c25ea4'
  * fresh index rows and every open chat would look reset.
  *
  * The Telegram bot is NOT part of the hub: it has its own dedicated Settings
- * tab, which is the ONE place it is configured.
+ * tab, which is the ONE place it is configured. A card only shows a small
+ * "Bot linked" chip when a bot account is already bound to that user.
+ *
+ * UX: the signed-in user comes first, Escape closes a sheet (or goes Back),
+ * a wrong PIN clears the field and refocuses it, the add form previews the
+ * avatar live, and deleting the ACTIVE user says so before it signs you out.
  *
  * Copy is ENGLISH on purpose — the hub sits beside the Settings surfaces,
  * and every one of those in the app is English.
  */
 export function UserHub() {
   const [users, setUsers] = useState<UserInfo[]>([])
+  const [loaded, setLoaded] = useState(false)
   const [pinFor, setPinFor] = useState<UserInfo | null>(null)
   const [pin, setPin] = useState('')
   const [pinError, setPinError] = useState('')
@@ -32,20 +38,30 @@ export function UserHub() {
   const [newName, setNewName] = useState('')
   const [newColor, setNewColor] = useState(COLORS[3])
   const [confirmRemove, setConfirmRemove] = useState<UserInfo | null>(null)
-  // The DANGEROUS half of a delete: also wiping the registered project
-  // folders from disk. Opt-in and reset every time the sheet opens.
-  const [alsoFiles, setAlsoFiles] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const deskUser = useStore((s) => s.deskUser)
+  const pinInputRef = useRef<HTMLInputElement>(null)
 
   const refresh = useCallback(() => {
     api
       .usersList()
-      .then(setUsers)
-      .catch(() => setUsers([]))
+      .then((rows) => {
+        setUsers(rows)
+        setLoaded(true)
+      })
+      .catch(() => {
+        setUsers([])
+        setLoaded(true)
+      })
   }, [])
   useEffect(refresh, [refresh])
+
+  // The signed-in user leads the grid; everyone else keeps the backend order.
+  const sorted = useMemo(
+    () => [...users].sort((a, b) => Number(Boolean(b.isCurrent)) - Number(Boolean(a.isCurrent))),
+    [users],
+  )
 
   /** Return to the signed-in desk WITHOUT switching: the sidebar chip opens
    *  the hub while the current user stays signed in, so Back just closes the
@@ -56,10 +72,16 @@ export function UserHub() {
   }, [])
 
   /** One dismiss path for every popup sheet (PIN, add user, delete). */
-  const closeSheets = () => {
+  const closeSheets = useCallback(() => {
     setPinFor(null)
     setAdding(false)
     setConfirmRemove(null)
+  }, [])
+
+  const openAdd = () => {
+    setAdding(true)
+    setNewName('')
+    setNewColor(COLORS[3])
   }
 
   /** Enter a desk: sign in, drop the previous desk's in-memory state, close
@@ -105,7 +127,11 @@ export function UserHub() {
     try {
       const ok = await api.usersVerifyPin(pinFor.id, pin.trim())
       if (!ok) {
+        // Wrong PIN: empty the field and put the cursor back so the next
+        // attempt is a straight retype, not select-all + delete.
         setPinError('Wrong PIN')
+        setPin('')
+        pinInputRef.current?.focus()
         return
       }
       const target = pinFor
@@ -140,7 +166,7 @@ export function UserHub() {
     setBusy(true)
     setError('')
     try {
-      await api.usersRemove(u.id, alsoFiles)
+      await api.usersRemove(u.id)
       // A removed CURRENT desk means nobody is signed in anymore. The hub has
       // to become the whole screen again — leaving it in "picked a desk" mode
       // kept a dead modal over an app with no active desk, where every store
@@ -160,6 +186,24 @@ export function UserHub() {
   // active desk, picking one is the only way forward.
   const canBack = Boolean(deskUser) || users.some((u) => u.isCurrent)
 
+  // Escape: close the open sheet first; with none open, go Back (when there is
+  // a desk to go back to).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (pinFor || adding || confirmRemove) {
+        closeSheets()
+        return
+      }
+      if (canBack && !busy) back()
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [pinFor, adding, confirmRemove, canBack, busy, back, closeSheets])
+
+  const removingActive =
+    confirmRemove != null && (confirmRemove.isCurrent === true || deskUser?.id === confirmRemove.id)
+
   return (
     <div className="user-hub" role="dialog" aria-label="Choose a user">
       <div className="user-hub-card">
@@ -173,80 +217,100 @@ export function UserHub() {
             <h1>Who is using Codifa?</h1>
             <p>Pick a user. Each user has their own workspaces and chats.</p>
           </div>
-          <button
-            type="button"
-            className="user-hub-add"
-            onClick={() => {
-              setAdding(true)
-              setNewName('')
-              setNewColor(COLORS[3])
-            }}
-            disabled={busy}
-          >
+          <button type="button" className="user-hub-add" onClick={openAdd} disabled={busy}>
             + Add user
           </button>
         </header>
 
-        {error ? <div className="user-hub-error">{error}</div> : null}
+        {error ? (
+          <div className="user-hub-error" role="alert">
+            {error}
+          </div>
+        ) : null}
 
-        <div className="user-hub-grid">
-          {users.map((u) => (
-            <div key={u.id} className={`user-desk${u.isCurrent ? ' is-current' : ''}`}>
-              <button
-                type="button"
-                className="user-desk-main"
-                onClick={() => clickUser(u)}
-                disabled={busy}
-                title={u.hasPin ? `${u.name} (locked with a PIN)` : u.name}
-              >
-                <span
-                  className="user-desk-avatar"
-                  style={{ background: u.color || '#2f81c9' }}
-                  aria-hidden="true"
+        {loaded && users.length === 0 ? (
+          <div className="user-hub-empty">
+            <p>No users yet. Create the first one to start.</p>
+            <button type="button" className="user-hub-add" onClick={openAdd} disabled={busy}>
+              + Create a user
+            </button>
+          </div>
+        ) : (
+          <div className="user-hub-grid">
+            {sorted.map((u) => (
+              <div key={u.id} className={`user-desk${u.isCurrent ? ' is-current' : ''}`}>
+                <button
+                  type="button"
+                  className="user-desk-main"
+                  onClick={() => clickUser(u)}
+                  disabled={busy}
+                  title={u.hasPin ? `${u.name} (locked with a PIN)` : u.name}
                 >
-                  {u.name.trim().charAt(0) || 'u'}
-                </span>
-                <span className="user-desk-name">{u.name}</span>
-                {u.hasPin ? <span className="user-desk-pin">🔒</span> : null}
-                {u.isCurrent ? <span className="user-desk-current">Active</span> : null}
-              </button>
-              <button
-                type="button"
-                className="user-desk-remove"
-                aria-label={`Delete ${u.name}`}
-                title="Delete this user and everything of theirs"
-                onClick={() => {
-                  setAlsoFiles(false)
-                  setConfirmRemove(u)
-                }}
-                disabled={busy}
-              >
-                ×
-              </button>
-            </div>
-          ))}
-        </div>
+                  <span
+                    className="user-desk-avatar"
+                    style={{ background: u.color || '#2f81c9' }}
+                    aria-hidden="true"
+                  >
+                    {u.name.trim().charAt(0) || 'u'}
+                  </span>
+                  <span className="user-desk-name">{u.name}</span>
+                  <span className="user-desk-meta">
+                    {u.isCurrent ? <span className="user-desk-current">Active</span> : null}
+                    {u.hasPin ? (
+                      <span className="user-desk-chip" title="Locked with a PIN">
+                        🔒 PIN
+                      </span>
+                    ) : null}
+                    {u.telegramUserId ? (
+                      <span className="user-desk-chip" title="A Telegram or Bale account is linked to this user">
+                        Bot linked
+                      </span>
+                    ) : null}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="user-desk-remove"
+                  aria-label={`Delete ${u.name}`}
+                  title="Delete this user and everything of theirs"
+                  onClick={() => setConfirmRemove(u)}
+                  disabled={busy}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {pinFor || adding || confirmRemove ? (
           <div className="user-hub-backdrop" onClick={closeSheets} aria-hidden="true" />
         ) : null}
 
         {pinFor ? (
-          <div className="user-hub-sheet" role="form" aria-label="Enter PIN">
+          <div className="user-hub-sheet" role="dialog" aria-modal="true" aria-label="Enter PIN">
             <h2>PIN for “{pinFor.name}”</h2>
             <input
+              ref={pinInputRef}
               type="password"
               inputMode="numeric"
               autoFocus
               value={pin}
-              onChange={(e) => setPin(e.target.value)}
+              onChange={(e) => {
+                setPin(e.target.value)
+                if (pinError) setPinError('')
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') void submitPin()
-                if (e.key === 'Escape') setPinFor(null)
               }}
               placeholder="PIN"
+              aria-invalid={pinError ? true : undefined}
             />
-            {pinError ? <div className="user-hub-error">{pinError}</div> : null}
+            {pinError ? (
+              <div className="user-hub-error" role="alert">
+                {pinError}
+              </div>
+            ) : null}
             <div className="user-hub-sheet-actions">
               <button type="button" onClick={() => setPinFor(null)} disabled={busy}>
                 Cancel
@@ -264,19 +328,26 @@ export function UserHub() {
         ) : null}
 
         {adding ? (
-          <div className="user-hub-sheet" role="form" aria-label="Add a user">
+          <div className="user-hub-sheet" role="dialog" aria-modal="true" aria-label="Add a user">
             <h2>Add a user</h2>
-            <input
-              autoFocus
-              value={newName}
-              onChange={(e) => setNewName(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') void addUser()
-                if (e.key === 'Escape') setAdding(false)
-              }}
-              placeholder="Name"
-            />
-            <div className="user-hub-colors">
+            <div className="user-hub-name-row">
+              {/* Live preview: the avatar the card will show, in the picked colour. */}
+              <span className="user-desk-avatar" style={{ background: newColor }} aria-hidden="true">
+                {newName.trim().charAt(0) || 'u'}
+              </span>
+              <input
+                autoFocus
+                value={newName}
+                maxLength={32}
+                onChange={(e) => setNewName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void addUser()
+                }}
+                placeholder="Name"
+                aria-label="User name"
+              />
+            </div>
+            <div className="user-hub-colors" role="group" aria-label="Avatar color">
               {COLORS.map((c) => (
                 <button
                   key={c}
@@ -285,6 +356,7 @@ export function UserHub() {
                   style={{ background: c }}
                   onClick={() => setNewColor(c)}
                   aria-label={`Color ${c}`}
+                  aria-pressed={c === newColor}
                 />
               ))}
             </div>
@@ -300,32 +372,24 @@ export function UserHub() {
         ) : null}
 
         {confirmRemove ? (
-          <div className="user-hub-sheet" role="alertdialog" aria-label="Delete user">
+          <div className="user-hub-sheet" role="alertdialog" aria-modal="true" aria-label="Delete user">
             <h2>Delete “{confirmRemove.name}”?</h2>
+            {removingActive ? (
+              <p className="user-hub-note warn">
+                This is the active user — deleting it signs you out and returns to this screen.
+              </p>
+            ) : null}
             <p className="user-hub-warn">
-              ALL of this user&apos;s data is removed for good: chats, messages, settings,
+              ALL of this user&apos;s app data is removed for good: chats, messages, settings,
               workspaces list, uploads, schedules and every generated file (media, artifacts,
               plans, traces).
             </p>
-            <label className="user-hub-check">
-              <input
-                type="checkbox"
-                checked={alsoFiles}
-                onChange={(e) => setAlsoFiles(e.target.checked)}
-              />
-              <span>
-                Also delete the registered workspace FOLDERS from disk — including all their
-                contents
-              </span>
-            </label>
-            {alsoFiles ? (
-              <p className="user-hub-danger">
-                The project folders themselves will be permanently deleted. Folders still
-                registered by another user, your home directory and the data root are skipped.
-              </p>
-            ) : null}
+            <p className="user-hub-note">
+              The registered workspace folders on disk are NEVER touched — your project code
+              always survives.
+            </p>
             <div className="user-hub-sheet-actions">
-              <button type="button" onClick={() => setConfirmRemove(null)} disabled={busy}>
+              <button type="button" autoFocus onClick={() => setConfirmRemove(null)} disabled={busy}>
                 Cancel
               </button>
               <button

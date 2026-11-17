@@ -158,12 +158,14 @@ pub(super) async fn run_slot_distill(
     // must not throw the distiller away.
     const DISTILL_MAX_CYCLES: usize = 3;
     const DISTILL_CYCLE_PAUSE_SECS: u64 = 10;
-    // The same time bounds as the Vision slot: a summary is a side call, so a
-    // rung that accepts the request and stalls must hand the work to the next
-    // model instead of holding the tool (and the turn) for minutes.
-    const DISTILL_CALL_TIMEOUT_SECS: u64 = 60;
-    const DISTILL_TOTAL_BUDGET_SECS: u64 = 110;
-    const DISTILL_MIN_RUNG_SECS: u64 = 10;
+    // The same time bounds as the Vision slot, and for the same reason: a
+    // summary is a side call, so a rung that accepts the request and stalls must
+    // hand the work to the next model instead of holding the tool (and the
+    // turn) for minutes — and the whole walk must stay under the sub-agent idle
+    // guard (60s) for the calls made inside a sub-agent attempt.
+    const DISTILL_CALL_TIMEOUT_SECS: u64 = 25;
+    const DISTILL_TOTAL_BUDGET_SECS: u64 = 50;
+    const DISTILL_MIN_RUNG_SECS: u64 = 8;
     let cycles = DISTILL_MAX_CYCLES;
     let started = std::time::Instant::now();
     let total_budget = std::time::Duration::from_secs(DISTILL_TOTAL_BUDGET_SECS);
@@ -407,15 +409,17 @@ pub(super) async fn run_vision_slot(
     // chat answer: a vision model that accepts the request and then stalls used
     // to sit on NO_TIMEOUT_SECS (24h) while the ladder never advanced — measured
     // as a >6-minute desktop sub-agent stall, with every screenshot waiting on
-    // the same dead rung. 60s matches the web distiller; the WHOLE slot pass has
-    // its own ceiling so a long list of dead models cannot multiply it — and
-    // that ceiling stays under the sub-agent idle guard (120s), otherwise the
-    // parent would kill the whole attempt before the slot could report back.
-    const VISION_CALL_TIMEOUT_SECS: u64 = 60;
-    const VISION_TOTAL_BUDGET_SECS: u64 = 110;
+    // the same dead rung. The WHOLE slot pass has its own ceiling so a long list
+    // of dead models cannot multiply it — and that ceiling stays under the
+    // sub-agent idle guard (60s), otherwise the parent would kill the whole
+    // attempt before the slot could report back. The walk still covers the whole
+    // chain: 3 passes over the list inside the budget, so a slow-but-alive rung
+    // gets its next pass instead of one long stall.
+    const VISION_CALL_TIMEOUT_SECS: u64 = 25;
+    const VISION_TOTAL_BUDGET_SECS: u64 = 50;
     // Below this much remaining budget a rung cannot plausibly answer, so the
     // pass ends instead of paying another guaranteed timeout.
-    const VISION_MIN_RUNG_SECS: u64 = 10;
+    const VISION_MIN_RUNG_SECS: u64 = 8;
     let cycles = VISION_MAX_CYCLES;
     let started = std::time::Instant::now();
     let total_budget = std::time::Duration::from_secs(VISION_TOTAL_BUDGET_SECS);

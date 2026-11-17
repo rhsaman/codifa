@@ -13,8 +13,8 @@
         std::fs::write(root.join("plugins").join("p.json"), "{}").unwrap();
         std::fs::create_dir_all(root.join("chats")).unwrap();
         std::fs::write(root.join("chats").join("c1.json"), "hello").unwrap();
-        // Excluded: the two user-asked dirs, caches, logs and sidecars.
-        for name in ["traces", "checkpoints", "memory", "cache", "browser-profile", "vector-db"] {
+        // Excluded: the user-asked dirs, caches, logs and sidecars.
+        for name in ["traces", "checkpoints", "cache", "browser-profile", "vector-db"] {
             std::fs::create_dir_all(root.join(name)).unwrap();
             std::fs::write(root.join(name).join("x.bin"), "no").unwrap();
         }
@@ -31,7 +31,9 @@
         std::fs::create_dir_all(root.join("chats.pre-sqlite")).unwrap();
         std::fs::write(root.join("chats.pre-sqlite").join("old.json"), "{}").unwrap();
         // USER DATA that must always travel: schedules (tasks + run history),
-        // the plugin bundles (skills/connectors) and the telegram pairing.
+        // the plugin bundles (skills/connectors) and the telegram pairing. The
+        // memory store rides inside codifa.db now, so the legacy JSONL folder
+        // seeded below is only the pre-migration leftover and must be EXCLUDED.
         std::fs::create_dir_all(root.join("schedules").join("runs")).unwrap();
         std::fs::write(root.join("schedules").join("task1.json"), "{}").unwrap();
         std::fs::write(root.join("schedules").join("runs").join("run-1.json"), "{}").unwrap();
@@ -39,6 +41,8 @@
         std::fs::write(root.join("plugins").join("my-bundle").join("bundle.json"), "{}").unwrap();
         std::fs::create_dir_all(root.join("telegram")).unwrap();
         std::fs::write(root.join("telegram").join("links.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("memory")).unwrap();
+        std::fs::write(root.join("memory").join("memories.jsonl"), "mem").unwrap();
     }
 
     /// Collect on the seeded root, then verify ONLY the packable files came
@@ -64,7 +68,7 @@
                 "settings.json",
                 "telegram/links.json",
             ],
-            "schedules, plugin bundles and telegram pairing must travel WITH the backup;              excluded dirs, logs, sidecars and the pre-sqlite archive must not: {rels:?}"
+            "schedules, plugin bundles and telegram pairing must travel WITH the backup;              excluded dirs, logs, sidecars, the pre-sqlite archive and the legacy memory folder must not: {rels:?}"
         );
         assert!(dirs.contains(&"chats".to_string()));
         assert!(!dirs.iter().any(|d| d == "traces"));
@@ -141,7 +145,7 @@
         ] {
             assert!(names.iter().any(|n| n == wanted), "{wanted} missing from {names:?}");
         }
-        for banned in ["traces/", "checkpoints/", "memory/", "cache/", "browser-profile/", "vector-db/", "rust.log", ".DS_Store", "settings.json.bak", "codifa-backup-"] {
+        for banned in ["traces/", "checkpoints/", "cache/", "browser-profile/", "vector-db/", "memory/memories.jsonl", "rust.log", ".DS_Store", "settings.json.bak", "codifa-backup-"] {
             assert!(
                 !names.iter().any(|n| n.contains(banned)),
                 "excluded data leaked into the archive: {banned} in {names:?}"
@@ -238,7 +242,7 @@
         assert_eq!(
             top.len(),
             6,
-            "exactly settings.json + chats/ + plugins/ + schedules/ + telegram/ + codifa.db              exist — got {top:?}"
+            "exactly settings.json + chats/ + plugins/ + schedules/ + telegram/ + codifa.db exist — got {top:?}"
         );
         // A restored codifa.db must never meet a STALE wal/shm from the live
         // root (the mixed pair is the classic SQLite corruption), and a stale

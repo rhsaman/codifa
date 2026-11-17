@@ -561,10 +561,20 @@ pub(super) fn format_rg_output(
     if !silent.is_empty() {
         out.push_str(&format!("\n{}\n", silent.join("\n")));
     }
-    if total_matches > shown {
+    // "truncated" is a claim about HIDDEN FILES, so it is only used when some
+    // file was left out entirely (the `not shown` lines above name it). Cuts
+    // inside files that are all still represented are reported by count alone —
+    // announcing "truncated" without naming what was dropped told the model
+    // nothing it could act on.
+    if !silent.is_empty() {
         out.push_str(&format!(
             "\n[truncated — {total_matches} matches in {files_with_matches} file(s), {shown} shown \
 across {shown_files} file(s); narrow with path/include, or read a named file]\n"
+        ));
+    } else if total_matches > shown {
+        out.push_str(&format!(
+            "\n[{shown} of {total_matches} matches shown across {files_with_matches} file(s); \
+narrow with path/include, or read a named file]\n"
         ));
     }
     (out, shown, total_matches, files_with_matches)

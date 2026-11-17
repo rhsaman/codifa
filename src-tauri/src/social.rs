@@ -1879,6 +1879,22 @@ pub(crate) fn thread_mode(data_root: &Path, chat_id: &str) -> String {
 /// The per-thread reply mode: `"auto"` (the agent answers) or `"manual"` (only
 /// the owner answers). Read fresh from the row every message — the owner may
 /// flip it mid-conversation.
+/// Whether an AUTO-mode owner turn must reach the CUSTOMER.
+///
+/// Two things deliver a turn: the customer is actually WAITING (an escalated
+/// `ownerQuestion` is open), or the owner explicitly asked for it (the "reply to
+/// this customer" button). An ordinary Auto message with neither is PRIVATE
+/// COACHING — the owner steering the agent, which the customer must never see.
+///
+/// Extracted from the stream so the rule has one name and a unit test: inlined,
+/// it was retyped by hand on the prompt side and could drift from the relay side
+/// (the two disagreed once already — the prompt said "private" while the text
+/// was delivered).
+pub(crate) fn owner_turn_reaches_customer(has_open_question: bool, explicit: bool) -> bool {
+    has_open_question || explicit
+}
+
+/// Read the reply mode of a support thread (`"auto"` unless set otherwise).
 fn mode_of(data_root: &Path, chat_id: &str) -> String {
     crate::db::chat_body(data_root, chat_id, None, None)
         .ok()
@@ -2214,6 +2230,118 @@ mod tests {
         assert_eq!(mode_of(&dir, &id), "auto");
         crate::db::patch_chat(&dir, &id, &json!({ "social": { "mode": "manual" } })).unwrap();
         assert_eq!(mode_of(&dir, &id), "manual");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The AUTO delivery rule: a WAITING customer or an EXPLICIT request
+    /// delivers; plain coaching does not.
+    ///
+    /// This is the semantic the owner reports as broken: pressing "reply to this
+    /// customer" on a thread with no open escalation must reach them, while an
+    /// ordinary Auto message must stay private.
+    #[test]
+    fn auto_turns_deliver_only_when_waiting_or_explicit() {
+        // No escalation and no explicit request: private coaching.
+        assert!(!owner_turn_reaches_customer(false, false));
+        // The customer escalated and is waiting — always deliver.
+        assert!(owner_turn_reaches_customer(true, false));
+        // The owner pressed the button on a thread with no open question.
+        assert!(owner_turn_reaches_customer(false, true));
+        assert!(owner_turn_reaches_customer(true, true));
+    }
+
+    /// A meta-only (index-row) write must NOT wipe `extra`, and must be able to
+    /// CHANGE it.
+    ///
+    /// This is the bug behind "the Auto/Manual toggle doesn't work": the mode is
+    /// not a column, it rides inside `extra` as `social.mode`, and the renderer
+    /// writes an index-only snapshot (no `messages`) whenever the chat is not
+    /// hydrated. That path goes through `update_chat_meta`, whose UPDATE used to
+    /// list every column EXCEPT `extra` — so the flip never reached disk and
+    /// `reloadChatIndex` put the old mode straight back on screen.
+    #[test]
+    fn a_meta_only_write_keeps_and_updates_the_social_tag() {
+        let dir = scratch("meta-extra");
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 12, "sara").unwrap();
+        let created = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+        let created_at = created
+            .get("createdAt")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+
+        // (a) A snapshot that does NOT mention `social` must leave it intact —
+        // including the customer identity the thread is keyed on.
+        let bare = json!({
+            "id": id, "title": "renamed", "mode": "build", "root": "",
+            "createdAt": created_at, "updatedAt": created_at + 1000.0,
+        });
+        crate::db::update_chat_meta(&dir, &bare, "").unwrap();
+        let body = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+        assert_eq!(
+            body.get("title").and_then(Value::as_str),
+            Some("renamed"),
+            "the meta write itself must land",
+        );
+        assert_eq!(
+            body.get("social")
+                .and_then(|s0| s0.get("customerId"))
+                .and_then(Value::as_i64),
+            Some(12),
+            "an index-only snapshot must not drop the social tag",
+        );
+        assert_eq!(mode_of(&dir, &id), "auto");
+
+        // (b) A snapshot that DOES carry the social tag must flip the mode —
+        // this is the write the composer's toggle produces. The tag travels
+        // COMPLETE (that is what setChatSocialMode's `{...c.social, mode}` and
+        // `set_thread_mode` both build), which is the contract this relies on.
+        let mut flipped = bare.clone();
+        flipped["updatedAt"] = json!(created_at + 2000.0);
+        flipped["social"] = json!({
+            "botId": "sb-1", "customerId": 12, "customerName": "sara",
+            "mode": "manual",
+        });
+        crate::db::update_chat_meta(&dir, &flipped, "").unwrap();
+        assert_eq!(mode_of(&dir, &id), "manual", "the toggle must reach disk");
+
+        // (c) …and the identity keys travelled with it.
+        let body = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+        assert_eq!(
+            body.get("social")
+                .and_then(|s0| s0.get("customerName"))
+                .and_then(Value::as_str),
+            Some("sara"),
+            "a complete tag keeps its identity keys",
+        );
+
+        // (d) Removing a key CLEARS it. `finish_owner_answer` dismisses the
+        // question card by writing the tag WITHOUT `ownerQuestion`, so a
+        // key-by-key merge would make that dismissal a no-op and the card would
+        // stay on screen forever after the owner answered.
+        crate::db::patch_chat(&dir, &id, &json!({
+            "social": { "botId": "sb-1", "customerId": 12, "customerName": "sara", "mode": "manual",
+                        "ownerQuestion": { "question": "price?" } }
+        }))
+        .unwrap();
+        assert!(crate::db::chat_body(&dir, &id, None, None)
+            .unwrap()
+            .unwrap()
+            .get("social")
+            .and_then(|s0| s0.get("ownerQuestion"))
+            .is_some(),
+            "precondition: the question card is set");
+        crate::db::patch_chat(&dir, &id, &json!({
+            "social": { "botId": "sb-1", "customerId": 12, "customerName": "sara", "mode": "manual" }
+        }))
+        .unwrap();
+        assert!(crate::db::chat_body(&dir, &id, None, None)
+            .unwrap()
+            .unwrap()
+            .get("social")
+            .and_then(|s0| s0.get("ownerQuestion"))
+            .is_none(),
+            "omitting a key must clear it (the card would otherwise never dismiss)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -6029,7 +6029,7 @@
         assert_ne!(original_key, continuation_key);
 
         let mut lookups = LookupWidening::default();
-        lookups.note_read_cut(&selector, &original_key, 101);
+        lookups.note_read_cut(&selector, &original_key, Some(101));
         assert!(!lookups.take_read_retry(
             &read_continuation_key("read", &unrelated).unwrap(),
             &lookup_key("read", &unrelated).unwrap(),
@@ -6045,6 +6045,49 @@
         assert!(!lookups.is_read_widened(&original_key));
         assert!(!lookups.take_read_retry(&selector, &continuation_key, 101));
         assert!(!lookups.is_read_widened(&lookup_key("read", &unrelated).unwrap()));
+    }
+
+    #[test]
+    fn ranged_read_cut_widens_only_the_identical_request_once() {
+        let args = serde_json::json!({
+            "ranges": [
+                {"path": "src/lib.rs", "offset": 20, "limit": 100},
+                {"path": "src/main.rs", "offset": 1, "limit": 80}
+            ]
+        });
+        let key = lookup_key("read", &args).unwrap();
+        let selector = read_continuation_key("read", &args).unwrap();
+        let mut lookups = LookupWidening::default();
+        lookups.note_read_cut(&selector, &key, None);
+
+        assert!(lookups.take_read_retry(&selector, &key, 0));
+        assert!(lookups.is_read_widened(&key));
+        assert!(!lookups.take_read_retry(&selector, &key, 0));
+
+        let changed = serde_json::json!({
+            "ranges": [{"path": "src/lib.rs", "offset": 20, "limit": 100}]
+        });
+        assert_ne!(
+            read_continuation_key("read", &changed).unwrap(),
+            selector
+        );
+    }
+
+    #[test]
+    fn batched_read_cut_uses_the_outer_batch_widening_entitlement() {
+        let args = serde_json::json!({
+            "ops": [{
+                "tool": "read",
+                "args": {"ranges": [{"path": "src/lib.rs", "offset": 1, "limit": 20}]}
+            }]
+        });
+        let key = lookup_key("batch_search", &args).unwrap();
+        let mut lookups = LookupWidening::default();
+        lookups.note_cut(&key);
+
+        assert!(lookups.take(&key));
+        assert!(lookups.is_widened(&key));
+        assert!(!lookups.take(&key));
     }
 
     #[test]
@@ -6742,6 +6785,7 @@
 
     fn base_req() -> AgentRequest {
         AgentRequest {
+            social_reply_customer: false,
             provider: "custom".into(),
             provider_id: "p1".into(),
             model: "main-model".into(),

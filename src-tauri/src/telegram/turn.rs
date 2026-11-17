@@ -313,6 +313,9 @@ pub(crate) fn assemble_candidates(
 
     let build = |kind: &str, model: &str, base: &str, keys: &[String], pid: &str| {
         crate::agent::AgentRequest {
+            // The Telegram turn relays through its own path, never through the
+            // support-chat delivery flag.
+            social_reply_customer: false,
             provider: kind.to_string(),
             provider_id: pid.to_string(),
             model: model.to_string(),

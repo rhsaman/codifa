@@ -392,7 +392,8 @@ pub(super) fn finish_tool(
     // precisely because the earlier answer was too short, so re-serving it at
     // the same cap would repeat the dead end.
     let key = crate::agent::lookup_key(name, args);
-    let widen = if read_continuation_key(name, args).is_some() {
+    let read_selector = read_continuation_key(name, args);
+    let widen = if read_selector.is_some() {
         key.as_deref()
             .is_some_and(|key| lookups.is_read_widened(key))
     } else {
@@ -433,15 +434,19 @@ pub(super) fn finish_tool(
             // file. Counting the newlines that survived gives the exact next
             // line, and for `read` the trailer is phrased as the next call.
             let kept_lines = for_model[..end].matches('\n').count();
-            if name == "read" {
+            if name == "read" && args["ranges"].is_null() {
                 read_resume_offset = Some(kept_lines.saturating_add(1) as u64);
             }
             for_model.truncate(end);
-            if name == "read" {
+            if name == "read" && args["ranges"].is_null() {
                 for_model.push_str(&format!(
                     "\n… [only the first {kept_lines} lines fit the result budget — read the rest with offset={} (do NOT re-read what is shown above)]",
                     kept_lines + 1
                 ));
+            } else if name == "read" || crate::tools::is_batch_tool(name) {
+                for_model.push_str(
+                    "\n… [truncated for the model — repeat this exact read/batch_search call once without changing its ranges or ops; it will be retried with a larger result budget]",
+                );
             } else {
                 for_model.push_str(
                     "\n… [truncated for the model — re-read a narrower offset/limit window if you need more]",
@@ -453,10 +458,8 @@ pub(super) fn finish_tool(
         // already widened). Only a first cut arms the retry.
         if !widen {
             if let Some(key) = crate::agent::lookup_key(name, args) {
-                if let Some(selector) = read_continuation_key(name, args) {
-                    if let Some(resume_offset) = read_resume_offset {
-                        lookups.note_read_cut(&selector, &key, resume_offset);
-                    }
+                if let Some(selector) = read_selector.as_deref() {
+                    lookups.note_read_cut(selector, &key, read_resume_offset);
                 } else {
                     lookups.note_cut(&key);
                 }
@@ -3418,7 +3421,7 @@ the Vision model's description instead.\n"
                 // never received, so the entitlement is consumed here and the
                 // call runs for real — once — at the widened cap, instead of
                 // costing another round.
-                let read_widened_retry = if name == "read" {
+                let read_widened_retry = if name == "read" && args["ranges"].is_null() {
                     key.as_deref().is_some_and(|exact_key| {
                         read_continuation_key(name, &args).is_some_and(|selector| {
                             let offset = args["offset"].as_u64().unwrap_or(1);
@@ -3428,9 +3431,18 @@ the Vision model's description instead.\n"
                 } else {
                     false
                 };
+                let exact_widened_retry = is_repeat
+                    && key.as_deref().is_some_and(|lookup| lookups.take(lookup));
+                let range_read_widened_retry = name == "read"
+                    && args["ranges"].is_array()
+                    && key.as_deref().is_some_and(|exact_key| {
+                        read_continuation_key(name, &args).is_some_and(|selector| {
+                            lookups.take_read_retry(&selector, exact_key, 0)
+                        })
+                    });
                 let widened_retry = read_widened_retry
-                    || (is_repeat
-                        && key.as_deref().is_some_and(|k| lookups.take(k)));
+                    || exact_widened_retry
+                    || range_read_widened_retry;
                 if is_repeat && !widened_retry {
                     repeats.push((id.clone(), name.clone(), args));
                 } else {

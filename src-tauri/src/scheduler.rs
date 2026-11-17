@@ -1109,6 +1109,9 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         .collect();
 
     let req = crate::agent::AgentRequest {
+        // A scheduled run has no customer waiting; a support turn that should
+        // reach one is always the live chat path, never the scheduler.
+        social_reply_customer: false,
         provider: provider_kind,
         provider_id,
         model,

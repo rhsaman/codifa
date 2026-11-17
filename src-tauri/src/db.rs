@@ -761,6 +761,24 @@ fn body_owns_transcript(body: &Value) -> bool {
     body.get("bodyStart").and_then(Value::as_u64).unwrap_or(0) == 0
 }
 
+/// Merge an incoming `extra` JSON object onto the row's stored one.
+///
+/// Top-level keys are REPLACED (newest wins) and a key the caller does not send
+/// is left untouched — so a meta-only snapshot never wipes an unrelated slot.
+///
+/// The nuance that took a regression test to find: the `social` slot must be
+/// treated as ONE value, not merged key-by-key. Its writers (`set_thread_mode`,
+/// `finish_owner_answer`) always send a COMPLETE tag and clear a field by
+/// OMITTING it — `finish_owner_answer` clears the question card exactly that
+/// way. A key-by-key merge would make that removal a no-op and the card would
+/// stay on screen forever. So: replace the slot, and let its writer own its
+/// contents.
+fn merge_extra_json(stored: &mut Map<String, Value>, incoming: Map<String, Value>) {
+    for (k, v) in incoming {
+        stored.insert(k, v);
+    }
+}
+
 /// Insert or replace ONE chat with its full message list, newest-`updatedAt`
 /// wins: an incoming snapshot older than the stored row is dropped (the same
 /// rule the JSON merge always used — a stale renderer snapshot must never
@@ -875,15 +893,34 @@ pub fn update_chat_meta(data_root: &Path, row: &Value, fallback_user: &str) -> R
         if prev.map(|(p, _)| p > updated).unwrap_or(false) {
             return Ok(false);
         }
+        // MERGE the incoming extra onto the stored one instead of replacing it.
+        // `social.mode` lives in this column, so a meta-only write used to drop
+        // the mode flip entirely (the UPDATE never touched `extra` at all).
+        // Overwriting wholesale would fix that but lose every key the caller did
+        // not send (`goal`, plugin markers), so merge — the same rule patch_chat
+        // follows.
+        let mut extra: Map<String, Value> = conn
+            .query_row(
+                "SELECT extra FROM chats WHERE id = ?1",
+                rusqlite::params![s.id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Ok(Value::Object(incoming)) = serde_json::from_str::<Value>(&s.extra) {
+            merge_extra_json(&mut extra, incoming);
+        }
         conn.execute(
             "UPDATE chats SET
                 user_id = CASE WHEN ?2 = '' THEN user_id ELSE ?2 END,
                 root = ?3, workspace_slug = ?4, title = ?5, mode = ?6, model = ?7,
-                provider_id = ?8, pinned = ?9, updated_at = ?10
+                provider_id = ?8, pinned = ?9, extra = ?10, updated_at = ?11
              WHERE id = ?1",
             rusqlite::params![
                 s.id, user, s.root, s.slug, s.title, s.mode, s.model,
-                s.provider_id, s.pinned as i64, updated,
+                s.provider_id, s.pinned as i64, Value::Object(extra).to_string(), updated,
             ],
         )?;
         Ok(true)
@@ -922,11 +959,13 @@ pub fn patch_chat(data_root: &Path, id: &str, patch: &Value) -> Result<bool, Str
             .get("pinned")
             .map(|v| v.as_bool().unwrap_or_else(|| v.as_f64().unwrap_or(0.0) != 0.0));
         let draft = obj.get("draft").filter(|v| v.is_object()).map(|v| v.to_string());
+        let mut incoming: Map<String, Value> = Map::new();
         for (k, v) in obj {
             if !CHAT_COLUMN_KEYS.contains(&k.as_str()) {
-                extra.insert(k.clone(), v.clone());
+                incoming.insert(k.clone(), v.clone());
             }
         }
+        merge_extra_json(&mut extra, incoming);
         // A root change re-derives the workspace slug (Rust-side, since SQL
         // cannot call workspace_slug_for_root).
         if let Some(r) = &root {

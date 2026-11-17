@@ -72,6 +72,7 @@ cat > "$JOBS_LIST" <<'EOF'
 sections|tests/sections.test.ts|-
 voiceNotices|tests/voiceNotices.test.ts|-
 ownerQuestions|tests/ownerQuestions.test.ts|-
+socialChatRoot|tests/socialChatRoot.test.ts|-
 sidebarClusterFit|tests/sidebarClusterFit.test.ts|-
 dragReorder|tests/dragReorder.test.ts|--packages=external
 browserViewport|tests/browserViewport.test.ts|--packages=external --external:electron
@@ -280,6 +281,8 @@ toolActivityTerminal|tests/toolActivity.terminal.test.ts|--packages=external --e
 watchdogTiming|tests/watchdogTiming.test.ts|--packages=external --external:electron
 xtermThemeAttach|tests/xtermTheme.attach.test.ts|--packages=external --external:electron
 chatMessageEdit|tests/ChatMessage.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
+socialChatRoot|tests/socialChatRoot.test.ts|-
+ownerQuestionPin|tests/ownerQuestionPin.test.ts|-
 EOF
 
 # Split into per-job files (zero-padded so glob order == list order).

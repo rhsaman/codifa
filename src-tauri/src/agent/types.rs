@@ -43,6 +43,15 @@ pub struct AgentRequest {
     pub turn_id: String,
     #[serde(default)]
     pub history: Vec<Value>,
+    /// The owner EXPLICITLY asked for this turn's answer to be delivered to the
+    /// customer (the "reply to this customer" button on the support chat card).
+    ///
+    /// Without it, an Auto-mode message the owner types is private coaching: it
+    /// reaches the customer only while an escalated `ownerQuestion` is still
+    /// open. The flag makes the delivery an explicit decision instead of a side
+    /// effect of whether a card happens to be pending.
+    #[serde(default)]
+    pub social_reply_customer: bool,
     /// "Do it again from scratch": throw away the interrupted-turn checkpoint
     /// instead of resuming it. Set by the retry icon that restarts a user
     /// message; every other retry (auto ladder, inline Retry) resumes.
@@ -921,6 +930,9 @@ impl AgentRequest {
             // Media tooling is the parent's decision; a support parent strips
             // it for the whole tree.
             chat_only: self.chat_only,
+            // A sub-agent never relays to a customer: delivery is the parent
+            // turn's decision, taken once on the finished answer.
+            social_reply_customer: false,
             max_tokens: self.max_tokens,
         }
     }

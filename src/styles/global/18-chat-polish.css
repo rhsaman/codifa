@@ -762,10 +762,64 @@
   background: color-mix(in srgb, var(--thinking) 16%, transparent);
 }
 
+/* "Send to customer" — the EXPLICIT delivery path for an Auto thread.
+   AUTO alone means an owner message is private coaching: it reaches the
+   customer only while an escalated question is open. This button arms the next
+   send to be delivered even when nothing is pending, so the owner never has to
+   guess whether the customer saw the reply. Hidden in MANUAL, where the whole
+   thread is already delivered by hand. */
+.social-reply-customer {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.social-reply-customer:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
 /* Escalated customer question (Social support): an INLINE card at the end of
    the transcript, next to the ask/permission cards. It carries the question,
    the thread's reply mode and the "reply to this customer" action — the old
    amber strip above the composer hid the real semantics (its ✓ only vanished). */
+/* Escalated customer question (Social support) — a card PINNED above the
+   composer, not an inline bubble.
+
+   It used to render at the end of `.chat-messages`, inside the scrolling
+   transcript: the moment the customer sent anything else the question was
+   pushed up and out of view, so the owner saw it arrive and then lost it. The
+   composer sits outside `.chat-scroll`, so anything inside it stays on screen.
+
+The base `.ask-card` already does the pinning (`position: absolute; bottom:
+   calc(100% + 10px)`), and the composer's ResizeObserver measures `.ask-card`
+   to grow the transcript's bottom padding — so this card reuses both instead of
+   growing a second mechanism that could drift from them. */
+.social-question-pin {
+  /* The question is prose of unknown length: let it wrap and scroll rather than
+     push the composer off screen on a long escalation. */
+  max-height: min(34vh, 300px);
+  overflow-y: auto;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  /* The one pinned card the owner must not miss: a soft accent halo instead of
+     the neutral pop shadow the ask/perm cards wear. */
+  box-shadow:
+    var(--shadow-pop),
+    0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.social-question-pin .ask-card-question {
+  /* Long customer questions keep their own direction and never clip. */
+  overflow-wrap: anywhere;
+}
+
 .social-owner-question-mode {
   flex: 0 0 auto;
   margin-inline-start: auto;
@@ -794,6 +848,13 @@
   align-items: center;
   gap: 8px;
   margin-top: 10px;
+}
+
+.social-owner-question-actions .social-owner-question-hint {
+  /* The hint and the dismiss button share one row: the hint takes the slack so
+     the button keeps its intrinsic width. */
+  flex: 1 1 auto;
+  margin: 0;
 }
 
 /* The dismiss action is a plain secondary button INSIDE the card (it used to

@@ -969,6 +969,10 @@ export interface StreamParams {
   videoProviderId?: string
   videoModel?: string
   videoFallbacks?: Array<{ providerId: string; model: string }>
+  /** Support chats: the owner explicitly asked for this turn's answer to reach
+   *  the customer (the "reply to this customer" button on the question card),
+   *  instead of relying on an escalated question still being open. */
+  socialReplyCustomer?: boolean
   signal?: AbortSignal
 }
 
@@ -1122,6 +1126,7 @@ export async function streamChat(
           base_url: params.provider.baseUrl,
           model: params.provider.model,
           root: params.root,
+          social_reply_customer: params.socialReplyCustomer ?? false,
           mode: params.mode,
           run_mode: params.runMode ?? 'chat',
           prompt: params.prompt,

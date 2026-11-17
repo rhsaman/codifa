@@ -637,13 +637,27 @@ pub(super) fn read_continuation_key(name: &str, args: &Value) -> Option<String> 
     let file = args["filePath"]
         .as_str()
         .filter(|value| !value.trim().is_empty())
-        .or_else(|| args["path"].as_str())?;
-    if file.trim().is_empty() || !args["ranges"].is_null() {
+        .or_else(|| args["path"].as_str())
+        .unwrap_or_default();
+    let ranges = &args["ranges"];
+    if !ranges.is_null() {
+        if !ranges.is_array() || ranges.as_array().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        // Range reads can only widen an identical request: a combined result
+        // has no single source-file offset that could safely resume it.
+        return Some(format!(
+            "read-ranges|{}|{}|{}",
+            file,
+            args["limit"].as_u64().unwrap_or(400),
+            ranges
+        ));
+    }
+    if file.trim().is_empty() {
         return None;
     }
     let limit = args["limit"].as_u64().unwrap_or(400);
-    let ranges = args["ranges"].to_string();
-    Some(format!("read-cont|{file}|{limit}|{ranges}"))
+    Some(format!("read-cont|{file}|{limit}|null"))
 }
 
 pub(super) fn lookup_key(name: &str, args: &Value) -> Option<String> {
@@ -2505,6 +2519,9 @@ pub(super) async fn run_subagent(
         .unwrap_or_default();
 
     let mut sub_req = AgentRequest {
+        // A sub-agent's own turn never relays to a customer: delivery is the
+        // parent turn's decision, taken once on its finished answer.
+        social_reply_customer: false,
         provider: sub_provider_kind,
         provider_id: sub_provider_id,
         model: sub_model,

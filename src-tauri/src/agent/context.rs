@@ -299,7 +299,7 @@ pub(super) struct LookupWidening {
 struct ReadWidening {
     selector: String,
     exact_key: String,
-    resume_offset: u64,
+    resume_offset: Option<u64>,
 }
 
 impl LookupWidening {
@@ -328,7 +328,12 @@ impl LookupWidening {
     }
 
     /// Records a cut `read` and the exact continuation point advertised to the model.
-    pub(super) fn note_read_cut(&mut self, selector: &str, exact_key: &str, resume_offset: u64) {
+    pub(super) fn note_read_cut(
+        &mut self,
+        selector: &str,
+        exact_key: &str,
+        resume_offset: Option<u64>,
+    ) {
         if self.read_widened.iter().any(|key| key == selector)
             || self.read_truncated.iter().any(|entry| entry.selector == selector)
         {
@@ -350,7 +355,8 @@ impl LookupWidening {
     ) -> bool {
         let Some(index) = self.read_truncated.iter().position(|entry| {
             entry.selector == selector
-                && (entry.exact_key == exact_key || offset == entry.resume_offset)
+                && (entry.exact_key == exact_key
+                    || entry.resume_offset.is_some_and(|resume| offset == resume))
         }) else {
             return false;
         };

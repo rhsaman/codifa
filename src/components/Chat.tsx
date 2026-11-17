@@ -1329,8 +1329,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // point that keeps the bottom toolbar minimal.
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
-  const [noRootHint, setNoRootHint] = useState("");
   const [skillOpen, setSkillOpen] = useState(false);
+  // Set by the support chat's "reply to this customer" button, consumed by the
+  // very next send(): a ref, because submit() must read it synchronously in the
+  // same tick the user clicked.
+  const replyToCustomerRef = useRef(false);
   const [skillQuery, setSkillQuery] = useState("");
   const [skillIdx, setSkillIdx] = useState(0);
   // Manual @skill mention: position of the "@" that opened the picker, the
@@ -4182,6 +4185,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       /** `/subagent` granted the authoring actions of `manage_subagent` for
        *  this turn; every other caller leaves it unset. */
       allowSubagents?: boolean
+      /** Support chats: the owner pressed "reply to this customer", so this
+       *  turn's answer is delivered to the customer rather than kept private. */
+      replyToCustomer?: boolean
     },
     forChatId?: string,
   ) => {
@@ -4355,9 +4361,23 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // While the edit badge is open, the turn is rooted at the pinned folder
     // (the updated plugin/skill/connector/artifact's own directory) instead of
     // the workspace — closing the badge falls back to the chat's own root.
-    const rootDir = chat.editTarget?.path || chat.root || s.root;
-    if (!rootDir) {
-      // Every chat belongs to a workspace (see store.ts newChat/newChatInRoot).
+    //
+    // A CUSTOMER (support) thread is a conversation, not a project: its bucket
+    // is `social:<botId>` and it carries no workspace root on purpose, so this
+    // gate must not apply to it. It is NOT redundant with submit()'s gate:
+    // submit() clears the composer and then calls send(), so exempting only
+    // there made the text vanish here — the send looked accepted and then
+    // aborted with "every chat belongs to a workspace". The backend accepts an
+    // empty root (it only backfills `data_root`), so a social turn sends with
+    // one. It must NOT fall back to `s.root` either: that is the folder of
+    // whichever project happens to be open, and rooting a support turn there
+    // would hand the customer's turn a foreign workspace.
+    const isSocialChat = !!chat.social?.botId;
+    const rootDir = isSocialChat
+      ? ""
+      : chat.editTarget?.path || chat.root || s.root;
+    if (!rootDir && !isSocialChat) {
+      // Every PROJECT chat belongs to a workspace (see store.ts newChat).
       // A silent return here used to look like an "instant disconnect" — the
       // composer cleared but nothing happened. Surface a visible /cmd error so
       // the user knows exactly why the send did nothing.
@@ -6150,6 +6170,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         {
           provider: activeProvider,
           root: rootDir,
+          // Support chats only: an explicit "reply to this customer" click must
+          // reach the customer even when no escalated question is open.
+          socialReplyCustomer: overrides?.replyToCustomer === true,
           // An open edit badge forces its turn to Build regardless of the
           // chat's mode — an update session edits. The chat's own mode is
           // untouched, so closing the badge restores it verbatim.
@@ -6168,8 +6191,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           history,
           attachments: atts.map((a) =>
             // Imported (outside-workspace) files arrive as absolute paths and
-            // are sent as-is; workspace-relative ones get the root prefix.
-            /^(\/|[a-zA-Z]:[\\/])/.test(a)
+            // are sent as-is; workspace-relative ones get the root prefix. A
+            // social thread has no root, so its paths stay as written instead
+            // of being prefixed with "/".
+            !rootDir || /^(\/|[a-zA-Z]:[\\/])/.test(a)
               ? a
               : `${rootDir}/${a.replace(/^\/+/, "")}`,
           ),
@@ -8230,6 +8255,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // nothing is mid-flight. Prose (non-slash lines) is untouched — the helper
     // only rewrites dash tokens on a `/command` line.
     const typed = normalizeFlagDashes(overrideText ?? input).trim();
+    // Consume the "reply to this customer" flag at the TOP, before any early
+    // return below. A submission that bails out (empty composer, slash command,
+    // root gate, busy queue) must not leave it armed for the NEXT send — that
+    // would quietly deliver an unrelated message to a customer.
+    const replyToCustomer = replyToCustomerRef.current;
+    replyToCustomerRef.current = false;
     // Read images from the ref (not the render closure): the await above may
     // have replaced the loading stubs with their final paths/data URLs.
     const imgs = imagesRef.current;
@@ -8262,13 +8293,24 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // turn itself needs no root (the backend only backfills `data_root`), so a
     // social thread sends with an empty one.
     const isSocialChat = !!chatObj.social?.botId;
-    const rootDir = chatObj.root || ss.root;
+    // A support thread must never inherit the open project's folder (see the
+    // matching note in send()): it is rootless by design.
+    const rootDir = isSocialChat ? "" : chatObj.root || ss.root;
     if (!rootDir && !isSocialChat) {
-      setNoRootHint("Open a project folder first — press ⌘O to pick one.");
-      setTimeout(() => setNoRootHint(""), 3000);
+      // Every PROJECT chat belongs to a workspace, so there is nothing to root
+      // this turn at. This used to set a local `noRootHint` that was NEVER
+      // rendered anywhere, so the send was refused in total silence — the
+      // composer looked dead. Surface it through the same visible channel every
+      // other send failure uses (`cmdError`), so the user learns why. send()
+      // keeps its own copy of this gate as a backstop for non-composer paths.
+      useStore
+        .getState()
+        .setChatCmdError(
+          chatObj.id,
+          "Open or create a workspace to start a chat — every chat belongs to a workspace.",
+        );
       return;
     }
-    setNoRootHint("");
     const atts = attachments;
     setAttachments([]);
     updateImages(() => []);
@@ -8351,7 +8393,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       // attachment paths must be made absolute here (streamChat's payload does
       // the same for a normal turn).
       const steerAtts = atts.map((a) =>
-        /^(\/|[a-zA-Z]:[\\/])/.test(a)
+        !rootDir || /^(\/|[a-zA-Z]:[\\/])/.test(a)
           ? a
           : `${rootDir}/${a.replace(/^\/+/, "")}`,
       );
@@ -8372,7 +8414,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     setPastedBlocks([]);
     setActiveQuote(null);
     setCmdOpen(null);
-    void send(v, atts, imgs, false, undefined, undefined, true);
+    void send(v, atts, imgs, false, undefined, undefined, true, {
+      replyToCustomer,
+    });
   };
 
   /** Steer a queued message into the agent NOW (the ↵ button on the queue
@@ -11553,60 +11597,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               retry/status slot — there are no banners above the composer. */}
             </>
           )}
-        {/* Escalated customer question waiting for THIS user (the business
-            owner) — an INLINE card at the end of the transcript, exactly like
-            the ask/permission cards. The old amber strip floated above the
-            composer and its ✓ only hid it; the card answers FOR REAL: in Auto
-            the agent turns the text into the customer's answer, in Manual the
-            text itself is delivered, and the card clears either way. */}
-        {chat.id.startsWith("soc-") && chat.social?.ownerQuestion && (
-          (() => {
-            const isManual = chat.social?.mode === "manual";
-            const fa =
-              (chat.messages ?? []).some(
-                (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
-              ) || detectDir(chat.social?.ownerQuestion?.question ?? "") === "rtl";
-            return (
-              <div className="ask-card ask-card-inline perm-card-inline" dir={fa ? "rtl" : "ltr"}>
-                <div className="ask-card-head">
-                  <span className="ask-card-icon ask-card-icon-question">?</span>
-                  <span className="ask-card-title">
-                    {fa ? "سوال مشتری در انتظار پاسخ" : "Customer question waiting"}
-                  </span>
-                  <span className={`social-owner-question-mode${isManual ? " manual" : ""}`}>
-                    {isManual ? "Manual" : "Auto"}
-                  </span>
-                </div>
-                <div className="ask-card-question" dir={fa ? "rtl" : "ltr"}>
-                  {chat.social.ownerQuestion.question}
-                </div>
-                <div className="social-owner-question-hint">
-                  {isManual
-                    ? fa
-                      ? "متن‌تان مستقیم برای همین مشتری در تلگرام/بله فرستاده می‌شود، بدون دخالت ایجنت."
-                      : "Your text is delivered to this customer in Telegram/Bale as-is, with no agent involved."
-                    : fa
-                      ? "پاسخ‌تان را در کادر پایین بنویسید و بفرستید — ایجنت آن را به پاسخ همین مشتری تبدیل می‌کند و کارت بسته می‌شود."
-                      : "Type your reply in the composer below — the agent turns it into this customer's answer and the card clears."}
-                </div>
-                {/* Display only, like the ask card: the answer is TYPED IN THE
-                    COMPOSER, so there is no submit button here. The backend
-                    clears this card the moment the reply is relayed. */}
-                <div className="social-owner-question-actions">
-                  <button
-                    type="button"
-                    className="social-owner-question-dismiss"
-                    title={fa ? "پاک کردن کارت بدون پاسخ" : "Dismiss without replying"}
-                    onClick={() => useStore.getState().clearChatOwnerQuestion(chat.id)}
-                  >
-                    {fa ? "بستن" : "Dismiss"}
-                  </button>
-                </div>
-              </div>
-            );
-          })()
-        )}
-
         {/* Pending permission gate rendered INLINE at the end of the
             conversation: the old popup anchored above the composer floated
             over the last messages; the user asked for it in the transcript,
@@ -11875,6 +11865,64 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         )}
 
       <div ref={composerRef} className="composer">
+        {/* Escalated customer question waiting for THIS user (the business
+            owner).
+
+            It lives in the COMPOSER, not in the transcript. As an inline card
+            at the end of `.chat-messages` it scrolled away the moment the
+            customer sent anything else — the owner saw the question arrive and
+            then lost it, which is exactly what makes an escalation useless on a
+            busy thread. The composer is outside `.chat-scroll` (it floats at
+            `bottom: 0`), so a card here stays on screen until the question is
+            answered or dismissed, no matter how many messages land after it. */}
+        {chat.id.startsWith("soc-") && chat.social?.ownerQuestion &&
+          (() => {
+            const isManual = chat.social?.mode === "manual";
+            const fa =
+              (chat.messages ?? []).some(
+                (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
+              ) || detectDir(chat.social?.ownerQuestion?.question ?? "") === "rtl";
+            return (
+              <div
+                className="ask-card social-question-pin"
+                dir={fa ? "rtl" : "ltr"}
+                role="status"
+                aria-live="polite"
+              >
+                <div className="ask-card-head">
+                  <span className="ask-card-icon ask-card-icon-question">?</span>
+                  <span className="ask-card-title">
+                    {fa ? "سوال مشتری در انتظار پاسخ" : "Customer question waiting"}
+                  </span>
+                  <span className={`social-owner-question-mode${isManual ? " manual" : ""}`}>
+                    {isManual ? "Manual" : "Auto"}
+                  </span>
+                </div>
+                <div className="ask-card-question" dir={fa ? "rtl" : "ltr"}>
+                  {chat.social.ownerQuestion.question}
+                </div>
+                <div className="social-owner-question-actions">
+                  <span className="social-owner-question-hint">
+                    {isManual
+                      ? fa
+                        ? "متن‌تان مستقیم برای همین مشتری فرستاده می‌شود، بدون دخالت ایجنت."
+                        : "Your text goes straight to this customer, with no agent involved."
+                      : fa
+                        ? "پاسخ را در کادر پایین بنویسید و «ارسال به مشتری» را بزنید."
+                        : "Write the reply below, then press \"Send to customer\"."}
+                  </span>
+                  <button
+                    type="button"
+                    className="social-owner-question-dismiss"
+                    title={fa ? "پاک کردن کارت بدون پاسخ" : "Dismiss without replying"}
+                    onClick={() => useStore.getState().clearChatOwnerQuestion(chat.id)}
+                  >
+                    {fa ? "بستن" : "Dismiss"}
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
         {showJump && (
           <button
             type="button"
@@ -13087,6 +13135,35 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   automatically and the owner answering by hand. The worker
                   reads the mode fresh from the row on every customer message,
                   so the flip applies to the very next one. */}
+              {chat.id.startsWith("soc-") &&
+                chat.social?.mode !== "manual" &&
+                (() => {
+                  // Same RTL rule the question card uses, but computed HERE: `fa`
+                  // is local to that card's IIFE and this button must render even
+                  // when no question is pending. Referencing the card's variable
+                  // crashed the whole panel with "fa is not defined" the moment a
+                  // thread had no open question.
+                  const fa = (chat.messages ?? []).some(
+                    (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
+                  );
+                  return (
+                    <button
+                      type="button"
+                      className="social-reply-customer"
+                      title={
+                        fa
+                          ? "متنی که نوشته‌اید مستقیم برای همین مشتری فرستاده می‌شود"
+                          : "Send the text in the composer to this customer"
+                      }
+                      onClick={() => {
+                        replyToCustomerRef.current = true;
+                        submit();
+                      }}
+                    >
+                      {fa ? "ارسال به مشتری" : "Send to customer"}
+                    </button>
+                  );
+                })()}
               {chat.id.startsWith("soc-") && (
                 <button
                   type="button"

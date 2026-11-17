@@ -663,6 +663,44 @@ function initialState(scenario: string | null) {
           }),
         ],
       };
+    case "social":
+      // A REAL support thread: `soc-…` id, `social` tag set and NO workspace
+      // root — the exact shape the backend creates for a customer. It exists to
+      // prove the composer still SENDS here: both root gates (submit + send)
+      // must exempt social chats, and send() must not inherit the open folder.
+      return {
+        root: "",
+        activeChatId: "soc-1",
+        chats: [
+          chat({
+            id: "soc-1",
+            title: "Customer: Ali",
+            root: "",
+            social: {
+              botId: "support-bot",
+              businessName: "Harness Shop",
+              platform: "telegram",
+              customerId: 42,
+              customerName: "Ali",
+              mode: "auto",
+            },
+            messages: [
+              {
+                id: "m1",
+                role: "user",
+                content: "Hi, when will my order ship?",
+                createdAt: now,
+              },
+              {
+                id: "m2",
+                role: "assistant",
+                content: "Let me check that for you.",
+                createdAt: now + 1,
+              },
+            ],
+          }),
+        ],
+      };
     case "composer":
     default:
       return {

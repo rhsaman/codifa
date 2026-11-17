@@ -264,7 +264,10 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 .and_then(|b| b.get("social"))
                 .and_then(|s0| s0.get("ownerQuestion"))
                 .is_some();
-            relay_soc_answer = answering_customer;
+            // Deliver when the customer is actually WAITING (an escalated
+            // question is open) or when the owner explicitly asked for it.
+            relay_soc_answer =
+                crate::social::owner_turn_reaches_customer(answering_customer, req.social_reply_customer);
             let (cname, cphone) = info
                 .as_ref()
                 .and_then(|b| b.get("social").and_then(Value::as_object))
@@ -279,7 +282,7 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                     )
                 })
                 .unwrap_or(("", ""));
-            if !answering_customer {
+            if !relay_soc_answer {
                 // Private coaching: the owner is the audience, so the turn is a
                 // conversation with them and its text stays in the app.
                 req.system_suffix = format!(

@@ -3957,9 +3957,21 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setChatSocialMode: (id, mode) => {
+    // `updatedAt` MUST move with the flip. The flag is not a column of its own:
+    // it rides inside the row's `extra` JSON (`social.mode`), and every write
+    // path in db.rs is newest-wins (`upsert_chat`/`update_chat_meta` drop a
+    // snapshot whose `updatedAt` is older than the stored row). The Telegram
+    // worker bumps `updated_at` on every customer message, so a flip carrying
+    // the chat's stale timestamp was silently discarded — and `reloadChatIndex`
+    // (every 800 ms) then put the OLD mode back on screen. That is why the
+    // toggle looked like it "didn't work": it reverted within a second and the
+    // worker kept reading `auto` from the row.
+    const stamp = Date.now()
     set((s) => ({
       chats: s.chats.map((c) =>
-        c.id === id ? { ...c, social: { ...(c.social ?? {}), mode } } : c,
+        c.id === id
+          ? { ...c, social: { ...(c.social ?? {}), mode }, updatedAt: stamp }
+          : c,
       ),
     }))
     // The worker reads the mode from the DB row on every customer message, so

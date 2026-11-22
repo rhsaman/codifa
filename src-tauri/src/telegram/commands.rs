@@ -12,7 +12,7 @@
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
-use super::{api::Api, links, restart, start, status, stop};
+use super::{links, restart, start, status, stop};
 
 fn root(app: &AppHandle) -> std::path::PathBuf {
     crate::state::get_data_root(app)
@@ -27,6 +27,8 @@ pub fn telegram_status(app: AppHandle) -> Value {
 /// Verify a bot token against ITS platform and report the bot's identity. The
 /// caller stores it (encrypted) afterwards. `platform`/`api_base` name the
 /// bot entry being tested (Telegram default; Bale for the compatible clone).
+/// The work lives in `telegram::verify_token`, which the serve-mode route calls
+/// too — one implementation, so the two surfaces cannot drift apart.
 #[tauri::command]
 pub async fn telegram_test_token(
     app: AppHandle,
@@ -35,59 +37,27 @@ pub async fn telegram_test_token(
     api_base: Option<String>,
 ) -> Result<Value, String> {
     let _ = &app;
-    let p = super::platform::Platform::parse(platform.as_deref().unwrap_or(""));
-    let base = api_base
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| p.default_api_base().to_string());
-    let api = Api::new(&token, &base);
-    let me = api.get_me().await?;
-    Ok(json!({
-        "ok": true,
-        "platform": p.as_str(),
-        "username": me.get("username").and_then(Value::as_str).unwrap_or_default(),
-        "name": me.get("first_name").and_then(Value::as_str).unwrap_or_default(),
-        "id": me.get("id").cloned().unwrap_or(Value::Null),
-    }))
+    super::verify_token(&token, platform.as_deref(), api_base.as_deref()).await
 }
 
 /// Mint a one-time connection code and the deep link that carries it — on the
 /// bot's OWN platform (t.me / ble.ir), since a Bale code must open in Bale.
+/// `bot_id` pins the exact saved entry the panel just added.
 #[tauri::command]
 pub fn telegram_create_code(
     app: AppHandle,
     target_user: Option<String>,
     platform: Option<String>,
+    bot_id: Option<String>,
 ) -> Result<Value, String> {
     let data_root = root(&app);
     let platform = super::platform::Platform::parse(platform.as_deref().unwrap_or(""));
-    // The deep link must carry the username of a bot on THIS platform: the
-    // first saved entry that matches, else the legacy block-level name.
-    let username = super::personal_bots(&super::config(&data_root))
-        .iter()
-        .filter(|b| {
-            super::platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
-                == platform
-        })
-        .filter_map(|b| b.get("username").and_then(Value::as_str).map(String::from))
-        .next()
-        .or_else(|| {
-            super::config(&data_root)
-                .get("botUsername")
-                .and_then(Value::as_str)
-                .map(String::from)
-        })
-        .unwrap_or_default();
-    if username.trim().is_empty() {
-        return Err("اول توکن ربات را ذخیره کنید".into());
-    }
-    let host = platform.link_host();
-    let code = links::create_code(&data_root, target_user.as_deref())?;
-    Ok(json!({
-        "code": code,
-        "url": format!("https://{host}/{username}?start={code}"),
-        "username": username,
-    }))
+    super::create_link_code(
+        &data_root,
+        target_user.as_deref(),
+        platform,
+        bot_id.as_deref(),
+    )
 }
 
 /// Revoke one linked account (empty id = all of them).

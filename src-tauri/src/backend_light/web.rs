@@ -21,6 +21,9 @@ pub(super) async fn cors(req: Request<Body>, next: Next) -> Response<Body> {
 
 pub(super) fn add_cors_headers(res: &mut Response<Body>) {
     let h = res.headers_mut();
+    // `*` is safe here because the session cookie is `SameSite=Strict`: a
+    // cross-site request never carries it, so a foreign page can read only
+    // unauthenticated responses (a 401).
     h.insert(
         axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
         axum::http::HeaderValue::from_static("*"),
@@ -62,6 +65,26 @@ pub(super) async fn web_auth(req: Request<Body>, next: Next) -> Response<Body> {
         // Preflights are answered by the cors layer below; /health carries no
         // data and lets uptime probes work without the token.
         return next.run(req).await;
+    }
+    // The sign-in surface must be reachable without a session: it is where a
+    // session comes from. It is still gated by the password / operator token
+    // inside its own handlers.
+    if matches!(
+        req.uri().path(),
+        "/login" | "/web/auth/status" | "/web/auth/login" | "/web/auth/logout" | "/web/auth/password"
+    ) {
+        return next.run(req).await;
+    }
+    // Once a password exists the shared token is no longer enough on its own:
+    // a leaked URL must not grant the whole app. Only a signed session does.
+    if let Some(root) = crate::state::current_data_root() {
+        if crate::webauth::password_set(&root) {
+            return if crate::webauth::authenticated(req.headers()) {
+                next.run(req).await
+            } else {
+                unauthorized(req.uri().path())
+            };
+        }
     }
 
     let mut from_query = false;
@@ -137,35 +160,25 @@ pub(super) async fn web_auth(req: Request<Body>, next: Next) -> Response<Body> {
 }
 
 pub(super) fn unauthorized(path: &str) -> Response<Body> {
-    // A browser navigation gets an HTML hint (the token lives in the URL the
-    // server printed); API calls get the plain JSON error the renderer shows.
+    // A browser navigation is sent to the sign-in page; API calls get the plain
+    // JSON error the renderer shows.
     let looks_like_document = !path
         .rsplit('/')
         .next()
         .map(|seg| seg.contains('.'))
         .unwrap_or(false);
     if looks_like_document {
-        let html = concat!(
-            "<!doctype html><meta charset=\"utf-8\"><title>Codifa — unauthorized</title>",
-            "<body style=\"font-family:sans-serif;background:#1e1e1e;color:#ddd;",
-            "display:grid;place-items:center;height:100vh;margin:0\">",
-            "<p style=\"max-width:36em;line-height:1.6\">No access token. Open the ",
-            "<code>?token=…</code> URL that the server printed when it started",
-            " (it is also saved in <code>~/.codifa/web-token</code>).</p></body>"
-        );
-        (
-            StatusCode::UNAUTHORIZED,
-            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            html,
+        return (
+            StatusCode::FOUND,
+            [(axum::http::header::LOCATION, "/login")],
         )
-            .into_response()
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        )
-            .into_response()
+            .into_response();
     }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    )
+        .into_response()
 }
 
 /// Minimal percent-decoding for the `?token=` value (`+` and `%XX`).
@@ -219,6 +232,11 @@ pub(super) async fn static_file(req: Request<Body>) -> Response<Body> {
     let path = if raw.is_empty() { "index.html" } else { raw };
     if path.split('/').any(|seg| seg == "..") {
         return (StatusCode::BAD_REQUEST, "bad path").into_response();
+    }
+    // The sign-in document is generated, never bundled: it has to render before
+    // any asset is served (assets need the session it creates).
+    if path == "login" {
+        return crate::webauth::login_page().await;
     }
 
     if let Some(app) = crate::webmode::app() {

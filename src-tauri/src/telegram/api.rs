@@ -56,6 +56,42 @@ fn build_client(proxy: Option<&str>) -> reqwest::Client {
     crate::llm::client::build_shared_client(proxy)
 }
 
+/// Does this Bot API error mean the BODY's markup was rejected?
+///
+/// Only these can be repaired by resending without `parse_mode`; every other
+/// failure (a dead network, a 403 the bot was blocked with) must surface as-is.
+fn is_entity_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("parse entities")
+        || lower.contains("can't parse")
+        || lower.contains("unsupported start tag")
+        || lower.contains("unclosed")
+        || lower.contains("can't find end tag")
+}
+
+/// Telegram HTML reduced to what a plain-text send accepts.
+///
+/// Tags are dropped and the entities this app itself emits are decoded; `&amp;`
+/// is decoded LAST so a literal `&amp;lt;` survives as `&lt;` instead of turning
+/// into a tag-like `<`.
+pub(crate) fn strip_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for ch in text.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if in_tag => {}
+            _ => out.push(ch),
+        }
+    }
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
 pub struct Api {
     token: String,
     base: String,
@@ -83,12 +119,23 @@ impl Api {
     }
 
     /// The handle a bot dials through: an explicit `proxy` on the bot entry
-    /// wins (`""` = direct), otherwise the global `telegram.proxy` applies.
+    /// wins (`""` = direct), otherwise the PLATFORM decides (see
+    /// `Platform::uses_global_proxy`) — a domestic platform must not detour
+    /// through a foreign exit node.
     pub fn for_bot(token: &str, base: &str, bot: &Value) -> Self {
         match bot.get("proxy").and_then(Value::as_str) {
             Some("") => Self::direct(token, base),
             Some(p) => Self::with_proxy(token, base, p),
-            None => Self::new(token, base),
+            None => {
+                let platform = super::platform::Platform::parse(
+                    bot.get("platform").and_then(Value::as_str).unwrap_or(""),
+                );
+                if platform.uses_global_proxy(bot.get("apiBase").and_then(Value::as_str)) {
+                    Self::new(token, base)
+                } else {
+                    Self::direct(token, base)
+                }
+            }
         }
     }
 
@@ -235,10 +282,34 @@ impl Api {
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
         });
-        if let Some(kb) = keyboard {
+        if let Some(kb) = keyboard.clone() {
             body["reply_markup"] = kb;
         }
-        self.call("sendMessage", body).await
+        match self.call("sendMessage", body).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                // A body that is not valid Telegram HTML — an unclosed <b>, a
+                // raw `<` out of a table, an entity the platform does not know
+                // — is rejected WHOLE (`can't parse entities`): the reply never
+                // arrives. Every caller logs the result with `let _ =`, so the
+                // user saw a bot that silently swallowed their message and
+                // answered nothing. Resending the same text as PLAIN text
+                // always delivers: the markup is lost, the answer is not.
+                if !is_entity_error(&e) {
+                    return Err(e);
+                }
+                eprintln!("[bot] sendMessage HTML rejected ({e}) — resending as plain text");
+                let mut plain = json!({
+                    "chat_id": chat_id,
+                    "text": strip_html(text),
+                    "disable_web_page_preview": true,
+                });
+                if let Some(kb) = keyboard {
+                    plain["reply_markup"] = kb;
+                }
+                self.call("sendMessage", plain).await
+            }
+        }
     }
 
     pub async fn edit_message_text(
@@ -255,10 +326,28 @@ impl Api {
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
         });
-        if let Some(kb) = keyboard {
+        if let Some(kb) = keyboard.clone() {
             body["reply_markup"] = kb;
         }
-        self.call("editMessageText", body).await
+        match self.call("editMessageText", body).await {
+            Ok(v) => Ok(v),
+            Err(e) if is_entity_error(&e) => {
+                // Same rule as `send_message`: a streamed answer edits its own
+                // bubble every few tokens, so one stray `<` froze the live
+                // update mid-sentence. Plain text keeps the stream moving.
+                let mut plain = json!({
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": strip_html(text),
+                    "disable_web_page_preview": true,
+                });
+                if let Some(kb) = keyboard {
+                    plain["reply_markup"] = kb;
+                }
+                self.call("editMessageText", plain).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn answer_callback_query(&self, id: &str, text: Option<&str>) -> Result<(), String> {

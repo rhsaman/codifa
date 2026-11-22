@@ -1,1 +1,1 @@
-{"app": {"windows": [{"titleBarStyle": "Overlay", "hiddenTitle": true, "trafficLightPosition": {"x": 16, "y": 17}}]}}
+{"app": {"windows": [{"label": "main", "title": "Codifa", "width": 1440, "height": 900, "minWidth": 980, "minHeight": 640, "backgroundColor": "#1e1e1e", "visible": true, "dragDropEnabled": true, "titleBarStyle": "Overlay", "hiddenTitle": true, "trafficLightPosition": {"x": 16, "y": 17}}]}}

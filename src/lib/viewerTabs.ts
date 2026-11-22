@@ -589,8 +589,8 @@ const TOTAL_TAB_CAP = 30
  *  review/trace/plan/browser tabs. Oldest file tabs drop first. */
 const FILE_TAB_CAP = 20
 
-function capTabs(tabs: ViewerTab[]): ViewerTab[] {
-  const next = capTabsRaw(tabs)
+function capTabs(tabs: ViewerTab[], keepId?: string): ViewerTab[] {
+  const next = capTabsRaw(tabs, keepId)
   // A dropped tab is a CLOSED tab: it leaves `tabs`, so anything it owned (a
   // terminal tab's pty) has to be released here. Without this, capping is a
   // silent leak — the session would outlive every trace of its tab.
@@ -603,18 +603,28 @@ function capTabs(tabs: ViewerTab[]): ViewerTab[] {
   return next
 }
 
-function capTabsRaw(tabs: ViewerTab[]): ViewerTab[] {
+// `keepId` is the tab the user JUST opened: it is never evicted, otherwise a
+// click on a file while the total cap is reached dropped the new tab itself and
+// the click looked like it did nothing.
+function capTabsRaw(tabs: ViewerTab[], keepId?: string): ViewerTab[] {
   let next = tabs
   // File-tab cap first: a file-open spree never squeezes out
   // review/trace/plan/browser tabs. Oldest file tabs drop first.
   const files = next.filter((t) => t.kind === 'file').sort((a, b) => a.createdAt - b.createdAt)
   if (files.length > FILE_TAB_CAP) {
-    const dropFiles = new Set(files.slice(0, files.length - FILE_TAB_CAP).map((t) => t.id))
+    const dropFiles = new Set(
+      files
+        .filter((t) => t.id !== keepId)
+        .slice(0, files.length - FILE_TAB_CAP)
+        .map((t) => t.id),
+    )
     next = next.filter((t) => !dropFiles.has(t.id))
   }
   if (next.length <= TOTAL_TAB_CAP) return next
   // Total cap: drop oldest file tabs first, then oldest of the rest.
-  const filesByAge = next.filter((t) => t.kind === 'file').sort((a, b) => a.createdAt - b.createdAt)
+  const filesByAge = next
+    .filter((t) => t.kind === 'file' && t.id !== keepId)
+    .sort((a, b) => a.createdAt - b.createdAt)
   const drop = new Set<string>()
   let over = next.length - TOTAL_TAB_CAP
   for (const f of filesByAge) {
@@ -624,7 +634,7 @@ function capTabsRaw(tabs: ViewerTab[]): ViewerTab[] {
   }
   next = next.filter((t) => !drop.has(t.id))
   if (next.length > TOTAL_TAB_CAP) {
-    const sorted = [...next].sort((a, b) => a.createdAt - b.createdAt)
+    const sorted = [...next].filter((t) => t.id !== keepId).sort((a, b) => a.createdAt - b.createdAt)
     const extra = new Set(sorted.slice(0, next.length - TOTAL_TAB_CAP).map((t) => t.id))
     next = next.filter((t) => !extra.has(t.id))
   }
@@ -1268,7 +1278,7 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
       const raw = s.tabs.some((t) => t.id === id)
         ? s.tabs.map((t) => (t.id === id ? { ...t, fileLine: line, fileRoot: root ?? t.fileRoot, ...(cid ? { chatId: cid, wsKey } : {}) } : t))
         : [...s.tabs, entry]
-      const tabs = capTabs(raw)
+      const tabs = capTabs(raw, id)
       const lastActiveByChat = cid ? { ...s.lastActiveByChat, [cid]: id } : s.lastActiveByChat
       const next = { tabs, activeId: id, paneOpen: true, lastActiveByChat }
       // The panes paint ONLY tree leaves: without this the new tab stayed
@@ -1313,7 +1323,7 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
       const raw = s.tabs.some((t) => t.id === id)
         ? s.tabs.map((t) => (t.id === id ? { ...t, fileRoot: root ?? t.fileRoot, ...(cid ? { chatId: cid, wsKey } : {}) } : t))
         : [...s.tabs, entry]
-      const tabs = capTabs(raw)
+      const tabs = capTabs(raw, id)
       const lastActiveByChat = cid ? { ...s.lastActiveByChat, [cid]: id } : s.lastActiveByChat
       const next = { tabs, activeId: id, paneOpen: true, lastActiveByChat }
       const revealed = revealViewerTab(s.viewerTree, id, s.focusedViewerId, new Set(tabs.map((t) => t.id)))

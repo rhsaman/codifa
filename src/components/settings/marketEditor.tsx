@@ -4,6 +4,8 @@ import { forgetPluginCommands, invalidateAvailableSkills, invalidateSkillsList }
 import { DEFAULT_MARKETPLACES, useStore } from '../../lib/store'
 import { moveAt, useDragReorder } from '../../lib/useDragReorder'
 import { useInfiniteGrid } from '../../lib/useInfiniteGrid'
+import { downloadPluginBundle, uploadPluginBundle } from '../../lib/webTransfers'
+import { isWebMode } from '../../lib/webBridge'
 import type { MarketplaceSource, PluginInfo, SearchPluginConfig, SearchPluginKind } from '../../types'
 import { PluginDetail } from '../PluginDetail'
 import { CSSProperties, useCallback, useEffect, useReducer, useRef, useState } from 'react'
@@ -546,6 +548,7 @@ export function PluginBundleEditor() {
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [pluginFilter, setPluginFilter] = useState('')
+  const uploadRef = useRef<HTMLInputElement>(null)
   // The one skill knob that is NOT per bundle: how much of the whole catalog
   // rides in every prompt. It sits ABOVE the grid because it scales the whole
   // page's content, not any one bundle.
@@ -650,6 +653,24 @@ export function PluginBundleEditor() {
     window.dispatchEvent(new CustomEvent('coder:plugins-changed'))
   }
 
+  const onUploadBundle = async (file?: File) => {
+    if (!file) return
+    setBusy('upload')
+    setError('')
+    try {
+      await uploadPluginBundle(file)
+      await refresh()
+      invalidateSkillsList()
+      invalidateAvailableSkills()
+      window.dispatchEvent(new CustomEvent('coder:plugins-changed'))
+    } catch (err) {
+      setError((err as Error).message || String(err))
+    } finally {
+      setBusy('')
+      if (uploadRef.current) uploadRef.current.value = ''
+    }
+  }
+
   return (
     <div className="field">
       <div className="field-head">
@@ -657,6 +678,20 @@ export function PluginBundleEditor() {
           Plugins
           {plugins !== null ? <span className="pm-count">{plugins.length}</span> : null}
         </label>
+        {isWebMode() && (
+          <>
+            <input
+              ref={uploadRef}
+              type="file"
+              accept=".zip,application/zip"
+              hidden
+              onChange={(event) => void onUploadBundle(event.target.files?.[0])}
+            />
+            <button className="btn tiny secondary" onClick={() => uploadRef.current?.click()} disabled={busy === 'upload'}>
+              {busy === 'upload' ? 'Installing…' : 'Install from file…'}
+            </button>
+          </>
+        )}
         <button className="btn tiny" onClick={() => void refresh()} disabled={busy !== ''}>
           Refresh
         </button>
@@ -791,6 +826,11 @@ export function PluginBundleEditor() {
                 </span>
               </button>
               <div className="pm-card-actions">
+                {isWebMode() && (
+                  <button className="btn tiny secondary" onClick={() => void downloadPluginBundle(p.slug).catch((err) => setError((err as Error).message || String(err)))}>
+                    Download
+                  </button>
+                )}
                 {p.source_repo ? (
                   <button
                     className="btn tiny secondary"

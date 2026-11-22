@@ -123,6 +123,12 @@ export function TelegramPanel() {
     setError('')
     try {
       const legacy = bots.length === 1 && bots[0].id === 'main' ? bots[0] : null
+      // The entry id of the bot being saved: the pairing code below must be
+      // delivered through THIS bot, not whichever one happens to be first in
+      // the list. Without it a freshly added Telegram bot produced a Bale
+      // deep link (and named the Bale bot) whenever a Bale bot was already
+      // enabled, so the code never reached the bot the user was looking at.
+      const newId = `bot-${Date.now().toString(36)}`
       patchBots([
         ...bots.filter(
           (b) =>
@@ -132,27 +138,38 @@ export function TelegramPanel() {
             ),
         ),
         {
-          id: `bot-${Date.now().toString(36)}`,
+          id: newId,
           platform,
           token,
           enabled: true,
           username: tested.username || undefined,
+          // The bot belongs to the desk selected above, so its chats always
+          // land in THAT user's sidebar. Every desk may add its own bots, on
+          // one platform or on both at the same time — they all poll in
+          // parallel and each answers its own owner.
+          owner: pairTarget || undefined,
         },
       ])
+      setCodeBotId(newId)
       setAdding(null)
       setTokenInput('')
       setShowToken(false)
       setTested(null)
       // Flush the debounced persist BEFORE apply: the worker must read the
       // new token from settings.json or the code would go to a bot nobody
-      // polls yet.
-      await useStore.getState().persist()
+      // polls yet. `persist()` returns void — it fires an async write and
+      // resolves nothing — so awaiting it used to return at once and the
+      // pairing code below was minted against the OLD bot list: the panel had
+      // just added @karinoai_bot and the link still named healersupport_bot.
+      // `flushNow()` is the write that actually completes.
+      await useStore.getState().flushNow()
       await window.coder.telegramApply()
       await refresh()
       // Straight into the phone link — the code is the point; "save" alone
-      // must never read as done.
+      // must never read as done. The bot entry is named explicitly so the
+      // deep link opens THIS bot even when the platform already had another.
       setBusy('code')
-      setCode(await window.coder.telegramCreateCode(pairTarget || null, platform))
+      setCode(await window.coder.telegramCreateCode(pairTarget || null, platform, newId))
     } catch (e) {
       setError(String(e))
     } finally {
@@ -209,7 +226,11 @@ export function TelegramPanel() {
     setError('')
     setLinkedNotice('')
     try {
-      setCode(await window.coder.telegramCreateCode(pairTarget || null, codeBot?.platform))
+      // The chosen bot's id rides along: with two bots on one platform the
+      // link must open the one selected above, not the first saved entry.
+      setCode(
+        await window.coder.telegramCreateCode(pairTarget || null, codeBot?.platform, codeBot?.id),
+      )
       setCodeAt(Date.now())
     } catch (e) {
       setError(String(e))
@@ -393,8 +414,9 @@ export function TelegramPanel() {
                   </>
                 ) : (
                   <>
-                    In Bale open its <b>Bot Father</b>, create a bot, and copy the token. The token
-                    is stored encrypted.
+                    In Bale open <b>its own</b> bot father, create a bot, and copy the token it
+                    gives you. Telegram's <b>@BotFather</b> token does not work here — Bale
+                    answers it with “Not Found”. The token is stored encrypted.
                   </>
                 )}
               </div>

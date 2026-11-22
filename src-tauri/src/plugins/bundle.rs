@@ -106,6 +106,66 @@ pub fn plugin_detail(root: &Path, slug: &str) -> Result<Value, String> {
     Ok(plugin_view(root, slug))
 }
 
+/// Export one installed plugin as a portable zip bundle, preserving its on-disk
+/// layout and rejecting symlinks or paths outside the plugin directory.
+pub fn export_plugin_bundle(root: &Path, slug: &str) -> Result<Vec<u8>, String> {
+    if !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || slug.is_empty() {
+        return Err("invalid plugin slug".into());
+    }
+    let dir = crate::plugins::plugin_dir_pub(root, slug);
+    if !dir.join(MANIFEST).is_file() {
+        return Err(format!("plugin not found: {slug}"));
+    }
+    let mut files = Vec::new();
+    collect_bundle_files(&dir, &dir, &mut files)?;
+    let cursor = std::io::Cursor::new(Vec::new());
+    let mut archive = zip::ZipWriter::new(cursor);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut total_bytes = 0u64;
+    for (relative, file_path) in files {
+        total_bytes = total_bytes.saturating_add(fs::metadata(&file_path).map_err(|e| e.to_string())?.len());
+        if total_bytes > 256 * 1024 * 1024 {
+            return Err("plugin bundle exceeds export size limit".into());
+        }
+        archive
+            .start_file(relative, options)
+            .map_err(|e| format!("cannot create plugin archive: {e}"))?;
+        let mut file = fs::File::open(&file_path).map_err(|e| e.to_string())?;
+        std::io::copy(&mut file, &mut archive).map_err(|e| e.to_string())?;
+    }
+    archive
+        .finish()
+        .map(|cursor| cursor.into_inner())
+        .map_err(|e| format!("cannot finish plugin archive: {e}"))
+}
+
+fn collect_bundle_files(
+    base: &Path,
+    current: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    for entry in fs::read_dir(current).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!("plugin bundle contains a symlink: {}", path.display()));
+        }
+        if metadata.is_dir() {
+            collect_bundle_files(base, &path, files)?;
+        } else if metadata.is_file() {
+            let relative = path.strip_prefix(base).map_err(|e| e.to_string())?;
+            if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                return Err("plugin archive contains an unsafe path".into());
+            }
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            files.push((relative, path));
+        }
+    }
+    Ok(())
+}
+
 /// Create a plugin. Fails on an existing slug so an accidental create can never
 /// overwrite a bundle the user already has (that is `update_plugin`'s job).
 ///

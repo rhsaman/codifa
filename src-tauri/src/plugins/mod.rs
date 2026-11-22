@@ -87,6 +87,12 @@ pub const DEFAULT_SCRIPT_LANGUAGE: &str = "rust";
 pub const SCRIPT_LANGUAGES: [&str; 4] = ["rust", "python", "node", "bash"];
 /// Cap on the scripts one bundle may hold.
 pub(crate) const MAX_SCRIPTS: usize = 20;
+
+/// Upload limits for a browser-installed bundle archive: the request body is
+/// capped by the web layer, and these bound what the archive may expand to.
+const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 20_000;
 /// A plugin script has NO time budget: not a default, not a cap. The wait is
 /// whatever the script needs, and only the caller's own `timeout` (when it
 /// names one) can bound it.
@@ -1340,6 +1346,72 @@ use store::*;
 // Public re-exports reproduce the original plugins surface.
 #[allow(unused_imports)] // some items are only referenced under cfg(test)
 pub use bundle::*;
+
+/// Install a browser-uploaded portable plugin archive after validating its root manifest.
+pub fn install_uploaded_bundle(root: &Path, bytes: &[u8]) -> Result<Value, String> {
+    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+        return Err("plugin archive exceeds upload size limit".into());
+    }
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("invalid plugin zip: {e}"))?;
+    // The manifest entry borrows `archive` mutably, so its handle must be
+    // dropped before the unpack loop below borrows the archive again.
+    let manifest: Value = {
+        let mut manifest_file = archive.by_name("plugin.json")
+            .map_err(|_| "plugin archive must contain plugin.json at its root".to_string())?;
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut manifest_file, &mut text)
+            .map_err(|e| format!("cannot read plugin manifest: {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("invalid plugin manifest: {e}"))?
+    };
+    let name = manifest.get("name").and_then(Value::as_str).unwrap_or("").trim();
+    if name.is_empty() { return Err("plugin manifest is missing a name".into()); }
+    let slug = plugin_ref(&json!({"name": name, "slug": manifest.get("slug").and_then(Value::as_str).unwrap_or(name)}));
+    if plugin_detail(root, &slug).is_ok() { return Err(format!("plugin already installed: {slug}")); }
+    let base = plugins_dir(root);
+    fs::create_dir_all(&base).map_err(|e| format!("cannot create plugins directory: {e}"))?;
+    let staging = base.join(format!(".upload-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&staging).map_err(|e| format!("cannot stage plugin archive: {e}"))?;
+    let install_result = (|| {
+        let mut total_unpacked = 0u64;
+        let mut unpacked_bytes = 0u64;
+        if archive.len() > MAX_ENTRIES {
+            return Err(format!("plugin archive has {} entries — more than the {MAX_ENTRIES} an install accepts", archive.len()));
+        }
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+            let Some(relative) = entry.enclosed_name() else { return Err("plugin archive contains an unsafe path".to_string()); };
+            if relative.as_os_str().is_empty() { continue; }
+            if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) {
+                return Err("plugin archive contains an unsafe path".into());
+            }
+            if entry.size() > MAX_ENTRY_BYTES { return Err("plugin archive contains an oversized entry".into()); }
+            total_unpacked = total_unpacked.saturating_add(entry.size());
+            if total_unpacked > MAX_UPLOAD_BYTES { return Err("plugin archive expands beyond size limit".into()); }
+            let output = staging.join(&relative);
+            if entry.is_dir() { fs::create_dir_all(&output).map_err(|e| e.to_string())?; continue; }
+            if let Some(parent) = output.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&output).map_err(|e| e.to_string())?;
+            // `entry.size()` is only the header's claim; cap the bytes actually
+            // written so a lying header cannot outgrow the limit.
+            let copied = std::io::copy(
+                &mut std::io::Read::take(&mut entry, MAX_ENTRY_BYTES + 1),
+                &mut file,
+            )
+            .map_err(|e| e.to_string())?;
+            if copied > MAX_ENTRY_BYTES { return Err("plugin archive contains an oversized entry".into()); }
+            unpacked_bytes = unpacked_bytes.saturating_add(copied);
+            if unpacked_bytes > MAX_UPLOAD_BYTES { return Err("plugin archive expands beyond size limit".into()); }
+        }
+        let staged_manifest = staging.join(MANIFEST);
+        if !staged_manifest.is_file() { return Err("plugin archive must contain plugin.json at its root".into()); }
+        let target = plugin_dir(root, &slug);
+        fs::rename(&staging, &target).map_err(|e| format!("cannot install plugin: {e}"))?;
+        plugin_detail(root, &slug)
+    })();
+    if staging.exists() { let _ = fs::remove_dir_all(&staging); }
+    install_result
+}
 #[allow(unused_imports)] // some items are only referenced under cfg(test)
 pub use install::*;
 pub use scripts::run_plugin_script;

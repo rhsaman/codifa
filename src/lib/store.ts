@@ -1246,8 +1246,13 @@ interface State {
   persist: () => void
   /** Force an immediate full-state write to the sidecar (clears any pending
    *  debounced persist). Used on app close so a scroll position / UI state
-   *  updated right before quitting is never lost to a timer. */
-  flushNow: () => void
+   *  updated right before quitting is never lost to a timer.
+   *
+   *  Returns the write's promise: a caller that must guarantee the change is
+   *  on disk BEFORE doing something else (minting a bot pairing code, which
+   *  reads settings.json from Rust) has to await it. Returning `void` made
+   *  such an await resolve instantly, and the follow-up read saw stale data. */
+  flushNow: () => Promise<unknown>
 
   setProviderConfig: (patch: Partial<ProviderConfig>) => void
   updateProvider: (id: string, patch: Partial<ProviderConfig>) => void
@@ -3512,7 +3517,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   flushNow: () => {
-    flushPendingPersist()
+    return flushPendingPersist()
   },
 
   setProviderConfig: (patch) => {

@@ -4425,13 +4425,21 @@
         // same-tool searches — all of it batchable the moment the second search
         // was foreseeable); `glob` joins for the same execution semantics (it
         // runs in the concurrent batch phase, so the wording stays truthful).
-        for name in [
-            "read", "grep", "glob", "fetch_url", "find_symbol", "lsp_symbols",
-        ] {
+        // `fetch_url` is NOT in this group: it is not a `batch_search` op, so
+        // telling it to join the composer named a call the executor refuses.
+        for name in ["read", "grep", "glob", "find_symbol", "lsp_symbols"] {
             let hint = single_call_hint("agent", &one(name), 1, root)
                 .unwrap_or_else(|| panic!("{name} has no hint"));
             assert!(hint.contains("CONCURRENTLY"), "{name}: {hint}");
         }
+        // A lone fetch names the argument that actually combines fetches.
+        let fetch = single_call_hint("agent", &one("fetch_url"), 1, root)
+            .unwrap_or_else(|| panic!("fetch_url has no hint"));
+        assert!(fetch.contains("urls:["), "fetch_url: {fetch}");
+        assert!(
+            !fetch.contains("CONCURRENTLY"),
+            "fetch_url cannot ride batch_search: {fetch}"
+        );
         // Interactive / whole-state tools legitimately stand alone: hinting at
         // them would push the model to fire a second blocking question or a
         // second full checklist rewrite in one step, so they stay silent.
@@ -4736,6 +4744,25 @@
         // Escalates off the streak instead of repeating itself.
         let later = single_call_hint("agent", &read, 4, root).expect("must speak");
         assert!(later.contains("4 rounds in a row"), "{later}");
+    }
+
+    #[test]
+    fn a_lone_fetch_url_is_told_about_urls_not_about_batch_search() {
+        // `fetch_url` is refused inside `batch_search` (it is not in
+        // `BATCH_TOOLS`), so the generic read-only wording sent the model to a
+        // composer that cannot carry a fetch. Traced: 12 of 24 lone fetch rounds
+        // were followed by another lone fetch — the `urls:[…]` shape.
+        let root = env!("CARGO_MANIFEST_DIR");
+        let one_url = vec![("c1".to_string(), "fetch_url".to_string(), "{}".to_string())];
+        let first = single_call_hint("agent", &one_url, 1, root).expect("must speak");
+        assert!(first.contains("urls:["), "{first}");
+        assert!(
+            !first.contains("CONCURRENTLY"),
+            "fetch_url cannot ride batch_search: {first}"
+        );
+        let later = single_call_hint("agent", &one_url, 4, root).expect("must speak");
+        assert!(later.contains("4 rounds in a row"), "{later}");
+        assert!(later.contains("urls:["), "{later}");
         // The wording must never promise ordering for a read. A MUTATING command
         // is a build/test round: it still grows the streak and still gets told
         // about `commands:[…]`, because whether two commands need each other's
@@ -11942,23 +11969,25 @@ done
     }
 
     #[test]
-    fn only_the_writable_intent_modes_inline_the_coding_rules() {
+    fn every_code_mode_inlines_the_coding_rules() {
         // The generic coding rules are a prompt ASSET (`src-tauri/prompts/
         // coding-rules.md`), not a skill: a skill only applied when the model
         // chose to spend a `load_plugin` call, and a rule that is never read is
         // not a rule.
         //
-        // They belong to the modes that can ACT on them — `build` writes
-        // directly, `plan` writes the change it describes — and not to
-        // `ask`/`chat`, where the reply is an answer and the rules were billed
-        // in full for a turn that could not act on a single line. Measured on
-        // the rule asset: ~1.6K chars of prompt per read-only ask turn, all of
-        // it dead weight.
+        // They belong to every mode of a CODE turn. `build` writes directly and
+        // `plan` writes the change it describes; `ask` DESCRIBES the change for
+        // the user to apply in Build mode, so a proposal that hard-codes a path
+        // or appends a concern to a 2000-line file is exactly the failure these
+        // rules exist to prevent. A `chat` turn carries none of them (pinned by
+        // `a_chat_persona_carries_no_coding_rules_in_any_mode`).
         //
         // Match the rule BLOCK's own header, not the bare phrase "CODING
         // RULES": the display-only showcase in `appstate` mentions the phrase
         // in every mode, so a bare-phrase check would pass on the label alone.
         const HEADER: &str = "CODING RULES — apply to every write, edit and review:";
+        // Ask proposes instead of writing, so it carries its own header.
+        const ASK_HEADER: &str = "CODING RULES — apply to any code you DESCRIBE or PROPOSE here";
         let root = "/tmp/x";
         let build = default_system_prompt_plain("code", "build", root);
         for mode in ["build", "plan"] {
@@ -11972,22 +12001,31 @@ done
                 "{mode} must inline the real rule body, not a bare header"
             );
         }
-        // Only the modes this function actually serves. `chat`/`reader` are a
-        // different prompt entirely (`req.system_prompt` is non-empty for
-        // them), so asserting on them here would test code that never runs.
-        for mode in ["ask"] {
-            let p = default_system_prompt_plain("code", mode, root);
-            assert!(
-                !p.contains(HEADER),
-                "{mode} is read-only — it must not be billed the coding rules"
-            );
-            // …and not the rule BODY either: the header alone could be dropped
-            // while the ~1.6K chars of rules still rode along.
-            assert!(
-                !p.contains("Smallest correct change"),
-                "{mode} is read-only — it must not be billed the rule body"
-            );
-        }
+        // Ask keeps the rule BODY under its own header, so a proposal is written
+        // to the same standard as the edit it describes.
+        let ask = default_system_prompt_plain("code", "ask", root);
+        assert!(
+            ask.contains(ASK_HEADER),
+            "ask proposes the change — it must carry the coding rules"
+        );
+        assert!(
+            ask.contains("Smallest correct change") && ask.contains("Never hard-code"),
+            "ask must inline the real rule body, not a bare header"
+        );
+        assert!(
+            !ask.contains(HEADER),
+            "ask does not write here — it must not claim the write/edit header"
+        );
+        // Brevity must stay FIRST: the 4.3K-char rule body after the "2-4 short
+        // lines" rule keeps that rule in front of the model's attention, while
+        // the same body BEFORE it buried the instruction and brought back the
+        // long audit replies `code_ask_rule` was written to kill.
+        let brevity = ask.find("2-4 short lines").expect("ask keeps its brevity rule");
+        let rules = ask.find(ASK_HEADER).expect("ask carries the rules");
+        assert!(
+            brevity < rules,
+            "the brevity rule must precede the coding rules in ask"
+        );
         // The rules live in the volatile TAIL (`mode_rule`), so the cached BODY
         // must stay byte-identical between a writable and a read-only turn.
         // Otherwise every Build<->Ask switch would re-bill the whole prefix.

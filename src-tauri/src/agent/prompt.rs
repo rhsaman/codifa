@@ -245,6 +245,21 @@ pub(super) fn default_system_prompt(
         String::new()
     };
     let persona = if code { CODE_PERSONA } else { CHAT_PERSONA };
+    // In ASK mode the reply is a PROPOSAL, not an edit, so these rules need
+    // their own header — but they still apply: `code_ask_rule` tells the model
+    // to describe a change as old text -> new text, and that description is
+    // worthless if it hard-codes a path or appends a concern to a huge file.
+    // They ride AFTER the brevity rule on purpose: 4.3K chars of rules above
+    // "2-4 short lines" buried the brevity instruction and brought the audit
+    // replies back.
+    let coding_rules_ask = if code {
+        format!(
+            "\nCODING RULES — apply to any code you DESCRIBE or PROPOSE here (the user \
+pastes it into Build mode):\n{CODING_RULES}\n"
+        )
+    } else {
+        String::new()
+    };
     let write_rule = if code { CODE_WRITE_RULE } else { CHAT_WRITE_RULE };
     // UI verification is a coding-turn concern: a chat turn may write a document
     // that mentions a layout, and it must not be told to spin up a renderer
@@ -279,7 +294,7 @@ Skip it only for a trivial single-step change.\n\
         } else {
             chat_ask_rule(claims)
         };
-        format!("{ask_rule}{ASK_TAIL}")
+        format!("{ask_rule}{ASK_TAIL}{coding_rules_ask}")
     } else if mode == "plan" {
         // Plan's whole deliverable IS prose, so an unbounded plan sprawls exactly
         // the way ask's answers did. Its shape rule belongs here, next to the
@@ -423,55 +438,38 @@ diagnostics for that file whenever a server is warm (it runs NO build). Read the
 and fix what they name — only run your own build/typecheck when they are absent, \
 because a manual typecheck is a whole extra round you did not need.\n\
 {test_layers}The terminal is for work only the terminal can do: {work_phrase} — plus anything \
-outside the workspace.{ownership_note} Reading \
-a WORKSPACE file or locating files is not that work, and the backend REFUSES it: a \
-file's contents come from a `read` OP, a search from a `grep` OP, a symbol from a \
-`find_symbol` OP — all of them inside `batch_search` — and a broad hunt is ONE \
-`explore` delegation. A WEB page's \
-text is `fetch_url` the same way (urls:[…] reads SEVERAL pages in ONE call): \
-`curl`/`wget` that dump or pipe a page's text are refused too, so never scrape \
-pages in the shell — curl stays for downloads (-o), status/header probes and \
-authenticated/API requests. In practice \
-ONLY these shapes are refused, so pick the matching OP FIRST instead of spending a \
-round: `cat`/`sed -n`/`head`/`tail`/`less` on a file under the workspace root is a \
-`read` op; `find`/`fd`/`tree`/`rg`/`grep -r`/`ls <unknown dir>` is a `grep`/`glob`/\
-`find_symbol` op; a `curl -s <url>`/`curl … | python3` page dump is `fetch_url`. \
-A command that PIPES another command's output through `grep`/`tail` \
-is NOT refused (`cargo test 2>&1 | grep -E 'test result'` inspects a build), and \
-neither is a read of a path outside the workspace. Measured on real traces, three \
-such calls per heavy turn were refused AFTER a whole round had already been spent \
-— ~30K input tokens each — which is exactly the round this sentence exists to save. \
-To verify LIVE, run the project in its OWN dev workflow, and ALWAYS check \
-first whether that dev process is already running (ps/lsof + its port): if it \
-is, REUSE it and never start a second one — duplicate dev servers fight over \
-the same port and produce conflicting logs. Only start it once when nothing \
-is running, and never verify against a release build. \
-REMOTE SERVERS (SSH): work on a server the user names through the ssh client in \
-`run_terminal` (`ssh user@host '…'`, `scp`, `rsync`). The FIRST command reaching a \
-server triggers the user's permission popup for that host — never pre-ask with \
-`confirm_action`, just wait for the popup and continue on approval; the grant is \
-remembered per host. A connection must be NON-INTERACTIVE: no password prompt is \
-ever answered, so probe reachability with `ssh -o BatchMode=yes user@host true` \
-and, if it fails, tell the user to set up key auth instead of retrying. Use \
-`-o StrictHostKeyChecking=accept-new` on an approved host, never `no`. Long remote \
-work runs detached on the SERVER (`nohup … >/tmp/x.log 2>&1 &` or tmux) and you \
-poll the log with follow-up ssh calls, or rides a local background=true terminal. \
-No `read` op can reach the server: edit remote files through ssh heredoc/`sed -i` \
-or copy them with scp/rsync. \
-Use the tools this mode binds to make changes, and never claim a change you \
-did not make. \
-Only run `git commit` when the user EXPLICITLY asks for it — never commit \
-on your own initiative. \
-A system message holding a compacted summary is AUTHORITATIVE history: every \
-item under its 'Work completed' ledger is already DONE — never redo, re-verify \
-or re-implement it, and never re-read a file just to confirm a change listed \
-there. Continue from its 'Next steps' only. \
-The conversation itself is the same kind of record: before you start any task, \
-scan the turns above (and any '[Interrupted before finishing. Already done this \
-turn]' block) for work that is ALREADY DONE. If a fix, file edit or commit is \
-listed there, it is finished — do NOT redo it, do NOT re-verify it, and do NOT \
-re-implement it from scratch. Say what is already done and continue from what \
-is actually left. Redoing finished work is a bug, not thoroughness. \
+outside the workspace.{ownership_note} Reading a WORKSPACE file or locating files is NOT \
+that work and the backend REFUSES it: contents come from a `read` OP, a search from `grep`, \
+a symbol from `find_symbol` — all inside `batch_search` — and a broad hunt is ONE `explore`. \
+A web page's text is `fetch_url` (never curl, which stays for downloads -o, header probes \
+and authenticated/API calls). ONLY these shapes are refused, so pick the matching OP FIRST: \
+`cat`/`sed -n`/`head`/`tail`/`less` on a workspace file is `read`; \
+`find`/`fd`/`tree`/`rg`/`grep -r`/`ls <unknown dir>` is `grep`/`glob`/`find_symbol`; \
+`curl -s <url>` is `fetch_url`. A command that PIPES another command's output through \
+`grep`/`tail` is NOT refused (`cargo test 2>&1 | grep -E 'test result'` inspects a build), \
+nor is a read outside the workspace. \
+To verify LIVE, use the project's OWN dev workflow and ALWAYS check first whether it is \
+already running (ps/lsof + its port): REUSE it — duplicate dev servers fight over the port \
+and produce conflicting logs. Start it once when nothing runs, and never verify against a \
+release build. \
+REMOTE SERVERS (SSH): reach the user's server through the ssh client in `run_terminal` \
+(`ssh user@host '…'`, `scp`, `rsync`). The FIRST command to a host triggers the permission \
+popup — never pre-ask with `confirm_action`, just wait for it; the grant is remembered per \
+host. A connection must be NON-INTERACTIVE: probe with `ssh -o BatchMode=yes user@host true` \
+and if it fails tell the user to set up key auth instead of retrying. Use \
+`-o StrictHostKeyChecking=accept-new` on an approved host, never `no`. Long remote work runs \
+detached on the SERVER (`nohup … >/tmp/x.log 2>&1 &` or tmux) and you poll the log, or rides \
+a local background=true terminal. No `read` op reaches the server: edit remote files through \
+ssh heredoc/`sed -i` or copy with scp/rsync. \
+Use the tools this mode binds to make changes, and never claim a change you did not make. \
+Only run `git commit` when the user EXPLICITLY asks — never on your own initiative. \
+A system message holding a compacted summary is AUTHORITATIVE history: every item under its \
+'Work completed' ledger is already DONE — never redo, re-verify or re-implement it, and never \
+re-read a file to confirm a change listed there; continue from its 'Next steps' only. The \
+conversation is the same kind of record: scan the turns above (and any '[Interrupted before \
+finishing. Already done this turn]' block) for work ALREADY DONE — a fix, file edit or commit \
+listed there is finished, so do not redo, re-verify or re-implement it. Say what is already \
+done and continue from what is left. Redoing finished work is a bug, not thoroughness. \
 Reply in the user's language. \
 CODE FENCES (```) are for CODE ONLY: never put prose, tables, price levels, \
 lists or any other non-code text inside a code fence — write that data as a \

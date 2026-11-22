@@ -28,7 +28,10 @@ import type {
 } from '../types/coderApi'
 import type { LocalModelEntry, LocalModelsStatus } from '../types/localModels'
 
-const ORIGIN = window.location.origin
+// SSR/test harnesses provide a bare `window` with no `location`: read the
+// origin defensively so importing this module never throws.
+const ORIGIN =
+  typeof window === 'undefined' || !window.location ? '' : window.location.origin
 
 /** One round-trip to the server command dispatcher. Throws like invoke does. */
 async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -280,12 +283,21 @@ const bridge: CoderApi = {
       name: string
       id: number | null
     }>,
-  telegramCreateCode: (targetUser?: string | null, platform?: 'telegram' | 'bale') =>
-    call('telegram_create_code', { targetUser: targetUser ?? null, platform: platform ?? null }) as Promise<{
-      code: string
-      url: string
-      username: string
-    }>,
+  telegramCreateCode: (targetUser?: string | null, platform?: 'telegram' | 'bale', botId?: string) => {
+    const q = new URLSearchParams()
+    if (platform) q.set('platform', platform)
+    if (targetUser) q.set('user', targetUser)
+    if (botId) q.set('bot', botId)
+    const qs = q.toString()
+    return fetch(`${ORIGIN}/telegram/code${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    }).then((res) => {
+      if (!res.ok) throw new Error(`telegram code: HTTP ${res.status}`)
+      return res.json() as Promise<{ code: string; url: string; username: string }>
+    })
+  },
   telegramUnlink: (userId: string) => call('telegram_unlink', { userId }),
   socialStatus: () =>
     call('social_status') as Promise<{
@@ -547,5 +559,5 @@ export function installWebBridge(): boolean {
 
 /** True when this page is served by a codifa server (not the Tauri shell). */
 export function isWebMode(): boolean {
-  return (window as unknown as { coder?: unknown }).coder === bridge
+  return typeof window !== 'undefined' && (window as unknown as { coder?: unknown }).coder === bridge
 }

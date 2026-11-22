@@ -22,6 +22,10 @@ pub mod platform;
 pub mod slash;
 pub mod turn;
 
+#[cfg(test)]
+#[path = "link_code_tests.rs"]
+mod link_code_tests;
+
 use platform::Platform;
 
 use serde_json::{json, Value};
@@ -333,6 +337,142 @@ pub(crate) fn bot_api_base(bot: &Value) -> String {
         })
 }
 
+/// Verify one bot token against ITS platform and report the bot's identity.
+///
+/// Shared by the Tauri command and the `codifa serve` route so the two surfaces
+/// cannot drift. The transport matches the poller's: Bale dials direct, Telegram
+/// keeps the global proxy — a token that verifies here therefore also polls.
+///
+/// A mismatch is the commonest failure by far: the Bot API answers `Not Found`
+/// for a Telegram token asked at `tapi.bale.ai` (and `Unauthorized` for the
+/// reverse), which reads like a broken app instead of a token from the wrong
+/// messenger — so `explain_token_failure` names the cause.
+pub async fn verify_token(
+    token: &str,
+    platform: Option<&str>,
+    api_base: Option<&str>,
+) -> Result<Value, String> {
+    let p = platform::Platform::parse(platform.unwrap_or(""));
+    let base = api_base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| p.default_api_base().to_string());
+    let api = if p == platform::Platform::Bale {
+        api::Api::direct(token, &base)
+    } else {
+        api::Api::new(token, &base)
+    };
+    let me = api
+        .get_me()
+        .await
+        .map_err(|e| explain_token_failure(p, &e))?;
+    Ok(json!({
+        "ok": true,
+        "platform": p.as_str(),
+        "username": me.get("username").and_then(Value::as_str).unwrap_or_default(),
+        "name": me.get("first_name").and_then(Value::as_str).unwrap_or_default(),
+        "id": me.get("id").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+/// Turn a "this host does not know the token" answer into an actionable one.
+///
+/// Every other Bot API error (a dead network, a 5xx) is passed through as-is:
+/// only the two codes meaning "unknown token" can be a wrong-platform mistake.
+fn explain_token_failure(platform: platform::Platform, err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if !(lower.contains("not found") || lower.contains("unauthorized")) {
+        return err.to_string();
+    }
+    let (here, other) = match platform {
+        platform::Platform::Telegram => ("Telegram", "Bale"),
+        platform::Platform::Bale => ("Bale", "Telegram"),
+    };
+    format!(
+        "{err} — {here} does not recognise this token, so it was probably created on \
+         {other}. The platform field is set to {here}: open {here}'s own bot father and \
+         paste a token made there (or pick {other} above and reuse this one)."
+    )
+}
+
+/// Mint a pairing code and the deep link for ONE platform's bot.
+///
+/// Shared by the Tauri command and the `codifa serve` route so the two cannot
+/// drift — they did: the route ignored the requested platform entirely and
+/// minted a `t.me`/`ble.ir` link for whichever bot happened to be saved first,
+/// so adding a Telegram bot produced a Bale link (and vice versa).
+///
+/// The link must name a bot that actually LIVES on `platform`. Falling back to
+/// the legacy block-level `botUsername` handed users a link to the WRONG bot:
+/// that field kept an old Bale username after the bot itself moved into the bot
+/// list, so a Telegram code opened a Bale bot, the code never arrived at the
+/// bot being set up, and every message answered "not connected". An unmatched
+/// platform is an explicit, actionable error instead.
+///
+/// `bot_id` pins the EXACT saved entry when the caller knows it (the panel does:
+/// it just added that bot). Without it, two enabled bots on one platform always
+/// produced a link naming the first one — the user added @karinoai_bot and got
+/// a healersupport_bot link, so the code went to a bot they were not looking at.
+pub(crate) fn create_link_code(
+    data_root: &Path,
+    target_user: Option<&str>,
+    platform: platform::Platform,
+    bot_id: Option<&str>,
+) -> Result<Value, String> {
+    let bots = personal_bots(&config(data_root));
+    let wanted = bot_id.map(str::trim).filter(|s| !s.is_empty());
+    let username = bots
+        .iter()
+        .filter(|b| {
+            platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
+                == platform
+        })
+        .filter(|b| b.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .filter(|b| match wanted {
+            // A pinned entry is matched by id; when the id is not found the
+            // filter falls through to "any on this platform" rather than
+            // failing — a stale panel id must never block pairing entirely.
+            Some(id) => b.get("id").and_then(Value::as_str) == Some(id),
+            None => true,
+        })
+        .filter_map(|b| b.get("username").and_then(Value::as_str))
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+        .map(String::from);
+    // The pinned id may not exist (an older panel, a bot removed meanwhile):
+    // fall back to the first enabled bot of the platform instead of erroring.
+    let username = match username {
+        Some(name) => Some(name),
+        None if wanted.is_some() => bots
+            .iter()
+            .filter(|b| {
+                platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
+                    == platform
+            })
+            .filter(|b| b.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+            .filter_map(|b| b.get("username").and_then(Value::as_str))
+            .map(str::trim)
+            .find(|name| !name.is_empty())
+            .map(String::from),
+        None => None,
+    };
+    let Some(username) = username else {
+        return Err(format!(
+            "No {} bot is saved with a username yet. Add its token under Settings → Bot first — \
+             the pairing link has to open a bot that lives on {}.",
+            platform.as_str(),
+            platform.as_str()
+        ));
+    };
+    let code = links::create_code(data_root, target_user)?;
+    Ok(json!({
+        "code": code,
+        "url": format!("https://{}/{username}?start={code}", platform.link_host()),
+        "username": username,
+    }))
+}
+
 /// One personal bot's long-poll loop — the former single-worker body,
 /// parameterized by its own token/endpoint. A personal bot is the owner's
 /// REMOTE CONTROL: it behaves exactly like a desktop turn and its chats land
@@ -347,6 +487,14 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
         return;
     }
     let api = Api::for_bot(&token, &bot_api_base(&bot), &bot);
+    // The desk that added THIS bot: every chat it answers lands there, so
+    // several users can each run their own bots (on one platform or on both).
+    let bot_owner = bot
+        .get("owner")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     // Offset lives only in memory: on restart the platform replays the last
     // day of updates, and re-answering an old message is worse than skipping
     // one. `get_updates` is asked to drop the backlog first.
@@ -412,8 +560,21 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
                     let task_data_root = data_root.clone();
                     let task_api = api.clone_handle();
                     let task_cfg = cfg.clone();
+                    let task_owner = bot_owner.clone();
+                    let upd_id = u.get("update_id").and_then(Value::as_i64).unwrap_or(0);
                     tokio::spawn(async move {
-                        handle_update(&task_data_root, &task_api, &task_cfg, u).await;
+                        // A panic in here used to vanish into a dropped JoinHandle:
+                        // Telegram had already ACKed the message (the phone shows
+                        // ✓✓), the bot never answered, and the log stayed silent —
+                        // indistinguishable from a dead worker. Catch it and say so.
+                        let outcome = tokio::spawn(async move {
+                            handle_update(&task_data_root, &task_api, &task_cfg, &task_owner, u)
+                                .await;
+                        })
+                        .await;
+                        if let Err(e) = outcome {
+                            eprintln!("[bot] update {upd_id} panicked: {e}");
+                        }
                     });
                 }
             }
@@ -468,7 +629,18 @@ async fn publish_menu(api: &Api, data_root: &Path, linked: &[i64]) -> Result<(),
 }
 
 /// Dispatch one update: either a button press or an incoming message.
-async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) {
+///
+/// `bot_owner` is the desk this bot ENTRY belongs to (its `owner` field, empty for
+/// older entries). It is what lets several users each run their own personal
+/// bots — on one platform or on both — and still have every chat land in their
+/// own sidebar instead of one shared desk.
+async fn handle_update(
+    data_root: &Path,
+    api: &Api,
+    cfg: &Value,
+    bot_owner: &str,
+    update: Value,
+) {
     if let Some(cb) = update.get("callback_query") {
         handle_callback(data_root, api, cb).await;
         return;
@@ -494,43 +666,86 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
         .to_string();
     let text = msg.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
 
-    // An unlinked account may only present a connection code.
-    if !links::is_linked(data_root, user_id) {
-        let candidate = text.trim().trim_start_matches('/');
-        let candidate = candidate.strip_prefix("start").unwrap_or(candidate).trim();
-        if !candidate.is_empty()
-            && links::consume_code(data_root, candidate, user_id, chat_id, &username)
-        {
-            let _ = api
-                .send_message(
-                    chat_id,
-                    "✅ حساب شما وصل شد.\n\nبرای شروع یک ورک‌اسپیس انتخاب کنید:\n/workspaces",
-                    None,
-                )
-                .await;
+    // A connection code is consumed whether or not this account is ALREADY
+    // linked: the code is what MOVES an existing account onto another desk
+    // (the panel promises "re-linking to a different user moves the existing
+    // bot chats over"). Consuming it only inside the unlinked branch silently
+    // threw away every re-link, so the account stayed on its old desk and the
+    // user saw nothing change. Checked first: `/start <code>` never reaches
+    // the slash menu, a plain message simply finds no matching code.
+    let candidate = text.trim().trim_start_matches('/');
+    let candidate = candidate.strip_prefix("start").unwrap_or(candidate).trim();
+    if !candidate.is_empty()
+        && links::consume_code(data_root, candidate, user_id, chat_id, &username)
+    {
+        // Tell the user the truth about what just happened: a fresh link and a
+        // move both land here, and "connected" alone would hide the move.
+        let moved = links::get(data_root, user_id)
+            .and_then(|l| l.get("user").and_then(Value::as_str).map(String::from))
+            .unwrap_or_default();
+        let body = if moved.is_empty() {
+            "✅ حساب شما وصل شد.\n\nبرای شروع یک ورک‌اسپیس انتخاب کنید:\n/workspaces"
+                .to_string()
         } else {
-            let _ = api
-                .send_message(
-                    chat_id,
-                    "🔒 این ربات به هیچ حسابی وصل نیست.\n\nاز تنظیمات برنامه (Settings → Telegram) یک کد اتصال بگیرید و همان را اینجا بفرستید.",
-                    None,
-                )
-                .await;
+            "✅ این حساب به حساب کاربری انتخاب‌شده وصل شد — چت‌های همین ربات الان در همان کاربر دیده می‌شوند.\n\n/workspaces"
+                .to_string()
+        };
+        if let Err(e) = api.send_message(chat_id, &body, None).await {
+            eprintln!("[bot] link confirmation to {chat_id} failed: {e}");
         }
         return;
     }
 
-    // WHICH desk is this account talking as? Legacy links (pre-user-model)
-    // backfill here: they resolve through the users table's binding or bind to
-    // a new user, so an old link never breaks across the update.
-    let desk = links::user_of(data_root, user_id, &username);
+    // An unlinked account may only present a connection code.
+    if !links::is_linked(data_root, user_id) {
+        if let Err(e) = api
+            .send_message(
+                chat_id,
+                "🔒 این رباتِ شخصی هنوز به حساب شما وصل نشده است.\n\nاین ربات برنامه را از راه دور کنترل می‌کند، پس یک بار باید وصل شود: Settings → تب Bot → یک کد اتصال بگیرید و همان را اینجا بفرستید.\n\nاگر این ربات را برای پاسخ دادن به مشتری‌ها اضافه کرده‌اید، جای آن تب Social است — ربات‌های پشتیبانی کد اتصال نمی‌خواهند.",
+                None,
+            )
+            .await
+        {
+            eprintln!("[bot] not-connected notice to {chat_id} failed: {e}");
+        }
+        return;
+    }
+
+    // WHICH desk is this account talking as? A bot entry that names its OWNER
+    // wins: several users may each run personal bots, and a bot's chats always
+    // belong to the desk that added it. Without this every bot on the install
+    // answered as whoever happened to be signed in. Older entries carry no
+    // owner, so the link/user-table resolution still applies to them.
+    let desk = if bot_owner.trim().is_empty() {
+        links::user_of(data_root, user_id, &username)
+    } else {
+        // Keep the LINK in sync with the bot that is answering, so a follow-up
+        // `/workspaces` (which resolves the desk from the link) stays on the
+        // same user instead of drifting back.
+        if links::get(data_root, user_id)
+            .and_then(|l| l.get("user").and_then(Value::as_str).map(String::from))
+            .as_deref()
+            != Some(bot_owner)
+        {
+            let _ = links::update(data_root, user_id, json!({ "user": bot_owner }));
+        }
+        bot_owner.to_string()
+    };
     let link = links::get(data_root, user_id).unwrap_or(Value::Null);
 
     if text.trim_start().starts_with('/') {
         let reply = slash::handle(data_root, user_id, &link, &text).await;
-        let _ = api
+        // NOT `let _ =`: a rejected send is the whole difference between "the
+        // bot is broken" and no answer. Telegram reads the message (the phone
+        // shows ✓✓) and this is where the reply dies — an unparseable HTML body,
+        // a 403 after the bot was blocked, a transport error. Swallowing it left
+        // the user staring at a silent bot with nothing in the log to explain it.
+        if let Err(e) = api
             .send_message(chat_id, &gates::clip(&reply.text), reply.keyboard)
-            .await;
+            .await
+        {
+            eprintln!("[bot] reply to /{} failed: {e}", first_word(&text));
+        }
         // A plugin's own `/<slug>` command carries a prompt: run it as a real
         // turn so the bundle actually does its job instead of only greeting.
         // A `/<plugin-slug>` entry also carries its bundle: the turn attaches
@@ -568,6 +783,16 @@ async fn handle_update(data_root: &Path, api: &Api, cfg: &Value, update: Value) 
         Vec::new(),
     )
     .await;
+}
+
+/// The command word of an incoming `/slash` message (`/workspaces` → `workspaces`),
+/// for a log line that names WHAT failed instead of dumping the whole body.
+fn first_word(text: &str) -> &str {
+    text.trim()
+        .trim_start_matches('/')
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
 }
 
 /// A plain message (text, photo, document or voice) becomes one agent turn.
@@ -1421,6 +1646,7 @@ pub fn status(data_root: &Path) -> Value {
                 "id": b.get("id").and_then(Value::as_str).unwrap_or("main"),
                 "platform": b.get("platform").and_then(Value::as_str).unwrap_or("telegram"),
                 "enabled": b.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                "owner": b.get("owner").and_then(Value::as_str).unwrap_or(""),
             })
         })
         .collect();

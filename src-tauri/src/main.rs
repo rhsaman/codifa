@@ -58,6 +58,7 @@ mod state;
 mod store;
 mod tools;
 mod webapi;
+mod webauth;
 mod webmode;
 
 use std::time::Duration;

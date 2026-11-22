@@ -69,6 +69,23 @@ impl Platform {
             Platform::Bale => "ble.ir",
         }
     }
+
+    /// Whether an entry that names NO proxy of its own dials through the global
+    /// `telegram.proxy`.
+    ///
+    /// Telegram is routinely throttled by domestic ISPs, so it rides the
+    /// proxy. Bale is a DOMESTIC service: a foreign exit node only adds a
+    /// failure (measured — `getUpdates: error sending request` on
+    /// tapi.bale.ai while the same token answered direct), so it dials direct.
+    /// An entry that names its own `apiBase` (a self-hosted Bot API clone) is
+    /// the exception: nothing proves that host is reachable from here, so it
+    /// keeps the global proxy.
+    pub(crate) fn uses_global_proxy(self, api_base: Option<&str>) -> bool {
+        match self {
+            Platform::Telegram => true,
+            Platform::Bale => api_base.is_some_and(|s| !s.trim().is_empty()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -95,5 +112,15 @@ mod tests {
         );
         assert_eq!(Platform::parse("bale").link_host(), "ble.ir");
         assert_eq!(Platform::parse("telegram").default_api_base(), TELEGRAM_API_BASE);
+    }
+
+    /// A domestic platform bypasses the global proxy; only an explicit custom
+    /// endpoint (a self-hosted clone) may still need it.
+    #[test]
+    fn bale_dials_direct_unless_it_has_a_custom_endpoint() {
+        assert!(Platform::Telegram.uses_global_proxy(None));
+        assert!(!Platform::Bale.uses_global_proxy(None));
+        assert!(!Platform::Bale.uses_global_proxy(Some("   ")));
+        assert!(Platform::Bale.uses_global_proxy(Some("https://bots.example.ir")));
     }
 }

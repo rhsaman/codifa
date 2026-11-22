@@ -238,6 +238,7 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
             app.clone(),
             arg("targetUser").as_str().map(String::from),
             arg("platform").as_str().map(String::from),
+            arg("botId").as_str().map(String::from),
         ),
         "telegram_unlink" => crate::telegram::commands::telegram_unlink(app.clone(), s("userId")),
         "telegram_apply" => Ok(crate::telegram::commands::telegram_apply(app.clone())),
@@ -271,6 +272,104 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
 /// drag-drop attachments. The bytes are written to a temp file and pushed
 /// through `import_file`, so the uploads-dir naming/dedup convention stays
 /// identical to the desktop app's.
+const MAX_ARCHIVE_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+async fn read_archive_field(mut field: axum::extract::multipart::Field<'_>) -> Result<(String, Vec<u8>), axum::response::Response> {
+    let raw_name = field.file_name().unwrap_or("upload.zip").to_string();
+    let name = raw_name.rsplit(['/', '\\']).next().unwrap_or("upload.zip");
+    if !name.to_ascii_lowercase().ends_with(".zip") {
+        return Err((StatusCode::BAD_REQUEST, "a .zip archive is required").into_response());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = field.chunk().await.map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid upload: {e}")).into_response())? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_ARCHIVE_UPLOAD_BYTES {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, "archive exceeds upload size limit").into_response());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok((name.to_string(), bytes))
+}
+
+pub async fn web_plugin_upload(mut multipart: Multipart) -> axum::response::Response {
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() != Some("file") { continue; }
+        let (filename, bytes) = match read_archive_field(field).await {
+            Ok(v) => v,
+            Err(res) => return res,
+        };
+        let Some(root) = crate::state::current_data_root() else { return unavailable(); };
+        let installed = tokio::task::spawn_blocking(move || crate::plugins::install_uploaded_bundle(&root, &bytes))
+            .await;
+        return match installed {
+            Ok(Ok(plugin)) => Json(json!({ "ok": true, "filename": filename, "plugin": plugin })).into_response(),
+            Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("plugin install failed: {e}")).into_response(),
+        };
+    }
+    (StatusCode::BAD_REQUEST, "no file field in upload").into_response()
+}
+
+pub async fn web_backup_download() -> axum::response::Response {
+    let Some(app) = webmode::app().map(|a| a.clone()) else { return unavailable(); };
+    let result = crate::backup::create_backup(app.clone(), String::new()).await;
+    let result = match result { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response() };
+    web_download(axum::extract::Query(DownloadQuery {
+        root: crate::state::current_data_root().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        path: result.path,
+    })).await
+}
+
+pub async fn web_backup_info_upload(mut multipart: Multipart) -> axum::response::Response {
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() != Some("file") { continue; }
+        let (_filename, bytes) = match read_archive_field(field).await { Ok(v) => v, Err(res) => return res };
+        let result = tokio::task::spawn_blocking(move || crate::backup::info_from_bytes(&bytes)).await;
+        return match result {
+            Ok(Ok(info)) => Json(info).into_response(),
+            Ok(Err(e)) => (StatusCode::BAD_REQUEST, e).into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("backup inspection failed: {e}")).into_response(),
+        };
+    }
+    (StatusCode::BAD_REQUEST, "no file field in upload").into_response()
+}
+
+pub async fn web_restore_upload(mut multipart: Multipart) -> axum::response::Response {
+    let Some(app) = webmode::app().map(|a| a.clone()) else { return unavailable(); };
+    while let Ok(Some(field)) = multipart.next_field().await {
+        if field.name() != Some("file") { continue; }
+        let (filename, bytes) = match read_archive_field(field).await { Ok(v) => v, Err(res) => return res };
+        let temp_dir = std::env::temp_dir().join("codifa-web-restore");
+        if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
+        let path = temp_dir.join(format!("{}.zip", uuid::Uuid::new_v4()));
+        if let Err(e) = tokio::fs::write(&path, bytes).await { return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(); }
+        let restore_path = path.to_string_lossy().into_owned();
+        let result = crate::backup::restore_backup(app, restore_path).await;
+        let _ = tokio::fs::remove_file(&path).await;
+        return match result {
+            Ok(res) => Json(json!({ "ok": true, "filename": filename, "files": res.files, "elapsedMs": res.elapsed_ms, "secretsRestored": res.secrets_restored })).into_response(),
+            Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+        };
+    }
+    (StatusCode::BAD_REQUEST, "no file field in upload").into_response()
+}
+
+pub async fn web_plugin_download(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> axum::response::Response {
+    let Some(slug) = q.get("slug") else { return (StatusCode::BAD_REQUEST, "plugin slug is required").into_response(); };
+    let Some(root) = crate::state::current_data_root() else { return unavailable(); };
+    let slug = slug.clone();
+    let download_name = format!("codifa-plugin-{}.zip", slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>());
+    let result = tokio::task::spawn_blocking(move || crate::plugins::export_plugin_bundle(&root, &slug)).await;
+    match result {
+        Ok(Ok(bytes)) if bytes.len() <= MAX_ARCHIVE_UPLOAD_BYTES => {
+            let name = download_name;
+            (StatusCode::OK, [(axum::http::header::CONTENT_TYPE, "application/zip"), (axum::http::header::CONTENT_DISPOSITION, &format!("attachment; filename=\"{name}\"")), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], bytes).into_response()
+        },
+        Ok(Ok(_)) => (StatusCode::PAYLOAD_TOO_LARGE, "plugin archive exceeds download size limit").into_response(),
+        Ok(Err(e)) => (StatusCode::NOT_FOUND, e).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
 pub async fn web_upload(mut multipart: Multipart) -> axum::response::Response {
     let Some(app) = webmode::app().map(|a| a.clone()) else {
         return unavailable();

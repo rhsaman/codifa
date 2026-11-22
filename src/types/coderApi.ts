@@ -31,6 +31,10 @@ export interface TelegramBotEntry {
   username?: string
   /** Bot API origin override for a self-hosted Bot API server. */
   apiBase?: string
+  /** The Codifa desk this bot belongs to. Several users may each run their own
+   *  bots — including on BOTH platforms at once — and a bot's chats always land
+   *  in THIS desk's sidebar. Empty/absent = the signed-in desk (older entries). */
+  owner?: string
 }
 
 export interface TelegramSettings {
@@ -125,7 +129,7 @@ export interface TelegramStatusInfo {
   botUsername: string
   links: TelegramLinkInfo[]
   /** Per-bot rows for the settings panel (the supervisor's reconciled set). */
-  bots?: { id: string; platform: string; enabled: boolean }[]
+  bots?: { id: string; platform: string; enabled: boolean; owner?: string }[]
   checkedAt: number
 }
 
@@ -216,6 +220,7 @@ export interface CoderApi {
   telegramCreateCode(
     targetUser?: string | null,
     platform?: 'telegram' | 'bale',
+    botId?: string,
   ): Promise<{ code: string; url: string; username: string }>
   socialStatus(): Promise<SocialStatusInfo>
   /** Set ONE support thread's reply mode (`auto` | `manual`) straight on the row. */

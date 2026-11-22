@@ -63,10 +63,11 @@ const bridge: CoderApi = {
       platform: platform ?? null,
       apiBase: apiBase ?? null,
     }),
-  telegramCreateCode: (targetUser?: string | null, platform?: 'telegram' | 'bale') =>
+  telegramCreateCode: (targetUser?: string | null, platform?: 'telegram' | 'bale', botId?: string) =>
     invoke<{ code: string; url: string; username: string }>('telegram_create_code', {
       targetUser: targetUser ?? null,
       platform: platform ?? null,
+      botId: botId ?? null,
     }),
   telegramUnlink: (userId: string) =>
     invoke<{ ok: boolean; links: TelegramLinkInfo[] }>('telegram_unlink', { userId }),

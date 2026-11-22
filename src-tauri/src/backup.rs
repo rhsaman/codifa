@@ -101,7 +101,7 @@ pub struct BackupResult {
 
 /// What `backup.json` in an archive says about it — shown before the user
 /// commits to a restore.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupInfo {
     pub created: String,
@@ -131,6 +131,12 @@ pub struct RestoreResult {
 /// own entry; a restore writes it back there (last step, after the data).
 const SECRETS_ENTRY: &str = "secrets.key";
 
+/// Restore limits: a backup replaces the live data root, so an archive that
+/// expands past these is refused instead of filling the disk.
+const MAX_RESTORE_ENTRIES: usize = 200_000;
+const MAX_RESTORE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_RESTORE_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// One file bound for the archive: where it is on disk and the path it takes
 /// INSIDE the zip (always `/`-separated, relative to the data root).
 struct PackFile {
@@ -150,8 +156,7 @@ pub async fn create_backup(app: AppHandle, dest_dir: String) -> Result<BackupRes
     if let Some(s) = app.try_state::<BackupState>() {
         s.cancel.store(false, Ordering::SeqCst);
     }
-    let handle = app.clone();
-    tokio::task::spawn_blocking(move || run_backup(&handle, &dest_dir))
+    tokio::task::spawn_blocking(move || run_backup(&app, &dest_dir))
         .await
         .map_err(|e| format!("backup task failed: {e}"))?
 }
@@ -213,10 +218,39 @@ pub async fn restore_backup(app: AppHandle, path: String) -> Result<RestoreResul
     if let Some(s) = app.try_state::<BackupState>() {
         s.cancel.store(false, Ordering::SeqCst);
     }
-    let handle = app.clone();
-    tokio::task::spawn_blocking(move || run_restore(&handle, &path))
+    tokio::task::spawn_blocking(move || run_restore(&app, &path))
         .await
         .map_err(|e| format!("restore task failed: {e}"))?
+}
+
+/// Read the manifest from uploaded archive bytes without writing it to disk.
+pub fn info_from_bytes(bytes: &[u8]) -> Result<BackupInfo, String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("invalid backup archive: {e}"))?;
+    let (doc, secrets_key) = {
+        let mut manifest_file = archive
+            .by_name("backup.json")
+            .map_err(|_| "archive is not a valid codifa backup (backup.json missing)".to_string())?;
+        let mut json = String::new();
+        manifest_file
+            .read_to_string(&mut json)
+            .map_err(|e| format!("failed to read backup manifest: {e}"))?;
+        let doc: serde_json::Value = serde_json::from_str(&json)
+            .map_err(|e| format!("invalid backup manifest: {e}"))?;
+        if doc["app"].as_str() != Some("codifa") {
+            return Err("archive is not a codifa backup".into());
+        }
+        let secrets_key = doc["secretsKey"].as_bool().unwrap_or(false);
+        (doc, secrets_key)
+    };
+    Ok(BackupInfo {
+        created: doc["created"].as_str().unwrap_or_default().to_string(),
+        files: doc["files"].as_u64().unwrap_or(0),
+        bytes: doc["bytes"].as_u64().unwrap_or(0),
+        version: doc["version"].as_str().unwrap_or_default().to_string(),
+        data_root: doc["dataRoot"].as_str().unwrap_or_default().to_string(),
+        secrets_key,
+    })
 }
 
 /// Restore = extract to a staging folder INSIDE the data root, then move every
@@ -514,15 +548,28 @@ pub fn restore_archive(
             .map_err(|_| "the file is not a zip archive".to_string())?;
         let mut total_bytes = 0u64;
         let mut total_files = 0u64;
+        // A restore replaces the live data root, so the archive is untrusted
+        // input: cap the entry count and the uncompressed size up front, then
+        // enforce the byte cap again while extracting (a zip header can lie).
+        if zip.len() > MAX_RESTORE_ENTRIES {
+            return Err(format!(
+                "this backup has {} entries — more than the {MAX_RESTORE_ENTRIES} a restore accepts",
+                zip.len()
+            ));
+        }
         for i in 0..zip.len() {
             let entry = zip.by_index(i).map_err(|e| format!("cannot read the archive: {e}"))?;
-            total_bytes += entry.size();
+            total_bytes = total_bytes.saturating_add(entry.size());
+            if total_bytes > MAX_RESTORE_BYTES {
+                return Err("this backup expands beyond the size a restore accepts".into());
+            }
             if !entry.is_dir() && !entry.name().is_ok_and(|n| is_meta_entry(&n)) {
                 total_files += 1;
             }
         }
         let mut done_bytes = 0u64;
         let mut done_files = 0u64;
+        let mut extracted_bytes = 0u64;
         let mut install_key: Option<Vec<u8>> = None;
         for i in 0..zip.len() {
             if cancel() {
@@ -557,8 +604,23 @@ pub fn restore_archive(
             }
             let mut out_file = std::fs::File::create(&out)
                 .map_err(|e| format!("cannot write {}: {e}", rel.display()))?;
-            std::io::copy(&mut entry, &mut out_file)
-                .map_err(|e| format!("cannot extract {}: {e}", rel.display()))?;
+            // `entry.size()` is the header's claim; `take` makes the real bytes
+            // the limit, so a lying header cannot fill the disk.
+            let copied = std::io::copy(
+                &mut std::io::Read::take(&mut entry, MAX_RESTORE_ENTRY_BYTES + 1),
+                &mut out_file,
+            )
+            .map_err(|e| format!("cannot extract {}: {e}", rel.display()))?;
+            if copied > MAX_RESTORE_ENTRY_BYTES {
+                return Err(format!(
+                    "{} expands beyond the {MAX_RESTORE_ENTRY_BYTES}-byte per-file limit",
+                    rel.display()
+                ));
+            }
+            extracted_bytes = extracted_bytes.saturating_add(copied);
+            if extracted_bytes > MAX_RESTORE_BYTES {
+                return Err("this backup expands beyond the size a restore accepts".into());
+            }
             done_bytes += entry.size();
             done_files += 1;
             let pct = if total_bytes > 0 {

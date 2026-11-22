@@ -61,4 +61,5 @@ pub mod state;
 pub mod store;
 pub mod tools;
 pub mod webapi;
+pub mod webauth;
 pub mod webmode;

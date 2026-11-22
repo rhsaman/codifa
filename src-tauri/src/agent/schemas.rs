@@ -77,7 +77,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             // as "no file named" and a whole round was spent relearning that.
             // The rule is now stated in the description AND enforced by `required`,
             // so the nameless shape is not constructible in the first place.
-            "Replace exact strings in existing files — or CREATE a new file with ONE edit whose old_string is empty and new_string is the whole content (an empty old_string on an existing file is refused). old_string must carry real text: whitespace alone matches everywhere and is refused as ambiguous, so copy the adjacent NON-blank lines with it. Put EVERY replacement you know in ONE call via `edits`, and give `path` on EVERY entry — a batch across files still costs ONE call, run IN ORDER. A call with neither a top-level `path` nor a `path` per entry names no file and is refused.",
+            "Replace exact strings in existing files — or CREATE a file with ONE edit whose old_string is empty (an empty old_string on an existing file is refused). old_string must carry real text: whitespace alone matches everywhere and is refused as ambiguous, so copy the adjacent NON-blank lines with it. Put EVERY replacement you know in ONE call via `edits`, with `path` on EVERY entry; a batch across files is still ONE call.",
             json!({
                 "path": {"type": "string", "description": "The file to edit — required for the single-edit form; when using `edits`, put `path` on every entry instead."},
                 "old_string": {"type": "string"},
@@ -104,7 +104,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             // The schema is where the model learns the DIVISION OF LABOUR: the
             // backend refuses a shell read/search (MEASURED: the model reached
             // for `cat`/`sed -n` whenever the tool list did not say so).
-            "Run shell command(s) in the workspace with a timeout. For terminal-only work: system-level measures (du, df, ps, lsof, env), builds, tests, git, and paths outside the workspace (a shell find/ls there is fine when a glob/grant does not cover it — inside the workspace file discovery is `glob`). It does NOT read workspace files and does NOT locate files — those are `batch_search` ops (`read`, `grep`, `glob`, `find_symbol`). It is NOT a web reader: a page's TEXT is `fetch_url` (urls:[…] takes SEVERAL pages in ONE call) — curl only downloads (-o), probes (-I) and API/authenticated calls (-H/-d/-X); a curl that dumps a page's text is refused. For a long-running process (dev server, watcher) set background=true: detached, output to a log, returns at once — never mute curl/wget (-s/-q hides progress). SEVERAL commands: pass `commands` — they run IN ORDER in this ONE call (one result block each); never spend one round-trip per inspection.",
+            "Run shell command(s) in the workspace. Terminal-only work: system measures (du, df, ps, lsof, env), builds, tests, git, and paths outside the workspace. It does NOT read workspace files and does NOT locate files — those are `batch_search` ops (`read`, `grep`, `glob`, `find_symbol`), and a page's TEXT is `fetch_url` (never curl). background=true for a long-running process. SEVERAL independent commands: pass `commands` — one call, one result block each.",
             json!({
                 "command": {"type": "string"},
                 "commands": {"type": "array", "items": {"type": "string"}, "description": "Several commands run IN ORDER in this ONE call — one result block per command. Batch every independent inspection here instead of one call each."},
@@ -123,7 +123,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // explore rounds. Read/search here is for what the step already NAMED.
         (
             "read",
-            "Read files this step KNOWS (discovery is `explore`). One call covers all: ranges=[{\"path\":\"a.rs\",\"offset\":1,\"limit\":80},{\"path\":\"a.rs\",\"offset\":400}] reads one window PER ENTRY (several files/windows cost one call; overlaps merge). An entry without `path` reuses filePath. Headers give the file's TOTAL lines, and a large file's FIRST window carries its definition outline — jump to the line you need. Omit `limit` to read until the result budget; a cut names the exact resume `offset`. PDFs and Office docs read as TEXT too.",
+            "Read files this step KNOWS (discovery is `explore`). One call covers all: ranges=[{\"path\":\"a.rs\",\"offset\":1,\"limit\":80},{\"path\":\"a.rs\",\"offset\":400}] reads one window PER ENTRY (overlaps merge). An entry without `path` reuses filePath. Headers give the file's TOTAL lines, and a large file's FIRST window carries its definition outline. Omit `limit` to read to the result budget; a cut names the resume `offset`. PDFs and Office docs read as TEXT too.",
             json!({
                 "filePath": {"type": "string"},
                 "offset": {"type": "integer"},
@@ -133,7 +133,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "grep",
-            "Regex CONTENT search for a token whose FILE is unknown: pass path+include to scope it, then read the hits. Search HERE, not via `run_terminal` (a shell search is refused). File-NAME discovery ('which files exist') is `glob`, not grep-for-names.",
+            "Regex CONTENT search for a token whose FILE is unknown: pass path+include to scope it, then read the hits. Search HERE, not via `run_terminal` (a shell search is refused). File-NAME discovery is `glob`.",
             json!({
                 "pattern": {"type": "string"},
                 "patterns": {"type": "array", "items": {"type": "string"}},
@@ -155,7 +155,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // outlines a file instead of reading it to find where something lives.
         (
             "find_symbol",
-            "Locate ONE identifier: its definition(s) with bodies PLUS every usage, in a single call — replaces the grep → definition → references chain (three rounds) and needs no language server. Use it FIRST whenever you know the symbol's name, then read only the windows it points at.",
+            "Locate ONE identifier: definition(s) with bodies PLUS every usage in ONE call — replaces the grep → definition → references chain and needs no language server. Use it FIRST whenever you know the symbol's name, then read only the windows it points at.",
             json!({
                 "symbol": {"type": "string", "description": "Bare identifier (letters, digits, _ or $ — never a regex)"},
                 "path": {"type": "string", "description": "Directory or file to scope the search (optional)"},
@@ -164,12 +164,12 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "lsp_symbols",
-            "Outline ONE file — functions/structs/classes with line ranges, `query` filters by name. Native and INSTANT (no server to boot), so use it instead of reading a large file to find where something lives, then read only that window.",
+            "Outline ONE file — definitions with line ranges, `query` filters by name. Native and INSTANT, so use it instead of reading a large file to find where something lives, then read only that window.",
             json!({"filePath": {"type": "string"}, "query": {"type": "string"}}),
         ),
         (
             "system_stats",
-            "Read the OS process list (Activity Monitor): per-process RSS memory and CPU usage. Use it to diagnose memory/CPU issues. Args: filter (substring, optional) and top (how many rows, default 15).",
+            "Read the OS process list (Activity Monitor): per-process RSS memory and CPU. Use it to diagnose memory/CPU issues.",
             json!({
                 "filter": {"type": "string", "description": "Only processes whose command contains this substring (optional)"},
                 "top": {"type": "integer", "description": "Max rows to return (default 15)"}
@@ -177,7 +177,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "update_plan",
-            "Set/replace the live todo checklist shown in the Todos panel (also persisted to disk next to the plan). Use it for EVERY multi-step task — including a plugin workflow with several steps — right after you know the steps and BEFORE the first action. Call it again whenever an item's status changes. ALWAYS send the COMPLETE list, in order — it REPLACES the previous one. While a long step runs you may report its percent done via the optional \"progress\" field (0-100); the UI draws a small bar. Issue it IN THE SAME STEP as your other tool calls (or inside `batch` ops), never as a solo round.",
+            "Set/replace the live todo checklist. Use it for EVERY multi-step task — and ALWAYS a plugin workflow with several steps — BEFORE the first action, then again whenever an item's status changes. ALWAYS send the COMPLETE list in order (it REPLACES the previous one); a long step may report \"progress\" 0-100. Issue it IN THE SAME STEP as your other tool calls, never as a solo round.",
             json!({
                 "items": {
                     "type": "array",
@@ -196,7 +196,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "ask_user",
-            "Ask the user and WAIT for the answer. Use on ambiguity or a genuine fork with no clearly-correct default. ONE decision: `question` + `options` (2-5 short choices; the app shows a pick-one card; free text allowed too). Related sub-questions feeding the SAME decision: `sections` instead — one card, answered and submitted together. Fill either form, never both. Issue it IN THE SAME STEP as your other tool calls (the independent lookups run first, then the question waits) — never as a solo round.",
+            "Ask the user and WAIT for the answer. Use on ambiguity or a genuine fork with no clearly-correct default. ONE decision: `question` + `options` (2-5 short choices; free text allowed too). Related sub-questions feeding the SAME decision: `sections` — one card, submitted together. Fill either form, never both. Issue it IN THE SAME STEP as your other tool calls (the lookups run first, then the question waits).",
             json!({
                 "question": {"type": "string"},
                 "options": {"type": "array", "items": {"type": "string"}, "description": "2-5 short choices"},
@@ -216,7 +216,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "confirm_action",
-            "Ask the user to APPROVE a destructive or out-of-workspace action and WAIT for the decision (returns allowed/denied). Use it before deleting outside the workspace, installing packages, or running an irreversible command. Issue it IN THE SAME STEP as your other tool calls (the independent calls run first, then the approval waits) — never as a solo round.",
+            "Ask the user to APPROVE a destructive or out-of-workspace action and WAIT for the decision. Use before deleting outside the workspace, installing packages, or any irreversible command. Issue it IN THE SAME STEP as your other tool calls.",
             json!({
                 "action": {"type": "string", "description": "What you want to do — short and concrete"},
                 "path": {"type": "string", "description": "The file/folder it touches, if any"},
@@ -225,7 +225,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "batch_search",
-            "SEARCH composer — run SEVERAL read-only lookups IN ORDER in this ONE call, a whole search phase in one round-trip: ops=[{\"tool\": \"grep\", \"args\": {...}}, {\"tool\": \"read\", ...}, {\"tool\": \"find_symbol\", ...}, {\"tool\": \"run_terminal\", ...}]. Batchable: read, grep, glob, find_symbol, the lsp_* lookups, run_terminal (read-only commands), update_plan, current_time, system_stats (max 10). WRITES ARE NOT BATCH OPS — `edit_file` and `write_file` are refused here. Plan the WHOLE search phase here; a wave that needs a result you do not have yet waits for your next round.",
+            "SEARCH composer — run SEVERAL read-only lookups IN ORDER in ONE call, a whole search phase in one round-trip: ops=[{\"tool\": \"grep\", \"args\": {...}}, {\"tool\": \"read\", ...}]. Batchable: read, grep, glob, find_symbol, the lsp_* lookups, run_terminal (read-only), update_plan, current_time, system_stats (max 10). WRITES ARE NOT BATCH OPS — `edit_file` and `write_file` are refused here. Plan the WHOLE phase here; a wave that needs a result you do not have yet waits for your next round.",
             json!({
                 "ops": {
                     "type": "array",
@@ -243,7 +243,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "load_plugin",
-            "Load a PLUGIN — the toolbox the user installed. Find the plugin first: match the request against a plugin description OR one of the skill names listed under it, then load that plugin. `slug` alone loads EVERYTHING inside it: every skill body, every MCP connector tool (callable from your next step) and the script/command inventory. `slug` + `skill` reads just ONE skill body FROM that plugin — still pass the slug; never load a bare skill name. `query` searches every installed plugin and skill by name and description and returns the owning plugin. `file` reads one extra file of that skill.",
+            "Load a PLUGIN — the toolbox the user installed. `slug` alone loads EVERYTHING inside it: every skill body, every MCP connector tool (callable from your next step) and the script/command inventory. `slug` + `skill` reads just ONE skill body FROM that plugin — still pass the slug; never load a bare skill name. `query` searches every installed plugin and skill by name and description and returns the owning plugin. `file` reads one extra file of that skill.",
             json!({
                 "slug": {"type": "string", "description": "Plugin slug (or display name). Always required to load; alone it loads the whole toolbox"},
                 "query": {"type": "string", "description": "Words when the plugin is unknown: searches every installed plugin and skill"},
@@ -256,7 +256,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // short: create/update/toggle/delete/list instead of four tools.
         (
             "manage_subagent",
-            "List, create, edit or delete the user's own sub-agents (Settings → Sub-agents) — the separate agents this one can delegate to. `list` is always allowed; `create`/`update`/`delete` work ONLY in a turn started by the `/subagent` command, and are refused with an explanation anywhere else. An id is derived from the name (`Code Reviewer` → `code_reviewer`) and becomes the delegation tool `agent__<id>` from the next message on. Never touch the settings store directly to do this.",
+            "List, create, edit or delete the user's own sub-agents (Settings → Sub-agents). `list` is always allowed; `create`/`update`/`delete` work ONLY in a turn started by the `/subagent` command. An id is derived from the name (`Code Reviewer` → `code_reviewer`) and becomes the tool `agent__<id>` from the next message on. Never touch the settings store directly.",
             json!({
                 "action": {"type": "string", "enum": ["list", "create", "update", "delete"], "description": "list | create | update | delete"},
                 "id": {"type": "string", "description": "Target id for update/delete; for create it overrides the id derived from `name`"},
@@ -269,7 +269,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "plugin",
-            "Create, edit, install or run a plugin: one switchable folder bundling skills, MCP connectors, commands, sub-agents, hooks and scripts. `create` MAKES one, `install` READS one from a repo or folder, `update` patches only what is sent, `toggle` flips `enabled`, `run` executes a script. `list` is compact — one line per bundle; pass `slug` with it for that one bundle's full manifest. Give every part a one-line English `description` — the agent matches requests against it. Scripts are Rust unless the user asked otherwise.",
+            "Create, edit, install or run a plugin: one switchable folder bundling skills, MCP connectors, commands, sub-agents, hooks and scripts. Actions: list, create, install, update, toggle, delete, run. Give every part a one-line English `description` — the agent matches requests against it.",
             json!({
                 "action": {"type": "string", "enum": ["list", "install", "create", "update", "toggle", "delete", "run"]},
                 "repo": {"type": "string", "description": "install: `owner/repo`, GitHub URL, or local path"},
@@ -277,7 +277,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                 "repo_ref": {"type": "string", "description": "install: branch/tag/commit"},
                 "name": {"type": "string", "description": "Plugin name (also the slug)"},
                 "slug": {"type": "string", "description": "Folder slug; defaults to the lowercased name"},
-                "description": {"type": "string", "description": "ONE short English line saying WHEN the bundle applies — the agent matches requests against it."},
+                "description": {"type": "string", "description": "WHEN the bundle applies — the agent matches requests against this."},
                 "version": {"type": "string", "description": "Defaults to 1.0.0"},
                 "enabled": {"type": "boolean", "description": "toggle: the value to set; omit to flip"},
                 "skills": {
@@ -298,23 +298,23 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                 "deleted_skills": {"type": "array", "items": {"type": "string"}},
                 "mcp": {
                     "type": "object",
-                    "description": "MCP connectors: {serverName: {command, args, env} | {url, headers}}. Saved into the bundle's own mcp.json; they activate with the plugin.",
+                    "description": "MCP connectors: {serverName: {command, args, env} | {url, headers}}. Saved to the bundle's own mcp.json.",
                     "additionalProperties": {"type": "object"}
                 },
                 "deleted_mcp": {"type": "array", "items": {"type": "string"}, "description": "Connector names to remove from the bundle"},
-                "commands": {"type": "array", "description": "Slash commands: name (typed after `/`), description, content (body; `$ARGUMENTS`, `$1`..`$9`).", "items": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "content": {"type": "string"}}, "required": ["name"]}},
+                "commands": {"type": "array", "description": "Slash commands: name (after `/`), description, content (`$ARGUMENTS`, `$1`..`$9`).", "items": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "content": {"type": "string"}}, "required": ["name"]}},
                 "deleted_commands": {"type": "array", "items": {"type": "string"}},
-                "agents": {"type": "array", "description": "Sub-agent profiles: each is a delegation tool that ALWAYS runs on the Explore model row.", "items": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string", "description": "WHEN to delegate"}, "tools": {"type": "array", "items": {"type": "string"}, "description": "Omit for all; can only NARROW"}, "prompt": {"type": "string", "description": "Its system prompt"}}, "required": ["name", "prompt"]}},
+                "agents": {"type": "array", "description": "Sub-agent profiles: each becomes a delegation tool on the Explore model row.", "items": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string", "description": "WHEN to delegate"}, "tools": {"type": "array", "items": {"type": "string"}, "description": "Omit for all; can only NARROW"}, "prompt": {"type": "string", "description": "Its system prompt"}}, "required": ["name", "prompt"]}},
                 "deleted_agents": {"type": "array", "items": {"type": "string"}},
-                "hooks": {"type": "object", "description": "Shell guards: {Event: [{matcher, hooks: [{command}]}]}. Exit 2 vetoes. They run while the bundle is enabled."},
+                "hooks": {"type": "object", "description": "Shell guards: {Event: [{matcher, hooks: [{command}]}]}. Exit 2 vetoes."},
                 "scripts": {
                     "type": "array",
-                    "description": "Runnable scripts. RUST unless the user explicitly named another language: leave `language` OUT.",
+                    "description": "Runnable scripts. RUST unless the user named another language: leave `language` OUT.",
                     "items": {
                         "type": "object",
                         "properties": {
                             "name": {"type": "string", "description": "Name used by action=run"},
-                            "language": {"type": "string", "enum": ["rust", "python", "node", "bash"], "description": "Omit for Rust. Set ONLY when the user named this language themselves."},
+                            "language": {"type": "string", "enum": ["rust", "python", "node", "bash"], "description": "Omit for Rust. Set ONLY when the user named it."},
                             "description": {"type": "string"},
                             "content": {"type": "string", "description": "Full source; omit for a starter"},
                             "previous_name": {"type": "string", "description": "Set when renaming"}
@@ -328,7 +328,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                     "items": {"type": "string"},
                     "description": "run: script arguments"
                 },
-                "timeout": {"type": "integer", "description": "run: max seconds to wait (omit for no limit — a plugin script is never cut off)"},
+                "timeout": {"type": "integer", "description": "run: max seconds (omit for no limit — a script is never cut off)"},
                 "cwd": {"type": "string", "description": "run: working folder (default: the plugin folder)"}
             }),
         ),
@@ -343,10 +343,10 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                 "title": {"type": "string"},
                 "id": {"type": "string", "description": "Derived from title; needed to update"},
                 "kind": {"type": "string", "enum": ["html", "md"]},
-                "content": {"type": "string", "description": "The document itself; self-contained for html (inline CSS/JS, no network). If the UI needs live data or logic, do NOT fake it in the page: write the backend too and pass it through `files`, then talk to it over the page's MCP channel."},
+                "content": {"type": "string", "description": "The document itself; self-contained for html (inline CSS/JS, no network). If the UI needs live data or logic, do NOT fake it in the page: write the backend and pass it through `files`, then talk to it over the page's MCP channel."},
                 "files": {
                     "type": "array",
-                    "description": "Supporting files of this version: backend source, data, config. BACKEND LANGUAGE: Rust first. Write the backend as a Rust source file (single file, std-only unless the project already carries a manifest) and list it here, so the plugin runner compiles and caches it. Use another language ONLY if Rust genuinely cannot do the job (e.g. a Python-only SDK the task needs) AND the user agreed after you asked — never silently, never for convenience. Omitting `files` on an update keeps the files already stored.",
+                    "description": "Supporting files of this version: backend source, data, config. BACKEND LANGUAGE: Rust first — a single std-only source file, listed here so the plugin runner compiles and caches it. Another language ONLY if Rust genuinely cannot do the job AND the user agreed after you asked. Omitting `files` on an update keeps the files already stored.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -378,7 +378,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "explore",
-            "Delegate research that needs MANY rounds (how an area works, where X is wired up) or external facts. It reads, greps, globs, runs LSP lookups, and can `web_search` / `fetch_url` for docs, packages and current information, then returns the FULL findings. Give each call its whole question end to end — do not split one question across calls. Fire SEVERAL TIMES IN THE SAME STEP for INDEPENDENT areas: parallel calls run CONCURRENTLY for ONE round-trip; prefer 2-4 focused explores over one giant one. Read a file whose path you already know directly instead of delegating it. Args: description (SHORT label for the UI, under 80 chars) and prompt (the full research question).",
+            "Delegate research that needs MANY rounds (how an area works, where X is wired up) or external facts; it reads, greps, runs LSP lookups and can `web_search` / `fetch_url`, then returns the FULL findings. Give each call its whole question end to end. Fire SEVERAL TIMES IN THE SAME STEP for INDEPENDENT areas: parallel calls run CONCURRENTLY for ONE round-trip; prefer 2-4 focused explores over one giant one. Read a file whose path you already know directly instead of delegating it. Args: description (SHORT label, under 80 chars) and prompt (the full question).",
             json!({
                 "description": {"type": "string", "description": "SHORT label for the UI (under 80 chars)"},
                 "prompt": {"type": "string", "description": "The full research question for the sub-agent"}
@@ -430,14 +430,14 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "web_search",
-            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by the user's \"Results per search\" setting (Settings → Web Providers) — do NOT try to request more or fewer results; if the user wants a different count, tell them where to change it. For several searches, fire every web_search call in the SAME turn (parallel tool calls). fetch_url READS any page you already have the URL for (urls:[…] takes several in ONE call).",
+            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by Settings → Web Providers — never try to request more or fewer; tell the user where to change it. For several searches, fire every call in the SAME turn. fetch_url READS a page whose URL you already have.",
             json!({
                 "query": {"type": "string", "description": "The search query"}
             }),
         ),
         (
             "fetch_url",
-            "Fetch web page(s) or raw file(s) and return their text (Markdown) — THE way to READ a page; never scrape pages with curl. SEVERAL independent URLs ride ONE call as urls:[…] (parallel, one section per URL, max 10, sections capped at 100000 chars). A single `url` can come back WHOLE: full=true lifts the cap for source files (SKILL.md, docs, raw.githubusercontent / jsdelivr / gist URLs), offset=N pages past an earlier excerpt. web_search FINDS urls; fetch_url READS them.",
+            "Fetch web page(s) or raw file(s) and return their text — THE way to READ a page; never scrape pages with curl. `urls:[…]` rides ONE call (parallel, one section per URL, max 10). A single `url` can come back WHOLE: full=true lifts the cap for source files, offset=N pages past an earlier excerpt. web_search FINDS urls; fetch_url READS them.",
             json!({
                 "url": {"type": "string", "description": "One URL to fetch (must start with http:// or https://)"},
                 "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 10 URLs fetched in parallel in this ONE call — one section per URL"},
@@ -447,7 +447,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "use_mcp",
-            "Load an MCP connector's tools for this turn. Connectors are exposed as an INDEX (see the MCP CONNECTORS section of your prompt): a switched-on connector costs nothing until you ask for it, because every connector's whole catalogue would otherwise ride on every round trip. Call this with the server name when the task actually needs that connector; its tools become available from your next call onward. Call it with no argument to list what is available.",
+            "Load an MCP connector's tools for this turn (see the MCP CONNECTORS index). Call it with the server name when the task needs that connector — its tools become available from your next call on; call it with no argument to list what is available.",
             json!({
                 "server": {"type": "string", "description": "The connector's server name, exactly as the MCP CONNECTORS index spells it"}
             }),
@@ -695,6 +695,42 @@ pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Ve
 /// `computer`) are advertised ONLY while that switch is on. Advertising them
 /// with the switch off sent the model into a dead end: it delegated expecting
 /// browser tools and the child was bound to the research set instead.
+/// Longest sub-agent DESCRIPTION a delegation schema keeps.
+///
+/// The same text already rides the SUB-AGENTS block in the system prompt, and a
+/// pack can ship 18 profiles: measured, the untruncated copies were ~8K chars of
+/// the tool array for text the prompt had already stated. The catalog list clips
+/// to the same width (`delegation_prompt_hint`), so the two agree.
+const DELEGATION_DESC_MAX_CHARS: usize = 140;
+
+/// `Delegate to the \`name\` sub-agent: description` — the one-line head BOTH the
+/// schema and the prompt hint are built from, so the two cannot drift and the
+/// description is clipped in one place.
+fn delegation_head(name: &str, description: &str, kind: &str) -> String {
+    let raw = description.trim();
+    let mut desc: String = raw.chars().take(DELEGATION_DESC_MAX_CHARS).collect();
+    if desc.chars().count() < raw.chars().count() {
+        desc.push('…');
+    }
+    let mut head = if desc.is_empty() {
+        format!("Delegate to the `{name}` sub-agent")
+    } else {
+        format!("Delegate to the `{name}` sub-agent: {desc}")
+    };
+    match kind {
+        "browser" => head.push_str(
+            " Page work only: navigate, read, click, type, scroll and page screenshots. \
+Native apps/windows belong to the desktop agent.",
+        ),
+        "computer" => head.push_str(
+            " Native apps/windows only: browser page work — including page screenshots — \
+belongs to the browser agent, not here.",
+        ),
+        _ => {}
+    }
+    head
+}
+
 pub(super) fn delegation_schemas(
     root: &std::path::Path,
     custom: &[Value],
@@ -723,22 +759,7 @@ pub(super) fn delegation_schemas(
         }
         let kind = profile_kind(Some(row));
         let description = row["description"].as_str().unwrap_or_default().trim();
-        let mut head = if description.is_empty() {
-            format!("Delegate to the `{name}` sub-agent")
-        } else {
-            format!("Delegate to the `{name}` sub-agent: {description}")
-        };
-        match kind.as_str() {
-            "browser" => head.push_str(
-                " Page work only: navigate, read, click, type, scroll and page screenshots. \
-Native apps/windows belong to the desktop agent.",
-            ),
-            "computer" => head.push_str(
-                " Native apps/windows only: browser page work — including page screenshots — \
-belongs to the browser agent, not here.",
-            ),
-            _ => {}
-        }
+        let head = delegation_head(name, description, &kind);
         out.push(delegation_schema_value(&head, "", id, kind == "computer"));
     }
     // Bundle profiles come second, so a custom row with the same slug keeps the
@@ -758,22 +779,7 @@ belongs to the browser agent, not here.",
         }
         let description = row["description"].as_str().unwrap_or_default().trim();
         let bundle = row["plugin"].as_str().unwrap_or_default().trim();
-        let mut head = if description.is_empty() {
-            format!("Delegate to the `{name}` sub-agent")
-        } else {
-            format!("Delegate to the `{name}` sub-agent: {description}")
-        };
-        match kind.as_str() {
-            "browser" => head.push_str(
-                " Page work only: navigate, read, click, type, scroll and page screenshots. \
-Native apps/windows belong to the desktop agent.",
-            ),
-            "computer" => head.push_str(
-                " Native apps/windows only: browser page work — including page screenshots — \
-belongs to the browser agent, not here.",
-            ),
-            _ => {}
-        }
+        let head = delegation_head(name, description, &kind);
         let tail = if bundle.is_empty() {
             String::new()
         } else {
@@ -1158,19 +1164,12 @@ pub(super) fn delegation_prompt_hint(
         "\n\nSUB-AGENTS — delegate only the work that actually needs one.\n\
 Each line is a separate agent with its own tools and a short context. Match each PIECE \
 of the request against these descriptions:\n\
-- Give ONE agent the WHOLE end-to-end job in a SINGLE call: include every step it needs \
-and the verification of the result. Never split one job into sequential calls to the \
-same agent (open → check → publish as three calls costs three main-agent round-trips).\n\
-- Delegate a piece only when its description clearly covers it and that agent can do it \
-better than you.\n\
-- Use the FEWEST agents that cover the request — one is the normal case.\n\
-- Call more than one IN THE SAME STEP only when the request genuinely splits into \
-independent pieces that need DIFFERENT agents — those calls run CONCURRENTLY. Browser/desktop \
-agents still run one at a time over their shared page/desktop. Never call two agents for the \
-same piece.\n\
-- Never call an agent just because it exists, and never delegate the whole list.\n\
-- If no agent clearly matches, do the piece yourself (broad code research stays `explore`).\n\
-- A sub-agent's report IS the result: do not spawn a desktop step to verify or illustrate it.\n{}",
+- Give ONE agent the WHOLE end-to-end job in a SINGLE call, verification included; never \
+split one job into sequential calls to the same agent.\n\
+- Use the FEWEST agents that cover the request — one is the normal case; call more IN THE \
+SAME STEP only for INDEPENDENT pieces needing DIFFERENT agents (they run CONCURRENTLY).\n\
+- If no agent clearly matches, do the piece yourself (broad code research stays `explore`); \
+a sub-agent's report IS the result, so do not spawn a step to verify it.\n{}",
         lines.join("\n")
     );
     if extra > 0 {
@@ -1264,11 +1263,9 @@ CLI; file creation/export belongs to run_terminal instead."
                 "function": {
                     "name": delegation_tool_name(key),
                     "description": format!(
-                        "{head}{tail} Args: description (SHORT label for the UI), prompt \
-                         (the FULL task for that sub-agent — include every step and the \
-                         verification, so one call finishes the whole job instead of \
-                         repeating it in a later call){reason_note}. Every sub-agent runs on \
-                         the Sub-agent model row of Settings → Tools."
+                        "{head}{tail} Args: description (SHORT label), prompt (the FULL task \
+                         — include every step and the verification, so ONE call finishes the \
+                         whole job){reason_note}. Runs on the Sub-agent model row."
                     ),
                     "parameters": {
                         "type": "object",
@@ -1525,14 +1522,14 @@ pub(super) fn research_schemas() -> Vec<Value> {
         ),
         (
             "web_search",
-            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by the user's \"Results per search\" setting (Settings → Web Providers) — do NOT try to request more or fewer results; if the user wants a different count, tell them where to change it. For several searches, fire every web_search call in the SAME turn (parallel tool calls). fetch_url READS any page you already have the URL for (urls:[…] takes several in ONE call).",
+            "Search the web and fetch the real page content of the top results before answering. Use it for facts, docs and current information. The result count is fixed by Settings → Web Providers — never try to request more or fewer; tell the user where to change it. For several searches, fire every call in the SAME turn. fetch_url READS a page whose URL you already have.",
             json!({
                 "query": {"type": "string", "description": "The search query"}
             }),
         ),
         (
             "fetch_url",
-            "Fetch web page(s) or raw file(s) and return their text (Markdown) — THE way to READ a page; never scrape pages with curl. SEVERAL independent URLs ride ONE call as urls:[…] (parallel, one section per URL, max 10, sections capped at 100000 chars). A single `url` can come back WHOLE: full=true lifts the cap for source files (SKILL.md, docs, raw.githubusercontent / jsdelivr / gist URLs), offset=N pages past an earlier excerpt. web_search FINDS urls; fetch_url READS them.",
+            "Fetch web page(s) or raw file(s) and return their text — THE way to READ a page; never scrape pages with curl. `urls:[…]` rides ONE call (parallel, one section per URL, max 10). A single `url` can come back WHOLE: full=true lifts the cap for source files, offset=N pages past an earlier excerpt. web_search FINDS urls; fetch_url READS them.",
             json!({
                 "url": {"type": "string", "description": "One URL to fetch (must start with http:// or https://)"},
                 "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 10 URLs fetched in parallel in this ONE call — one section per URL"},

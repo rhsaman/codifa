@@ -300,6 +300,17 @@ pub fn router(state: AppState) -> Router {
             .route("/web/call", post(crate::webapi::web_call))
             .route("/web/upload", post(crate::webapi::web_upload))
             .route("/web/download", get(crate::webapi::web_download))
+            .route("/web/backup-download", get(crate::webapi::web_backup_download))
+            .route("/web/backup-info-upload", post(crate::webapi::web_backup_info_upload))
+            .route("/web/restore-upload", post(crate::webapi::web_restore_upload))
+            .route("/web/plugin-upload", post(crate::webapi::web_plugin_upload))
+            .route("/web/plugin-download", get(crate::webapi::web_plugin_download))
+            // Sign-in surface: the password gate that replaces the bare token
+            // once the owner has set one (see `webauth`).
+            .route("/web/auth/status", get(crate::webauth::status))
+            .route("/web/auth/login", post(crate::webauth::login))
+            .route("/web/auth/logout", post(crate::webauth::logout))
+            .route("/web/auth/password", post(crate::webauth::password))
             .route("/ws/terminal", get(crate::webapi::terminal_ws));
     }
 
@@ -308,9 +319,10 @@ pub fn router(state: AppState) -> Router {
         // FULL chat history (tool outputs included) and /chat/stream carries
         // image attachments, both far past 2 MB. hyper then closes the
         // connection mid-body and WKWebView surfaces it as "Load failed".
-        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         // Order matters: cors outermost so a preflight OPTIONS is answered
         // before auth looks for a token, then the token check, then routes.
+        // Leave room for multipart boundaries around the archive upload cap.
+        .layer(DefaultBodyLimit::max(272 * 1024 * 1024))
         .layer(middleware::from_fn(web_auth))
         .layer(middleware::from_fn(cors))
         .with_state(state)

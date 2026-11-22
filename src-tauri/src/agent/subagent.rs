@@ -1392,12 +1392,27 @@ pub(super) fn single_call_hint_with(
     // though grep runs in the concurrent batch phase (READONLY_NATIVE_TOOLS) —
     // 3rd-largest lone-call group behind read and run_terminal, all of it
     // batchable the moment the second lookup is foreseeable.
+    // `fetch_url` is NOT a `batch_search` op (`tools::BATCH_TOOLS` refuses it), so
+    // the read-only wording below was an instruction the executor rejects: the
+    // model was told to put its fetch into a composer that cannot carry it.
+    // Traced: 24 lone `fetch_url` rounds, and 12 of them were immediately
+    // followed by ANOTHER lone `fetch_url` — exactly the shape `urls:[…]` exists
+    // for. It keeps its own branch so the advice is one it can actually obey.
+    if name == "fetch_url" {
+        if lone_rounds <= 1 {
+            return Some(Cow::Borrowed(
+                "[hint] That step fetched ONE url, and every step re-sends the whole conversation. `fetch_url` is NOT a `batch_search` op: put every url you can already foresee in ONE call as urls:[\"https://…\",\"https://…\"] (up to 10, fetched in parallel, one section per url).",
+            ));
+        }
+        return Some(Cow::Owned(format!(
+            "[hint] {lone_rounds} rounds in a row have now delivered ONE call each, and every round re-sends the whole conversation. Collect the urls you still need and fetch them in ONE call as urls:[\"https://…\",…] (up to 10, parallel, one section per url) instead of one url per round."
+        )));
+    }
     if matches!(
         name,
         "read"
             | "grep"
             | "glob"
-            | "fetch_url"
             | "find_symbol"
             | "lsp_symbols"
             | "lsp_definition"

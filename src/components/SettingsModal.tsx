@@ -3,8 +3,11 @@ import type { CSSProperties, ReactNode } from 'react'
 import type { MarketplaceKind, McpServerConfig, McpTransport, ProviderConfig, ProviderHeader, ProviderKind, RunMode, SearchConsoleConfig, SearchPluginConfig, SearchPluginKind, ThinkingLevel, ToolFallback } from '../types'
 import type { MarketplaceSource, PluginInfo } from '../types'
 import { useStore, flushStateNow, providerApiKeys, DEFAULT_MARKETPLACES, setPersistSuspended } from '../lib/store'
+import { downloadWebBackup, inspectUploadedBackup, restoreUploadedBackup } from '../lib/webTransfers'
+import { isWebMode } from '../lib/webBridge'
 import { LocalModelsTab } from './settings/LocalModelsTab'
 import { SubagentsTab } from './settings/SubagentsTab'
+import { SecurityTab } from './settings/SecurityTab'
 import { getSkillFile, listMcp, listSkills, providerHeaders, syncSkill } from '../lib/api'
 import {
   deletePlugin,
@@ -264,7 +267,7 @@ export function SettingsModal({
     return d
   })
 
-  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram' | 'social' | 'localModels'>(initialTab as any || 'providers')
+  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram' | 'social' | 'localModels' | 'security'>(initialTab as any || 'providers')
   // `initialTab` is a mount-time snapshot, so a shortcut fired while the modal
   // is ALREADY mounted (the sidebar footer glyphs) could not move the tab. The
   // store value is reactive: follow it whenever it CHANGES.
@@ -390,7 +393,7 @@ export function SettingsModal({
     setBackupMsg('')
     setBackupFailed(false)
     const dir = backupDirInput.trim()
-    setBackupPath(dir)
+    if (!isWebMode()) setBackupPath(dir)
     setBackingUp(true)
     setBackupPct(0)
     setBackupLabel('Preparing…')
@@ -401,6 +404,11 @@ export function SettingsModal({
       setBackupFiles({ done: evt.files, total: evt.total })
     })
     try {
+      if (isWebMode()) {
+        await downloadWebBackup()
+        setBackupMsg('Backup downloaded to your device.')
+        return
+      }
       const res = await api.createBackup(dir)
       const mb = (res.bytes / (1024 * 1024)).toFixed(1)
       setLastBackup({ path: res.path, files: res.files, bytes: res.bytes, elapsedMs: res.elapsedMs, at: Date.now() })
@@ -426,8 +434,10 @@ export function SettingsModal({
   // read and shown), and the actual restore needs a second click on "Restore
   // now". From that click until the restart, persistence is suspended — the
   // in-memory state is stale and must never overwrite the restored files.
+  const restoreUploadRef = useRef<HTMLInputElement>(null)
   const [restorePick, setRestorePick] = useState<{
     path: string
+    file?: File
     created: string
     files: number
     bytes: number
@@ -446,6 +456,11 @@ export function SettingsModal({
     const picked = await api.selectFile()
     const path = picked?.[0]
     if (!path) return
+    if (isWebMode()) {
+      setRestoreMsg('Choose a backup file using the file upload button.')
+      setRestoreFailed(true)
+      return
+    }
     if (!path.toLowerCase().endsWith('.zip')) {
       setRestoreMsg('Please pick a codifa-backup-….zip file.')
       setRestoreFailed(true)
@@ -467,6 +482,26 @@ export function SettingsModal({
     }
   }
 
+  const pickUploadedBackup = async (file?: File) => {
+    if (!file) return
+    setRestoreMsg('')
+    setRestoreFailed(false)
+    if (!file.name.toLowerCase().endsWith('.zip')) {
+      setRestoreMsg('Please pick a codifa-backup-….zip file.')
+      setRestoreFailed(true)
+      return
+    }
+    try {
+      const info = await inspectUploadedBackup(file)
+      setRestorePick({ path: file.name, file, created: info.created, files: info.files, bytes: info.bytes, version: info.version, secretsKey: info.secretsKey })
+    } catch (err) {
+      setRestoreMsg((err as Error).message || String(err))
+      setRestoreFailed(true)
+    } finally {
+      if (restoreUploadRef.current) restoreUploadRef.current.value = ''
+    }
+  }
+
   const confirmRestore = async () => {
     if (!restorePick) return
     const path = restorePick.path
@@ -480,7 +515,9 @@ export function SettingsModal({
       setRestorePct(evt.pct)
     })
     try {
-      const res = await api.restoreBackup(path)
+      const res = restorePick.file
+        ? await restoreUploadedBackup(restorePick.file)
+        : await api.restoreBackup(path)
       setRestoreMsg(
         `Restored ${res.files.toLocaleString()} files${res.secretsRestored ? ' — API keys unlock on this machine' : ''}. Restarting to apply…`,
       )
@@ -1130,7 +1167,7 @@ export function SettingsModal({
     }
   }
 
-  const TABS: { id: typeof tab; label: string; group: string; icon: ReactNode }[] = [
+  const TABS: { id: typeof tab; label: string; group: string; icon: ReactNode; webOnly?: boolean }[] = [
     {
       id: 'providers',
       label: 'Providers',
@@ -1266,6 +1303,18 @@ export function SettingsModal({
       ),
     },
     {
+      id: 'security',
+      label: 'Security',
+      group: 'App',
+      webOnly: true,
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="4" y="10" width="16" height="11" rx="2" />
+          <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+        </svg>
+      ),
+    },
+    {
       id: 'general',
       label: 'General',
       group: 'App',
@@ -1357,9 +1406,9 @@ export function SettingsModal({
 
         <div className="settings-body">
           <div className="settings-tabs">
-            {TABS.map((t, i) => (
+            {TABS.filter((t) => !t.webOnly || isWebMode()).map((t, i, shown) => (
               <Fragment key={t.id}>
-                {(i === 0 || t.group !== TABS[i - 1].group) && (
+                {(i === 0 || t.group !== shown[i - 1].group) && (
                   <div className="settings-tab-group">{t.group}</div>
                 )}
                 <button
@@ -2413,13 +2462,15 @@ export function SettingsModal({
                   disabled={backingUp || restoring}
                   aria-label="Backup destination folder"
                 />
-                <button className="btn tiny" onClick={browseBackupDir} disabled={backingUp || restoring}>
-                  Browse…
-                </button>
+                {!isWebMode() && (
+                  <button className="btn tiny" onClick={browseBackupDir} disabled={backingUp || restoring}>
+                    Browse…
+                  </button>
+                )}
               </div>
               <div className="backup-actions">
                 <button className="btn tiny accent" onClick={startBackup} disabled={backingUp || restoring}>
-                  {backingUp ? 'Backing up…' : 'Back up now'}
+                  {backingUp ? 'Backing up…' : isWebMode() ? 'Download backup' : 'Back up now'}
                 </button>
               </div>
               {backingUp && (
@@ -2499,13 +2550,24 @@ export function SettingsModal({
 
             <div className="settings-row settings-row-stack">
               <div className="backup-actions">
-                <button
-                  className="btn tiny"
-                  onClick={pickBackupForRestore}
-                  disabled={backingUp || restoring}
-                >
-                  {restoring ? 'Restoring…' : 'Restore from backup…'}
-                </button>
+                {isWebMode() ? (
+                  <>
+                    <input
+                      ref={restoreUploadRef}
+                      type="file"
+                      accept=".zip,application/zip"
+                      hidden
+                      onChange={(event) => void pickUploadedBackup(event.target.files?.[0])}
+                    />
+                    <button className="btn tiny" onClick={() => restoreUploadRef.current?.click()} disabled={backingUp || restoring}>
+                      {restoring ? 'Restoring…' : 'Choose backup file…'}
+                    </button>
+                  </>
+                ) : (
+                  <button className="btn tiny" onClick={pickBackupForRestore} disabled={backingUp || restoring}>
+                    {restoring ? 'Restoring…' : 'Restore from backup…'}
+                  </button>
+                )}
               </div>
               {restorePick && !restoring && (
                 <div className="restore-confirm">
@@ -2791,6 +2853,8 @@ export function SettingsModal({
 
         {tab === 'telegram' && <TelegramPanel />}
         {tab === 'social' && <SocialPanel />}
+
+        {tab === 'security' && <SecurityTab />}
 
         {tab === 'general' && (
         <>

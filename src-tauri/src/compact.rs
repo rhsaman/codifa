@@ -170,7 +170,7 @@ fn summary_body(m: &Value) -> Option<String> {
     None
 }
 
-fn estimate_tokens(text: &str) -> usize {
+pub(crate) fn estimate_tokens(text: &str) -> usize {
     // Same heuristic family as agents.py: ~4 chars per token.
     text.len().div_ceil(4)
 }

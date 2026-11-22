@@ -460,6 +460,7 @@ fn bench_codifa(task: &Task, model: &str) -> Result<RunMetrics, String> {
         api_keys: vec![],
         allow_computer_chat: false,
         allow_confirm_chat: false,
+        allow_media_chat: false,
         allow_ssh_hosts: vec![],
         root: root.to_string_lossy().to_string(),
         mode: "build".to_string(),

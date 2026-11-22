@@ -124,6 +124,8 @@ import { supportsReasoning } from './thinking'
 import { TOOL_FALLBACK_SLOTS as TOOL_SLOT_KEYS, toolFallbackEntries, withOtherSlotsFilled } from './toolSlots'
 import { normalizeToolActivity } from './toolActivity'
 import { focusChatInputSoon } from './chatFocus'
+import { DEFAULT_LOCAL_MODELS, normalizeLocalModels } from './localModels'
+import type { LocalModelsSettings } from '../types/localModels'
 import type { ChatDropPos, ChatSplitDir, ChatTreeNode } from './chatTree'
 
 // Pure helper groups extracted verbatim (see src/lib/store/*) — re-exported so
@@ -742,8 +744,8 @@ function writeSettingsNow(s: ReturnType<typeof useStore.getState>): Promise<unkn
   if (!s.settingsHydrated || persistSuspended) return Promise.resolve()
   const seq = ++persistSeq
   return (async () => {
-    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
-    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
     if (seq !== persistSeq) return
     await api.storeSet('settings', payload)
   })()
@@ -844,7 +846,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
   // as well — this is the path the quit flush uses, and the active snapshot
   // must match the live top-level fields at that moment.
   persistWorkspaceBuckets(s)
-  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
   const seq = ++persistSeq
   const writes: Promise<unknown>[] = [
     (async () => {
@@ -860,7 +862,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
     // Encrypt API keys / OAuth secrets before they reach settings.json on disk.
     writes.unshift(
       (async () => {
-        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
         if (seq !== persistSeq) return
         await api.storeSet('settings', payload)
       })(),
@@ -1288,6 +1290,8 @@ interface State {
   setNvimTerminal: (id: NvimTerminal) => void
   /** Shell the in-app terminal tabs run; '' = the OS login shell ($SHELL). */
   setTerminalShell: (shell: string) => void
+  /** App-wide proxy URL + on/off toggle (Settings → General). */
+  setNetworkProxy: (proxy: string, enabled: boolean) => void
   /** Remove a mode (and its custom system prompt); used to purge legacy custom modes. */
   removeMode: (id: AgentMode) => void
   setRecentModels: (recentModels: RecentModel[]) => void
@@ -1334,6 +1338,14 @@ interface State {
   /** User-level data root (skills/plans/mcp). */
   dataPath: string
   setDataPath: (p: string) => void
+  /** Folder a fresh profile's first workspace points at
+   *  (`~/Codifa/<desk>`), resolved by the backend at load. Empty when it is
+   *  unknown — `newChat` then keeps the legacy rootless behaviour. */
+  defaultWorkspaceDir: string
+  /** Local speech models (Settings → Local models). Stored here so the
+   *  launcher, the auto-start hook and the UI read one source. */
+  localModels: LocalModelsSettings
+  setLocalModels: (patch: Partial<LocalModelsSettings>) => void
   /** Directory the Settings → Storage backup zip is written to.
    *  "" = the data root itself (~/.codifa unless moved). */
   backupPath: string
@@ -1693,6 +1705,7 @@ interface State {
       folders?: string[]
       hosts?: string[]
       confirm?: boolean
+      media?: boolean
     },
   ) => void
   markToolReverted: (messageId: string, index: number) => void
@@ -2613,6 +2626,7 @@ export const useStore = create<State>((set, get) => ({
   settings: { providers: defaultProviders(), activeProviderId: 'openrouter', systemPrompts: {}, mcpServers: {}, mcpEnabled: [], modes: [], compactAtPercent: 80, disableTextSuggestions: true, nvimTerminal: DEFAULT_NVIM_TERMINAL, terminalShell: DEFAULT_TERMINAL_SHELL },
   builtinMcp: [],
   root: '',
+  defaultWorkspaceDir: '',
   theme: DEFAULT_THEME,
   fontSize: 14,
   viewerFontSize: DEFAULT_VIEWER_FONT_SIZE,
@@ -2661,6 +2675,7 @@ export const useStore = create<State>((set, get) => ({
   terminalHeight: typeof window !== 'undefined' ? loadTerminalHeight() : DEFAULT_TERMINAL_HEIGHT,
   dataPath: '',
   backupPath: '',
+  localModels: DEFAULT_LOCAL_MODELS,
   updateFeedUrl: '',
   workspaceColors: {},
   workspaceRunModes: {},
@@ -2775,6 +2790,16 @@ export const useStore = create<State>((set, get) => ({
       realDataPath = (await api.getDataPath()) ?? ''
     } catch {
       /* keep the persisted value */
+    }
+    // Where a fresh profile's first workspace goes. Resolved by the backend
+    // (it knows the signed-in desk, so each desk keeps its own folder) and
+    // created there; an empty answer disables the bootstrap in `newChat`.
+    let defaultWorkspaceDir = ''
+    try {
+      const dir = (await api.defaultWorkspaceDir()) ?? ''
+      defaultWorkspaceDir = dir.startsWith('__error__:') ? '' : dir
+    } catch {
+      /* no default folder available */
     }
     // Never downgrade on a transient backend miss: a background refresh (e.g.
     // `sidecar:changed` after a sidecar restart) that observes an empty payload
@@ -3015,6 +3040,17 @@ export const useStore = create<State>((set, get) => ({
       nvimTerminal: resolveNvimTerminal(raw.nvimTerminal),
       terminalShell:
         typeof raw.terminalShell === 'string' ? raw.terminalShell.trim() : DEFAULT_TERMINAL_SHELL,
+      // App-wide proxy: carried verbatim so the on/off toggle and the URL the
+      // user typed survive a restart (the Rust side resolves BOTH transports
+      // — network + telegram — out of this same file).
+      network:
+        raw.network && typeof raw.network === 'object'
+          ? {
+              proxy: typeof raw.network.proxy === 'string' ? raw.network.proxy : '',
+              proxyEnabled:
+                typeof raw.network.proxyEnabled === 'boolean' ? raw.network.proxyEnabled : true,
+            }
+          : undefined,
     }
     const fontSize = typeof raw.fontSize === 'number' && raw.fontSize >= 10 && raw.fontSize <= 24 ? raw.fontSize : 14
     document.documentElement.style.setProperty('--chat-font-size', `${fontSize}px`)
@@ -3189,8 +3225,10 @@ export const useStore = create<State>((set, get) => ({
       settings: loadedSettings,
       builtinMcp: builtins,
       root: activeRoot || root,
+      defaultWorkspaceDir,
       fontSize,
       dataPath: typeof raw.dataPath === 'string' && raw.dataPath.trim() ? raw.dataPath : (realDataPath || ''),
+      localModels: normalizeLocalModels(raw.localModels),
       backupPath: typeof (raw as Record<string, unknown>).backupPath === 'string'
         ? ((raw as Record<string, unknown>).backupPath as string).trim()
         : '',
@@ -3261,6 +3299,14 @@ export const useStore = create<State>((set, get) => ({
           botUsername: typeof o.botUsername === 'string' ? o.botUsername.trim() : '',
           token: typeof o.token === 'string' ? o.token : '',
           apiBase: typeof o.apiBase === 'string' ? o.apiBase.trim() : '',
+          // PASSTHROUGH, never defaulted: a missing `proxy` stays undefined so
+          // the persisted block omits the key entirely and the backend keeps
+          // the stored one (defaulting '' here would mean "explicit direct"
+          // and silently strip the bot proxy on the first save).
+          proxy: typeof o.proxy === 'string' ? o.proxy : undefined,
+          deletedBots: Array.isArray(o.deletedBots)
+            ? (o.deletedBots as unknown[]).filter((x): x is string => typeof x === 'string')
+            : [],
         }
       })(),
       // Same tolerance for the Social block: a partial object from an older
@@ -3273,6 +3319,11 @@ export const useStore = create<State>((set, get) => ({
           // Absent field = on: an older settings.json must not silently pause
           // every support bot after the update.
           enabled: o.enabled !== false,
+          // PASSTHROUGH, never defaulted: a missing key stays undefined so the
+          // persisted block omits it and the backend keeps the stored budget
+          // (defaulting here would reset the owner's number on every save).
+          compactAtTokens:
+            typeof o.compactAtTokens === 'number' ? o.compactAtTokens : undefined,
           bots: Array.isArray(o.bots)
             ? (o.bots as Record<string, unknown>[]).map((b) => ({
                 id: typeof b.id === 'string' ? b.id : '',
@@ -3957,15 +4008,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setChatSocialMode: (id, mode) => {
-    // `updatedAt` MUST move with the flip. The flag is not a column of its own:
-    // it rides inside the row's `extra` JSON (`social.mode`), and every write
-    // path in db.rs is newest-wins (`upsert_chat`/`update_chat_meta` drop a
-    // snapshot whose `updatedAt` is older than the stored row). The Telegram
-    // worker bumps `updated_at` on every customer message, so a flip carrying
-    // the chat's stale timestamp was silently discarded — and `reloadChatIndex`
-    // (every 800 ms) then put the OLD mode back on screen. That is why the
-    // toggle looked like it "didn't work": it reverted within a second and the
-    // worker kept reading `auto` from the row.
+    const prev = useStore.getState().chats.find((c) => c.id === id)?.social?.mode
     const stamp = Date.now()
     set((s) => ({
       chats: s.chats.map((c) =>
@@ -3974,9 +4017,29 @@ export const useStore = create<State>((set, get) => ({
           : c,
       ),
     }))
-    // The worker reads the mode from the DB row on every customer message, so
-    // the flip must reach disk like a rename does.
-    void get().persist()
+    // Write the flip STRAIGHT to the row instead of through `persist()`, whose
+    // road is debounced: `sanitizeChats` drops the body of a chat whose
+    // transcript is not in memory, then `reloadChatIndex` re-merges the disk copy
+    // over memory every 800 ms. A flip that never landed on disk therefore
+    // REVERTED on screen within a second while `mode_of` on the Rust side still
+    // read the OLD value — and the support bot then treated the owner's next
+    // message with the wrong mode (Manual sends their words VERBATIM to the
+    // customer). The dedicated command merges `extra` and bumps `updated_at`, so
+    // it cannot be discarded.
+    //
+    // A refused write RESTORES the old pill: showing a mode the row does not
+    // hold is exactly how this bug stayed invisible for so long.
+    void api.socialSetThreadMode?.(id, mode).then((ok) => {
+      if (ok === false) {
+        set((s) => ({
+          chats: s.chats.map((c) =>
+            c.id === id
+              ? { ...c, social: { ...(c.social ?? {}), mode: prev } }
+              : c,
+          ),
+        }))
+      }
+    })
   },
 
   markChatUnreadFromBridge: (id) => {
@@ -4128,6 +4191,11 @@ export const useStore = create<State>((set, get) => ({
     get().persist()
   },
 
+  setLocalModels: (patch) => {
+    set((s) => ({ localModels: { ...s.localModels, ...patch } }))
+    get().persist()
+  },
+
   setSidebarOpen: (sidebarOpen) => {
     set({ sidebarOpen })
     persistPanelsSoon()
@@ -4247,6 +4315,20 @@ export const useStore = create<State>((set, get) => ({
   },
 
   newChat: (mode) => {
+    // A fresh profile has NO workspace, and the app is unusable without one:
+    // the chat area would sit in the "No project" bucket and every file tool
+    // would have an empty root. Bootstrapping it HERE covers every entry point
+    // that creates a chat (Ctrl/Cmd+T, the tab bar's "+", the empty-state
+    // button, "/new"), so the user never has to remember to create one first.
+    // Guarded on BOTH being empty: an install that still holds rootless chats
+    // must keep showing them instead of jumping to a new workspace.
+    if (
+      get().workspaces.length === 0 &&
+      get().chats.length === 0 &&
+      get().defaultWorkspaceDir
+    ) {
+      get().switchWorkspace(get().createWorkspace(get().defaultWorkspaceDir))
+    }
     const chat = makeChat(mode ?? 'ask')
     const s = useStore.getState()
     const key = s.activeWorkspaceKey
@@ -5405,7 +5487,10 @@ export const useStore = create<State>((set, get) => ({
   pauseGoal: (id) => {
     set((s) => ({
       chats: s.chats.map((c) =>
-        c.id === id && c.goal?.active ? { ...c, goal: { ...c.goal, paused: true, stopped: false }, updatedAt: Date.now() } : c,
+        // Pausing parks the loop without silently un-stopping it: `paused`
+        // alone idles the auto-drive, and a goal the user explicitly stopped
+        // keeps its stopped flag until Resume clears both.
+        c.id === id && c.goal?.active ? { ...c, goal: { ...c.goal, paused: true }, updatedAt: Date.now() } : c,
       ),
     }))
     get().persist()
@@ -6080,6 +6165,7 @@ export const useStore = create<State>((set, get) => ({
             desktop: (prev.desktop ?? false) || (patch.desktop ?? false),
             outsideAll: (prev.outsideAll ?? false) || (patch.outsideAll ?? false),
             confirm: (prev.confirm ?? false) || (patch.confirm ?? false),
+            media: (prev.media ?? false) || (patch.media ?? false),
             folders,
             hosts,
           },
@@ -6490,6 +6576,19 @@ export const useStore = create<State>((set, get) => ({
     const picked = (shell ?? '').trim()
     set((s) => ({
       settings: { ...s.settings, terminalShell: picked || DEFAULT_TERMINAL_SHELL },
+    }))
+    get().persist()
+  },
+
+  setNetworkProxy: (proxy: string, enabled: boolean) => {
+    // The Rust side resolves BOTH transports (network + telegram) out of this
+    // key on every settings write, so a toggle lands without a restart. An
+    // empty URL with the toggle ON means direct (nothing to dial through).
+    set((s) => ({
+      settings: {
+        ...s.settings,
+        network: { proxy: (proxy ?? '').trim(), proxyEnabled: enabled },
+      },
     }))
     get().persist()
   },

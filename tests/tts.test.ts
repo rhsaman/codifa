@@ -656,14 +656,16 @@ console.log('۲۲) پاسخ کوتاه بدون نقطه، پس از مکث خو
   void p.catch(() => {})
 }
 
-console.log('۲۳) مرزهای جدید سگمنت: خط جدید و ویرگول فارسی:')
+console.log('۲۳) مرزهای سگمنت: خط جدید مرز است، ویرگول مرز نیست (چانک فقط تا نقطه):')
 {
   const lines = splitTtsSentences('سطر اول است\nسطر دوم است')
   check('خط جدید مرز جمله است', lines.length === 2, lines)
   const long =
     'این یک جملهٔ فارسی است که کمی طولانی‌تر نوشته شده، و ادامهٔ آن بعد می‌آید'
   const byComma = splitTtsSentences(long)
-  check('ویرگول در قطعهٔ بلند مرز می‌شود', byComma.length === 2, byComma)
+  check('ویرگول حتی در قطعهٔ بلند مرز نمی‌شود', byComma.length === 1 && byComma[0] === long, byComma)
+  const twoSentences = splitTtsSentences('جملهٔ اول، با ویرگول و ادامه‌ای که طولانی است تا از چهل نویسه بگذرد. جملهٔ دوم.')
+  check('فقط نقطه چانک را می‌بندد', twoSentences.length === 2 && twoSentences[0].endsWith('بگذرد.'), twoSentences)
   const short = splitTtsSentences('الف، ب، ج')
   check('ویرگول در قطعهٔ کوتاه مرز نمی‌شود', short.length === 1, short)
 }

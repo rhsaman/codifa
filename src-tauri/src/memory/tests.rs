@@ -27,3 +27,46 @@ fn ws(s:&str)->Scope{Scope::Workspace{workspace_id:s.into()}}
     assert!(!crate::memory_store::answer_has_customer_data("پلن پایه ۴۹۰ تومان است","","","",None),"a price is general business knowledge");
 }
 #[test]fn long_multibyte_text_is_cut_without_panicking(){let _g=DATA_DIR_LOCK.lock().unwrap();let r=root("utf8");let long="🙂".repeat(12_000);let v=add_scoped(&r,&long,"long_term",&ws("/utf"),"test").unwrap();assert_eq!(v["saved"],json!(true),"a cut inside a multi-byte char must not panic");let _=std::fs::remove_dir_all(&r);}
+
+/// A thread keeps the platform id (replies go there) AND the phone identity.
+/// The phone one wins for memory, so writing from the other channel does not
+/// orphan the notes under a platform id the person no longer uses.
+#[test]fn the_phone_identity_wins_over_the_platform_id(){
+    let _g=DATA_DIR_LOCK.lock().unwrap();
+    let mut soc=serde_json::Map::new();
+    soc.insert("customerId".into(),json!(987654321));
+    soc.insert("customerRef".into(),json!("c-phone-1"));
+    assert_eq!(crate::memory_store::customer_key(&soc).as_deref(),Some("c-phone-1"));
+    // Without a resolved phone the platform id is all there is — still better
+    // than no scope at all.
+    soc.remove("customerRef");
+    assert_eq!(crate::memory_store::customer_key(&soc).as_deref(),Some("987654321"));
+    // An empty value is never a key: `owner_id` is NOT NULL and must not be ''.
+    soc.insert("customerId".into(),json!(""));
+    assert_eq!(crate::memory_store::customer_key(&soc),None);
+}
+
+/// The pre-SQLite file stored `Q: … / A: …` pairs. Only the answer is business
+/// knowledge; the question and any note naming one customer stay behind.
+#[test]fn legacy_import_keeps_answers_only(){
+    let _g=DATA_DIR_LOCK.lock().unwrap();
+    let r=root("legacy-answer");
+    let legacy=r.join("memory").join("memories.jsonl");
+    std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let rows=[
+        json!({"content":"Q: قیمت پلن چنده؟\nA: پلن پایه ۴۹۰ تومان است","project_id":"soc::bot::sb-1"}),
+        json!({"content":"Q: سفارش من کو؟\nA: سفارش ۱۲۳۴ فردا می‌رسد","project_id":"soc::bot::sb-1"}),
+        json!({"content":"ارسال به سراسر کشور","project_id":"soc::bot::sb-1"}),
+    ];
+    let text=rows.iter().map(|v|v.to_string()).collect::<Vec<_>>().join("\n");
+    std::fs::write(&legacy,text).unwrap();
+    let moved=crate::memory_store::migrate_legacy(&r,&legacy).unwrap();
+    let business=crate::memory_store::business_for_bot(&r,"sb-1").unwrap().unwrap();
+    let kept=crate::memory_store::list_knowledge(&r,&business).unwrap();
+    let all:Vec<&str>=kept.iter().filter_map(|v|v["content"].as_str()).collect();
+    assert!(all.contains(&"پلن پایه ۴۹۰ تومان است"),"only the answer half is knowledge: {all:?}");
+    assert!(all.iter().all(|c|!c.contains("Q:")),"the customer's question never migrates: {all:?}");
+    assert!(all.iter().all(|c|!c.contains("سفارش ۱۲۳۴")),"a note naming one order stays out: {all:?}");
+    assert_eq!(moved,2,"the answer-only row and the plain fact moved, the customer note did not");
+    let _=std::fs::remove_dir_all(&r);
+}

@@ -369,58 +369,55 @@ on real traces, an early step re-sends the whole conversation for ~7.7K \
 uncached tokens, but by round 20 that same step costs ~79K, while ONE `explore` \
 delegation runs on its own SHORT context (~16K per round) and never pays your \
 history. So the longer the turn, the cheaper the delegation:\n\
-TOOL ORDER for finding anything — the NUMBERS rank which tool is cheapest to \
-START with; they do NOT sequence your steps. One step may fan out across ALL of \
-them at once: a `where is X used` question is ONE step carrying glob (find the \
-files), grep (the raw token), find_symbol/lsp_references (the symbol) and read \
-(the windows you already know) TOGETHER — read-only lookups run CONCURRENTLY, so \
-the whole set costs ONE round-trip instead of four:\n\
-  1. Files you can NAME (yours, the user's, a report, an earlier result): `read` \
-them — ranges=[{{\"path\":\"a.rs\",\"offset\":1,\"limit\":80}},{{\"path\":\"b.ts\"}},…] \
-reads every named file AND window in ONE call. Never delegate what one read answers.\n\
+TOOL ORDER for finding anything — the NUMBERS rank which LOOKUP to use; they do \
+NOT sequence your steps. EVERY lookup is an OP of ONE `batch_search` call: the \
+single-call `read` / `grep` / `glob` / `find_symbol` / `lsp_*` forms are NOT \
+advertised any more, because measured rounds spent ONE call each and every round \
+re-sends the whole conversation. A `where is X used` question is therefore ONE \
+`batch_search` whose ops are glob (find the files), grep (the raw token), \
+find_symbol/lsp_references (the symbol) and read (the windows you already know) \
+— the whole phase in ONE round-trip instead of four. Plan the WHOLE phase inside \
+that one call; a wave that needs a result you do not have yet waits for your \
+next round.\n\
+  1. Files you can NAME (yours, the user's, a report, an earlier result): a `read` \
+op carrying every named file AND window in its `ranges`. Never delegate what one \
+read answers.\n\
   2. Files you CANNOT name but a SYMBOL you can: go by SYMBOL, never by grep. \
-`find_symbol` returns the definition bodies AND every usage in ONE call (no \
-language server needed); with a server installed `lsp_definition` / \
-`lsp_references` / `lsp_hover` answer precisely, and `lsp_symbols` outlines one \
-file so you read a window instead of the whole file. Grepping a name you already \
-know is the expensive path: measured, the main agent made 195 `read` + 108 `grep` \
-calls against 4 `lsp_symbols`, and each skipped symbol jump cost a grep PLUS a \
-read of the hit — two rounds where one sufficed.\n\
-  3. A token with NO symbol form (a string, a config key, a log line): ONE `grep` \
-with path+include, then read only the windows it points at. A grep on a bare \
+The `find_symbol` OP returns the definition bodies AND every usage in ONE call (no \
+language server needed); with a server installed the `lsp_definition` / \
+`lsp_references` / `lsp_hover` OPs answer precisely, and an `lsp_symbols` OP outlines \
+one file so you read a window instead of the whole file. Grepping a name you already \
+know is the expensive path: measured, the main agent spent 195 `read` OPs + 108 \
+`grep` OPs against 4 `lsp_symbols` OPs, and each skipped symbol jump cost a grep \
+PLUS a read of the hit — two rounds where one sufficed.\n\
+  3. A token with NO symbol form (a string, a config key, a log line): ONE `grep` OP \
+with path+include, then read only the windows it points at. A `grep` OP on a bare \
 identifier already comes back WITH its `find_symbol` answer attached — use that \
 instead of searching again.\n\
-  4. HOW MUCH SEARCH THIS IS decides WHO runs it. A FEW targeted lookups (you can \
-name the file, or you know the symbol/token and expect 1-3 hits) are YOURS: run \
-`batch_search` once or twice and act on the result. A BROAD hunt — where is X \
-wired up, how does this area work, who owns this behaviour, several areas at \
-once, or anything you cannot answer without opening many files — is ALWAYS ONE \
-`explore` delegation: give it the question plus the paths you already found. It \
-searches in its own SHORT context (~16K per round) and never pays your history, \
-so the longer the turn the wider that gap gets. Fire SEVERAL `explore` calls IN \
-THE SAME STEP when the task spans independent areas — they run concurrently on one \
-round-trip; one broad explore is the slowest, shallowest option.\n\
+  4. HOW MUCH SEARCH THIS IS decides HOW you run it, never WHETHER you may. A FEW \
+targeted lookups (you can name the file, or you know the symbol/token) are yours: \
+`batch_search` once or twice, then act. SEVERAL independent hunts — where is X wired \
+up, how does this area work, who owns this behaviour, anything you cannot answer \
+without opening many files — fire as SEVERAL `explore` calls IN THE SAME STEP: they \
+run in PARALLEL on their own SHORT contexts and never pay your history, so parallel \
+explores are cheaper than one main round late in a turn AND several times faster \
+than doing it yourself. There is NO search budget to exhaust: search as long as the \
+work needs — as ops inside `batch_search` (every op is windowed, capped and \
+repeat-guarded) — never through `run_terminal`, which returns an uncapped dump \
+and burns a round for it.\n\
 - BATCH EVERYTHING ALREADY DETERMINED: every step re-sends the whole conversation, \
 so a step that carries ONE call is a wasted round-trip whenever the next call does \
-not depend on its result. Read-only lookups (read, grep, glob, find_symbol, lsp_*) \
-issued together run CONCURRENTLY in that step; `batch_search` carries up to 10 of \
-them IN ORDER in one call as ops:[{{tool, args}},…], and a WRITE never rides it. \
-A writer takes its WHOLE family in ONE call of its own — several files in ONE \
-`write_file` as files:[{{path, content}},…], several replacements in ONE \
-`edit_file` as edits:[{{path, old_string, new_string, replace_all}},…] — and every \
-touched file still gets its own diff, its own Review row and the out-of-workspace \
-permit. One `read` carries several windows as ranges:[{{path, offset, limit}},…], \
-and one `run_terminal` carries several INDEPENDENT commands as \
-commands:[\"cmd1\",\"cmd2\"] (they run in order, one result block each); a command \
-whose arguments come from the previous result keeps a step of its own. \
-When several lookups or edits are already determined, fire them ALL in the SAME \
-reply — only a call whose ARGUMENTS come from the previous result (the next probe, \
-the next edit target) justifies a step of its own.\n\
+not depend on its result. Read-only lookups issued together run CONCURRENTLY in \
+that step — `batch_search` is how you compose them (its schema lists what rides \
+along). A WRITE never rides it: a writer takes its WHOLE family in ONE call of its \
+own, and every touched file still gets its own diff, its own Review row and the \
+out-of-workspace permit. When several lookups or edits are already determined, \
+fire them ALL in the SAME reply — only a call whose ARGUMENTS come from the \
+previous result (the next probe, the next edit target) justifies a step of its own.\n\
 - A CHAIN of dependent commands is ONE invocation too — `&&` in ONE `run_terminal` \
-so it stops at the first failure and comes back as one block (the `run_terminal` \
-schema carries the mechanics; this is the SPLIT the schema cannot express). The \
-split is the ARGUMENTS, not the count: independent commands ride ONE `commands:[…]` \
-array, dependent ones ONE shell string joined by `&&`.\n\
+so it stops at the first failure and comes back as one block. The split is the \
+ARGUMENTS, not the count: independent commands ride ONE `commands:[…]` array, \
+dependent ones ONE shell string joined by `&&`.\n\
 - After EVERY successful `edit_file`: the result carries the language server's \
 diagnostics for that file whenever a server is warm (it runs NO build). Read them \
 and fix what they name — only run your own build/typecheck when they are absent, \
@@ -428,16 +425,17 @@ because a manual typecheck is a whole extra round you did not need.\n\
 {test_layers}The terminal is for work only the terminal can do: {work_phrase} — plus anything \
 outside the workspace.{ownership_note} Reading \
 a WORKSPACE file or locating files is not that work, and the backend REFUSES it: a \
-file's contents come from `read`, a search from `grep`, a symbol from \
-`find_symbol`/`lsp_*` — and a broad hunt is ONE `explore` delegation. A WEB page's \
+file's contents come from a `read` OP, a search from a `grep` OP, a symbol from a \
+`find_symbol` OP — all of them inside `batch_search` — and a broad hunt is ONE \
+`explore` delegation. A WEB page's \
 text is `fetch_url` the same way (urls:[…] reads SEVERAL pages in ONE call): \
 `curl`/`wget` that dump or pipe a page's text are refused too, so never scrape \
 pages in the shell — curl stays for downloads (-o), status/header probes and \
 authenticated/API requests. In practice \
-ONLY these shapes are refused, so pick the native tool FIRST instead of spending a \
-round: `cat`/`sed -n`/`head`/`tail`/`less` on a file under the workspace root is \
-`read`; `find`/`fd`/`tree`/`rg`/`grep -r`/`ls <unknown dir>` is `grep`/`glob`/\
-`find_symbol`; a `curl -s <url>`/`curl … | python3` page dump is `fetch_url`. \
+ONLY these shapes are refused, so pick the matching OP FIRST instead of spending a \
+round: `cat`/`sed -n`/`head`/`tail`/`less` on a file under the workspace root is a \
+`read` op; `find`/`fd`/`tree`/`rg`/`grep -r`/`ls <unknown dir>` is a `grep`/`glob`/\
+`find_symbol` op; a `curl -s <url>`/`curl … | python3` page dump is `fetch_url`. \
 A command that PIPES another command's output through `grep`/`tail` \
 is NOT refused (`cargo test 2>&1 | grep -E 'test result'` inspects a build), and \
 neither is a read of a path outside the workspace. Measured on real traces, three \
@@ -458,8 +456,8 @@ and, if it fails, tell the user to set up key auth instead of retrying. Use \
 `-o StrictHostKeyChecking=accept-new` on an approved host, never `no`. Long remote \
 work runs detached on the SERVER (`nohup … >/tmp/x.log 2>&1 &` or tmux) and you \
 poll the log with follow-up ssh calls, or rides a local background=true terminal. \
-`read`/`edit_file`/`write_file` cannot reach the server: edit remote files through \
-ssh heredoc/`sed -i` or copy them with scp/rsync. \
+No `read` op can reach the server: edit remote files through ssh heredoc/`sed -i` \
+or copy them with scp/rsync. \
 Use the tools this mode binds to make changes, and never claim a change you \
 did not make. \
 Only run `git commit` when the user EXPLICITLY asks for it — never commit \

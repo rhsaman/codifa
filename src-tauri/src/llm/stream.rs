@@ -200,6 +200,45 @@ pub(super) fn sse_frame_end(buf: &str) -> Option<(usize, usize)> {
 /// deltas to `on_delta` as they arrive. Returns true when the payload ends the
 /// read loop: the `[DONE]` marker, or an error frame — whose reason is latched
 /// into [`StreamAcc::error`] for [`finish_stream`] to raise.
+/// Fold ONE `function.arguments` delta into a tool-call slot.
+///
+/// A provider is free to send the arguments in either wire shape, and both have
+/// to survive: the usual character-by-character `String`, and a finished JSON
+/// `Object`/`Array` delivered in a single delta by gateways that do not split
+/// arguments at all. Reading only `.as_str()` silently DROPPED the second shape,
+/// leaving the slot with `"arguments": ""`.
+///
+/// Traced (`mvxsy14e`, `mwlnpfgk`, `mwdmdvwy` on the 16:44 build): 19 rounds
+/// burned on `batch_search` whose recorded args were `{}` — the empty string
+/// failed to parse, `turn.rs` fell back to `json!({})`, and the dispatch guard
+/// answered "ops must be a NON-empty array". The model had sent valid ops; the
+/// accumulator had thrown them away. Every such drop costs a whole round-trip
+/// that re-sends the entire history, so the recovery belongs HERE, not in a
+/// downstream retry.
+///
+/// An object/array is only adopted while the slot is still empty: a slot that
+/// already holds a partial string is mid-stream, and appending a whole object to
+/// it would build invalid JSON.
+pub(super) fn merge_arguments_delta(slot: &mut Value, delta: &Value) {
+    match delta {
+        Value::String(s) => {
+            let cur = slot["function"]["arguments"].as_str().unwrap_or_default();
+            slot["function"]["arguments"] = json!(format!("{cur}{s}"));
+        }
+        Value::Object(_) | Value::Array(_) => {
+            let empty = slot["function"]["arguments"]
+                .as_str()
+                .unwrap_or_default()
+                .trim()
+                .is_empty();
+            if empty {
+                slot["function"]["arguments"] = json!(delta.to_string());
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) fn apply_sse_payload(
     provider: &str,
     payload: &str,
@@ -331,9 +370,12 @@ pub(super) fn apply_sse_payload(
                             slot["function"]["name"] = json!(name);
                         }
                     }
-                    if let Some(args) = tc["function"]["arguments"].as_str() {
-                        let cur = slot["function"]["arguments"].as_str().unwrap_or_default();
-                        slot["function"]["arguments"] = json!(format!("{cur}{args}"));
+                    // BOTH shapes of this delta are real (see
+                    // [`merge_arguments_delta`]): an object/array sent whole in
+                    // one delta used to be dropped, which left the call with no
+                    // arguments at all.
+                    if !tc["function"]["arguments"].is_null() {
+                        merge_arguments_delta(slot, &tc["function"]["arguments"]);
                     }
                     // Google's OpenAI-compatible endpoint returns Gemini's
                     // thought signature beside every tool call under

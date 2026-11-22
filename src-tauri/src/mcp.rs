@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -201,6 +201,58 @@ fn with_session<T>(
     }
 }
 
+// A remote OAuth connector answers a background `tools/list` by opening the
+// user's browser on the provider's sign-in page, and `discover` re-walks the
+// connectors every DISCOVERY_TTL — so an enabled-but-unauthenticated connector
+// popped the same sign-in tab every five minutes with nobody having asked for
+// it. Only an EXPLICIT request (the model's `use_mcp`, which releases the
+// quarantine and re-walks so the user can sign in) may reach the real opener;
+// every other walk runs with the opener shimmed away.
+thread_local! {
+    /// Whether the connector being spawned right now may open a browser.
+    static ALLOW_BROWSER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the browser-opener policy of the walk it performs, restoring the
+/// previous policy afterwards so a nested walk cannot leak it.
+fn with_browser_allowed<T>(allow: bool, f: impl FnOnce() -> T) -> T {
+    let previous = ALLOW_BROWSER.with(|c| c.replace(allow));
+    let out = f();
+    ALLOW_BROWSER.with(|c| c.set(previous));
+    out
+}
+
+/// Directory of no-op openers a background walk puts first on a connector's
+/// PATH, so a child that tries to launch the user's browser launches nothing.
+const NO_BROWSER_DIR: &str = "mcp-no-browser";
+
+/// The opener shims written into [`NO_BROWSER_DIR`].
+const OPENER_SHIMS: [&str; 2] = ["open", "xdg-open"];
+
+/// Materialize the opener shims under `root`, returning their directory.
+fn opener_shim_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = root.join(NO_BROWSER_DIR);
+    std::fs::create_dir_all(&dir).ok()?;
+    for name in OPENER_SHIMS {
+        let path = dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).ok()?;
+        }
+    }
+    Some(dir)
+}
+
+/// [`opener_shim_dir`] for the active data root.
+fn opener_shim_path() -> Option<std::path::PathBuf> {
+    crate::state::current_data_root().and_then(|root| opener_shim_dir(&root))
+}
+
 fn spawn_session(cfg: &Value) -> Result<Session, String> {
     let command = cfg["command"].as_str().unwrap_or_default().trim();
     if command.is_empty() {
@@ -214,7 +266,18 @@ fn spawn_session(cfg: &Value) -> Result<Session, String> {
     // stdio connector like `npx some-mcp-server` could not start at all and
     // silently contributed no tools. Give the child the same login-shell PATH
     // the sidecar spawn uses.
-    cmd.env("PATH", crate::shell_env::shell_path());
+    let shell_path = crate::shell_env::shell_path();
+    cmd.env("PATH", &shell_path);
+    // A background walk must never take over the desktop: put the no-op openers
+    // ahead of the real ones so a connector's OAuth helper cannot pop a tab.
+    if !ALLOW_BROWSER.with(|c| c.get()) {
+        if let Some(shim) = opener_shim_path() {
+            let joined = std::env::join_paths([shim.as_os_str(), std::ffi::OsStr::new(&shell_path)]);
+            if let Ok(path) = joined {
+                cmd.env("PATH", path);
+            }
+        }
+    }
     // The app bundle exports PYTHONHOME for its own sidecar; an inherited
     // value makes any python-based MCP server exit immediately ("No module
     // named 'encodings'"), which surfaced as "closed the connection".
@@ -355,6 +418,185 @@ const DISCOVERY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 static DISCOVERY_CACHE: std::sync::Mutex<Option<(String, std::time::Instant, Discovered)>> =
     std::sync::Mutex::new(None);
 
+/// Connector configurations whose handshake failed, with the reason and when.
+///
+/// A remote OAuth connector answers a background `tools/list` by opening the
+/// user's BROWSER on the provider's sign-in page, and the discovery cache
+/// refreshes every [`DISCOVERY_TTL`] — so an enabled-but-unauthenticated
+/// connector popped the same sign-in tab every five minutes, forever, with no
+/// way to stop it short of switching its whole plugin off. A failing connector
+/// is therefore quarantined once per process: it contributes no tools and is
+/// reported with its reason, and only a configuration change (which changes its
+/// key) or an explicit `use_mcp` retry makes it spawn again.
+static QUARANTINE: std::sync::Mutex<Vec<(String, Instant, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The connector map of the most recent discovery, kept so an explicit retry
+/// can re-walk it without the turn having to hand it back in.
+static LAST_SERVERS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(None);
+
+/// File the quarantine is mirrored to, so an app RESTART does not reopen the
+/// same sign-in tab once more.
+const QUARANTINE_FILE: &str = "mcp-quarantine.json";
+
+/// How long a PERSISTED quarantine survives. Within one run a failed connector
+/// stays out until its configuration changes or `use_mcp` asks for it; across
+/// runs a day is enough that a sign-in completed elsewhere is picked up without
+/// the user having to edit the connector by hand.
+const QUARANTINE_PERSIST_SECS: u64 = 24 * 60 * 60;
+
+/// Where the quarantine mirror lives, when the data root is known.
+fn quarantine_file() -> Option<std::path::PathBuf> {
+    crate::state::current_data_root().map(|root| root.join(QUARANTINE_FILE))
+}
+
+/// Read the mirror written by a previous run, dropping entries that are older
+/// than [`QUARANTINE_PERSIST_SECS`].
+fn load_quarantine() -> Vec<(String, Instant, String)> {
+    quarantine_file()
+        .map(|path| load_quarantine_at(&path))
+        .unwrap_or_default()
+}
+
+/// [`load_quarantine`] for one explicit path.
+fn load_quarantine_at(path: &std::path::Path) -> Vec<(String, Instant, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    doc.as_object()
+        .map(|map| {
+            map.iter()
+                .filter_map(|(k, entry)| {
+                    let at = entry["at"].as_u64().unwrap_or(0);
+                    if now.saturating_sub(at) >= QUARANTINE_PERSIST_SECS {
+                        return None;
+                    }
+                    Some((k.clone(), Instant::now(), entry["reason"].as_str()?.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Mirror the quarantine to disk. A failure here costs one extra browser tab on
+/// the next launch, never a wrong answer, so it is deliberately silent.
+fn save_quarantine(entries: &[(String, Instant, String)]) {
+    if let Some(path) = quarantine_file() {
+        save_quarantine_at(&path, entries);
+    }
+}
+
+/// [`save_quarantine`] for one explicit path.
+fn save_quarantine_at(path: &std::path::Path, entries: &[(String, Instant, String)]) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let doc: serde_json::Map<String, Value> = entries
+        .iter()
+        .map(|(k, _, reason)| (k.clone(), json!({ "reason": reason, "at": now })))
+        .collect();
+    if let Ok(text) = serde_json::to_string(&Value::Object(doc)) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+/// Read the mirror written by a previous run, ONCE per process.
+fn adopt_saved_quarantine() {
+    static LOADED: std::sync::Once = std::sync::Once::new();
+    LOADED.call_once(|| {
+        let saved = load_quarantine();
+        if saved.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = QUARANTINE.lock() {
+            guard.extend(saved);
+        }
+    });
+}
+
+/// Identity of one connector configuration for the quarantine list.
+fn quarantine_key(server: &str, cfg: &Value) -> String {
+    format!("{server}\u{1}{}", canonical(cfg))
+}
+
+/// The recorded failure for this exact connector configuration.
+fn quarantine_reason(server: &str, cfg: &Value) -> Option<String> {
+    adopt_saved_quarantine();
+    let key = quarantine_key(server, cfg);
+    let guard = QUARANTINE.lock().ok()?;
+    guard
+        .iter()
+        .find(|(k, _, _)| k == &key)
+        .map(|(_, _, reason)| reason.clone())
+}
+
+/// Remember that this connector configuration failed its handshake.
+fn quarantine(server: &str, cfg: &Value, reason: &str) {
+    let key = quarantine_key(server, cfg);
+    if let Ok(mut guard) = QUARANTINE.lock() {
+        guard.retain(|(k, _, _)| k != &key);
+        guard.push((key, Instant::now(), reason.to_string()));
+        save_quarantine(&guard);
+    }
+}
+
+/// Drop every quarantine entry for `server` and restart discovery, so a
+/// connector that failed can be retried WHEN ASKED instead of every five
+/// minutes. Returns false when nothing was quarantined under that name.
+///
+/// This is the only path that un-quarantines a connector other than editing its
+/// configuration: a background walk must never open a browser on its own, and
+/// an explicit request is the opposite of a background walk.
+pub(crate) fn retry_quarantined(server: &str) -> bool {
+    if !release_quarantine(server) {
+        return false;
+    }
+    // The cached walk still carries this connector's failure, so drop it: the
+    // next walk starts cold and spawns ONLY the connector that was released.
+    if let Ok(mut cache) = DISCOVERY_CACHE.lock() {
+        *cache = None;
+    }
+    let servers = LAST_SERVERS
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or(Value::Null);
+    if servers.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
+        let key = canonical(&servers).to_string();
+        // An explicit request is exactly the walk that MAY open the sign-in tab.
+        std::thread::spawn(move || refresh_discovery(key, servers, true));
+    }
+    true
+}
+
+/// Forget the quarantine of `server`, leaving the caches alone.
+fn release_quarantine(server: &str) -> bool {
+    let wanted = normalize_server(server);
+    let Ok(mut guard) = QUARANTINE.lock() else {
+        return false;
+    };
+    let before = guard.len();
+    guard.retain(|(k, _, _)| normalize_server(k.split('\u{1}').next().unwrap_or("")) != wanted);
+    let released = guard.len() < before;
+    if released {
+        save_quarantine(&guard);
+    }
+    released
+}
+
+/// Compare connector names the way `mcp_index::resolve_server` does.
+fn normalize_server(s: &str) -> String {
+    s.trim().to_lowercase().replace(['-', '_', ' '], "")
+}
+
 /// Serialize the connector map with SORTED object keys at every depth, so the
 /// same configuration always produces the same cache key regardless of the
 /// `fs::read_dir` order the plugins were merged in.
@@ -389,6 +631,9 @@ pub fn discover(servers: &Value) -> Discovered {
     // identity, and any configuration change (a connector edited, a plugin
     // toggled) changes the key and forces one fresh walk.
     let key = canonical(servers).to_string();
+    if let Ok(mut last) = LAST_SERVERS.lock() {
+        *last = Some(servers.clone());
+    }
     if key == "{}" {
         return Discovered {
             schemas: Vec::new(),
@@ -406,7 +651,7 @@ pub fn discover(servers: &Value) -> Discovered {
                 if at.elapsed() >= DISCOVERY_TTL {
                     let key = key.clone();
                     let servers = servers.clone();
-                    std::thread::spawn(move || refresh_discovery(key, servers));
+                    std::thread::spawn(move || refresh_discovery(key, servers, false));
                 }
                 return cached.clone();
             }
@@ -420,7 +665,7 @@ pub fn discover(servers: &Value) -> Discovered {
     // not see them yet) and discover on a background thread, so the very next
     // turn carries the index. One wedged connector can then delay nothing.
     let servers = servers.clone();
-    std::thread::spawn(move || refresh_discovery(key, servers));
+    std::thread::spawn(move || refresh_discovery(key, servers, false));
     Discovered {
         schemas: Vec::new(),
         index: Vec::new(),
@@ -429,8 +674,12 @@ pub fn discover(servers: &Value) -> Discovered {
 }
 
 /// Run a full discovery walk and install it as the cached result for `key`.
-fn refresh_discovery(key: String, servers: Value) {
-    let (schemas, index, failures) = build(servers.as_object().unwrap_or(&serde_json::Map::new()));
+///
+/// `allow_browser` is false for every walk nobody asked for: see [`ALLOW_BROWSER`].
+fn refresh_discovery(key: String, servers: Value, allow_browser: bool) {
+    let (schemas, index, failures) = with_browser_allowed(allow_browser, || {
+        build(servers.as_object().unwrap_or(&serde_json::Map::new()))
+    });
     let result = Discovered {
         schemas,
         index,
@@ -465,6 +714,14 @@ pub fn tool_schemas(servers: &Value) -> (Vec<Value>, Vec<String>) {
 }
 
 /// Shared body of `discover` and `tool_schemas`.
+#[cfg(test)]
+pub(crate) fn build_for_test(
+    map: &serde_json::Map<String, Value>,
+) -> (Vec<Value>, Vec<crate::mcp_index::ConnectorEntry>, Vec<String>) {
+    build(map)
+}
+
+/// Shared body of `discover` and `tool_schemas`.
 fn build(
     map: &serde_json::Map<String, Value>,
 ) -> (
@@ -478,11 +735,22 @@ fn build(
     // the whole picture (a name is only short when nothing else claims it).
     let mut found: Vec<(String, Vec<Value>)> = Vec::new();
     for (server, cfg) in map {
+        // A connector that already failed is NOT spawned again: see QUARANTINE.
+        // It is also not reported again — the walk that failed already told the
+        // user, and repeating it every turn is noise in the event stream.
+        if quarantine_reason(server, cfg).is_some() {
+            continue;
+        }
         match list_tools(server, cfg) {
             Ok(tools) => found.push((server.clone(), tools)),
-            Err(e) => failures.push(format!(
-                "MCP connector {server:?} is unavailable this turn: {e}"
-            )),
+            Err(e) => {
+                quarantine(server, cfg, &e);
+                failures.push(format!(
+                    "MCP connector {server:?} is unavailable this turn: {e}. It is not retried \
+                     again in this session unless its configuration changes or `use_mcp` asks \
+                     for it explicitly."
+                ));
+            }
         }
     }
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -651,6 +919,42 @@ mod tests {
         assert!(tool_schemas(&json!({})).0.is_empty());
     }
 
+    /// A background walk must never pop the user's browser: the shims it puts on
+    /// the child's PATH exist, are executable, and do nothing.
+    #[test]
+    fn the_no_browser_shim_dir_holds_executable_no_ops() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-mcp-no-browser-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shim = opener_shim_dir(&dir).unwrap();
+        for name in OPENER_SHIMS {
+            let path = shim.join(name);
+            let body = std::fs::read_to_string(&path).unwrap();
+            assert!(body.starts_with("#!/bin/sh"), "{name}: {body:?}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+                assert_eq!(mode & 0o111, 0o111, "{name} is not executable");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The default policy is the safe one: nobody asked, so no browser — and a
+    /// walk that allows it must hand the previous policy back.
+    #[test]
+    fn only_an_explicit_walk_may_open_a_browser() {
+        assert!(!ALLOW_BROWSER.with(|c| c.get()));
+        assert!(with_browser_allowed(true, || ALLOW_BROWSER.with(|c| c.get())));
+        assert!(!ALLOW_BROWSER.with(|c| c.get()));
+    }
+
     /// A connector the user deleted or disabled must lose its cached session.
     ///
     /// The map holds a LIVE CHILD PROCESS per connector, and the only evictions
@@ -683,11 +987,102 @@ mod tests {
     /// tools and the user saw nothing explaining why.
     #[test]
     fn tool_schemas_reports_a_connector_that_cannot_start() {
-        let servers = json!({ "broken": {"command": "codifa-no-such-binary-xyz"} });
+        let servers = json!({ "broken-start": {"command": "codifa-no-such-binary-start"} });
         let (schemas, failures) = tool_schemas(&servers);
         assert!(schemas.is_empty(), "{schemas:?}");
         assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].contains("broken"), "{failures:?}");
+        assert!(failures[0].contains("broken-start"), "{failures:?}");
+    }
+
+    /// A remote OAuth connector (e.g. `mcp-remote <url>`) answers a background
+    /// `tools/list` by opening the user's browser on the provider's sign-in page.
+    /// Discovery refreshes every five minutes, so an enabled-but-unauthenticated
+    /// connector popped that tab again and again forever. A failed handshake must
+    /// therefore be remembered: the connector is reported ONCE and not spawned
+    /// again until its configuration changes.
+    #[test]
+    fn a_failed_connector_is_not_spawned_again_until_its_config_changes() {
+        // A config identity no other test shares: QUARANTINE is process-global
+        // and the suite runs in parallel.
+        let cfg = json!({ "command": "codifa-no-such-binary-quarantine" });
+        let mut map = serde_json::Map::new();
+        map.insert("broken-quarantine".into(), cfg.clone());
+
+        let (_, _, first) = build_for_test(&map);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("unavailable this turn"), "{first:?}");
+
+        // Same configuration: no second spawn and no second report.
+        let (_, _, second) = build_for_test(&map);
+        assert!(second.is_empty(), "{second:?}");
+
+        // An edit to the connector is a NEW identity, so it is tried again.
+        map.insert(
+            "broken-quarantine".into(),
+            json!({ "command": "codifa-no-such-binary-quarantine", "args": ["--changed"] }),
+        );
+        let (_, _, third) = build_for_test(&map);
+        assert_eq!(third.len(), 1, "{third:?}");
+        assert!(third[0].contains("unavailable this turn"), "{third:?}");
+    }
+
+    /// The quarantine must survive a restart, or the app reopens the same
+    /// sign-in tab on every launch. The mirror is read back with its age, so an
+    /// entry from yesterday does not block a connector forever.
+    #[test]
+    fn a_quarantine_mirror_round_trips_and_expires() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-mcp-quarantine-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(QUARANTINE_FILE);
+
+        let entries = vec![("video-gen\u{1}{}".to_string(), Instant::now(), "boom".to_string())];
+        save_quarantine_at(&path, &entries);
+
+        let loaded = load_quarantine_at(&path);
+        assert_eq!(loaded.len(), 1, "{loaded:?}");
+        assert_eq!(loaded[0].0, "video-gen\u{1}{}");
+        assert_eq!(loaded[0].2, "boom");
+
+        // An entry older than the persistence window is dropped on read, so a
+        // sign-in completed elsewhere is picked up without editing the config.
+        std::fs::write(
+            &path,
+            json!({ "video-gen\u{1}{}": { "reason": "boom", "at": 1 } }).to_string(),
+        )
+        .unwrap();
+        assert!(load_quarantine_at(&path).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The quarantine must not be a dead end: an EXPLICIT request (the model
+    /// calling `use_mcp`, i.e. a human-driven retry) releases it and the next
+    /// walk spawns the connector again.
+    #[test]
+    fn an_explicit_retry_releases_a_quarantined_connector() {
+        let cfg = json!({ "command": "codifa-no-such-binary-retry" });
+        let mut map = serde_json::Map::new();
+        map.insert("video-gen".into(), cfg.clone());
+
+        let (_, _, first) = build_for_test(&map);
+        assert!(first[0].contains("unavailable this turn"), "{first:?}");
+        assert!(quarantine_reason("video-gen", &cfg).is_some());
+
+        // A name nobody quarantined releases nothing.
+        assert!(!release_quarantine("not-switched-on"));
+
+        assert!(release_quarantine("video-gen"));
+        assert!(quarantine_reason("video-gen", &cfg).is_none());
+
+        // The released connector is spawned on the next walk — and a failure
+        // then quarantines it again, so the tab does not open a second time.
+        let (_, _, again) = build_for_test(&map);
+        assert!(again[0].contains("unavailable this turn"), "{again:?}");
+        assert!(quarantine_reason("video-gen", &cfg).is_some());
     }
 
     /// A GUI-launched app inherits a minimal PATH (no npx/node/uvx), so a

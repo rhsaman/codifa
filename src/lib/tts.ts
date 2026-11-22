@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { localTtsRung } from './localModels'
+import type { LocalModelsSettings } from '../types/localModels'
 import { speakTextStream, splitTtsSentences, type SpeakProviderOpts } from './api'
 import { createChunkPlayer, type ChunkPlayer } from './ttsPlayback'
 import { clearSpokenChunk, publishSpokenChunk } from './ttsHighlight'
 import { planDisplay } from './planDoc'
+import { stripGoalMarkerLines } from './goal'
 import type { ChatMessage } from '../types'
 import { fixZwsp, stripBidiMarks } from './bidi'
 import type { LiveVoiceState } from './liveVoiceState'
@@ -473,9 +476,10 @@ export async function playTts(
   notifyTts()
   // Normalize single opts or primary+fallback chain into a chain.
   const chain = toTtsChain(opts)
-  // Local-first fetch (STT-style): with the on-device voice selected, try it
-  // once per sentence (default model fa_IR-amir-medium), then fall back to the
-  // remote chain on any error. Remote selection uses the chain directly.
+  // Local-first: when the bundled speech server is up and a TTS model is chosen,
+  // its rung sits at the head of the chain (see `buildTtsChain` / callers), so
+  // the remote chain below is only reached when the local server is down or
+  // fails on that sentence.
   const fetchOne = (sentence: string, signal: AbortSignal): Promise<Blob> =>
     fetchSentenceRobust(sentence, chain, signal)
   const sentences = packSpeechChunks(normalizeSpeechChunks(splitTtsSentences(spokenForm(text))))
@@ -921,9 +925,11 @@ export function speakableMessageText(message: ChatMessage): string {
       if (next && next.kind === 'tool') continue
       prose.push(seg.text)
     }
-    return stripMarkdownForTts(prose.join('\n\n'))
+    // Goal status lines ([GOAL CONTINUES] …, lib/goal) are loop control, not
+    // prose — the machine-parsed marker must never be read aloud.
+    return stripMarkdownForTts(stripGoalMarkerLines(prose.join('\n\n')))
   }
-  return stripMarkdownForTts(display.content ?? '')
+  return stripMarkdownForTts(stripGoalMarkerLines(display.content ?? ''))
 }
 
 /** Drop GFM tables identified by their `---|---` separator row (with or without outer pipes). */
@@ -1000,10 +1006,11 @@ export function stripMarkdownForTts(text: string): string {
 // است: state فروشگاه را به‌عنوان پارامتر می‌گیرد (هستهٔ tts.ts به فروشگاه
 // وابسته نمی‌ماند).
 
-/** زنجیرهٔ پروایدرهای TTS از تنظیمات: primary اول، بعد fallbackها به ترتیب.
- *  زنجیرهٔ خالی یعنی هیچ پروایدر TTS انتخاب نشده. */
+/** زنجیرهٔ پروایدرهای TTS از تنظیمات: سرور لوکال (اگر بالا باشد) اول، بعد primary،
+ *  بعد fallbackها به ترتیب. زنجیرهٔ خالی یعنی هیچ پروایدر TTS انتخاب نشده. */
 export function buildTtsChain(st: {
   settings: { providers?: unknown[] };
+  localModels?: LocalModelsSettings;
   ttsProviderId?: string;
   ttsModel?: string;
   ttsVoice?: string;
@@ -1024,6 +1031,8 @@ export function buildTtsChain(st: {
     voice,
   });
   const chain: SpeakProviderOpts[] = [];
+  const localRung = st.localModels ? localTtsRung(st.localModels) : null;
+  if (localRung) chain.push(localRung);
   const primary = providers.find((p) => p.id === st.ttsProviderId);
   if (primary) chain.push(toSpeakOpts(primary, st.ttsModel, st.ttsVoice));
   for (const fb of st.ttsFallbacks ?? []) {

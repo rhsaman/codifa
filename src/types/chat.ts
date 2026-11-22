@@ -174,6 +174,8 @@ export type MessageSegment =
     }
 
 export interface ChatMessage {
+  /** Owner-only assistant exchange in a Social customer thread; never use as customer context. */
+  privateMode?: boolean
   id: string
   role: Role
   content: string
@@ -317,6 +319,7 @@ export interface QueuedMessage {
   mcpServers?: Record<string, McpServerConfig>
   skills?: string[]
   plugins?: string[]
+  privateMode?: boolean
   kind: 'steer' | 'queue'
   createdAt: number
   sent?: boolean
@@ -492,16 +495,18 @@ export interface Chat {
    *  on every send (like `mcpActive`), never into the global composer grants:
    *  the composer switch and session outside-grants stay chat-agnostic.
    *  `desktop` skips the per-task desktop popup, `confirm` covers the model's
-   *  own confirm_action/request_permission asks, `folders`/`hosts` are the
-   *  per-folder / per-SSH-host grants, `outsideAll` opens the whole
-   *  outside-workspace space for this chat only. Cleared nowhere automatically:
-   *  it dies with the chat (delete/new chat). */
+   *  own confirm_action/request_permission asks, `media` skips the paid
+   *  image/video generation popup, `folders`/`hosts` are the per-folder /
+   *  per-SSH-host grants, `outsideAll` opens the whole outside-workspace space
+   *  for this chat only. Cleared nowhere automatically: it dies with the chat
+   *  (delete/new chat). */
   chatGrants?: {
     desktop?: boolean
     outsideAll?: boolean
     folders?: string[]
     hosts?: string[]
     confirm?: boolean
+    media?: boolean
   } | null
   /** Live voice error shown in the transcript banner under messages (never in the composer). */
   liveError?: string | null

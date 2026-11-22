@@ -35,7 +35,16 @@ pub fn dispatch_bounded(
     data_root: Option<&str>,
     chat_id: Option<&str>,
 ) -> Result<String, String> {
-    dispatch_bounded_with(root, name, args, permit, data_root, None, chat_id)
+    dispatch_bounded_with(
+        root,
+        name,
+        args,
+        permit,
+        data_root,
+        None,
+        chat_id,
+        crate::agent::MODEL_RESULT_CAP,
+    )
 }
 
 /// The business an owner's explicit knowledge command applies to: the id or
@@ -74,15 +83,7 @@ fn customer_scope(data_root: &str, chat_id: &str) -> Option<(String, String)> {
         .flatten()?;
     let soc = body.get("social")?;
     let bot = soc.get("botId").and_then(Value::as_str).filter(|v| !v.is_empty())?;
-    let customer = soc
-        .get("customerId")
-        .map(|v| {
-            v.as_i64()
-                .map(|n| n.to_string())
-                .or_else(|| v.as_str().map(str::to_owned))
-                .unwrap_or_default()
-        })
-        .filter(|v| !v.is_empty())?;
+    let customer = crate::memory_store::customer_key(soc.as_object()?)?;
     let business = crate::memory_store::business_for_bot(std::path::Path::new(data_root), bot)
         .ok()
         .flatten()?;
@@ -115,6 +116,11 @@ pub fn dispatch_bounded_with(
     data_root: Option<&str>,
     on_tail: Option<&TailSink>,
     chat_id: Option<&str>,
+    // The model-copy budget of ONE tool result for THIS turn, derived from the
+    // model window (`result_cap_for_window`). Threaded down so the `read` arm
+    // cuts its windows at the same number the turn loop enforces — a smaller
+    // value here forces a re-read round, a larger one is silently re-cut there.
+    result_cap: usize,
 ) -> Result<String, String> {
     // Per-customer memory scope: a customer-support chat (`soc-…`) keeps its
     // notes under the CUSTOMER's key instead of the workspace's, so every
@@ -219,10 +225,10 @@ pub fn dispatch_bounded_with(
                 let collapsed = asked.saturating_sub(targets.len());
                 let mut out = String::new();
                 // Every window gets an equal share of the one budget the turn
-                // loop will enforce anyway (`MODEL_RESULT_CAP`): a flat tail cut
+                // loop will enforce anyway (the window-derived cap): a flat tail cut
                 // would drop the last windows of any 4+ entry batch, which is
                 // what made a traced batch re-read its own file 10 times.
-                let per_block = (crate::agent::MODEL_RESULT_CAP / targets.len().max(1))
+                let per_block = (result_cap / targets.len().max(1))
                     .max(READ_BLOCK_MIN);
                 for (file, offset, limit, extend) in targets {
                     let abs = resolve_safe(root, &file, true, permit)?;
@@ -277,7 +283,8 @@ into one union — those lines are all above; do NOT re-read them]"
             }
             let offset = args["offset"].as_u64().unwrap_or(DEFAULT_READ_OFFSET as u64) as usize;
             // The default window is "as much as the result budget allows" — the
-            // block renderer cuts at `MODEL_RESULT_CAP` and names the exact
+            // block renderer cuts at the turn's window-derived budget and names
+            // the exact
             // resume offset, so a whole-file ask is never silently truncated by
             // an arbitrary 400-line ceiling.
             let limit = args["limit"].as_u64().unwrap_or(DEFAULT_READ_LIMIT as u64) as usize;
@@ -343,7 +350,7 @@ into one union — those lines are all above; do NOT re-read them]"
                 &path,
                 offset,
                 limit,
-                crate::agent::MODEL_RESULT_CAP,
+                result_cap,
                 args["limit"].is_null(),
             )?;
             // A LARGE file gets its own outline in the same result. Traced
@@ -1047,13 +1054,10 @@ using their own bot), not a customer. Do not escalate: answer them directly and 
                 .unwrap_or(0);
             social.insert("ownerQuestion".into(), json!({ "question": question, "at": at }));
             crate::db::patch_chat(path, id, &json!({ "social": Value::Object(social) }))?;
-            // Push the question to the owner's personal bots (Telegram/Bale,
-            // when configured) with the customer's name and phone.
-            crate::social::notify_owner_bots(path, id, &question);
-            // With no remote-control bot configured, the SUPPORT bot itself
-            // carries the question to the owner's linked accounts — the
-            // customer is told "forwarded", so it must actually arrive.
-            crate::social::notify_owner_via_support_bot(path, id, &question);
+            // The question goes to the owner's own chat with THIS support bot
+            // first (the business chat they already use); the linked personal
+            // bots carry it only when the support channel reached nobody.
+            crate::social::notify_owner(path, id, &question);
             // The banner appears when the turn's transcript change reaches the
             // renderer (the worker emits the usual chat-changed event).
             Ok("Question delivered to the owner on the desktop AND their messaging apps. NOW END YOUR TURN: write a SHORT polite message to the customer — in THEIR language — saying their question was forwarded to the owner and they will get an answer soon. Do not answer it yourself.".into())
@@ -1392,7 +1396,16 @@ using their own bot), not a customer. Do not escalate: answer them directly and 
                 out.push_str(&format!("\n=== {label} ===\n"));
                 // Same-depth recursion through the WITH variant so a terminal
                 // op's output still streams live through `on_tail`.
-                match dispatch_bounded_with(root, &tool, &sub_args, permit, data_root, on_tail, chat_id) {
+                match dispatch_bounded_with(
+                    root,
+                    &tool,
+                    &sub_args,
+                    permit,
+                    data_root,
+                    on_tail,
+                    chat_id,
+                    result_cap,
+                ) {
                     Ok(r) => out.push_str(&r),
                     Err(e) => out.push_str(&format!("ERROR: {e}")),
                 }
@@ -1542,8 +1555,185 @@ fn decode_ops_string(text: &str) -> Result<Vec<Value>, String> {
             .and_then(|v| v.as_array().cloned())
             .ok_or_else(batch_ops_error),
         Ok(_) => Err(batch_ops_error()),
-        // Malformed: name THE spot (see `malformed_ops_json`).
-        Err(e) => Err(malformed_ops_json(body, &e)),
+        Err(e) => {
+            // A REGEX inside the stringified array is the single most common
+            // failure (traced `mwdmdvwy`: 4 of 7 unusable batches): the model
+            // writes `"pattern": "\.emit\("` — the escape it needs for the regex
+            // is the escape JSON rejects. The intent is unambiguous, so repair it
+            // instead of spending a round on a one-backslash correction (see
+            // `repair_invalid_escapes`).
+            //
+            // Two repairs, applied in sequence because one payload can carry
+            // both faults: the escape fix handles a regex, the structural one
+            // handles the missing/trailing comma and the clipped tail.
+            let step1 = repair_invalid_escapes(body).unwrap_or_else(|| body.to_string());
+            let repaired = match serde_json::from_str::<Value>(&step1) {
+                Ok(v) => Some(v),
+                Err(_) => repair_structural_json(&step1)
+                    .and_then(|fixed| serde_json::from_str::<Value>(&fixed).ok()),
+            };
+            match repaired {
+                Some(Value::Array(ops)) => Ok(ops),
+                Some(Value::Object(mut o)) => o
+                    .remove("ops")
+                    .and_then(|v| v.as_array().cloned())
+                    .ok_or_else(batch_ops_error),
+                _ => Err(malformed_ops_json(body, &e)),
+            }
+        }
+    }
+}
+
+/// Double the backslash of every escape JSON does not recognise.
+///
+/// Returns `None` when the text held no invalid escape (so a genuinely broken
+/// array is still reported as broken, not silently “repaired” into nonsense).
+/// The regex case is the one this exists for: `\.` / `\(` / `\d` in a pattern
+/// reach us as `\.`… but JSON only allows `\\ \" \/ \b \f \n \r \t \uXXXX`,
+/// so the model's own regex escaping is exactly the shape the parser rejects.
+/// Turning `\.` into `\\.` keeps the character the model meant and yields valid
+/// JSON; a `\u` that is not a real escape is left alone, because guessing there
+/// would change text the model did mean to write.
+fn repair_invalid_escapes(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut chars = text.chars().peekable();
+    let mut changed = false;
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '\\' {
+            continue;
+        }
+        match chars.peek() {
+            Some('"') | Some('\\') | Some('/') | Some('b') | Some('f') | Some('n')
+            | Some('r') | Some('t') | Some('u') => {}
+            Some(_) => {
+                // Invalid escape: keep the model's backslash AND escape it.
+                out.push('\\');
+                changed = true;
+            }
+            // A trailing backslash cannot be repaired without dropping it.
+            None => return None,
+        }
+    }
+    changed.then_some(out)
+}
+
+/// Repair the STRUCTURAL damage a stringified `ops` array usually carries.
+///
+/// [`repair_invalid_escapes`] covers the regex case (`\.` inside a pattern).
+/// The next-largest class is structural, and it is the single biggest source of
+/// wasted rounds traced on the post-install corpus (`~/.codifa/traces`, Nov 20):
+/// 59 `batch_search` calls were refused as "not valid JSON", and the 156 rounds
+/// that followed those refusals billed 754_206 uncached tokens — 7.8% of the
+/// sample's whole uncached spend, for retries that changed nothing but one
+/// character. The three shapes behind that number:
+///   - a trailing comma before `]` / `}` (`expected `,` or `]``)
+///   - a missing comma between two ops (`expected `,` or `]`` at the second `{`)
+///   - EOF inside the array — the model ran out of output (`EOF while parsing a
+///     list`); the ops it DID write are complete and usable
+///
+/// Only faults that cannot change what the model MEANT are touched: a comma in
+/// a position JSON forbids, and the closers of a container the model never
+/// finished. A string is never rewritten (the scanner tracks strings and their
+/// escapes), so the ops keep their exact arguments.
+///
+/// Returns `None` unless the repair yields a parseable non-empty array of
+/// objects, so a genuinely broken payload is still reported as broken instead
+/// of being "repaired" into nonsense.
+fn repair_structural_json(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut changed = false;
+    // Last significant (non-whitespace) char written OUTSIDE a string.
+    let mut last_sig: Option<char> = None;
+    // Open containers, so a clipped tail can be closed.
+    let mut stack: Vec<char> = Vec::new();
+
+    for c in text.chars() {
+        if in_str {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+                last_sig = Some('"');
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                // A value opening right after a closed value: `"a" "b"` and
+                // `} "b"` are both a missing comma inside an array.
+                if matches!(last_sig, Some('"') | Some('}') | Some(']')) {
+                    out.push(',');
+                    changed = true;
+                }
+                in_str = true;
+                out.push(c);
+                last_sig = None;
+            }
+            '{' | '[' => {
+                // Two elements with no comma between the finished one and this
+                // one: `} {`, `] {`, `} [`.
+                if matches!(last_sig, Some('}') | Some(']')) {
+                    out.push(',');
+                    changed = true;
+                }
+                stack.push(c);
+                out.push(c);
+                last_sig = Some(c);
+            }
+            '}' | ']' => {
+                // A trailing comma is the comma JSON forbids: drop it.
+                if last_sig == Some(',') {
+                    while out.ends_with(char::is_whitespace) {
+                        out.pop();
+                    }
+                    out.pop();
+                    changed = true;
+                }
+                stack.pop();
+                out.push(c);
+                last_sig = Some(c);
+            }
+            ',' => {
+                out.push(c);
+                last_sig = Some(',');
+            }
+            c if c.is_whitespace() => out.push(c),
+            _ => {
+                out.push(c);
+                last_sig = Some(c);
+            }
+        }
+    }
+
+    // A clipped array: the model ran out of output after a complete element, so
+    // closing the containers it never finished recovers the ops it wrote. Only
+    // at a value boundary — appending closers to a half-written string or a
+    // half-written number would invent data.
+    let ends_value = match last_sig {
+        Some('}') | Some(']') | Some('"') => true,
+        Some(c) => c.is_ascii_digit(),
+        None => false,
+    };
+    if !in_str && ends_value {
+        for opener in stack.iter().rev() {
+            out.push(if *opener == '{' { '}' } else { ']' });
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    match serde_json::from_str::<Value>(&out).ok()? {
+        Value::Array(ops) if !ops.is_empty() && ops.iter().all(Value::is_object) => Some(out),
+        Value::Object(o) if o.get("ops").is_some_and(Value::is_array) => Some(out),
+        _ => None,
     }
 }
 

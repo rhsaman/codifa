@@ -177,6 +177,17 @@ export function TelegramPanel() {
   const removeBot = async (id: string) => {
     setError('')
     try {
+      // EXPLICIT removal: tombstone the bot's identity FIRST, so the backend
+      // bots union (which resurrects bots missing from a stale snapshot)
+      // deletes it for real instead of bringing it back on this very save.
+      const removed = bots.find((b) => b.id === id)
+      if (removed) {
+        const identity = `${removed.platform}:${String(removed.username ?? removed.id)
+          .trim()
+          .replace(/^@/, '')}`
+        const tombstones = Array.isArray(telegram.deletedBots) ? telegram.deletedBots : []
+        setTelegram({ deletedBots: [...tombstones, identity] })
+      }
       patchBots(bots.filter((b) => b.id !== id))
       await window.coder.telegramApply()
       await refresh()

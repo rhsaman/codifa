@@ -1,6 +1,7 @@
 import type { Chat } from './chat.ts'
 import type { MarketplaceSource } from './market.ts'
 import type { McpServerConfig, SearchConsoleConfig, SearchPluginConfig } from './mcp.ts'
+import type { LocalModelsSettings } from './localModels.ts'
 import type { SocialSettings, TelegramSettings } from './coderApi'
 import type { AgentModeDef, CustomSubagent, MediaFallback, ProviderConfig, RecentModel, RunMode, SttFallback, ThinkingLevel, ToolFallback, TtsFallback } from './providers.ts'
 
@@ -103,6 +104,10 @@ export interface Settings {
   searchPlugins?: SearchPluginConfig[]
   /** Google Search Console OAuth + site for the search_console tool. */
   searchConsole?: SearchConsoleConfig
+  /** Local speech models (Settings → Local models): port, weights folder and
+   *  which TTS/STT model the sidecar loads. The models themselves run in a
+   *  separate process, never in the app's memory. */
+  localModels?: LocalModelsSettings
   /** Per-workspace accent color, keyed by workspace key (root path, "" for no project). */
   workspaceColors?: Record<string, string>
   /** Upper-level persona per workspace key (`chat` = general-purpose agent,
@@ -159,6 +164,11 @@ export interface Settings {
   /** Shell the in-app terminal tabs run (Settings → Terminal). Empty = the OS
    *  login shell ($SHELL). Read straight from settings.json by src-tauri's pty. */
   terminalShell?: string
+  /** App-wide proxy (Settings → General): every model / media / search call
+   *  dials through it when `proxyEnabled` is on. `socks5://127.0.0.1:1080` or
+   *  `http://…`. Separate from the bots' own `telegram.proxy`, which falls
+   *  back to this when unset. Read straight from settings.json by src-tauri. */
+  network?: { proxy?: string; proxyEnabled?: boolean }
   /** History turn limit sent to the model. 0 = full history (default). N > 0 =
    *  last N turns verbatim + a compact summary of the rest. Works with
    *  auto-compact (summary is merged, not re-expanded). */

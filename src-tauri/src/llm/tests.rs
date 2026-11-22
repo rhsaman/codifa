@@ -281,6 +281,49 @@
     }
 
     #[test]
+    fn a_body_the_gateway_refused_for_being_too_slow_arms_the_same_recovery() {
+        // Live report, with the banner on screen: `coarena upstream HTTP 408:
+        // The request body arrived too slowly: under 32 KiB a second on
+        // average`. It matched nothing in the error classifier, so the turn
+        // ended MID-WORK with that banner and the user had to click Retry to
+        // re-upload the very same oversized body. The wire was never too long
+        // for the model — it was too big to upload inside the gateway's budget
+        // — so the recovery is the same "shrink and re-issue" as an overflow.
+        assert!(request_body_too_slow(
+            "coarena upstream HTTP 408: The request body arrived too slowly: under 32 KiB a second on average."
+        ));
+        // The SAME refusal in the gateway's other shipped wording: 2 of the 9
+        // slow-body rows on the corpus say the body STOPPED arriving rather
+        // than arrived slowly, and the first classifier missed them.
+        assert!(request_body_too_slow(
+            "coarena upstream HTTP 408: The request body stopped arriving."
+        ));
+        // A proxy that refuses the size outright says the same thing about the
+        // body, in the other wording.
+        assert!(request_body_too_slow("413 Request Entity Too Large"));
+        assert!(request_body_too_slow("upstream HTTP 413: payload too large"));
+        // Not this: a slow MODEL or an exhausted quota would re-send the same
+        // body successfully, and folding would only lose context for it.
+        assert!(!request_body_too_slow("provider sent no response within 90s"));
+        assert!(!request_body_too_slow("429 rate limit exceeded"));
+        // A `max_tokens` cap says "too large" about the OUTPUT, not the request
+        // body: a smaller history buys nothing there, so it must stay out.
+        assert!(!request_body_too_slow(
+            "max_tokens is too large: 200000 > 8192 (output too large)"
+        ));
+        assert!(!request_body_too_slow(""));
+        // And the two classifiers stay disjoint: an overflow is not a transport
+        // refusal, so a 400 overflow never takes the "body too large" wording
+        // in the chat bill, and a 408 never teaches the window store.
+        assert!(!context_length_exceeded(
+            "coarena upstream HTTP 408: The request body arrived too slowly"
+        ));
+        assert!(!request_body_too_slow(
+            "maximum context length exceeded"
+        ));
+    }
+
+    #[test]
     fn google_streams_the_openai_shape_with_its_tools() {
         // The native streaming body had no way to declare tools. The system
         // prompt tells the model to call them, so Gemini answered with
@@ -687,6 +730,61 @@
             "{:?}",
             acc.error
         );
+    }
+
+    #[test]
+    fn a_whole_object_arguments_delta_is_kept_not_dropped() {
+        // Some gateways do not split `function.arguments` into character deltas;
+        // they send the finished object in ONE frame. Reading only `.as_str()`
+        // dropped it, so the call arrived with `""` — which turn.rs parsed as
+        // `{}` and the batch guard refused. Traced on the 16:44 build: 19 rounds
+        // burned on `batch_search` with recorded args `{}`. The ops were never
+        // missing; the accumulator threw them away.
+        let mut acc = StreamAcc::default();
+        let mut sink = |_: &str| {};
+        apply_sse_payload(
+            "custom",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"batch_search","arguments":{"ops":[{"tool":"grep","args":{"pattern":"x"}}]}}}]}}]}"#,
+            &mut acc,
+            &mut sink,
+        );
+        let raw = acc.tool_calls[0]["function"]["arguments"]
+            .as_str()
+            .expect("arguments must be the JSON text turn.rs parses");
+        assert_ne!(raw, "", "a whole-object delta must not be dropped");
+        let parsed: Value = serde_json::from_str(raw).expect("must parse as JSON");
+        assert_eq!(parsed["ops"][0]["tool"], "grep");
+        assert_eq!(parsed["ops"][0]["args"]["pattern"], "x");
+    }
+
+    #[test]
+    fn a_whole_object_delta_never_corrupts_a_partially_streamed_slot() {
+        // The string-delta path is mid-stream: appending the object's text to a
+        // half-written arguments string would build invalid JSON, so the object
+        // is only adopted while the slot is still empty.
+        let mut acc = StreamAcc::default();
+        let mut sink = |_: &str| {};
+        apply_sse_payload(
+            "custom",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"batch_search","arguments":"{\"ops\":"}}]}}]}"#,
+            &mut acc,
+            &mut sink,
+        );
+        apply_sse_payload(
+            "custom",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":{"ops":[]}}}]}}]}"#,
+            &mut acc,
+            &mut sink,
+        );
+        apply_sse_payload(
+            "custom",
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"[]}"}}]}}]}"#,
+            &mut acc,
+            &mut sink,
+        );
+        let raw = acc.tool_calls[0]["function"]["arguments"].as_str().unwrap();
+        assert_eq!(raw, r#"{"ops":[]}"#, "string deltas must keep accumulating");
+        assert!(serde_json::from_str::<Value>(raw).is_ok(), "{raw}");
     }
 
     #[test]
@@ -1625,4 +1723,60 @@
         let mut hits = Vec::new();
         walk(std::path::Path::new(&dir), &mut hits);
         assert!(hits.is_empty(), "unsanitized fixture content:\n{}", hits.join("\n"));
+    }
+
+    /// The proxy resolver: the app-wide toggle gates the app transport; the
+    /// bot transport takes `telegram.proxy` when present, falls back to the
+    /// app-wide one when absent, and an EXPLICIT empty bot proxy means direct
+    /// (a domestic platform must not detour through a foreign exit node).
+    #[test]
+    fn proxy_settings_resolve_both_transports() {
+        // App-wide ON + no bot override: the bots follow the app proxy.
+        crate::llm::client::apply_proxy_settings(
+            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true })),
+            Some(&json!({})),
+        );
+        assert_eq!(crate::telegram::api::proxy_tag(), "socks5://127.0.0.1:1080");
+
+        // The bot's OWN override wins — an explicit empty one means DIRECT
+        // even while the app-wide proxy is on.
+        crate::llm::client::apply_proxy_settings(
+            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true })),
+            Some(&json!({ "proxy": "" })),
+        );
+        assert_eq!(
+            crate::telegram::api::proxy_tag(),
+            "",
+            "an explicit empty bot proxy = direct"
+        );
+
+        // App-wide OFF: the bot keeps its own proxy...
+        crate::llm::client::apply_proxy_settings(
+            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": false })),
+            Some(&json!({ "proxy": "http://127.0.0.1:8899" })),
+        );
+        assert_eq!(crate::telegram::api::proxy_tag(), "http://127.0.0.1:8899");
+        // ...and without one it dials direct — the OFF toggle must not leak
+        // the app proxy into the bots.
+        crate::llm::client::apply_proxy_settings(
+            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": false })),
+            Some(&json!({})),
+        );
+        assert_eq!(crate::telegram::api::proxy_tag(), "");
+
+        // Absent blocks are a no-op for their transport: a partial payload
+        // (the renderer sends the settings it holds) must not clear the other
+        // transport's proxy.
+        crate::llm::client::apply_proxy_settings(
+            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true })),
+            None,
+        );
+        assert_eq!(
+            crate::telegram::api::proxy_tag(),
+            "socks5://127.0.0.1:1080",
+            "an absent telegram block falls back to the app proxy"
+        );
+
+        // Leave the process state clean for other tests.
+        crate::llm::client::apply_proxy_settings(None, None);
     }

@@ -20,6 +20,8 @@ import { getHighlightedLines } from "../lib/highlight";
 import { toWorkspacePath } from "../lib/fileTree";
 import { useVimScroll } from "../lib/useVimScroll";
 import { isEditableTarget } from "../lib/panePointer";
+import { isWebMode } from "../lib/webBridge";
+import { downloadServerFile } from "../lib/webDownload";
 
 /** Native PDF pane: WKWebView renders PDFs itself, so the viewer shows the
  *  file through a Blob object URL instead of backend-rasterized page images.
@@ -1060,6 +1062,21 @@ export function FileViewerPanel({
             </div>
           )}
         </div>
+        {isWebMode() && (
+          <button
+            type="button"
+            className="fv-icon-btn"
+            title="Download this file"
+            aria-label="Download this file"
+            onClick={() => downloadServerFile(root || "", absPath)}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <path d="M7 10l5 5 5-5" />
+              <path d="M12 15V3" />
+            </svg>
+          </button>
+        )}
         {state.content != null && !binary && (
           <button
             type="button"

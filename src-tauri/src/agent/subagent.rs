@@ -631,6 +631,25 @@ pub(super) fn record_extended_coverage(seen: &mut std::collections::HashSet<Stri
 /// same payload, so the second one is answered with a pointer instead of the
 /// body — the content is already in the context above.
 pub(super) fn read_continuation_key(name: &str, args: &Value) -> Option<String> {
+    // Every read now arrives as an OP of `batch_search`, so the continuation
+    // identity has to be read out of the ops: keying only on a top-level `read`
+    // call left the widening blind to exactly the shape the model uses, and a
+    // cut batch was then re-sent window by window one round at a time.
+    if crate::tools::is_batch_tool(name) {
+        let mut parts: Vec<String> = crate::tools::batch_ops(args)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|op| {
+                let tool = op["tool"].as_str().unwrap_or_default();
+                read_continuation_key(tool, &op["args"])
+            })
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        parts.sort();
+        return Some(format!("batch|{}", parts.join("\u{1f}")));
+    }
     if name != "read" {
         return None;
     }
@@ -658,6 +677,66 @@ pub(super) fn read_continuation_key(name: &str, args: &Value) -> Option<String> 
     }
     let limit = args["limit"].as_u64().unwrap_or(400);
     Some(format!("read-cont|{file}|{limit}|null"))
+}
+
+/// The FILE SET a cut lookup touched — the identity that survives the model
+/// rewriting its own arguments.
+///
+/// The exact-key entitlement (`lookup_key`) answers "is this the SAME call", and
+/// a cut result is almost never re-asked that way: the model reads the next
+/// window of the same file, or re-batches the same files with new offsets. So
+/// the exact key never matched the retry and the wider budget never fired —
+/// MEASURED on three live traces: 35 cuts, 0 widened, with 47 of 124 rounds
+/// spent re-reading those same files.
+///
+/// Only the PATHS are in the selector, never the window: two different windows
+/// of one file are the same file, which is exactly the retry shape being
+/// rewarded. The paths are sorted and de-duplicated so op ORDER cannot change
+/// the identity, and a lookup that names no file (`grep` without `path`) yields
+/// `None` rather than a selector that would match everything.
+pub(super) fn retry_selector(name: &str, args: &Value) -> Option<String> {
+    let mut files: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let file = raw.trim();
+        if file.is_empty() {
+            return;
+        }
+        if !files.iter().any(|f| f == file) {
+            files.push(file.to_string());
+        }
+    };
+    let pathy = |a: &Value| -> String {
+        for key in ["filePath", "path"] {
+            if let Some(v) = a[key].as_str() {
+                if !v.trim().is_empty() {
+                    return v.to_string();
+                }
+            }
+        }
+        String::new()
+    };
+    if name == "read" {
+        if let Some(ranges) = args["ranges"].as_array() {
+            for r in ranges {
+                push(&pathy(r));
+            }
+        }
+        push(&pathy(args));
+    } else if crate::tools::is_batch_tool(name) {
+        // The batch's ops are its own file set: every read window it asked for,
+        // and every path a grep/glob/lsp op was scoped to. A retry that keeps
+        // the files and re-cuts the windows is the case this exists for.
+        for op in crate::tools::batch_ops(args).unwrap_or_default() {
+            push(&pathy(&op["args"]));
+        }
+    } else {
+        push(&pathy(args));
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    Some(format!("files|{}|{}", name, files.join("\u{1f}")))
 }
 
 pub(super) fn lookup_key(name: &str, args: &Value) -> Option<String> {
@@ -881,101 +960,29 @@ pub(super) fn is_discovery_tool(name: &str) -> bool {
     )
 }
 
-/// Whether a lookup is an OPEN-ENDED search — one that locates code instead of
-/// reading a file the step can already name.
-///
-/// This is the set the long-search delegation gate reroutes to `explore`. It is
-/// judged per OP, never by the `batch_search` wrapper: measured on the main
-/// agent, the prompt tells it to run its targeted searches as `batch_search`, so
-/// a gate that only saw the top-level names `grep`/`glob` never fired on the
-/// rounds that carried the search. `find_symbol` and `lsp_references` answer
-/// "where is X used", which is the same question as a grep for X. A `read`, an
-/// `lsp_symbols` outline or an `lsp_definition` names its target, so it stays
-/// direct.
-pub(super) fn is_open_discovery_op(name: &str) -> bool {
-    matches!(name, "grep" | "glob" | "find_symbol" | "lsp_references")
-}
-
-/// How many discovery rounds a turn may spend before further open-ended
-/// searches are rerouted to ONE `explore` delegation.
-///
-/// Four: enough for a targeted sweep to prove it is a hunt, few enough that the
-/// reroute lands while the turn's context is still small (a discovery round at
-/// depth 20 costs ~79K wire tokens, roughly five times an inner explore round
-/// with the same question).
-pub(super) const DISCOVERY_DELEGATE_THRESHOLD: usize = 4;
-
-/// Whether the turn has spent enough discovery rounds that searching stays gone.
-///
-/// The caller LATCHES on this: the streak used to be a plain counter that any
-/// work round reset to zero, so a turn could re-open the door every four rounds
-/// — traced, the gate fired 12 times in ONE turn while 277 grep ops ran between
-/// the firings. Once a turn crosses the threshold its searching is spent for the
-/// rest of the turn; reaching the goal is not a reason to search again.
-pub(super) fn discovery_gate_reached(streak: usize) -> bool {
-    streak >= DISCOVERY_DELEGATE_THRESHOLD
-}
-
-/// The ONE verdict behind the long-search gate, shared by the TOP-LEVEL call
-/// boundary and the PER-OP boundary inside `batch_search`.
-///
-/// Sharing is the fix, not a tidy-up. The prompt tells the main agent to run its
-/// targeted searches as `batch_search`, so a gate that only tested the WRAPPER's
-/// name saw no lookup at all: the discovery streak climbed round after round
-/// while nothing was ever rerouted — traced, the main agent did nearly all of
-/// the searching itself and the delegation never fired.
-///
-/// `mode` and `explore_bound` keep the refusal honest: `explore` is PARENT_ONLY
-/// (see `subagent_schemas`), so refusing a CHILD's search would leave it with no
-/// way to look at the code at all — and a turn that never bound the tool cannot
-/// be told to call it.
-///
-/// The terminal is not a side door. A search that arrives as `run_terminal` is
-/// the same lookup whether it says `grep -rn` (see
-/// [`crate::agent::shell_safety::is_file_search_command`]) or hides behind a
-/// script (`python3 -c`, `node -e`, `git ls-files` — see
-/// [`crate::agent::shell_safety::is_indirect_search_command`]); refusing only the
-/// named tools just taught the model to re-ask through the shell, one round each.
-pub(super) fn search_gate_refusal(
-    mode: &str,
-    streak: usize,
-    tool: &str,
-    args: &Value,
-    root: &str,
-    explore_bound: bool,
-) -> Option<String> {
-    if mode == "subagent" || !explore_bound || streak < DISCOVERY_DELEGATE_THRESHOLD {
-        return None;
-    }
-    let searching = is_open_discovery_op(tool) || (tool == "run_terminal" && shell_is_searching(args, root));
-    searching.then(|| delegate_search_refusal(streak))
-}
-
-/// Whether a `run_terminal` call would LOCATE files — directly or via a script —
-/// instead of doing work only the terminal can do (build, test, git, probes).
-fn shell_is_searching(args: &Value, root: &str) -> bool {
-    crate::agent::shell_safety::terminal_commands(args).any(|c| {
-        crate::agent::shell_safety::is_file_search_command(c, root)
-            || crate::agent::shell_safety::is_indirect_search_command(c)
-    })
-}
-
-/// The refusal a main-agent search gets once the turn has spent `streak`
-/// discovery rounds. One text for the top-level gate and the per-op gate inside
-/// `batch_search`, so both give the model the same instruction.
-pub(super) fn delegate_search_refusal(streak: usize) -> String {
-    format!(
-        "this turn has already spent {streak} rounds on search lookups on the main context \
-(each one re-sends the whole conversation), so open-ended searches (grep, glob, \
-find_symbol, lsp_references) now go to `explore`. Delegate the remaining search to ONE \
-`explore` call — the question in one sentence, the paths/symbols you already found, and \
-what the report must answer — it runs on a short context and returns the full findings; \
-work from its report. Reads of files you can NAME stay direct."
-    )
-}
-
 /// Whether a WHOLE round only locates or reads — the unit the discovery streak
-/// counts.
+/// counts, and the only thing the `explore` nudge and the batching hints read.
+///
+/// THE HARD GATE IS GONE, on purpose. It used to REFUSE `grep`/`glob`/
+/// `find_symbol`/`lsp_references` (and searching `run_terminal` calls) once a turn
+/// had spent a few discovery rounds, telling the model to delegate to `explore`.
+/// Measured on the live corpus it made things worse, not better:
+///
+///   - it did not reduce searching, it REROUTED it. `mwjqvq59`: the gate closed
+///     at tool call #10 and **31 shell searches still ran afterwards**.
+///     `mwl4lh0m`: closed at #22, **16 more** afterwards. The model did not
+///     delegate — it switched to `run_terminal` `grep`/`find`/`sed`,
+///   - and that reroute is strictly MORE expensive: a terminal result is not
+///     windowed or capped like `read`/`grep`, so it dumps the whole match set
+///     into the context — and it carries none of the repeat-guard,
+///   - every refusal also cost a full round-trip, and a refused batch returned an
+///     error payload the model then worked around.
+///
+/// A prompt HINT is free (it rides on a result already being sent); a REFUSAL
+/// costs a round and buys a worse tool. So the nudge stays and the refusal is
+/// gone: the main agent keeps its native search tools, which are windowed, capped
+/// and repeat-guarded, and delegation to `explore` stays a CHOICE the prompt
+/// argues for — never a wall.
 ///
 /// A round whose single call is `batch_search` must be judged by the OPS it
 /// carries, never by the wrapper: `batch_search` is not a lookup name itself, so
@@ -1340,11 +1347,6 @@ pub(super) fn single_call_hint_with(
         // wording names only what it really has. Naming `grep`/`find_symbol` to
         // a browser child (or to a profile narrowed to `read`) is an instruction
         // it cannot obey.
-        if caps.has_batch && caps.has_lookup {
-            return Some(Cow::Borrowed(
-                "[hint] That step had ONE call. Calls of a step run in parallel and each extra step costs a model round trip: in your NEXT step issue every call you can already foresee together (other greps, find_symbol, lsp_symbols, reads of the exact windows), then write the report.",
-            ));
-        }
         if matches!(name, "edit_file" | "write_file" | "artifact") {
             // A WRITE is never a batch op, so it must be answered BEFORE the
             // generic `has_batch` wording below — otherwise a child that owns
@@ -1359,7 +1361,7 @@ pub(super) fn single_call_hint_with(
         }
         if caps.has_batch {
             return Some(Cow::Borrowed(
-                "[hint] That step had ONE call. Every step costs a model round trip, so put the whole SEARCH phase in ONE `batch_search` call as ops:[{tool, args},…] — every lookup you can already foresee, in order — and keep the report for the step after. Writes never ride it.",
+                "[hint] That step had ONE call. Every step costs a model round trip, so in your NEXT step put every lookup you can already foresee (grep, find_symbol, lsp_symbols, the exact read windows) in ONE `batch_search` call as ops:[{tool, args},…], in order — then write the report. The single-call lookup forms are not advertised: a lookup IS a batch op. Writes never ride it.",
             ));
         }
         if caps.has_lookup {
@@ -1405,11 +1407,11 @@ pub(super) fn single_call_hint_with(
     ) {
         if lone_rounds <= 1 {
             return Some(Cow::Borrowed(
-                "[hint] That step had ONE call. Every step re-sends the whole conversation: these read-only calls run CONCURRENTLY, so fetch everything you already know you need IN THE SAME STEP — several `read` windows fit in ONE call via ranges:[{path,offset,limit}], and independent greps/finds go in the SAME step.",
+                "[hint] That step had ONE call. Every step re-sends the whole conversation: these read-only calls run CONCURRENTLY, so fetch everything you already know you need IN THE SAME STEP — put all of it in ONE `batch_search` as ops:[{tool,args},…] (several `read` windows are several ops there; independent greps/finds are more ops of the SAME call). The single-call lookup forms are not advertised.",
             ));
         }
         return Some(Cow::Owned(format!(
-            "[hint] {lone_rounds} rounds in a row have now delivered ONE call each, and every round re-sends the whole conversation (tens of thousands of tokens per round on a long chat). Batch the lookups you already know you need into this next step: read-only calls run CONCURRENTLY, several `read` windows fit in ONE call as ranges:[{{path,offset,limit}}], and independent greps/finds go in the SAME step."
+            "[hint] {lone_rounds} rounds in a row have now delivered ONE call each, and every round re-sends the whole conversation (tens of thousands of tokens per round on a long chat). Put the whole search phase in ONE `batch_search`: ops:[{{tool:'grep',args:…}},{{tool:'read',args:{{path,offset,limit}}}},…] up to 10 ops, in order — the batchable ops run CONCURRENTLY inside it and the single-call lookup forms are not advertised at all."
         )));
     }
     // Native write/terminal/browser tools. Traced main-agent turns spent 76% of
@@ -1995,11 +1997,12 @@ from given ranges: read those windows immediately in ONE step. A locate round \
 then only re-discovers paths you were handed; on real traces the runs that \
 located anyway paid 8.7K uncached tokens each against 6.7K for the ones that \
 read straight away. Otherwise issue every search you can already foresee \
-together — a grep per directory/keyword variant, lsp_symbols for likely files, \
-find_symbol for the identifiers the question names. Do not read yet: you only \
-need paths and line ranges.\n\
+together as ops of ONE `batch_search` call — a grep per directory/keyword \
+variant, lsp_symbols for likely files, find_symbol for the identifiers the \
+question names. (Every lookup rides `batch_search`; its single-call form is not \
+advertised.) Do not read yet: you only need paths and line ranges.\n\
 STEP 2 - READ (ONE step, many calls): read EVERY window step 1 pointed at, \
-together — ONE `read` call carrying one `ranges` entry per window (several \
+together — ONE `batch_search` whose ops carry one `read` `ranges` entry per window (several \
 windows of the SAME file are separate entries, or one wider window; measuring a \
 file with 3 separate read calls costs 3x the round-trips for the same bytes). \
 Earlier results stay cached only while they remain an identical \
@@ -2519,9 +2522,6 @@ pub(super) async fn run_subagent(
         .unwrap_or_default();
 
     let mut sub_req = AgentRequest {
-        // A sub-agent's own turn never relays to a customer: delivery is the
-        // parent turn's decision, taken once on its finished answer.
-        social_reply_customer: false,
         provider: sub_provider_kind,
         provider_id: sub_provider_id,
         model: sub_model,
@@ -2635,6 +2635,8 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
         // `confirm_action`, and the SSH grant is irrelevant (children never
         // reach the SSH gate).
         allow_confirm_chat: false,
+        // Nor is the media grant: provider credit is spent by the parent turn.
+        allow_media_chat: false,
         allow_ssh_hosts: Vec::new(),
         // Likewise the browser: a `browser` sub-agent drives a page only when
         // the parent turn already has Browser Use on.
@@ -2704,6 +2706,9 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
         // A chat-only parent has no delegation path (allow_subagents: false),
         // but if one ever appeared it must stay chat-only too.
         chat_only: parent.chat_only,
+        // Private mode only decides where the PARENT's answer goes. A child never
+        // relays anything, so it never inherits the flag.
+        private_mode: false,
         // …and its capabilities: a read-only parent must not become writable
         // just because it handed the work to a sub-agent.
         cap: Some(inherited_caps(parent)),

@@ -431,8 +431,6 @@ async function postTtsChunks(
 
 /** Characters that end a spoken sentence. */
 const SENTENCE_END_RE = /[.!?…؟!]/
-/** Chunk length at which a comma may end a chunk (see {@link splitTtsSentences}). */
-const COMMA_SPLIT_MIN_CHARS = 40
 
 /** Split long text into sentence chunks for queued TTS playback. */
 export function splitTtsSentences(text: string, maxLen = 160): string[] {
@@ -446,12 +444,12 @@ export function splitTtsSentences(text: string, maxLen = 160): string[] {
     .replace(/ *\n+ */g, '\n')
     .trim()
   if (!clean) return []
-  // Boundaries: sentence ends (. ! ? … ؟), paragraph breaks, and the Persian
-  // comma (،) once the chunk is already long enough to be worth speaking on its
-  // own. Splitting on EVERY comma is wrong for Persian, which is comma-heavy:
-  // one normal «الف، ب، ج» sentence would become a swarm of two-word requests.
-  // Colons/semicolons never split — doing so chopped mid-sentence phrases into
-  // tiny chunks, multiplying requests and making playback choppy.
+  // Boundaries: sentence ends (. ! ? … ؟) and paragraph breaks ONLY. A chunk
+  // always ends at a sentence end, never at a comma (، ,): Persian is
+  // comma-heavy, and cutting there made the voice stop mid-sentence and start
+  // the next chunk with the wrong intonation. Colons/semicolons never split
+  // either — doing so chopped mid-sentence phrases into tiny chunks,
+  // multiplying requests and making playback choppy.
   const parts: string[] = []
   let cur = ''
   const flush = () => {
@@ -471,9 +469,7 @@ export function splitTtsSentences(text: string, maxLen = 160): string[] {
     // (bundle.rs, v1.2, 3.5), not a sentence end — splitting there produced
     // fragments like "bundle." + "rs:105" that the TTS turned into noise.
     if (ch === '.' && /[\p{L}\p{N}]/u.test(chars[i + 1] ?? '')) continue
-    if (SENTENCE_END_RE.test(ch) || (ch === '،' && cur.trim().length >= COMMA_SPLIT_MIN_CHARS)) {
-      flush()
-    }
+    if (SENTENCE_END_RE.test(ch)) flush()
   }
   flush()
   const sentences = parts.length > 0 ? parts : [clean]
@@ -901,6 +897,8 @@ export interface StreamParams {
    *  of its internal `plugin` tool (there is no standalone skill/connector
    *  authoring tool and no `/plugin create` command outside this gate). */
   allowCreate?: boolean
+  /** Keep this Social owner turn private instead of relaying it to the customer. */
+  privateMode?: boolean
   /** `/subagent` granted the authoring actions of the `manage_subagent` tool.
    *  Every ordinary message sends false, so the agent cannot create, edit or
    *  delete a sub-agent outside that command. */
@@ -922,6 +920,10 @@ export interface StreamParams {
   /** "Always in this chat" grant for the model's own confirm_action /
    *  request_permission asks: later asks in THIS conversation auto-approve. */
   allowConfirmChat?: boolean
+  /** "Always in this chat" grant for image/video generation: later
+   *  generate_image / edit_image / generate_video calls in THIS conversation
+   *  skip the provider-credit popup. */
+  allowMediaChat?: boolean
   /** SSH destinations ("user@host") granted "Always in this chat" — the
    *  run_terminal gate skips them, alongside turn answers and trusted hosts. */
   allowSshHosts?: string[]
@@ -952,11 +954,13 @@ export interface StreamParams {
    *  clears the interrupted-turn checkpoint and starts fresh instead of
    *  resuming old tool work. Omit/false for normal sends and banner resumes. */
   restart?: boolean
-  /** Persistent goal condition (/goal). Sent explicitly so the backend judges
-   *  the turn even when the prompt prefix is lost (retry/resume paths). */
+  /** Persistent goal condition (/goal). RESERVED today: the native Rust
+   *  backend does not read these fields (serde drops them) — the marker
+   *  protocol lives in the prompt instead (lib/goal.ts). They stay on the
+   *  wire so a future Rust judge can pick them up without a client change. */
   goal?: string | null
-  /** Cumulative goal turns so far (client counter). The server enforces the
-   *  max authoritatively; this lets it continue counting across requests. */
+  /** Cumulative goal-loop turns so far (client counter, pings only). Same
+   *  reservation as `goal` — no current backend consumer. */
   goalTurns?: number
   /** Image-generation slot (Settings → Media Providers): provider id + default
    *  model + ordered fallbacks. The backend resolves base URL/keys from the
@@ -969,10 +973,6 @@ export interface StreamParams {
   videoProviderId?: string
   videoModel?: string
   videoFallbacks?: Array<{ providerId: string; model: string }>
-  /** Support chats: the owner explicitly asked for this turn's answer to reach
-   *  the customer (the "reply to this customer" button on the question card),
-   *  instead of relying on an escalated question still being open. */
-  socialReplyCustomer?: boolean
   signal?: AbortSignal
 }
 
@@ -1126,7 +1126,6 @@ export async function streamChat(
           base_url: params.provider.baseUrl,
           model: params.provider.model,
           root: params.root,
-          social_reply_customer: params.socialReplyCustomer ?? false,
           mode: params.mode,
           run_mode: params.runMode ?? 'chat',
           prompt: params.prompt,
@@ -1150,6 +1149,7 @@ export async function streamChat(
           skills: params.skills ?? [],
           plugins: params.plugins ?? [],
           allow_create: params.allowCreate ?? false,
+          private_mode: params.privateMode ?? false,
           // The ONE gate on sub-agent authoring: only `/subagent` arms it.
           allow_subagents: params.allowSubagents ?? false,
           // Omitted as `null` (not `{}`) when the caller sends nothing: the
@@ -1161,6 +1161,7 @@ export async function streamChat(
           allow_computer: params.allowComputer ?? false,
           allow_computer_chat: params.allowComputerChat ?? false,
           allow_confirm_chat: params.allowConfirmChat ?? false,
+          allow_media_chat: params.allowMediaChat ?? false,
           allow_ssh_hosts: params.allowSshHosts ?? [],
           allow_browser: params.allowBrowser ?? false,
           subagent_models: params.subagentModels ?? {},

@@ -5,6 +5,32 @@ use super::*;
 
 pub(super) static TURN_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Apply the support-thread boundary to the advertised tools.
+///
+/// Customer turns use a closed whitelist; an owner's linked thread gets the
+/// ordinary agent tools but never the customer-only escalation tool.
+pub(super) fn retain_support_profile_schemas(schemas: &mut Vec<Value>, chat_only: bool) {
+    if chat_only {
+        // A CUSTOMER's surface: their own notes, the owner escalation, the
+        // clock. Deliberately WITHOUT search_customers / read_customer_chat —
+        // the customer-data index belongs to the MANAGER alone (the owner's
+        // explicit rule); a customer asking for "the customer list" must
+        // never be able to dump anyone else's thread.
+        const CUSTOMER_TOOLS: &[&str] = &[
+            "save_memory",
+            "search_memory",
+            "delete_memory",
+            "ask_owner",
+            "current_time",
+        ];
+        schemas.retain(|s| {
+            CUSTOMER_TOOLS.contains(&s["function"]["name"].as_str().unwrap_or(""))
+        });
+    } else {
+        schemas.retain(|s| s["function"]["name"].as_str() != Some("ask_owner"));
+    }
+}
+
 /// Source of sub-agent branch ids. Process-wide (not per step) because the
 /// frontend matches `branch` across every card in a message — two explores in
 /// different steps must never share an id or each would show the other's calls.
@@ -131,6 +157,26 @@ pub(super) fn shot_file_digest(path: &str) -> Option<u64> {
 /// (~1.5 and ~4.5 minutes in that trace). Every execution field still counts,
 /// so legitimate work — a different file, a different command, a new click
 /// target — stays distinct.
+/// Read `tc["function"]["arguments"]` as the JSON TEXT the dispatcher parses.
+///
+/// The wire allows two shapes: the usual string, and a whole object/array sent
+/// in one delta by a gateway that never splits arguments. `.as_str()` alone
+/// turned the second shape into `""` — which parses to nothing, so `turn.rs`
+/// dispatched `{}` and the tool refused on empty args. Traced (`mvxsy14e`,
+/// `mwlnpfgk`, `mwdmdvwy`, 16:44 build): 19 rounds burned on `batch_search`
+/// with recorded args `{}` even though the model had sent valid ops, plus the
+/// same shape on `browser_*` and `write_file`. `.to_string()` on a non-string is
+/// exactly the JSON text the provider meant to send, so both shapes converge
+/// here and no caller has to know which one it got.
+pub(super) fn arguments_text(tc: &Value) -> String {
+    let slot = &tc["function"]["arguments"];
+    match slot {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
 pub(super) fn repeat_action_key(name: &str, raw_args: &str) -> String {
     let mut key = name.to_string();
     key.push('\u{1f}');
@@ -308,6 +354,67 @@ pub(super) fn tool_status_label(name: &str, args: &Value) -> String {
 /// A `batch_search` therefore contributes its `ops`; every other tool is one
 /// unit. An unparsable batch argument falls back to 1 (a malformed call did no
 /// work), and the result is floored at 1 so a call never counts as zero work.
+/// Whether a name that is NOT in the advertised set is still a real lookup.
+///
+/// The single-call lookup forms are withheld from every advertised table (see
+/// `schemas::BATCH_ONLY_LOOKUPS`) so the model reaches them through
+/// `batch_search`. The name itself still dispatches, and a history written
+/// before the withholding legitimately holds it — so it is neither an unknown
+/// tool (a refusal would burn a whole round) nor a hallucination (counting it
+/// as one ended a turn that was doing real work after three reads).
+fn withheld_lookup_is_callable(name: &str, advertised: &[String]) -> bool {
+    super::schemas::BATCH_ONLY_LOOKUPS.contains(&name)
+        && advertised.iter().any(|n| crate::tools::is_batch_tool(n))
+}
+
+/// The note appended to a withheld lookup's own result: it ran, and that cost a
+/// round the batch form would not have cost.
+///
+/// The withholding alone did not teach the model. Traced (`mwdmdvwy`, the 13:27
+/// build) a main turn still made 36 single `read` and 8 single `grep` calls after
+/// those schemas stopped being advertised — each one a whole round re-sending the
+/// conversation, and its result looked exactly like the sanctioned path's. The
+/// note names the OP form on the very call that paid for it, which is the only
+/// point in the turn where the model can still change its next step.
+pub(super) fn withheld_lookup_note(name: &str) -> Option<String> {
+    if !super::schemas::BATCH_ONLY_LOOKUPS.contains(&name) {
+        return None;
+    }
+    Some(format!(
+        "\n\n[note] `{name}` ran on its own, so this lookup cost a whole round. It is an OP \
+now: put the same {{\"tool\":\"{name}\",\"args\":…}} inside ONE `batch_search` together with every \
+other lookup the next step needs."
+    ))
+}
+
+/// The one wording a repeat lookup is answered with.
+///
+/// ONE constant for both guards: the top-level call and an op inside a batch.
+/// The model must read the same sentence wherever the repeat was caught, and a
+/// second spelling would drift the moment one site is edited.
+pub(super) const REPEAT_LOOKUP_NOTE: &str = "already returned above — these lines (or this exact lookup) are in your \
+context; use what it showed, read a DIFFERENT window, or move on";
+
+/// Whether ONE lookup is ALREADY answered in this turn — the predicate behind
+/// [`REPEAT_LOOKUP_NOTE`], shared by the top-level guard and the per-op guard
+/// inside `batch_search` (which cannot reach the top-level one).
+///
+/// PROBE ONLY: it never claims the lookup. A batch claims its ops' keys after
+/// the dispatch returns (see the `served_reads` loop), because a call that
+/// errors or never runs has answered nothing — claiming it up front would make
+/// the retry of a FAILED lookup come back as "already returned above" with no
+/// payload behind the pointer, which is silent data loss.
+pub(super) fn lookup_is_known(
+    seen: &std::collections::HashSet<String>,
+    name: &str,
+    args: &Value,
+) -> bool {
+    if name == "read" && read_windows_covered(seen, &tools::read_windows_of(args)) {
+        return true;
+    }
+    lookup_key(name, args).is_some_and(|k| seen.contains(&k))
+}
+
 pub(super) fn round_work_units(calls: &[Value]) -> usize {
     calls
         .iter()
@@ -325,13 +432,70 @@ pub(super) fn round_work_units(calls: &[Value]) -> usize {
             ) {
                 return 1;
             }
-            serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap_or("{}"))
+            serde_json::from_str::<Value>(&arguments_text(&c))
                 .ok()
                 .and_then(|a| a.get("ops").and_then(Value::as_array).map(Vec::len))
                 .unwrap_or(1)
                 .max(1)
         })
         .sum()
+}
+
+/// Keep every operation in a batch visible when the combined output exceeds the
+/// model-facing result budget. A flat tail cut silently discarded earlier ops.
+pub(super) fn cap_batch_sections(text: &str, cap: usize) -> Option<String> {
+    const SECTION_START: &str = "\n=== [";
+    const CLIP_NOTE: &str = "\n… [this op was clipped; re-issue this batch with narrower windows for more] …\n";
+
+    let starts: Vec<usize> = text.match_indices(SECTION_START).map(|(i, _)| i).collect();
+    if starts.is_empty() {
+        return None;
+    }
+
+    let prefix = &text[..starts[0]];
+    let ranges: Vec<(usize, usize)> = starts
+        .iter()
+        .enumerate()
+        .map(|(i, start)| (*start, starts.get(i + 1).copied().unwrap_or(text.len())))
+        .collect();
+    let mut sections = Vec::with_capacity(ranges.len());
+    let mut headers_len = 0usize;
+    for (start, end) in ranges {
+        let section = &text[start..end];
+        let header_end = section.find('\n')? + 1;
+        let (header, body) = section.split_at(header_end);
+        headers_len = headers_len.checked_add(header.len())?;
+        sections.push((header, body));
+    }
+
+    let mut budget = cap.checked_sub(prefix.len().checked_add(headers_len)?)?;
+    let mut out = String::with_capacity(cap.min(text.len()));
+    out.push_str(prefix);
+    let mut remaining = sections.len();
+    for (header, body) in sections {
+        let share = budget / remaining;
+        let clipped_body = if body.len() <= share {
+            body.to_string()
+        } else {
+            let body_budget = share.checked_sub(CLIP_NOTE.len())?;
+            let head_budget = body_budget / 2;
+            let tail_budget = body_budget - head_budget;
+            let mut head_end = head_budget.min(body.len());
+            while head_end > 0 && !body.is_char_boundary(head_end) {
+                head_end -= 1;
+            }
+            let mut tail_start = body.len().saturating_sub(tail_budget);
+            while tail_start < body.len() && !body.is_char_boundary(tail_start) {
+                tail_start += 1;
+            }
+            format!("{}{}{}", &body[..head_end], CLIP_NOTE, &body[tail_start..])
+        };
+        budget = budget.saturating_sub(clipped_body.len());
+        out.push_str(header);
+        out.push_str(&clipped_body);
+        remaining -= 1;
+    }
+    (out.len() <= cap).then_some(out)
 }
 
 pub(super) fn finish_tool(
@@ -346,6 +510,10 @@ pub(super) fn finish_tool(
     sub: bool,
     ui_results: Option<Value>,
     ui_engine: Option<String>,
+    // The turn's model-copy budget for ONE tool result, from
+    // `result_cap_for_window(effective_ctx)`: the window the model actually has,
+    // not a flat constant (see `MODEL_RESULT_CAP`).
+    result_cap: usize,
     // The TURN's own cut/widened record (see `LookupWidening`).
     lookups: &mut LookupWidening,
 ) {
@@ -364,15 +532,14 @@ pub(super) fn finish_tool(
         // document, which it never does (that pane reads through fs_read /
         // /doc/read with no cap). This string is the CHAT CARD's echo of the
         // tool result; the copy the model receives is capped separately below
-        // (`MODEL_RESULT_CAP`), and the `read` tool applies its own line
-        // windows on top of that.
+        // (`result_cap`, the window-derived budget), and the `read` tool cuts its
+        // own line windows at that same number.
         //
         // Units are BYTES, like the `shown.len()` test above — saying "chars"
         // here would understate the cut by up to 4x on Persian text.
         let total_bytes = result.len();
         shown.push_str(&format!(
-            "\n… [chat card shows the first {echo_cap} of {total_bytes} bytes of this tool result — a display cap on the CHAT CARD only; the file viewer shows the whole file, and the model got up to {}]",
-            crate::agent::context::MODEL_RESULT_CAP
+            "\n… [chat card shows the first {echo_cap} of {total_bytes} bytes of this tool result — a display cap on the CHAT CARD only; the file viewer shows the whole file, and the model got up to {result_cap}]"
         ));
     }
     // The model receives a capped copy too — a narrower re-read is one
@@ -394,12 +561,17 @@ pub(super) fn finish_tool(
     let key = crate::agent::lookup_key(name, args);
     let read_selector = read_continuation_key(name, args);
     let widen = if read_selector.is_some() {
+        // Either ledger can carry the entitlement: a read widens through its own
+        // continuation record, while a retry that changed its windows is armed
+        // through the file-set selector (`take_selector_retry`), which records
+        // under this call's exact key. Reading only one ledger left the wider
+        // budget unreachable for exactly the retry shape it exists for.
         key.as_deref()
-            .is_some_and(|key| lookups.is_read_widened(key))
+            .is_some_and(|key| lookups.is_read_widened(key) || lookups.is_widened(key))
     } else {
         key.as_deref().is_some_and(|key| lookups.is_widened(key))
     };
-    let base_cap = if is_report { EXPLORE_REPORT_CAP } else { MODEL_RESULT_CAP };
+    let base_cap = if is_report { EXPLORE_REPORT_CAP } else { result_cap };
     let cap = if widen { base_cap * WIDENED_RESULT_FACTOR } else { base_cap };
     let mut read_resume_offset = None;
     if for_model.len() > cap {
@@ -423,6 +595,19 @@ pub(super) fn finish_tool(
                 &for_model[..head_end],
                 &for_model[tail_start..]
             );
+        } else if crate::tools::is_batch_tool(name) {
+            if let Some(capped) = cap_batch_sections(&for_model, cap) {
+                for_model = capped;
+            } else {
+                let mut end = cap;
+                while end > 0 && !for_model.is_char_boundary(end) {
+                    end -= 1;
+                }
+                for_model.truncate(end);
+                for_model.push_str(
+                    "\n… [truncated for the model — re-issue this batch with narrower windows for more]",
+                );
+            }
         } else {
             let mut end = cap;
             while end > 0 && !for_model.is_char_boundary(end) {
@@ -445,7 +630,7 @@ pub(super) fn finish_tool(
                 ));
             } else if name == "read" || crate::tools::is_batch_tool(name) {
                 for_model.push_str(
-                    "\n… [truncated for the model — repeat this exact read/batch_search call once without changing its ranges or ops; it will be retried with a larger result budget]",
+                    "\n… [truncated for the model — re-issue this read/batch_search for the SAME files (adjusting offset/limit per op is fine) and it will be served with a larger result budget]",
                 );
             } else {
                 for_model.push_str(
@@ -464,7 +649,18 @@ pub(super) fn finish_tool(
                     lookups.note_cut(&key);
                 }
             }
+            // …and the SAME FILES reached by DIFFERENT windows, which is the
+            // shape the retry actually arrives in (see `retry_selector`).
+            if let Some(selector) = retry_selector(name, args) {
+                lookups.arm_selector(&selector);
+            }
         }
+    }
+    // A withheld lookup still EXECUTES (see `withheld_lookup_is_callable`), but it
+    // must not come back looking like the sanctioned path — see
+    // [`withheld_lookup_note`].
+    if let Some(note) = withheld_lookup_note(&name) {
+        for_model.push_str(&note);
     }
     let model_chars = for_model.chars().count();
     // Trace: one tool row per executed call (args + result).
@@ -755,7 +951,7 @@ pub async fn run_turn(
     // promise work the backend refuses. A child cannot delegate (no agent__
     // tools) and a chat-only customer turn has no SUB-AGENTS section, so both
     // run with no claims: every prompt, schema and gate keeps its shipped text.
-    let claims = if req.mode == "subagent" || req.chat_only {
+    let claims = if req.mode == "subagent" || (req.chat_only && !req.private_mode) {
         schemas::TerminalClaims::default()
     } else {
         schemas::terminal_claims(
@@ -794,7 +990,7 @@ already approved with \"Always allow\".",
     // price list instead of escalating — this block is the guardrail, and it
     // is the ONE thing a chat_only turn always carries on top of the
     // business's own prompt.
-    if req.chat_only {
+    if req.chat_only && !req.private_mode {
         system.push_str(
             "\n\nSUPPORT CONTRACT: You are answering a CUSTOMER of a business. Never invent \
 facts — prices, availability, policies, names, numbers. Answer ONLY from (a) the business \
@@ -814,7 +1010,7 @@ the customer's language, short and polite.",
     // by NAME with the matching rule — use the fewest that cover the request,
     // never the whole list. A child turn gets no list (it cannot delegate),
     // and a chat-only customer turn gets none either (nothing to delegate to).
-    if req.mode != "subagent" && !req.chat_only {
+    if req.mode != "subagent" && (!req.chat_only || req.private_mode) {
         system.push_str(&delegation_prompt_hint(
             std::path::Path::new(&skill_root),
             &req.custom_subagents,
@@ -856,7 +1052,7 @@ the customer's language, short and polite.",
         // A chat-only customer turn gets NO catalog: it has no `load_plugin`
         // (withheld with the plugin mechanism), so a catalog would only name
         // tools it can never call.
-        let skill_section = if req.chat_only {
+        let skill_section = if req.chat_only && !req.private_mode {
             crate::skill_router::SkillSection::default()
         } else if req.mode == "subagent" {
             let focus = if req.subagent_focus.trim().is_empty() {
@@ -1311,7 +1507,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // along, so the reminder must NOT ask the model to load it again (that was
     // the traced redundant `load_skill` round). NEVER for a customer: no
     // plugin context, no hook guidance, nothing from the plugin store.
-    if !req.chat_only {
+    if !req.chat_only || req.private_mode {
         if let Some(m) = plugin_context_message(&session_note) {
             messages.push(m);
         }
@@ -1328,7 +1524,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // (its system prompt skips it), so the reminder and the auto-match would
     // only push a weak model toward `load_plugin` — a tool it does not have.
     // The trace showed exactly that wandering.
-    if !req.chat_only {
+    if !req.chat_only || req.private_mode {
         // The last message gets a weak model's attention, so the duty to load a
         // matching plugin rides at the very tail, right under the request. Every
         // turn gets it — a child is not exempt: the browser sub-agent is exactly
@@ -1532,33 +1728,22 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
         // DEFAULT model so the model knows what it will hit before calling.
         // A `chat_only` turn (customer support) withholds the whole plugin /
         // media surface instead: a customer may chat, never operate.
-        if req.chat_only {
-            // WHITELIST, not a strip-list: a customer's turn may touch ONLY
-            // its own notes, the owner escalation, the clock — and chat. The
-            // trace showed why the blacklist loses: use_mcp, explore, the
-            // agent__* delegation names and friends leaked through and a weak
-            // model wandered into them instead of asking the owner.
-            const CUSTOMER_TOOLS: &[&str] = &[
-                "save_memory",
-                "search_memory",
-                "delete_memory",
-                "ask_owner",
-                "current_time",
-            ];
-            schemas.retain(|s| {
-                CUSTOMER_TOOLS.contains(&s["function"]["name"].as_str().unwrap_or(""))
-            });
-        } else {
-            // ask_owner only exists on customer-support turns: a desktop turn
-            // has no customer waiting for an owner's answer.
-            schemas.retain(|s| s["function"]["name"].as_str() != Some("ask_owner"));
+        retain_support_profile_schemas(&mut schemas, req.chat_only && !req.private_mode);
+        if !req.chat_only || req.private_mode {
+            // Media tools only when their SLOT can actually run — see
+            // `schemas::retain_ready_media` for the measurement behind it.
             schemas.extend(media_tool_schemas(&req.image_model, &req.video_model));
+            super::schemas::retain_ready_media(
+                &mut schemas,
+                !req.image_provider_id.trim().is_empty(),
+                !req.video_provider_id.trim().is_empty(),
+            );
         }
         // Every installed sub-agent PROFILE joins the same delegation list as
         // `explore`: one mechanism, so a bundle cannot invent a second kind of
         // sub-agent that misses the depth limit, the model slot or the caps.
         // NEVER for a customer: the agent__* names are machine surface.
-        if !req.chat_only {
+        if !req.chat_only || req.private_mode {
             schemas.extend(delegation_schemas(
                 std::path::Path::new(&skill_root),
                 &req.custom_subagents,
@@ -1663,7 +1848,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // THE INDEX. A connector that is switched on but unused costs one prompt
     // line instead of its whole catalogue. The model reaches it through
     // `use_mcp`, which activates the connector for the rest of the turn.
-    if req.mode != "subagent" && !req.chat_only {
+    if req.mode != "subagent" && (!req.chat_only || req.private_mode) {
         let index = crate::mcp_index::index_section(&connectors);
         if !index.is_empty() {
             system.push_str(&index);
@@ -1865,6 +2050,10 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // the compaction trigger and the number reported to the renderer (the
     // context meter's denominator) can never disagree.
     let effective_ctx = effective_context_window(req);
+    // ONE result may claim a slice of that window instead of a flat 16K chars:
+    // the cap the tool arm cuts at and the cap enforced here must be the same
+    // number, or every read cut by the tool just comes back cut again.
+    let result_cap = result_cap_for_window(effective_ctx);
 
     // Single-call hints delivered so far this run. The hint rides on an
     // already-sent tool result, so it produced no row of its own and the lever
@@ -1888,10 +2077,6 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // way the per-round single-call hint did (423 of 863 rounds carried it and
     // it changed nothing).
     let mut discovery_streak: usize = 0;
-    // …and once that streak is SPENT it stays spent. See
-    // `subagent::discovery_gate_reached`: the counter alone let a work round wipe
-    // the streak and reopen the door every four rounds.
-    let mut search_gate_latched: bool = false;
     // Consecutive rounds whose hint came from the lone-call lever, DELIVERED or
     // not. The delivery rhythm rides on this and not on a delivery count: a count
     // cannot measure silence (a cap makes it stand still while the streak grows),
@@ -1906,6 +2091,11 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // every one of them and was measured as wallpaper (16 firings, 0 batches in
     // one fresh chat), so it now escalates off this counter instead of repeating.
     let mut lone_mutating_rounds: usize = 0;
+    // Last round that actually folded, so the next fold can be spaced out
+    // (`context::FOLD_COOLDOWN_ROUNDS`). Traced `mwdmdvwy`: five folds in the
+    // first seven rounds broke the prefix cache five times and dropped the hit
+    // rate to 62.8%; the floor alone never saw it because every removal cleared it.
+    let mut last_fold_step: usize = 0;
     // Hints delivered by the ESCALATING lone-call lever alone. `nudges` counts
     // every hint including the discovery-streak one, so it could not answer
     // whether this lever fired (traced: it climbed on rounds the model had
@@ -1933,6 +2123,11 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // gate at the delegation boundary in `run_subagent`, where the model
     // supplies a real reason; this latch is never set by that path.
     let mut desktop_approved = false;
+    // Media generation spends the user's provider credit, so the first
+    // generate/edit call of the turn asks (unless the chat already granted it)
+    // and an allow covers the rest of the turn. A headless run gets exactly ONE
+    // generation per run instead — see `ask_media_access`.
+    let mut media_approved = false;
     // Wall-clock budget for a SUB-AGENT attempt (see
     // `context::subagent_budget_secs`). The idle guard only catches silence;
     // this bounds a child that is busy but making no progress. `None` for a
@@ -2118,13 +2313,35 @@ answer the task."
         // received). Same probe/floor economics as the gated fold — the pass
         // is only APPLIED when its removal clears MAIN_FOLD_MIN_REMOVAL, and
         // only while enough calls remain to reuse the saving.
+        //
+        // The elision below is LOSSY for this round: it rewrites tool results
+        // before the model has read them, on the promise that the same round
+        // will reuse the smaller prompt. If that round then FAILS (provider
+        // error, hang, Stop) and the user retries, resuming the folded list
+        // makes the loss permanent — the results were never consumed, yet the
+        // retry can never see them. Traced on mwjqvq59: each retry resumed a
+        // list whose wire estimate was ~4.5K tokens SMALLER than the attempt
+        // that produced it (76_790 -> 75_113 -> 69_514 input tokens while the
+        // message count GREW 153 -> 155 -> 161). That is the reported "context
+        // shrinks after a retry, and the agent forgets what it was doing".
+        //
+        // So the snapshot keeps the PRE-fold list: a retry resumes the full
+        // round and folds again for its own cost, while a successful round
+        // still sends (and pays for) the elided version. Cloned only when a
+        // checkpoint exists at all — a child or a headless run must not pay
+        // for a copy it will never write.
+        let pre_fold = checkpoint.as_ref().map(|_| messages.clone());
         let wire_est = estimate_wire_tokens(&messages[1..]);
         // Include WRITER ARGUMENTS in this cheap pre-filter: their result is just
         // a short "wrote N bytes" receipt, while the full file lives in the
         // assistant's tool-call arguments. Looking only at tool results skipped
         // the clone precisely when a large write was the foldable bulk.
         let has_oversized = fold_candidates_present(&messages, MAIN_FOLD_KEEP_ROUNDS);
-        if req.mode != "subagent" && has_oversized && fold_pays_off(max_steps - step) {
+        if req.mode != "subagent"
+            && has_oversized
+            && fold_pays_off(max_steps - step)
+            && super::context::fold_cooldown_ok(step, last_fold_step)
+        {
             let mut probe = messages.clone();
             let mut probe_seen = seen_lookups.clone();
             let (probe_chars, folded) = fold_oversized_search_results(
@@ -2139,6 +2356,7 @@ answer the task."
                     &mut seen_lookups,
                     MAIN_FOLD_KEEP_ROUNDS,
                 );
+                last_fold_step = step;
                 record_fold(
                     &trace,
                     "main-oversized",
@@ -2154,6 +2372,7 @@ answer the task."
         if req.mode != "subagent"
             && wire_est >= MAIN_FOLD_MIN_TOKENS
             && fold_pays_off(max_steps - step)
+            && super::context::fold_cooldown_ok(step, last_fold_step)
         {
             let before = wire_est;
             // The probe runs on clones of BOTH arguments: `fold_with` also
@@ -2175,6 +2394,7 @@ answer the task."
             if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
                 let (removed, folded) =
                     fold_stale_tool_results(&mut messages, &mut seen_lookups);
+                last_fold_step = step;
                 record_fold(
                     &trace,
                     "main",
@@ -2301,15 +2521,49 @@ answer the task."
             // one forced pass; a compact that still cannot shrink below the
             // real window re-400s and re-arms, until `compact_rounds` runs out
             // and the provider's error surfaces unchanged.
-            let forced = std::mem::take(&mut force_compact_next);
-            if fold_at > 0 && (forced || measured >= threshold) {
+                        let forced = std::mem::take(&mut force_compact_next);
+            let fold_wanted = fold_at > 0 && (forced || measured >= threshold);
+            // Scale the reclaim floor to this model's window: 14K can never be
+            // reached on a small-window model, and refusing there would leave
+            // the turn to hard-fail on a provider 400 instead of compacting.
+            let reclaim_floor = compact_reclaim_floor(ctx);
+            // Pre-flight reclaim estimate: the rebuild is `system + summary +
+            // kept tail`, so a pass whose foldable head plus oversized tail
+            // results cannot clear [`COMPACT_MIN_REMOVAL`] buys a full-price
+            // summarizer call and rebuilds the same wire. Traced
+            // (`mwdmdvwy-cezc1s12`) that is exactly the 0.2% compact: it fired
+            // at step 1 on an already-summarized history and re-fired on every
+            // following step. A provider-declared overflow (`forced`) still
+            // bypasses the gate — there the 400 IS the measurement.
+            //
+            // The estimate and the tail split both run ONLY when a compact is
+            // on the table, so the common step pays neither.
+            let (folded_from_tail, tail, reclaim, tail_budget): (Vec<Value>, Vec<Value>, usize, usize) =
+                if fold_wanted {
+                    let tail_budget =
+                        crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
+                    let (folded_from_tail, tail) =
+                        split_oversized_tail(&messages[1 + fold_at..], tail_budget);
+                    let reclaim =
+                        compact_reclaim_tokens(&messages[1..1 + fold_at], &folded_from_tail);
+                    (folded_from_tail, tail, reclaim, tail_budget)
+                } else {
+                    (Vec::new(), Vec::new(), 0, 0)
+                };
+            if fold_wanted && !forced && reclaim < reclaim_floor {
+                emit(&AgentEvent::Warn {
+                    content: format!(
+                        "[compact] skipped: reclaimable {reclaim} tok < {reclaim_floor} floor — the summary would cost a full-price call and rebuild the same wire"
+                    ),
+                });
+            }
+            if fold_wanted && (forced || reclaim >= reclaim_floor) {
                 compact_rounds += 1;
                 // The provider number described the PRE-fold prompt; clear it so
                 // the next round-trip re-measures instead of re-triggering.
                 last_prompt_tokens = 0;
                 measured_upto = 0;
                 let older: Vec<Value> = messages[1..1 + fold_at].to_vec();
-                let tail: Vec<Value> = messages[1 + fold_at..].to_vec();
                 // The boundary above keeps the WHOLE last assistant block
                 // verbatim — and traced on the Nov 16 corpus (traces/mwie5pq3)
                 // that is also why one auto-compact ran TWICE: a turn starting
@@ -2322,9 +2576,6 @@ answer the task."
                 // SAME compact, keeping the freshest ones up to the manual
                 // path's tail budget (the SAME fraction compact.rs keeps), so
                 // one pass lands below the threshold instead of two.
-                let tail_budget =
-                    crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
-                let (folded_from_tail, tail) = split_oversized_tail(&tail, tail_budget);
                 let folded_from_tail_len = folded_from_tail.len();
                 let older: Vec<Value> = {
                     let mut o = older;
@@ -2585,10 +2836,15 @@ answer the task."
         // hinted tool results in one chat, all re-billed every round). Elide the
         // stale ones just before the request; the tool payloads stay intact.
         strip_stale_hints(&mut messages);
-        // Snapshot the exact list this round is about to send, so a failure
-        // here is resumable without rebuilding (and re-paying for) the turn.
-        if let Some(cp) = &checkpoint {
-            cp.save(&messages);
+        // Snapshot the round's PRE-elision list (see `pre_fold` above), so a
+        // failure here is resumable without rebuilding the turn AND without
+        // inheriting content this attempt removed but never used. Stale hints
+        // are stripped from the snapshot too: they are re-derived per round, so
+        // keeping them would stack a second copy on resume.
+        if let (Some(cp), Some(pre)) = (&checkpoint, pre_fold.as_deref()) {
+            let mut snapshot = super::checkpoint::snapshot_for_retry(pre, &messages);
+            strip_stale_hints(&mut snapshot);
+            cp.save(&snapshot);
         }
         let stream_started = std::time::Instant::now();
         let acc = match stream_chat(
@@ -2704,9 +2960,22 @@ the Vision model's description instead.\n"
                 // dance, so a compact that cannot shrink far enough still ends
                 // in the honest error below; a fold_at of 0 means nothing is
                 // foldable and re-arming would only burn round-trips.
+                //
+                // Two DIFFERENT refusals share this one recovery. `overflow` is
+                // the provider declaring the wire longer than the window it
+                // serves. `slow_body` is the gateway declaring the wire too big
+                // to RECEIVE in time — traced live: "408 … The request body
+                // arrived too slowly: under 32 KiB a second on average". That
+                // shape matched nothing here, so it fell through to the terminal
+                // error below, the turn ended mid-work with a banner and no
+                // final answer, and the user had to click Retry to re-send the
+                // very same oversized body. Both mean "shrink the history and
+                // re-issue", so both arm the same fold.
+                let overflow = crate::llm::context_length_exceeded(&named);
+                let slow_body = crate::llm::request_body_too_slow(&named);
                 if !req.headless
                     && req.mode != "subagent"
-                    && crate::llm::context_length_exceeded(&named)
+                    && (overflow || slow_body)
                     && compact_rounds < MAX_COMPACTIONS_PER_TURN
                     && fold_prefix_len(&messages[1..]) > 0
                 {
@@ -2719,23 +2988,35 @@ the Vision model's description instead.\n"
                     // size of the failed wire is the bound; the estimate
                     // overcounts its envelope, which errs toward an earlier
                     // fold (the safe direction).
-                    crate::model_windows::note_context_overflow(
-                        &data_root,
-                        &req.provider_id,
-                        &req.model,
-                        measured_prompt_tokens(
-                            &messages,
-                            tools_chars,
-                            measured_upto,
-                            last_prompt_tokens,
-                        ),
-                    );
+                    // ONLY a window rejection teaches the window store: the
+                    // slow-body 408 says nothing about how many tokens this
+                    // model can hold, and clamping by its measured size would
+                    // permanently shrink the window for a transport problem.
+                    if overflow {
+                        crate::model_windows::note_context_overflow(
+                            &data_root,
+                            &req.provider_id,
+                            &req.model,
+                            measured_prompt_tokens(
+                                &messages,
+                                tools_chars,
+                                measured_upto,
+                                last_prompt_tokens,
+                            ),
+                        );
+                    }
                     force_compact_next = true;
                     emit(&AgentEvent::Text {
-                        content: "\n\n> The provider rejected the request as longer than the \
-                                  model's context window. Compacting the history and \
-                                  retrying.\n"
-                            .to_string(),
+                        content: if overflow {
+                            "\n\n> The provider rejected the request as longer than the \
+                             model's context window. Compacting the history and \
+                             retrying.\n"
+                                .to_string()
+                        } else {
+                            "\n\n> The provider refused the request body as too large to \
+                             upload in time. Compacting the history and retrying.\n"
+                                .to_string()
+                        },
                     });
                     continue;
                 }
@@ -2963,7 +3244,7 @@ the Vision model's description instead.\n"
             .iter()
             .filter_map(|tc| {
                 let raw_name = tc["function"]["name"].as_str().unwrap_or_default();
-                let raw_args = tc["function"]["arguments"].as_str().unwrap_or_default();
+                let raw_args = arguments_text(tc);
                 // A slot without a NAME is never dispatchable — either padding
                 // grown by an out-of-order delta index, or a provider that sent
                 // arguments before the name (or never sent it at all). It used
@@ -2998,13 +3279,8 @@ the Vision model's description instead.\n"
         if !tool_calls.is_empty() {
             if round_is_discovery(&tool_calls, &root) {
                 discovery_streak += 1;
-                if discovery_gate_reached(discovery_streak) {
-                    search_gate_latched = true;
-                }
-            } else if !search_gate_latched {
-                // A work round only reports that the agent moved on BEFORE the
-                // budget was spent. Once it is spent, resetting here re-opens
-                // the search door, which is the leak this latch closes.
+            } else {
+                // A work round means the agent moved on: the nudge re-arms.
                 discovery_streak = 0;
             }
         }
@@ -3017,6 +3293,7 @@ the Vision model's description instead.\n"
         let round_all_invalid = !tool_calls.is_empty()
             && tool_calls.iter().all(|(_, n, _)| {
                 !advertised.iter().any(|a| a == n)
+                    && !withheld_lookup_is_callable(n, &advertised)
                     && !n.starts_with(crate::mcp::TOOL_PREFIX)
                     && crate::mcp_index::owner_of(&connectors, n).is_none()
             });
@@ -3365,35 +3642,6 @@ the Vision model's description instead.\n"
             // panel would never list it. The sequential arm is the only path
             // whose chain ends in agent_terminals::spawn (with the chat_id the
             // panel needs), so a background call must always land there.
-            // LONG-SEARCH delegation gate (always-on): a turn that has already
-            // spent the threshold on discovery must not keep searching on the
-            // MAIN context — every such round re-sends the whole conversation
-            // (~79K tokens late in a turn vs ~16K inside an explore). Reads of
-            // files the model can NAME stay direct; only open-ended discovery is
-            // rerouted, and the SAME verdict covers a `batch_search` op (see
-            // `search_gate_refusal`).
-            if let Some(reason) = search_gate_refusal(
-                &req.mode,
-                // The LIVE count: once the latch is set the streak is never
-                // reset, so it keeps climbing past the threshold and the refusal
-                // reports the true number of rounds spent.
-                discovery_streak,
-                &name,
-                &args,
-                &root,
-                schemas
-                    .iter()
-                    .any(|s| s["function"]["name"].as_str() == Some("explore")),
-            ) {
-                emit(&AgentEvent::ToolStart {
-                    id: id.clone(),
-                    name: name.clone(),
-                    args: args.clone(),
-                    step: step as u32 + 1,
-                });
-                denied.push((id.clone(), name.clone(), args, reason));
-                continue;
-            }
             let background_call = name == "run_terminal"
                 && args["background"].as_bool().unwrap_or(false);
             if is_readonly(name) || (shell_read && !background_call) {
@@ -3442,7 +3690,16 @@ the Vision model's description instead.\n"
                     });
                 let widened_retry = read_widened_retry
                     || exact_widened_retry
-                    || range_read_widened_retry;
+                    || range_read_widened_retry
+                    // The retry the model ACTUALLY sends: same files, rewritten
+                    // `offset`/`limit` per op. Nothing above can match it — the
+                    // exact key differs by construction and the per-op keys are
+                    // not the wrapper's — so this arm is what makes the wider
+                    // budget reachable at all (traced: 35 cuts, 0 widened).
+                    || key.as_deref().is_some_and(|exact_key| {
+                        retry_selector(name, &args)
+                            .is_some_and(|selector| lookups.take_selector_retry(&selector, exact_key))
+                    });
                 if is_repeat && !widened_retry {
                     repeats.push((id.clone(), name.clone(), args));
                 } else {
@@ -3510,6 +3767,7 @@ the Vision model's description instead.\n"
                             Some(&skill_root),
                             Some(&sink),
                             Some(&turn_chat_id),
+                            result_cap,
                         );
                         drop(sink);
                         match out {
@@ -3564,6 +3822,7 @@ the Vision model's description instead.\n"
                     req.mode == "subagent",
                     None,
                     None,
+                    result_cap,
                     &mut lookups,
                 );
             }
@@ -3581,6 +3840,7 @@ the Vision model's description instead.\n"
                 req.mode == "subagent",
                 None,
                 None,
+                result_cap,
                 &mut lookups,
             );
         }
@@ -3592,13 +3852,12 @@ the Vision model's description instead.\n"
                 &id,
                 &name,
                 &args,
-                "already returned above — these lines (or this exact lookup) are in your \
-context; use what it showed, read a DIFFERENT window, or move on"
-                    .into(),
+                REPEAT_LOOKUP_NOTE.into(),
                 true,
                 req.mode == "subagent",
                 None,
                 None,
+                result_cap,
                 &mut lookups,
             );
         }
@@ -3636,6 +3895,7 @@ context; use what it showed, read a DIFFERENT window, or move on"
                         true,
                         None,
                         None,
+                        result_cap,
                         &mut lookups,
                     );
                     continue;
@@ -3681,6 +3941,7 @@ your context above. Use that report, or ask a DIFFERENT, narrower question"
                         req.mode == "subagent",
                         None,
                         None,
+                        result_cap,
                         &mut lookups,
                     );
                 } else if matches!(
@@ -3785,6 +4046,7 @@ your context above. Use that report, or ask a DIFFERENT, narrower question"
                                 req.mode == "subagent",
                                 None,
                                 None,
+                                result_cap,
                                 &mut lookups,
                             );
                         }
@@ -3840,6 +4102,7 @@ your context above. Use that report, or ask a DIFFERENT, narrower question"
                 req.mode == "subagent",
                 None,
                 None,
+                result_cap,
                 &mut lookups,
             );
         }
@@ -3930,6 +4193,7 @@ Valid names: {}",
                 )
             } else if !name.starts_with(crate::mcp::TOOL_PREFIX)
                 && !advertised.iter().any(|n| n == name)
+                && !withheld_lookup_is_callable(name, &advertised)
                 // A DEFERRED connector tool is deliberately not in `advertised`:
                 // its schemas are not inlined, so the name never reaches this
                 // list. It is still a real tool of a connector that is switched
@@ -3983,7 +4247,7 @@ Valid names: {}",
                 // `cd <path> && …`, so the gate reads the real statements, not
                 // the first word.
                 (
-                    "blocked: the terminal does not locate files. Use `grep` (one token, with path= and include=), `glob` (file names), `find_symbol` (a symbol's definition AND every usage in ONE call), or ONE `explore` delegation for a broad hunt.".into(),
+                    "blocked: the terminal does not locate files. Put `grep` (one token, with path= and include=), `glob` (file names) or `find_symbol` (a symbol's definition AND every usage in ONE call) in `batch_search` as ops, or use ONE `explore` delegation for a broad hunt.".into(),
                     false,
                 )
             } else if name == "run_terminal"
@@ -3995,10 +4259,62 @@ Valid names: {}",
                 // truncated read continues by offset instead of a second shell
                 // round-trip. Reading a log under /tmp stays a terminal job:
                 // `read` is scoped to the workspace.
-                (
-                    "blocked: the terminal does not read workspace files. Use `read` with ranges=[{path,offset,limit}] — it takes SEVERAL files and windows in ONE call and its output is bounded, so continue it with offset= instead of dumping it with `cat`/`sed -n`.".into(),
-                    false,
-                )
+                //
+                // The refusal used to be TEXT ONLY: the round was already spent,
+                // so the model got no content and re-issued the same read — one
+                // more round with the whole conversation re-sent. Serve the files
+                // it named through the bounded `read` machinery instead, and keep
+                // the redirect note so the NEXT call uses the right op.
+                let mut served = String::from(
+                    "redirected: the terminal does not read workspace files. This call served them \
+                     with the `read` machinery below — next time put a `read` op with \
+                     ranges=[{path,offset,limit}] in `batch_search`: it takes SEVERAL files and \
+                     windows in ONE call and its output is bounded, so continue it with offset= \
+                     instead of dumping it with `cat`/`sed -n`.\n",
+                );
+                let mut files: Vec<String> = Vec::new();
+                for cmd in terminal_commands(&args) {
+                    for file in workspace_file_read_targets(cmd, &root) {
+                        if !files.contains(&file) {
+                            files.push(file);
+                        }
+                    }
+                }
+                if files.is_empty() {
+                    (served, false)
+                } else {
+                    let ranges: Vec<Value> = files
+                        .iter()
+                        .map(|p| json!({ "path": p }))
+                        .collect();
+                    let read_args = json!({ "ranges": ranges });
+                    let root_sb = root.clone();
+                    let skill_root_sb = skill_root.clone();
+                    let chat_id_sb = req.chat_id.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        tools::dispatch_bounded_with(
+                            &root_sb,
+                            "read",
+                            &read_args,
+                            None,
+                            Some(&skill_root_sb),
+                            None,
+                            Some(&chat_id_sb),
+                            result_cap,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("read task failed: {e}")))
+                    {
+                        Ok(body) => {
+                            served.push_str(&body);
+                            (served, true)
+                        }
+                        // The redirect still stands when the read itself fails;
+                        // the model must not fall back to `cat`.
+                        Err(e) => (format!("{served}\nread failed: {e}"), false),
+                    }
+                }
             } else if name == "run_terminal"
                 && caps.web
                 && [args["command"].as_str().unwrap_or_default()]
@@ -4026,7 +4342,7 @@ Valid names: {}",
                 )
             } else if name == "run_terminal"
                 && req.mode != "subagent"
-                && !req.chat_only
+                && (!req.chat_only || req.private_mode)
                 && claims.any()
                 && [args["command"].as_str().unwrap_or_default()]
                     .into_iter()
@@ -4148,13 +4464,15 @@ user to ask for it. Available this turn: `list` and `run`."
                     // Owned: the blocking task outlives the `req` borrow.
                     let chat_id_sb = req.chat_id.clone();
                     match tokio::task::spawn_blocking(move || {
-                        tools::dispatch_bounded(
+                        tools::dispatch_bounded_with(
                             &root_sb,
                             &name_sb,
                             &args_sb,
                             permit_sb.as_ref(),
                             Some(&skill_root_sb),
+                            None,
                             Some(&chat_id_sb),
+                            result_cap,
                         )
                     })
                     .await
@@ -4212,13 +4530,15 @@ user to ask for it. Available this turn: `list` and `run`."
                         // Owned: the blocking task outlives the `req` borrow.
                         let chat_id_sb = req.chat_id.clone();
                         match tokio::task::spawn_blocking(move || {
-                            tools::dispatch_bounded(
+                            tools::dispatch_bounded_with(
                                 &root_sb,
                                 &name_sb,
                                 &args_sb,
                                 None,
                                 Some(&skill_root_sb),
+                                None,
                                 Some(&chat_id_sb),
+                                result_cap,
                             )
                         })
                         .await
@@ -4285,6 +4605,12 @@ user to ask for it. Available this turn: `list` and `run`."
                 // marked and the mode's read-only contract was bypassed by
                 // malformed JSON. One parser, one verdict. An unusable shape is
                 // left untouched for the executor to reject with its message.
+                // Read windows an op of this batch really served, and the
+                // lookup keys it asked for. Both are CLAIMED only after the
+                // dispatch delivered (see below) — claiming up front would make
+                // the retry of a FAILED op come back as "already returned
+                // above" with no payload behind the pointer.
+                let mut batch_lookups = super::batch_guard::BatchLookups::default();
                 if let Ok(normalized) = tools::batch_ops(&batch_args) {
                     // The tools this turn really advertises. A delegation gate
                     // only redirects to `grep`/`read` when they are bound.
@@ -4316,25 +4642,6 @@ user to ask for it. Available this turn: `list` and `run`."
                         if let Some(reason) = reason {
                             op["refused"] = json!(reason);
                         }
-                        // The SAME long-search gate one level down. Without it
-                        // the gate is blind exactly where the searches ride: the
-                        // prompt tells the model to run its targeted searches as
-                        // `batch_search`, so the streak grew round after round
-                        // while nothing was ever rerouted. The op is refused
-                        // INLINE, so the rest of the batch still runs.
-                        if op["refused"].is_null() {
-                            if let Some(reason) = search_gate_refusal(
-                                &req.mode,
-                                // Same LATCHED counter as the top-level gate.
-                                discovery_streak,
-                                &tool,
-                                &op["args"],
-                                &root,
-                                bound.contains("explore"),
-                            ) {
-                                op["refused"] = json!(reason);
-                            }
-                        }
                     }
                     // `update_plan` cannot run in the executor: the save needs
                     // THIS turn's chat id and the Plan event needs THIS turn's
@@ -4355,6 +4662,16 @@ user to ask for it. Available this turn: `list` and `run`."
                         op["answered"] = json!(text);
                         op["failed"] = json!(!ok);
                     }
+                    // PER-OP REPEAT ELISION — the lever the top-level guard
+                    // cannot reach, and the reason a finished lookup was run
+                    // again. `seen_lookups` sees ONE top-level call, but every
+                    // lookup now rides inside this batch, so two DIFFERENT
+                    // batches asking for the SAME window both ran at full size,
+                    // one whole round each. Traced (`mwhsxrlp` run 41): 185 read
+                    // ops of which 101 named a window already served that turn.
+                    // See `batch_guard` for the whole contract.
+                    batch_lookups =
+                        super::batch_guard::BatchLookups::elide_repeats(&mut ops, &seen_lookups);
                     if let Some(obj) = batch_args.as_object_mut() {
                         obj.insert("ops".into(), json!(ops));
                     }
@@ -4385,16 +4702,26 @@ user to ask for it. Available this turn: `list` and `run`."
                         Some(&skill_root_sb),
                         Some(&sink),
                         Some(&chat_id_sb),
+                        result_cap,
                     )
                 });
                 drop(tail_tx);
                 while let Some((cid, tail)) = tail_rx.recv().await {
                     emit(&AgentEvent::ToolOutput { id: cid, tail });
                 }
-                match handle.await.unwrap_or(Err("tool task failed".into())) {
-                    Ok(r) => (r, true),
-                    Err(e) => (e, false),
-                }
+                let (batch_result, batch_ok) =
+                    match handle.await.unwrap_or(Err("tool task failed".into())) {
+                        Ok(r) => (r, true),
+                        Err(e) => (e, false),
+                    };
+                // Claim the lookups only when the batch really ran. A failed
+                // dispatch answered nothing, and a CUT result hands the model
+                // less than the window asked for — in both cases a later retry
+                // must run for real instead of being pointed at text the model
+                // never received.
+                let delivered = batch_ok && !result_was_window_cut(&batch_result);
+                batch_lookups.claim(&mut seen_lookups, delivered);
+                (batch_result, batch_ok)
             } else if name == "computer" && computer_owner.is_some() {
                 // Same ownership rule as the browser: the profile is the only
                 // door, so a direct call here is stale or hallucinated.
@@ -4723,18 +5050,36 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                         )
                     }
                 } else {
-                    let list: Vec<&str> = connectors.iter().map(|c| c.server.as_str()).collect();
-                    (
-                        format!(
-                            "no such MCP connector: {asked:?}. Switched on here: {}",
-                            if list.is_empty() {
-                                "(none)".to_string()
-                            } else {
-                                list.join(", ")
-                            }
-                        ),
-                        false,
-                    )
+                    // A connector that failed its handshake is quarantined and so
+                    // absent from the index — but an EXPLICIT request is exactly
+                    // the moment to try it again (this is a human-driven retry,
+                    // not the five-minute background walk that used to open the
+                    // sign-in tab on its own).
+                    if crate::mcp::retry_quarantined(asked) {
+                        (
+                            format!(
+                                "MCP connector {asked:?} failed its handshake earlier and was \
+                                 quarantined; it is being retried now. Its tools appear on your \
+                                 next step if the retry succeeds. If it needs a sign-in, complete \
+                                 the provider's flow in the tab that opens and call `use_mcp` once \
+                                 more."
+                            ),
+                            true,
+                        )
+                    } else {
+                        let list: Vec<&str> = connectors.iter().map(|c| c.server.as_str()).collect();
+                        (
+                            format!(
+                                "no such MCP connector: {asked:?}. Switched on here: {}",
+                                if list.is_empty() {
+                                    "(none)".to_string()
+                                } else {
+                                    list.join(", ")
+                                }
+                            ),
+                            false,
+                        )
+                    }
                 }
             } else if crate::mcp_index::owner_of(&connectors, name).is_some()
                 || name.starts_with(crate::mcp::TOOL_PREFIX)
@@ -5018,10 +5363,52 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // an in-loop arm like web_search; the fallback ladder is the
                 // slot's own ordered fallbacks, walked per call.
                 let prompt = args["prompt"].as_str().unwrap_or_default().trim().to_string();
-                if prompt.is_empty() && name != "generate_video" {
+                // Malformed arguments are a bad request, not a permission question:
+                // they are caught first, so no card is popped and a scheduled run
+                // never spends its one generation on a call that cannot succeed.
+                // Approval then comes BEFORE the provider call — it is a paid API.
+                let media_denial = if prompt.is_empty()
+                    || req.allow_media_chat
+                    || (!req.headless && media_approved)
+                {
+                    None
+                } else {
+                    let verb = match name.as_str() {
+                        "generate_video" => "generate a video",
+                        "edit_image" => "edit an image",
+                        _ => "generate an image",
+                    };
+                    let why = {
+                        // The prompt IS the request: quote its head so the card
+                        // says what would be made, not just that something would.
+                        let head: String = prompt.chars().take(160).collect();
+                        format!(
+                            "This sends a paid request to your configured media provider to \
+{verb}: \"{head}\""
+                        )
+                    };
+                    match ask_media_access(
+                        emit,
+                        &req.chat_id,
+                        cancel,
+                        &format!("Media generation: {verb}"),
+                        &why,
+                        req.headless,
+                        media_approved,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            media_approved = true;
+                            None
+                        }
+                        Err(msg) => Some(msg),
+                    }
+                };
+                if prompt.is_empty() {
                     (format!("{name} needs a `prompt`"), false)
-                } else if name == "generate_video" && prompt.is_empty() {
-                    ("generate_video needs a `prompt`".to_string(), false)
+                } else if let Some(msg) = media_denial {
+                    (msg, false)
                 } else {
                     let (slot_provider, slot_model, slot_fallbacks, slot_word) = if name == "generate_video" {
                         (
@@ -5483,6 +5870,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         Some(&skill_root_sb),
                         Some(&sink),
                         Some(&chat_id_sb),
+                        result_cap,
                     );
                     drop(sink);
                     out
@@ -5584,6 +5972,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 req.mode == "subagent",
                 ui_results,
                 ui_engine,
+                result_cap,
                 &mut lookups,
             );
             // Plugin `PostToolUse`: the call already happened, so this cannot veto
@@ -5983,26 +6372,47 @@ what you already have.",
         // the forced report. Legitimate work varies its arguments (a different
         // file, a different line window, the next command), so this only fires
         // on a genuine loop.
+        // Every round, not only a child's: a MAIN turn loops the same way and
+        // nothing caught it. Traced (`mwdmdvwy`, the 13:27 build) a main turn
+        // called `generate_image` 22 times — 13 with `{"placeholder":"x"}` and
+        // 10 with `{}` — and every "generate_image needs a prompt" refusal re-sent
+        // the whole ~40K-token conversation: a third of the turn's rounds spent on
+        // a call whose arguments could never succeed. The BREAK stays child-only
+        // (a main turn has a user who can decide), but the nudge must reach the
+        // parent, and it fires again at 12 so a model that ignored the first one
+        // is told a second time instead of repeating in silence.
         let mut too_many_repeats = false;
-        if req.mode == "subagent" {
-            for (_, n, a) in &tool_calls {
-                let key = repeat_action_key(n, a);
-                let count = action_counts.entry(key.clone()).or_insert(0);
-                *count += 1;
-                if *count == 6 && repeated_action_nudged.insert(key.clone()) {
-                    let shown: String = a.chars().take(180).collect();
-                    messages.push(json!({
-                        "role": "user",
-                        "content": format!(
-                            "=== REPEATED ACTION ===\n`{n}` has now been called {count} times \
+        for (_, n, a) in &tool_calls {
+            let key = repeat_action_key(n, a);
+            let count = action_counts.entry(key.clone()).or_insert(0);
+            *count += 1;
+            // The CEILING is checked apart from the nudge: a sub-agent that keeps
+            // repeating a call the ordinary way must stop at 12 exactly, and the
+            // nudge fires AT 12 too — an `else if` put the break one round later.
+            if *count >= 12 && req.mode == "subagent" {
+                too_many_repeats = true;
+            }
+            // The nudge key carries the COUNT, so one action can be nudged at 6
+            // AND at 12 while the action key itself stays stable.
+            if (*count == 6 || *count == 12)
+                && repeated_action_nudged.insert(format!("{key}\x1f{count}"))
+            {
+                let shown: String = a.chars().take(180).collect();
+                let tail = if req.mode == "subagent" {
+                    "Stop repeating it: use a different action or a different target, or write \
+the final report with what you already have."
+                } else {
+                    "Do not send these arguments again: fix them, or pick a different tool; if \
+the act genuinely cannot be done, say so in your reply instead of retrying."
+                };
+                messages.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "=== REPEATED ACTION ===\n`{n}` has now been called {count} times \
 with the exact same arguments ({shown}). Even if its result keeps changing, the task is not \
-progressing. Stop repeating it: use a different action or a different target, or write the \
-final report with what you already have."
-                        ),
-                    }));
-                } else if *count >= 12 {
-                    too_many_repeats = true;
-                }
+progressing. {tail}"
+                    ),
+                }));
             }
         }
         if too_many_repeats {

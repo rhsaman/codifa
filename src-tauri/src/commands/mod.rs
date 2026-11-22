@@ -50,7 +50,7 @@ impl OpResult {
 
 // --- safe path resolution (mirrors electron/ipc/fs.ts resolveSafe) ----------
 
-fn resolve_safe(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_safe(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let root_real = root
         .canonicalize()
         .map_err(|e| format!("root missing: {e}"))?;

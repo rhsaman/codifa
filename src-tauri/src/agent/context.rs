@@ -121,6 +121,27 @@ pub(super) fn effective_context_window(req: &AgentRequest) -> usize {
 
 /// Output budget for the auto-compaction summary.
 pub(super) const COMPACT_MAX_OUTPUT: usize = 4096;
+/// Smallest prompt reduction a mid-turn auto-compact must be able to achieve
+/// before its summarizer call is paid for — as a CEILING: the effective floor is
+/// [`COMPACT_MIN_REMOVAL`] scaled down to 2% of the model's window, because a
+/// 14K reclaim can never be reached on a small-window model (and refusing there
+/// would leave the turn to hard-fail on a provider 400 instead of compacting).
+///
+/// Traced (`mwdmdvwy-cezc1s12`, the 00:26 build): of the mid-turn compacts in
+/// that session three reclaimed under 20% of the prompt and the worst reclaimed
+/// 455 tokens out of ~245K — 0.2%. That one fired at step 1 on a history that
+/// was ALREADY a compact summary: `fold_prefix_len` found a single foldable
+/// message, the summarizer was billed a full-price ~245K-token side call, and
+/// the rebuilt wire came back the same size, so the trigger re-fired on the next
+/// step until `MAX_COMPACTIONS_PER_TURN` ran out. A reclaim estimate taken
+/// BEFORE the call keeps that whole dance from being paid for. The ceiling is
+/// the same one the in-turn elision uses ([`MAIN_FOLD_MIN_REMOVAL`]): below it,
+/// the summary plus the cache reset it forces costs more than it saves.
+pub(super) const COMPACT_MIN_REMOVAL: usize = 14_000;
+/// The reclaim floor for a model whose window is `ctx` tokens.
+pub(super) fn compact_reclaim_floor(ctx: usize) -> usize {
+    COMPACT_MIN_REMOVAL.min(ctx / 50)
+}
 /// Per-attempt deadline for the summarizer. Compact is a side call inside the
 /// turn and `llm::complete` now honors this budget, so a hung provider fails the
 /// attempt instead of freezing the very turn it is trying to shrink.
@@ -267,6 +288,34 @@ pub(super) const LLM_TRACE_PROMPT_CAP: usize = 8_000;
 /// round-trip crawl — the #1 cause of slow explore turns.
 pub(crate) const MODEL_RESULT_CAP: usize = 16_000;
 
+/// Chars one token of prompt text is assumed to cost when a budget is derived
+/// from a token count. Conservative on purpose (prose runs ~4, code and JSON
+/// ~3.5): a derived budget must never be larger than the window really holds.
+const CHARS_PER_TOKEN: usize = 4;
+
+/// Share of the model's window ONE tool result may claim, expressed as a
+/// divisor of the window in tokens. At 200K tokens this yields ~33K chars
+/// (~8K tokens, ~4% of the window) — enough for a whole function body or a hit
+/// list, far from enough to crowd out the conversation.
+const RESULT_CAP_WINDOW_DIVISOR: usize = 24;
+
+/// Ceiling for the derived cap. Past this a single result stops being "one
+/// window the model reads" and starts being half a turn's context: a bigger
+/// payload then costs more than the re-read round it was meant to save.
+const RESULT_CAP_CEILING: usize = 48_000;
+
+/// The tool-result budget (chars) a turn with THIS model window can afford.
+///
+/// The flat [`MODEL_RESULT_CAP`] was blind to the window: on a 200K-token model
+/// it cut a 20K-char file into two rounds that each re-sent the whole
+/// conversation, while on a 32K model the same number is already generous. The
+/// cap therefore scales with the window between the old constant (never worse
+/// than before) and [`RESULT_CAP_CEILING`].
+pub(crate) fn result_cap_for_window(window_tokens: usize) -> usize {
+    let derived = window_tokens.saturating_mul(CHARS_PER_TOKEN) / RESULT_CAP_WINDOW_DIVISOR;
+    derived.clamp(MODEL_RESULT_CAP, RESULT_CAP_CEILING)
+}
+
 /// How much wider the cap gets for the ONE retry of a lookup that already came
 /// back cut (see [`LookupWidening`]).
 ///
@@ -294,6 +343,17 @@ pub(super) struct LookupWidening {
     widened: Vec<String>,
     read_truncated: Vec<ReadWidening>,
     read_widened: Vec<String>,
+    /// Selectors of cut lookups whose retry ARRIVES WITH DIFFERENT ARGUMENTS.
+    ///
+    /// A cut `read`/`grep`/`batch_search` is practically never re-issued
+    /// byte-identically: the model moves on to the next window of the same
+    /// files, adjusting `offset`/`limit` per op. Keyed on the exact arguments
+    /// the entitlement never matched, so the wider retry was dead code —
+    /// MEASURED over three live traces: 35 cut results, ZERO widened, while the
+    /// turn re-read the same files 47 of 124 rounds. The selector is the FILE
+    /// SET the call touches (see `retry_selector`), which survives an argument
+    /// tweak but still cannot match an unrelated lookup.
+    armed: Vec<String>,
 }
 
 struct ReadWidening {
@@ -362,6 +422,39 @@ impl LookupWidening {
         };
         self.read_truncated.remove(index);
         self.read_widened.push(exact_key.to_string());
+        true
+    }
+
+    /// Records that a cut lookup touching `selector`'s file set may widen ONCE.
+    ///
+    /// Separate from the exact-key record on purpose: one is "the same call
+    /// again" and this one is "the same FILES, different windows". A selector
+    /// is armed once per turn and spent by the first matching retry, so a long
+    /// file cannot keep raising its own budget every round.
+    pub(super) fn arm_selector(&mut self, selector: &str) {
+        if self.widened.iter().any(|k| k == selector) {
+            return;
+        }
+        if !self.armed.iter().any(|s| s == selector) {
+            self.armed.push(selector.to_string());
+        }
+    }
+
+    /// Consumes an armed selector for a retry that changed its `offset`/`limit`.
+    ///
+    /// `exact_key` is the retry's OWN key: it is what `finish_tool` will look up
+    /// to raise the cap, so the entitlement is recorded under that key.
+    pub(super) fn take_selector_retry(&mut self, selector: &str, exact_key: &str) -> bool {
+        // Already widened under this exact call: offering it a second time would
+        // loop, because each attempt is cut again and would re-arm.
+        if self.widened.iter().any(|k| k == exact_key) {
+            return false;
+        }
+        let Some(index) = self.armed.iter().position(|s| s == selector) else {
+            return false;
+        };
+        self.armed.remove(index);
+        self.widened.push(exact_key.to_string());
         true
     }
 
@@ -441,14 +534,27 @@ pub(super) const MAIN_FOLD_MIN_TOKENS: usize = 20_000;
 /// Folding rewrites an early tool result, so the provider's prefix cache
 /// breaks at that depth and everything after it re-bills at miss price. The
 /// 12:44 run measured the floor: a 226-token removal re-billed a ~40K-token
-/// cached prefix. The cached part of DeepSeek-class prefixes grows roughly
-/// linearly with history, and a mid-size turn re-bills 10-40K after one
-/// rewrite — so a removal must clear a floor that one such re-bill would
-/// dwarf. 4_000 tokens ≈ the smallest fold that still pays for one miss
-/// event at DeepSeek's 5:1 miss-to-hit pricing; smaller folds wait for the
-/// next round, where they either grown past this floor (they usually do —
-/// the same stale results are still there) or the turn ends first.
-pub(super) const MAIN_FOLD_MIN_REMOVAL: usize = 4_000;
+/// cached prefix.
+///
+/// RE-MEASURED on `mwdmdvwy` (the 200-round build, 68 folds):
+///   - median uncached tokens on an ordinary round ..............  4_248
+///   - median uncached on the round right after a fold ......... 10_737
+///   - median cache hit: ordinary 90.6%  ->  after fold 79.3%
+///     i.e. a fold costs a persistent ~11-point hit and ~6_496 extra
+///     uncached tokens on the very next round.
+///   - break-even removal at that price and FOLD_COOLDOWN_ROUNDS reuse
+///     comes out at ~10_400 tokens.
+///
+/// The old 4_000 floor therefore ADMITTED folds that provably lost: summing
+/// removal against the measured re-bill, the 68 folds cost ~516K tokens to
+/// save ~276K — a net loss of ~239K, i.e. 39% of the whole turn's uncached
+/// input. Sweeping the floor over those same folds shows the net crossing
+/// zero at 14_000 and staying positive above it, so the floor is set there:
+/// it still admits the genuinely large removals (19-23K on this trace) while
+/// refusing every peanut fold. Smaller removals are not lost — the stale
+/// results stay in history and clear this floor on a later round, or the
+/// turn ends and pays nothing.
+pub(super) const MAIN_FOLD_MIN_REMOVAL: usize = 14_000;
 /// Results older than this many rounds shrink to `FOLD_OLD_STUB_CHARS` — the
 /// second-pass stub shrink that caps the long-turn plateau (see fold_with):
 /// traced (mwbmxr0r) a 151-round turn plateaued at ~103K input/round with
@@ -509,6 +615,25 @@ pub(super) const SUB_FOLD_MIN_TOKENS: usize = 20_000;
 /// uncached explore input from 14.57M down to 5.56M (2.62x), and every fold of
 /// the 54 measured in the 4+-calls-left buckets is kept.
 pub(super) const FOLD_MIN_REMAINING_CALLS: usize = 3;
+/// In-turn elision: rounds that must pass after one fold before the next may run.
+///
+/// The token floor alone did not stop THRASHING. Traced (`mwdmdvwy`, the first
+/// turn on the 13:26 build): five folds fired inside the first seven rounds
+/// (removals of 4088, 5502, 4098, 5048, 5102 estimated tokens). Every one cleared
+/// `MAIN_FOLD_MIN_REMOVAL`, so the floor was satisfied — but each rewrite breaks
+/// the provider's prefix cache at that depth, and the next round's fresh results
+/// re-crossed the floor immediately. The turn measured a 62.8% cache hit rate
+/// against 93.3% on the same build without the thrashed turn, so the folds cost
+/// more than they saved. A cooldown lets the shortened history be REUSED for a
+/// few rounds before it is rewritten again, which is the only way a fold can pay
+/// for its own cache reset.
+pub(super) const FOLD_COOLDOWN_ROUNDS: usize = 3;
+
+/// Whether enough rounds have passed since the last fold (see
+/// [`FOLD_COOLDOWN_ROUNDS`]). `last_fold_step == 0` means nothing was folded yet.
+pub(super) fn fold_cooldown_ok(step: usize, last_fold_step: usize) -> bool {
+    last_fold_step == 0 || step.saturating_sub(last_fold_step) >= FOLD_COOLDOWN_ROUNDS
+}
 
 /// Whether the explore sub-agent folds stale tool results mid-run.
 ///
@@ -713,10 +838,7 @@ pub(super) fn trace_prompt_text(messages: &[Value]) -> String {
                     .pointer("/function/name")
                     .and_then(Value::as_str)
                     .unwrap_or("?");
-                let args = c
-                    .pointer("/function/arguments")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let args = super::turn::arguments_text(c);
                 out.push_str(&format!("→ {name}({args})\n"));
             }
         }

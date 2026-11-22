@@ -326,6 +326,41 @@ pub(super) fn op_snapshot(d: &mut Driver, budget: usize, full: bool) -> Result<V
     }))
 }
 
+/// The address a navigate was asked for, in every spelling the model uses.
+///
+/// The schema advertises `url`, but the biggest single tool-failure class on the
+/// post-install corpus (traced Nov 20: 49 refusals, each one a whole model round
+/// re-sending the history) was `navigate needs a url` from a call that DID carry
+/// the address under another key. The same aliasing already keeps
+/// [`evaluate_script`] and `find` usable, so navigate follows it instead of
+/// spending a round teaching the model the parameter name.
+pub(super) fn navigate_url(args: &Value) -> Option<String> {
+    // A model that stringified its whole argument object (`"{\"url\": …}"`)
+    // has the address one level down, not under a key.
+    static KEYS: [&str; 7] = ["url", "target", "href", "link", "address", "u", "path"];
+    let from = |v: &Value| {
+        KEYS.iter().find_map(|key| {
+            v.get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    };
+    if let Some(hit) = from(args) {
+        return Some(hit);
+    }
+    let raw = args.as_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(inner) => from(&inner),
+        // A bare address (`"https://x"` as the whole argument) is unambiguous.
+        Err(_) => Some(raw.to_string()),
+    }
+}
+
 pub(super) fn op_navigate(d: &mut Driver, url: &str) -> Result<Value, String> {
     let target = url.trim();
     if target.is_empty() {
@@ -1442,7 +1477,7 @@ pub fn run(op: &str, args: &Value, chat_id: &str) -> Result<String, String> {
     .unwrap_or(0);
     let value = with_driver(&chat, |d| match op {
         "status" => op_status(d),
-        "navigate" => op_navigate(d, args["url"].as_str().unwrap_or_default()),
+        "navigate" => op_navigate(d, &navigate_url(args).unwrap_or_default()),
         "navigate_back" => op_navigate_back(d),
         "snapshot" => op_snapshot(
             d,

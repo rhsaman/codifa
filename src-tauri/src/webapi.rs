@@ -1,7 +1,7 @@
 //! The web-mode surface: the browser-only endpoints a desktop renderer never
 //! needs because Tauri's IPC covers them.
 //!
-//! Three endpoints, all token-gated by the auth layer in `backend_light`:
+//! Four endpoints, all token-gated by the auth layer in `backend_light`:
 //!
 //! - `POST /web/call`    — a dispatcher over the SAME functions the Tauri
 //!   commands wrap (fs, store, secrets, backups…). One auditable chokepoint
@@ -9,6 +9,7 @@
 //!   security boundary and each arm only forwards to an existing command fn.
 //! - `POST /web/upload`  — a browser `File` (no server-side path) lands in the
 //!   uploads dir through the same `import_file` convention drag-drop uses.
+//! - `GET  /web/download` — one workspace/uploads file as an attachment.
 //! - `GET  /ws/terminal` — pty sessions over one WebSocket: the Tauri event
 //!   pairs (`terminal:data` / `terminal:exit`) plus the create/write/resize/
 //!   kill commands, multiplexed per session id.
@@ -22,6 +23,7 @@ use serde_json::{json, Value};
 
 use crate::webmode;
 
+use tauri::Manager;
 use tokio::io::AsyncWriteExt;
 
 /// `POST /web/call` — `{cmd, args}` dispatch. The async command arms (store,
@@ -67,6 +69,35 @@ pub async fn web_call(Json(body): Json<Value>) -> axum::response::Response {
             crate::backup::restore_backup(app, s("path"))
                 .await
                 .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        }
+        // A multi-GB weight download streams here: it must NOT ride the
+        // blocking dispatcher, so it keeps its own await like the backups do.
+        "local_models_download" => {
+            let Some(app) = app() else { return unavailable() };
+            crate::local_models::local_models_download(
+                app,
+                s("modelId"),
+                s("modelsDir"),
+                s("hfToken"),
+            )
+            .await
+            .map(|r| serde_json::to_value(r).unwrap_or(Value::Null))
+        }
+        "local_models_probe" => {
+            let port = arg("port").as_u64().unwrap_or(0) as u16;
+            crate::local_models::local_models_probe(port).await.map(|ok| json!(ok))
+        }
+        "telegram_test_token" => {
+            let Some(app) = app() else { return unavailable() };
+            let platform = arg("platform").as_str().map(String::from);
+            let api_base = arg("apiBase").as_str().map(String::from);
+            crate::telegram::commands::telegram_test_token(app, s("token"), platform, api_base)
+                .await
+        }
+        "social_answer_question" => {
+            let Some(app) = app() else { return unavailable() };
+            let ok = crate::social::social_answer_question(app, s("chatId"), s("answer")).await;
+            Ok(json!(ok))
         }
         _ => {
             let Some(app) = app() else { return unavailable() };
@@ -130,6 +161,7 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         "get_data_path" => Ok(json!(crate::commands::get_data_path(app.clone()))),
         "has_settings_file" => Ok(json!(crate::commands::has_settings_file(app.clone()))),
         "secrets_get_key" => Ok(json!(crate::commands::secrets_get_key(app.clone()))),
+        "default_workspace_dir" => Ok(json!(crate::commands::default_workspace_dir(app.clone()))),
         "get_env" => Ok(json!(crate::commands::get_env(s("key")))),
         "import_file" => Ok(json!(crate::commands::import_file(app.clone(), s("abs_path")))),
         "copy_text" => Ok(json!(crate::commands::copy_text(s("text")))),
@@ -140,6 +172,96 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         "cancel_backup" => {
             crate::backup::cancel_backup(app.clone());
             Ok(json!(null))
+        }
+        // --- path probe: the web folder picker needs a real existence answer ---
+        // `fs_list` answers an EMPTY LIST for a directory that does not exist,
+        // so it cannot tell "empty folder" from "no such folder" and the picker
+        // accepted a bare name like `work` — every tool call then failed with
+        // `root does not exist: work`.
+        "fs_stat" => {
+            let path = std::path::PathBuf::from(s("path"));
+            Ok(match std::fs::metadata(&path) {
+                Ok(md) => json!({ "exists": true, "isDir": md.is_dir() }),
+                Err(_) => json!({ "exists": false, "isDir": false }),
+            })
+        }
+        // --- local speech models (Settings → Local models) ---
+        "local_models_server_status" => Ok(json!(
+            crate::local_models::local_models_server_status(
+                app.clone(),
+                app.state::<crate::local_models::LocalModels>(),
+            )
+        )),
+        "local_models_start" => {
+            let request: crate::local_models::LaunchRequest = serde_json::from_value(arg("request"))
+                .map_err(|e| format!("invalid launch request: {e}"))?;
+            serde_json::to_value(crate::local_models::local_models_start(
+                app.clone(),
+                app.state::<crate::local_models::LocalModels>(),
+                request,
+            ))
+            .map_err(|e| e.to_string())
+        }
+        "local_models_stop" => Ok(json!(crate::local_models::local_models_stop(
+            app.clone(),
+            app.state::<crate::local_models::LocalModels>(),
+        ))),
+        // Both return `Result<Vec<ModelStatus>, String>`. Serializing that value
+        // directly would hand the renderer `{"Ok": […]}` / `{"Err": …}` instead
+        // of the bare array `window.coder.localModelsList` promises, so the
+        // result is unwrapped first, like every other arm here.
+        "local_models_list" => Ok(json!(
+            crate::local_models::local_models_list(app.clone(), s("modelsDir"))
+                .map_err(|e| e.to_string())?
+        )),
+        "local_models_delete" => Ok(json!(
+            crate::local_models::local_models_delete(app.clone(), s("modelId"), s("modelsDir"))
+                .map_err(|e| e.to_string())?
+        )),
+        "local_models_log_tail" => {
+            let lines = arg("lines").as_u64().unwrap_or(200) as usize;
+            Ok(json!(crate::local_models::local_models_log_tail(app.clone(), lines)
+                .map_err(|e| e.to_string())?))
+        }
+        "local_models_provider_snippet" => {
+            let port = arg("port").as_u64().unwrap_or(0) as u16;
+            Ok(crate::local_models::local_models_provider_snippet(port))
+        }
+        // No OS file manager exists in a container: the folder is a server path.
+        "local_models_open_folder" => Err(
+            "Opening a folder needs the desktop app — the weights live in the server's data volume."
+                .to_string(),
+        ),
+        // --- Telegram / Social bot bridge ---
+        "telegram_status" => Ok(crate::telegram::commands::telegram_status(app.clone())),
+        "telegram_create_code" => crate::telegram::commands::telegram_create_code(
+            app.clone(),
+            arg("targetUser").as_str().map(String::from),
+            arg("platform").as_str().map(String::from),
+        ),
+        "telegram_unlink" => crate::telegram::commands::telegram_unlink(app.clone(), s("userId")),
+        "telegram_apply" => Ok(crate::telegram::commands::telegram_apply(app.clone())),
+        "social_status" => Ok(crate::social::social_status(app.clone())),
+        "social_set_thread_mode" => Ok(json!(crate::social::social_set_thread_mode(
+            app.clone(),
+            s("chatId"),
+            s("mode"),
+        ))),
+        "social_knowledge" => Ok(crate::social::social_knowledge(app.clone(), s("botId"))),
+        "social_knowledge_forget" => Ok(json!(crate::social::social_knowledge_forget(
+            app.clone(),
+            s("botId"),
+            s("id"),
+        ))),
+        "social_knowledge_edit" => crate::social::social_knowledge_edit(
+            app.clone(),
+            s("botId"),
+            s("id"),
+            s("content"),
+        )
+        .map(|_| Value::Null),
+        "social_business_delete" => {
+            crate::social::social_business_delete(app.clone(), s("botId")).map(|n| json!(n))
         }
         other => Err(format!("unknown web command: {other}")),
     }
@@ -213,6 +335,80 @@ pub async fn web_upload(mut multipart: Multipart) -> axum::response::Response {
         }
     }
     (StatusCode::BAD_REQUEST, "no file field in upload").into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct DownloadQuery {
+    root: String,
+    path: String,
+}
+
+/// Largest file `/web/download` will hand out (it is read into memory).
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// RFC 5987 percent-encoding for the `filename*=` parameter.
+fn encode_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// `GET /web/download?root=<workspace>&path=<file>` — hand one file to the
+/// browser as an attachment. The path is resolved with the SAME containment
+/// rule fs_read uses (it must stay inside `root`); the data root (uploads,
+/// generated media) is the only other place a file may come from.
+pub async fn web_download(
+    axum::extract::Query(q): axum::extract::Query<DownloadQuery>,
+) -> axum::response::Response {
+    let resolved = tokio::task::spawn_blocking(move || {
+        let pick = |root: &std::path::Path| {
+            crate::commands::resolve_safe(root, &q.path)
+                .ok()
+                .filter(|p| p.is_file())
+        };
+        pick(std::path::Path::new(&q.root))
+            .or_else(|| crate::state::current_data_root().and_then(|d| pick(&d)))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some(file) = resolved else {
+        return (StatusCode::NOT_FOUND, "no such file").into_response();
+    };
+    match tokio::fs::metadata(&file).await {
+        Ok(md) if md.len() <= MAX_DOWNLOAD_BYTES => {}
+        Ok(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "file too large").into_response(),
+        Err(e) => return (StatusCode::NOT_FOUND, format!("stat failed: {e}")).into_response(),
+    }
+    let bytes = match tokio::fs::read(&file).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, format!("read failed: {e}")).into_response()
+        }
+    };
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_string());
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename*=UTF-8''{}", encode_filename(&name)),
+            ),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 /// `GET /ws/terminal` — the browser's pty channel.

@@ -273,6 +273,7 @@ import { useViewerTabs } from "../lib/viewerTabs";
 // through verbatim as planner revision feedback.
 import { LocalLiveSession, isHallucinatedTranscript, liveEditDelta, releaseWarmLiveMic, sanitizeLocalTranscript } from "../lib/localLive";
 import { analyzeClip16k, normalizeTranscript, resolveSttLanguage, sttChainError } from "../lib/stt";
+import { localSttRung, localTtsRung } from "../lib/localModels";
 import { NOT_HEARD_NOTICE, NOT_HEARD_NOTICE_WITH_MODEL_HINT } from "../lib/voiceNotices";
 import { isHtmlTranscriptJunk, LiveVoiceSession, sanitizeTranscriptText } from "../lib/realtimeLive";
 import { buildRealtimeTarget, finalizeLiveTranscript, mergeLiveTranscript, resolveLiveMode } from "../lib/liveSession";
@@ -283,6 +284,7 @@ import { claimLiveVoice, isLiveVoiceBusy, liveVoiceLeaseHolder, syncLiveVoiceLea
 import { ARG_VALUE_TTL_MS, COMMANDS, CmdArg, PermInfo, describeScheduleFlags, wantsPlugin, wantsSchedule, wantsSkillOrMcp } from './chat/commands'
 import { EDIT_TARGET_COMMANDS, IMAGE_EXTS, cleanImagesForSend, dismissEditTarget, dismissedEditTargetKey, dismissedEditTargets, editTargetSuffix, folderOf, openEditTargetSession, relFromRoot } from './chat/editTarget'
 import { CTX_POPOVER_WIDTH, ChatLoader, ContextRing, MAX_GOAL_TURNS, goalReasonAfter } from './chat/rings'
+import { goalLoopPing, goalPrompt, isGoalLoopPrompt } from '../lib/goal'
 import { CHAT_ERROR_MAX_RETRIES, COMPACT_DONE_HOLD_MS, LIVE_TTS_OWNER, PLAN_APPROVE_TOKEN, PLAN_DISMISS_TOKEN, autoRetryFor, chatAutoRetry, chatStopped, clearCompactHold, compactDoneTimers, holdCompactComplete } from './chat/roomState'
 
 export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
@@ -434,6 +436,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
 
   // The panel now stays mounted across chat switches (no key={activeChatId}),
   // so per-chat UI state must reset explicitly when the active chat changes.
+  const [privateMode, setPrivateMode] = useState(false);
+  useEffect(() => {
+    setPrivateMode(false);
+  }, [chat?.id]);
+
   const [input, setInput] = useState(() => {
     const v = chat?.draft?.input ?? "";
     // Never restore a polluted draft: Next.js/gateway error pages belong in the banner, never in the input.
@@ -734,9 +741,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // Persistent goal auto-drive (Codex / Claude parity):
   // - Strictly per-chat: each panel drives ONLY its own chat (never activeChatId),
   //   so a goal in A can never inject turns into B.
-  // - Only an explicit backend [GOAL CONTINUES] judgment drives the next turn.
-  //   Plain stalls (old messages, steers without judgment, aborts, errors) stay
-  //   idle — this is what stops "open window starts working by itself".
+  // - Only a [GOAL CONTINUES] status line drives the next turn. The line is
+  //   model-emitted: every goal prompt carries lib/goal's directive telling
+  //   the model to end its final message with exactly one machine-parsed
+  //   status line (the native engine has no judge — the old Python one was
+  //   deleted in 7e962ab and never ported). Plain stalls (old messages,
+  //   steers without a status line, aborts, errors) stay idle — this is what
+  //   stops "open window starts working by itself", and a model that ignores
+  //   the protocol merely stops auto-continuing (fail-safe, no runaway).
   // - Explicit Stop halts the loop via the persistent `goal.stopped` flag (plus
   //   the in-memory stoppedMap for the immediate race). Resume clears it.
   // - First observation per chat per mount is seeded, never sent: historical
@@ -803,8 +815,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       return;
     }
     // Codex-style: only [GOAL CONTINUES] continues the loop. Anything else
-    // (interrupted turn, error, steer without judgment, historic message) ends
-    // idle and waits for explicit user Resume/Send.
+    // (interrupted turn, error, steer without a status line, historic message)
+    // ends idle and waits for explicit user Resume/Send.
     if (!content.includes("[GOAL CONTINUES]")) return;
     // Client-side mirror of the server cap: never fire past MAX_GOAL_TURNS.
     // The server is authoritative; this just avoids one wasted turn on a
@@ -832,9 +844,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     goalAutoRef.current.set(ownId, last.id);
     goalSendingRef.current.add(autoKey);
     const judgeNote = goalReasonAfter(content, "[GOAL CONTINUES]");
-    const nextPrompt = judgeNote
-      ? `Continue working on the persistent goal: "${gl.condition}". Previous assessment: ${judgeNote}`
-      : `Continue working on the persistent goal: "${gl.condition}".`;
+    const nextPrompt = goalLoopPing(gl.condition, judgeNote || undefined);
     void send(nextPrompt, [], [], false, undefined, undefined, false, undefined, ch.id)
       .finally(() => {
         goalSendingRef.current.delete(autoKey);
@@ -1330,10 +1340,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement>(null);
   const [skillOpen, setSkillOpen] = useState(false);
-  // Set by the support chat's "reply to this customer" button, consumed by the
-  // very next send(): a ref, because submit() must read it synchronously in the
-  // same tick the user clicked.
-  const replyToCustomerRef = useRef(false);
   const [skillQuery, setSkillQuery] = useState("");
   const [skillIdx, setSkillIdx] = useState(0);
   // Manual @skill mention: position of the "@" that opened the picker, the
@@ -2987,6 +2993,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     if (!isActive || !stickToBottom.current || !chat?.id) return;
     const id = chat.id;
     const t = window.setTimeout(() => {
+      // Never undo the pre-send hydration while a message is being typed.
+      if (textareaRef.current?.value) return;
       if (isActive && stickToBottom.current) trimChatBodyWindow(id);
     }, TRANSCRIPT_TRIM_DELAY_MS);
     return () => window.clearTimeout(t);
@@ -4185,11 +4193,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       /** `/subagent` granted the authoring actions of `manage_subagent` for
        *  this turn; every other caller leaves it unset. */
       allowSubagents?: boolean
-      /** Support chats: the owner pressed "reply to this customer", so this
-       *  turn's answer is delivered to the customer rather than kept private. */
-      replyToCustomer?: boolean
     },
     forChatId?: string,
+    privateModeOverride?: boolean,
   ) => {
     // Per-chat isolation: resolve the ORIGIN chat first (background drains via
     // registry must target their own chat, not the currently viewed one), then
@@ -4259,15 +4265,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       }
       if (!inFlight.signal.aborted) return;
     }
-    // Persistent goal: when active and not paused, the condition rides along
-    // with every model prompt (the visible bubble stays clean). `stopped`
-    // does NOT detach the goal — a manual send after Stop still pursues it.
+    // Persistent goal: when active and not paused, the directive (condition +
+    // marker protocol, lib/goal) rides along with every model prompt (the
+    // visible bubble stays clean). `stopped` does NOT detach the goal — a
+    // manual send after Stop still pursues it.
     const activeGoalForSend = chat.goal?.active && !chat.goal.paused ? chat.goal : null;
     // Codex-style re-arm: an explicit user turn (anything except the loop's
-    // own "Continue working on the persistent goal" ping) clears the Stop
-    // halt so the loop can drive again after this turn judges CONTINUES.
-    const isGoalLoopPing =
-      typeof text === "string" && text.startsWith("Continue working on the persistent goal:");
+    // own ping) clears the Stop halt so the loop can drive again after this
+    // turn reports CONTINUES.
+    const isGoalLoopPing = isGoalLoopPrompt(text);
     if (!isGoalLoopPing && chat.goal?.active && !chat.goal.paused && chat.goal.stopped) {
       try {
         s.rearmGoal(chat.id);
@@ -4275,7 +4281,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         /* ignore */
       }
     }
-    if (activeGoalForSend) {
+    // The turn budget bounds AUTO-continue turns only (the deleted Python
+    // judge's GOAL_MAX_EXTRA_TURNS semantics): loop pings burn it, user sends
+    // and steers do not — a user chatting under an active goal must never
+    // park their own loop.
+    if (activeGoalForSend && isGoalLoopPing) {
       try {
         s.incrementGoalTurn(chat.id);
       } catch {
@@ -4511,8 +4521,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // This also guarantees a retry (which re-sends via send()) inherits the
         // mode the user is IN now, never the mode of the old message it replaces.
         mode: chat.mode,
+        privateMode: chat.id.startsWith("soc-") && (privateModeOverride ?? privateMode),
       });
     }
+    const isPrivateTurn =
+      chat.id.startsWith("soc-") &&
+      (userMsg.privateMode ?? privateModeOverride ?? privateMode);
     let assistantMsg: ChatMessage;
     if (continueAssistantId) {
       // Auto-retry / watchdog continuation: keep the SAME assistant bubble and
@@ -4522,6 +4536,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         assistantMsg = existing;
         s.updateMessage(existing.id, {
           streaming: true,
+          privateMode: isPrivateTurn,
           // Keep an INLINE retry line across the resend: the ladder's compact
           // footer line (attempt counter + last error) is the only place the
           // user sees WHY the turn is cycling — wiping it here made the pill
@@ -4552,6 +4567,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         assistantMsg = s.addMessage(chat.id, {
           role: "assistant",
           content: "",
+          privateMode: isPrivateTurn,
           mode: chat.mode,
           toolActivity: [],
           segments: [],
@@ -4564,6 +4580,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       assistantMsg = s.addMessage(chat.id, {
         role: "assistant",
         content: "",
+        privateMode: isPrivateTurn,
         mode: chat.mode,
         toolActivity: [],
         segments: [],
@@ -4613,7 +4630,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     if (chat.skillNotice) s.setChatSkillNotice(chat.id, null);
 
     const allHistory = chat.messages
-      .filter((m) => m.id !== userMsg.id && isWireHistoryMessage(m))
+      .filter(
+        (m) =>
+          m.id !== userMsg.id &&
+          isWireHistoryMessage(m) &&
+          (isPrivateTurn || !m.privateMode),
+      )
       // The summary is stored last (so it renders below the conversation), but
       // the model must receive it FIRST — it stands in for the older turns.
       .sort(
@@ -4750,6 +4772,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       assistantMsg = s.addMessage(chat.id, {
         role: "assistant",
         content: "",
+        // A rotated bubble continues the SAME private turn: without the flag the
+        // later segments would be filed as customer-visible history.
+        privateMode: isPrivateTurn,
         mode: mode ?? chat.mode,
         toolActivity: [],
         segments: [],
@@ -6170,9 +6195,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         {
           provider: activeProvider,
           root: rootDir,
-          // Support chats only: an explicit "reply to this customer" click must
-          // reach the customer even when no escalated question is open.
-          socialReplyCustomer: overrides?.replyToCustomer === true,
           // An open edit badge forces its turn to Build regardless of the
           // chat's mode — an update session edits. The chat's own mode is
           // untouched, so closing the badge restores it verbatim.
@@ -6181,13 +6203,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // setting, so every chat in the project switches together.
           runMode: chatRunMode,
           chatId: chat.id,
+          privateMode: isPrivateTurn,
           // The turn's STABLE identity, not its prompt: the backend keys the
           // interrupted-turn checkpoint on it, so a retry (or the resume after a
           // Stop) restores the exact wire context instead of rebuilding a
           // smaller one from `history`. `userMsg.id` survives both paths — a
           // banner resume and a truncate-and-restart reuse the same user bubble.
           turnId: userMsg.id,
-          prompt: activeGoalForSend ? `[Active goal: ${activeGoalForSend.condition}] ${promptWithResume}` : promptWithResume,
+          prompt: activeGoalForSend ? goalPrompt(activeGoalForSend.condition, promptWithResume) : promptWithResume,
           history,
           attachments: atts.map((a) =>
             // Imported (outside-workspace) files arrive as absolute paths and
@@ -6273,6 +6296,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           allowComputer: s.computerUse || !!chat.chatGrants?.desktop,
           allowComputerChat: !!chat.chatGrants?.desktop,
           allowConfirmChat: !!chat.chatGrants?.confirm,
+          allowMediaChat: !!chat.chatGrants?.media,
           allowSshHosts: chat.chatGrants?.hosts ?? [],
           allowBrowser: s.browserUse,
           subagentModels: s.subagentModels,
@@ -6286,7 +6310,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             chat.compactAtPercent ?? s.settings.compactAtPercent ?? 80,
           restart: overrides?.restart ?? false,
           goal: activeGoalForSend?.condition ?? null,
-          goalTurns: typeof activeGoalForSend?.turns === "number" ? activeGoalForSend.turns : 0,
+          // Mirror the store increment above (loop pings +1): `activeGoalForSend`
+          // was captured BEFORE `incrementGoalTurn`, so the raw `.turns` would
+          // lag one behind on the very turns the server-side cap (when one
+          // exists) counts most. The native backend ignores these fields today;
+          // they stay reserved for a future Rust judge.
+          goalTurns:
+            typeof activeGoalForSend?.turns === "number"
+              ? activeGoalForSend.turns + (isGoalLoopPing ? 1 : 0)
+              : 0,
           signal: abort.signal,
         },
         handleEvent,
@@ -6468,8 +6500,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   {
     const boundId = chatIdRef.current;
     if (boundId) {
-      registerChatSend(boundId, (text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides) =>
-        void send(text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides, boundId),
+      registerChatSend(boundId, (text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides, privateMode) =>
+        void send(text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides, boundId, privateMode),
       );
     }
   }
@@ -7865,7 +7897,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           mode: "build",
         });
         void send(
-          `Follow this persistent goal until it is done or cleared: "${rest}". Treat it as a standing directive for every turn.`,
+          goalPrompt(rest, "Begin working toward it now: assess the current state, then take the smallest sequence of real steps that advances it."),
           [],
           [],
           false,
@@ -8093,6 +8125,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           false,
           undefined,
           targetId,
+          userMsg.privateMode,
         ),
       );
       return;
@@ -8112,7 +8145,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       const imgs = userMsg.images ?? [];
       // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
       autoRetryFor(targetId).schedule(0, () =>
-        send(text, atts, imgs, false, undefined, undefined, false, undefined, targetId),
+        send(text, atts, imgs, false, undefined, undefined, false, undefined, targetId, userMsg.privateMode),
       );
     }
   }, [send]);
@@ -8174,7 +8207,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         const imgs = userMsg.images ?? [];
         // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
         autoRetryFor(targetId).schedule(0, () =>
-          send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId),
+          send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId, userMsg.privateMode),
         );
       }
     },
@@ -8225,7 +8258,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       const imgs = userMsg.images ?? [];
       // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
       autoRetryFor(targetId).schedule(0, () =>
-        send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId),
+        send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId, userMsg.privateMode),
       );
     },
     [send],
@@ -8255,12 +8288,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // nothing is mid-flight. Prose (non-slash lines) is untouched — the helper
     // only rewrites dash tokens on a `/command` line.
     const typed = normalizeFlagDashes(overrideText ?? input).trim();
-    // Consume the "reply to this customer" flag at the TOP, before any early
-    // return below. A submission that bails out (empty composer, slash command,
-    // root gate, busy queue) must not leave it armed for the NEXT send — that
-    // would quietly deliver an unrelated message to a customer.
-    const replyToCustomer = replyToCustomerRef.current;
-    replyToCustomerRef.current = false;
     // Read images from the ref (not the render closure): the await above may
     // have replaced the loading stubs with their final paths/data URLs.
     const imgs = imagesRef.current;
@@ -8352,6 +8379,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         mcpServers: selectedMcpServers,
         skills: selectedSkills,
         plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+        privateMode: chatObj.id.startsWith("soc-") && privateMode,
         kind: "queue",
       });
       setInput("");
@@ -8368,6 +8396,25 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // next turn REUSING this same message (send clears steerPending, no
     // duplicate bubble). The input is NOT consumed by the stream — no abort.
     if (freshStreaming) {
+      if (chatObj.id.startsWith("soc-") && privateMode) {
+        ss.queueMessage(chatObj.id, {
+          id: uid2(),
+          text: v,
+          attachments: atts,
+          images: imgs,
+          mcpServers: selectedMcpServers,
+          skills: selectedSkills,
+          plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+          privateMode: true,
+          kind: "queue",
+        });
+        setInput("");
+        setPastedBlocks([]);
+        setActiveQuote(null);
+        setCmdOpen(null);
+        forceScrollToBottom();
+        return;
+      }
       const userMsg = ss.addMessage(chatObj.id, {
         role: "user",
         content: v,
@@ -8376,6 +8423,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         mcpServers: selectedMcpServers,
         skills: selectedSkills,
         plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+        privateMode: chatObj.id.startsWith("soc-") && privateMode,
         steerPending: true,
       });
       setInput("");
@@ -8385,9 +8433,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       forceScrollToBottom();
       // Mid-run steer must carry the active goal so the agent keeps working
       // toward it instead of dropping it after the steer turn. The visible
-      // bubble keeps the raw text; only the steer prompt is prefixed.
+      // bubble keeps the raw text; only the steer prompt carries the directive.
       const steerPrompt = chatObj.goal?.active && !chatObj.goal.paused && v.trim().length > 0 && !v.trim().startsWith("/goal")
-        ? `[Active goal: ${chatObj.goal.condition}] ${v}`
+        ? goalPrompt(chatObj.goal.condition, v)
         : v;
       // The steer endpoint has no workspace context, so workspace-relative
       // attachment paths must be made absolute here (streamChat's payload does
@@ -8406,7 +8454,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // reachable), so no running turn consumed the steer. Never leave the
         // bubble pending forever: deliver it as the NEXT turn, reusing this
         // same user message (send clears steerPending, no duplicate bubble).
-        void send(v, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id);
+        void send(v, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id, userMsg.privateMode);
       });
       return;
     }
@@ -8414,9 +8462,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     setPastedBlocks([]);
     setActiveQuote(null);
     setCmdOpen(null);
-    void send(v, atts, imgs, false, undefined, undefined, true, {
-      replyToCustomer,
-    });
+    void send(v, atts, imgs, false, undefined, undefined, true);
   };
 
   /** Steer a queued message into the agent NOW (the ↵ button on the queue
@@ -8444,7 +8490,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         mcpServers: q.mcpServers,
         skills: q.skills,
         plugins: q.plugins,
-      });
+      }, chatObj.id, q.privateMode);
       return;
     }
     const userMsg = ss.addMessage(chatObj.id, {
@@ -8455,14 +8501,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       mcpServers: q.mcpServers,
       skills: q.skills,
       plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+      privateMode: q.privateMode,
       steerPending: true,
     });
     forceScrollToBottom();
-    // Same active-goal prefix as submit()'s steer path: a mid-run steer must
-    // carry the active goal so the agent keeps working toward it.
+    // Same active-goal directive as submit()'s steer path: a mid-run steer
+    // must carry the goal so the agent keeps working toward it.
     const steerPrompt =
       chatObj.goal?.active && !chatObj.goal.paused && !text.startsWith("/goal")
-        ? `[Active goal: ${chatObj.goal.condition}] ${text}`
+        ? goalPrompt(chatObj.goal.condition, text)
         : text;
     // The steer endpoint has no workspace context, so workspace-relative
     // attachment paths must be made absolute here (as submit() does).
@@ -8480,7 +8527,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       // The turn ended between the click and the POST (or the backend is not
       // reachable): deliver as the NEXT turn, reusing this same user message
       // (send clears steerPending, no duplicate bubble).
-      void send(text, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id);
+      void send(text, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id, userMsg.privateMode);
     });
   };
 
@@ -8808,6 +8855,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       model,
     });
     const chains: TranscribeProviderOpts[] = [];
+    // The bundled local server first (same `custom` rung shape as a Media
+    // provider); `sttChainError` names every rung when they all fail.
+    const localStt = localSttRung(st.localModels);
+    if (localStt) chains.push(localStt);
     const sttCfg = providers.find((p) => p.id === sttId);
     if (sttCfg) chains.push(toTranscribeOpts(sttCfg, sttMdl));
     for (const fb of sttFbs) {
@@ -9826,6 +9877,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         const st = useStore.getState();
         const providers = st.settings.providers ?? [];
         const chain: Array<{ kind: string; baseUrl: string; apiKeys?: string[]; model?: string; voice?: string }> = [];
+        const localRung = localTtsRung(st.localModels);
+        if (localRung) chain.push(localRung);
         const primary = providers.find((p) => p.id === st.ttsProviderId);
         if (primary) {
           chain.push({ kind: primary.kind, baseUrl: primary.baseUrl ?? '', apiKeys: [...(primary.apiKeys ?? (primary.apiKey ? [primary.apiKey] : []))], model: st.ttsModel, voice: st.ttsVoice });
@@ -10719,6 +10772,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     const v = e.target.value;
     const prev = input;
     setInput(v);
+    // First keystroke = intent to send. send() must have the WHOLE transcript
+    // before it can add the user bubble, and for a long chat only the newest
+    // page is in memory, so the full read used to happen AFTER Enter (the
+    // message appeared late). Start it now, while the user is still typing.
+    if (v && !prev) {
+      const cur = useStore.getState().chats.find((c) => c.id === chatIdRef.current);
+      if (cur && (cur.hydrated === false || (cur.bodyStart ?? 0) > 0)) {
+        void ensureChatHydrated(cur.id);
+      }
+    }
     // A keystroke during dictation takes over the composer: later partials
     // must not retype the transcript over this edit, and ✓/Enter must send
     // the edited text, not whatever the engine last transcribed.
@@ -11239,12 +11302,30 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           stop();
         };
         const onGoalResume = () => {
-          goalAutoRef.current.delete(goalChatId);
-                    try {
-                      chatStopped.delete(goalChatId);
-                    } catch {
-                      /* ignore */
-                    }
+          // Mark the CURRENT last assistant message observed instead of
+          // forgetting it. Deleting the entry let the auto-drive effect (which
+          // re-runs on the resume state change below) re-read the SAME last
+          // message: a stale [GOAL PAUSED] marker instantly re-paused the goal
+          // it was resuming, and a stale [GOAL CONTINUES] fired a second ping
+          // alongside the explicit one. The explicit ping below IS the resume
+          // turn; a genuinely new reply gets a fresh message id and drives
+          // the loop normally.
+          const lastAssistant = [...(chat?.messages ?? [])]
+            .reverse()
+            .find((m) => m.role === "assistant");
+          if (lastAssistant) {
+            goalAutoRef.current.set(
+              goalChatId,
+              (lastAssistant.content ?? "").includes("[GOAL PAUSED]")
+                ? `paused:${lastAssistant.id}`
+                : lastAssistant.id,
+            );
+          }
+          try {
+            chatStopped.delete(goalChatId);
+          } catch {
+            /* ignore */
+          }
           try {
             goalSendingRef.current.forEach((k) => {
               if (k.startsWith(`${goalChatId}:`)) goalSendingRef.current.delete(k);
@@ -11253,15 +11334,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             /* ignore */
           }
           // Cap-hit resume grants a fresh turn budget (explicit user action):
-          // without resetting turns the server would instantly re-pause on
-          // the stale counter. setGoal resets turns/flags for the same condition.
+          // without resetting turns the loop would instantly re-pause on the
+          // stale counter. setGoal resets turns/flags for the same condition.
           if ((g.turns ?? 0) >= MAX_GOAL_TURNS) {
             useStore.getState().setGoal(goalChatId, g.condition);
           } else {
             useStore.getState().resumeGoal(goalChatId);
           }
           if (!busy) {
-            void send(`Continue working on the persistent goal: "${g.condition}".`, [], [], false, undefined, undefined, false, undefined, goalChatId);
+            void send(goalLoopPing(g.condition), [], [], false, undefined, undefined, false, undefined, goalChatId);
           }
         };
         const onGoalClear = () => {
@@ -11369,22 +11450,28 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             <>
           {chat.messages.length === 0 && (
             <div className="empty-state">
+              {/* Every string here resolves its OWN direction (dir="auto"):
+                  the mode descriptions are English while the UI chrome is
+                  Persian-first, so a fixed container direction right-aligned
+                  English copy. The card's dir also decides which side the
+                  icon sits on, hence one per card plus one per text node. */}
               <div className="empty-modes">
                 {allModes(settings).map((m) => (
                   <div
                     key={m.id}
                     className={`empty-mode${m.id === chat.mode ? " active" : ""}`}
+                    dir="auto"
                   >
                     <span className="mode-select-icon">
                       <ModeIcon icon={m.icon} />
                     </span>
                     <span className="empty-mode-body">
-                      <span className="empty-mode-label">{m.label}</span>
-                      <span className="empty-mode-desc">{m.description}</span>
+                      <span className="empty-mode-label" dir="auto">{m.label}</span>
+                      <span className="empty-mode-desc" dir="auto">{m.description}</span>
                     </span>
                   </div>
                 ))}
-                <p className="empty-hint">
+                <p className="empty-hint" dir="auto">
                   Switch between{" "}
                   {allModes(settings)
                     .filter((m) => m.id !== "plan")
@@ -11615,6 +11702,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               ) || detectDir(permissionReq.action) === "rtl";
             const isConfirm = permissionReq.scope === "confirm";
             const isComputer = permissionReq.scope === "computer";
+            // Paid provider generation (image/video): its own card, because the
+            // answer is about spending credit rather than touching the disk.
+            const isMedia = permissionReq.scope === "media";
             const isSsh = permissionReq.scope === "ssh";
             // The model's own `request_permission` ask used to fall through to
             // the outside-workspace title AND its "Always allow" branch opened
@@ -11628,6 +11718,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 ? fa
                   ? "کنترل اپ‌های دسکتاپ"
                   : "Desktop app control"
+                : isMedia
+                  ? fa
+                    ? "تولید عکس یا ویدیو"
+                    : "Image / video generation"
                 : isSsh
                   ? fa
                     ? "اتصال به سرور (SSH)"
@@ -11647,6 +11741,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 ? fa
                   ? "این اجازه فقط برای همین کار است؛ تا تأیید نکنید هیچ کلیک، تایپ یا اسکرین‌شاتی روی دسکتاپ انجام نمی‌شود."
                   : "This covers this task only — nothing is clicked, typed or captured on your desktop until you allow it."
+                : isMedia
+                  ? fa
+                    ? "تولید عکس یا ویدیو با سرویس پولی انجام می‌شود و اعتبار حساب شما را مصرف می‌کند؛ تا تأیید نکنید هیچ درخواستی به سرویس فرستاده نمی‌شود."
+                    : "Generation calls your paid media provider and spends your credit — no request is sent until you allow it."
                 : isSsh
                   ? fa
                     ? "این به عامل اجازه می‌دهد با SSH به این سرور متصل شود و آنجا دستور اجرا کند. تا زمانی که اجازه ندهید هیچ دستوری روی سرور اجرا نمی‌شود."
@@ -11775,6 +11873,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                       } else if (isComputer) {
                         useStore.getState().setChatGrant(chatIdRef.current, {
                           desktop: true,
+                        });
+                      } else if (isMedia) {
+                        useStore.getState().setChatGrant(chatIdRef.current, {
+                          media: true,
                         });
                       } else if (isConfirm || isPermAsk) {
                         useStore.getState().setChatGrant(chatIdRef.current, {
@@ -11908,8 +12010,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                         ? "متن‌تان مستقیم برای همین مشتری فرستاده می‌شود، بدون دخالت ایجنت."
                         : "Your text goes straight to this customer, with no agent involved."
                       : fa
-                        ? "پاسخ را در کادر پایین بنویسید و «ارسال به مشتری» را بزنید."
-                        : "Write the reply below, then press \"Send to customer\"."}
+                        ? "پاسخ را در کادر پایین بنویسید؛ ایجنت آن را برای همین مشتری می‌فرستد."
+                        : "Write the reply below — the agent sends it to this customer."}
                   </span>
                   <button
                     type="button"
@@ -13135,36 +13237,18 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   automatically and the owner answering by hand. The worker
                   reads the mode fresh from the row on every customer message,
                   so the flip applies to the very next one. */}
-              {chat.id.startsWith("soc-") &&
-                chat.social?.mode !== "manual" &&
-                (() => {
-                  // Same RTL rule the question card uses, but computed HERE: `fa`
-                  // is local to that card's IIFE and this button must render even
-                  // when no question is pending. Referencing the card's variable
-                  // crashed the whole panel with "fa is not defined" the moment a
-                  // thread had no open question.
-                  const fa = (chat.messages ?? []).some(
-                    (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
-                  );
-                  return (
-                    <button
-                      type="button"
-                      className="social-reply-customer"
-                      title={
-                        fa
-                          ? "متنی که نوشته‌اید مستقیم برای همین مشتری فرستاده می‌شود"
-                          : "Send the text in the composer to this customer"
-                      }
-                      onClick={() => {
-                        replyToCustomerRef.current = true;
-                        submit();
-                      }}
-                    >
-                      {fa ? "ارسال به مشتری" : "Send to customer"}
-                    </button>
-                  );
-                })()}
+              {/* A customer thread shows EXACTLY ONE state pill: Auto or
+                  Manual. There is no third control.
+
+                  An earlier "send to customer" pill was wrong: the person
+                  typing this composer is the BUSINESS OWNER, and what their
+                  message does is already fixed by the mode — Auto = an
+                  instruction to the agent (delivered to the customer only while
+                  an escalated question is open), Manual = their own words sent
+                  as-is. A separate "deliver this" badge contradicted the pill
+                  beside it and read as a second mode. */}
               {chat.id.startsWith("soc-") && (
+                <>
                 <button
                   type="button"
                   className={`social-mode-toggle${chat.social?.mode === "manual" ? " manual" : ""}`}
@@ -13184,6 +13268,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 >
                   {chat.social?.mode === "manual" ? "Manual" : "Auto"}
                 </button>
+                </>
               )}
               {provider &&
                 thinkingOptionsFor(activeThinkingLevels).length > 0 &&

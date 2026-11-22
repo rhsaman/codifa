@@ -39,6 +39,19 @@ pub(crate) const POLL_TIMEOUT_SECS: u32 = 30;
 /// Set once at startup; flipping it stops the worker without a restart.
 pub(crate) static STOP: AtomicBool = AtomicBool::new(false);
 
+/// Which `start()` invocation owns the bridge: bumped on EVERY start, and
+/// each supervisor loop carries the generation it was born with. A loop whose
+/// generation is stale exits at its next pass.
+///
+/// Why this exists: `restart` used to `stop(); sleep(150ms); start()` — but
+/// the old loop checks STOP once per ~3s pass and sits in up-to-25s long-polls
+/// between passes, so 150ms was never enough. The old supervisor never saw
+/// `true`, survived the restart, and kept its pollers — two supervisors then
+/// polled the SAME tokens forever and 409-fought each other (the bot that
+/// "randomly" answered while the app logged conflicts nonstop). A generation
+/// is deterministic: the stale loop dies at its very next pass, no sleeping.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The settings block the worker reads. Every field is optional so a partial
 /// `telegram` object in settings.json can never break the loop.
 pub fn config(data_root: &Path) -> Value {
@@ -77,6 +90,7 @@ fn now_secs() -> u64 {
 /// while the first supervisor is alive.
 pub fn start(data_root: PathBuf) {
     STOP.store(false, Ordering::Relaxed);
+    let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -91,6 +105,15 @@ pub fn start(data_root: PathBuf) {
             // stale poller is aborted and a fresh one takes the credential.
             let mut running: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
             loop {
+                // A newer start() superseded THIS supervisor (Settings saved a
+                // bot → apply → restart): exit immediately, pollers and all.
+                // The old STOP flag alone raced — see GENERATION.
+                if GENERATION.load(Ordering::Relaxed) != generation {
+                    for (_, h) in running.drain() {
+                        h.abort();
+                    }
+                    return;
+                }
                 if STOP.load(Ordering::Relaxed) {
                     for (_, h) in running.drain() {
                         h.abort();
@@ -121,7 +144,18 @@ pub fn start(data_root: PathBuf) {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     continue;
                 }
-                let cfg = config(&data_root);
+                // Live proxy refresh from the WHOLE document: the app-wide
+                // toggle lives in `network`, the bot override in `telegram`
+                // — one resolver owns both, and riding the tag inside the
+                // poller keys means a transport change RESPAWNS the workers
+                // instead of leaving them on the old dial path.
+                let full: Value = std::fs::read_to_string(data_root.join("settings.json"))
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or(Value::Null);
+                crate::llm::client::apply_proxy_settings(full.get("network"), full.get("telegram"));
+                let cfg = full.get("telegram").cloned().unwrap_or(Value::Null);
+                let proxy_tag = crate::telegram::api::proxy_tag();
                 let mut desired: HashMap<String, Value> = HashMap::new();
                 for bot in personal_bots(&cfg) {
                     let token = bot
@@ -137,7 +171,10 @@ pub fn start(data_root: PathBuf) {
                     if !enabled || token.is_empty() {
                         continue;
                     }
-                    desired.insert(bot_key(&bot, &token), bot);
+                    desired.insert(
+                        format!("{}@{}", bot_key(&bot, &token), proxy_tag),
+                        bot,
+                    );
                 }
                 // The Social support bots join the same reconciliation: one
                 // long-poll task per enabled bot, keyed `social:…` so the two
@@ -159,7 +196,8 @@ pub fn start(data_root: PathBuf) {
                         if !enabled || token.is_empty() {
                             continue;
                         }
-                        let key = format!("social:{}", bot_key(&bot, &token));
+                        let key =
+                            format!("social:{}@{}", bot_key(&bot, &token), proxy_tag);
                         desired.insert(key, bot);
                     }
                 }
@@ -308,7 +346,7 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
     if token.trim().is_empty() {
         return;
     }
-    let api = Api::new(&token, &bot_api_base(&bot));
+    let api = Api::for_bot(&token, &bot_api_base(&bot), &bot);
     // Offset lives only in memory: on restart the platform replays the last
     // day of updates, and re-answering an old message is worse than skipping
     // one. `get_updates` is asked to drop the backlog first.
@@ -638,59 +676,62 @@ async fn run_message(
     // messages + screenshots) until the owner taps "پایان پاسخ" — which
     // teaches the business — or "لغو", or types any slash command. The app
     // path does the same for a reply typed there, so both surfaces match.
-    if let Some(target) = link
+    let mut answer_target = link
         .get("answerFor")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| s.starts_with("soc-"))
-        .map(String::from)
-    {
+        .map(String::from);
+    if answer_target.is_none() {
+        // The owner answering an escalation they never CLAIMED: the
+        // notification sits in this very chat and the reply was typed before
+        // the reply button was pressed — which used to run a PERSONAL agent
+        // turn and spend a customer answer as private chat while the customer
+        // waited. A fresh escalation (or a native reply to its bubble) makes
+        // the message the answer it obviously is.
+        if let Some(claimed) = crate::social::claim_pending_answer(data_root, user_id, &msg) {
+            let _ = links::update(
+                data_root,
+                user_id,
+                json!({ "answerFor": claimed, "pendingAnswerFor": "" }),
+            );
+            answer_target = Some(claimed);
+        }
+    }
+    if let Some(target) = answer_target {
         eprintln!("[bot] owner answer → {target}: {prompt}");
         if prompt.starts_with('/') {
             // A slash command is the owner talking to THEIR bot again — bail
             // out of answer mode and let the normal flow handle it.
-            let _ = links::update(data_root, user_id, json!({ "answerFor": "" }));
-        } else if crate::social::thread_mode(data_root, &target) == "auto" {
-            // AUTO: the owner's message INSTRUCTS the agent, and the AGENT's
-            // answer is what reaches the customer — identical to the app's
-            // Auto mode. (This branch used to relay the raw text, so an owner
-            // using Auto from their phone talked straight past their agent.)
-            // The photo / file / voice they attached travels WITH the
-            // instruction now: telling them to go re-send it in the app left
-            // the customer waiting for an answer to a message nobody saw.
-            if !prompt.is_empty() || !images.is_empty() || !attachments.is_empty() {
-                crate::social::owner_support_answer_with(
-                    data_root,
-                    &target,
-                    &prompt,
-                    images,
-                    attachments,
-                    spoken,
-                )
-                .await;
-            }
             let _ = links::update(
                 data_root,
                 user_id,
-                json!({ "answerFor": target, "answerDraft": "" }),
+                json!({ "answerFor": "", "pendingAnswerFor": "" }),
             );
-            return;
         } else {
+            // THE OWNER'S DRAFT (the explicit rule): while answer mode is open,
+            // every message — text, photo, file, voice — only ACCUMULATES.
+            // Nothing reaches the customer or the agent until «پایان پاسخ»,
+            // which hands the whole draft over: to the AGENT in AUTO (it
+            // phrases the customer-facing reply), out verbatim in MANUAL. The
+            // old per-message dispatch meant a half-thought first line was
+            // already at the customer before the rest of the answer existed.
             let mut draft = link
                 .get("answerDraft")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            let first_part = draft.trim().is_empty();
             if !prompt.is_empty() {
                 let _ = chat::append(data_root, "", &target, "user", &prompt, None);
-                crate::social::relay_to_customer(data_root, &target, &prompt).await;
                 if !draft.is_empty() {
-                    draft.push_str("\n");
+                    draft.push('\n');
                 }
                 draft.push_str(&prompt);
             }
             for path in images.iter().chain(attachments.iter()) {
+                // Attachments are part of the answer and travel as real files
+                // right away (a screenshot waits for nobody); the text around
+                // them waits for «پایان پاسخ».
                 if crate::social::relay_file_to_customer(
                     data_root,
                     &target,
@@ -709,16 +750,25 @@ async fn run_message(
                 }
             }
             crate::social::emit_chat_changed(&target);
-            let _ = links::update(data_root, user_id, json!({ "answerFor": target, "answerDraft": draft }));
-            if first_part {
-                let _ = api
-                    .send_message(
-                        chat_id,
-                        &crate::social::answer_mode_prompt(data_root, &target),
-                        Some(crate::social::mode_keyboard(&target)),
-                    )
-                    .await;
-            }
+            let _ = links::update(
+                data_root,
+                user_id,
+                json!({ "answerFor": target, "answerDraft": draft }),
+            );
+            // The FIRST draft message also carries the mode explainer (what
+            // «پایان پاسخ» will do); later parts just get the quiet ack.
+            let was_first = draft.trim() == prompt.trim();
+            let ack = if was_first {
+                format!(
+                    "📝 ثبت شد در پیش‌نویس پاسخ.\n\n{}",
+                    crate::social::answer_mode_prompt(data_root, &target)
+                )
+            } else {
+                "📝 ثبت شد در پیش‌نویس پاسخ — با «پایان پاسخ» ارسال می‌شود.".to_string()
+            };
+            let _ = api
+                .send_message(chat_id, &ack, Some(crate::social::mode_keyboard(&target)))
+                .await;
             return;
         }
     }
@@ -743,7 +793,16 @@ async fn run_message(
         let _ = chat::append(data_root, &root, &chat_id_field, "user", &prompt, None);
         emit_chat_changed(&root, &chat_id_field);
     }
-    let _ = api.send_chat_action(chat_id, "typing").await;
+    // "typing…" must LIVE through the turn: the platform expires the chat
+    // action after ~5 seconds, so the one-shot send made a minutes-long turn
+    // look dead in the chat header while the agent was still working.
+    let typing_api = api.clone_handle();
+    let typing_task = tokio::spawn(async move {
+        loop {
+            let _ = typing_api.send_chat_action(chat_id, "typing").await;
+            tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
+        }
+    });
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<turn::TurnEvent>();
     let api_for_gates = api.clone_handle();
@@ -784,6 +843,8 @@ async fn run_message(
     )
     .await;
     let _ = gates_task.await;
+    // The turn landed (or failed) — the loop above must stop poking "typing…".
+    typing_task.abort();
 
     let answer = match result {
         Ok(t) => t,
@@ -904,14 +965,21 @@ fn title_of(prompt: &str) -> String {
 pub(crate) async fn send_long(api: &Api, chat_id: i64, text: &str) {
     const LIMIT: usize = 3800;
     let escaped = gates::esc(text);
+    // A swallowed send failure reads downstream as "the reply never reached
+    // Telegram": the log is the only place that can say the platform said no.
+    async fn chunk(api: &Api, chat_id: i64, text: &str) {
+        if let Err(e) = api.send_message(chat_id, text, None).await {
+            eprintln!("[telegram] send_long: {e}");
+        }
+    }
     if escaped.chars().count() <= LIMIT {
-        let _ = api.send_message(chat_id, &escaped, None).await;
+        chunk(api, chat_id, &escaped).await;
         return;
     }
     let mut buf = String::new();
     for para in escaped.split("\n\n") {
         if buf.chars().count() + para.chars().count() + 2 > LIMIT && !buf.is_empty() {
-            let _ = api.send_message(chat_id, &buf, None).await;
+            chunk(api, chat_id, &buf).await;
             buf.clear();
             // Keep typing while the rest streams out.
             let _ = api.send_chat_action(chat_id, "typing").await;
@@ -922,7 +990,7 @@ pub(crate) async fn send_long(api: &Api, chat_id: i64, text: &str) {
         buf.push_str(para);
     }
     if !buf.is_empty() {
-        let _ = api.send_message(chat_id, &buf, None).await;
+        chunk(api, chat_id, &buf).await;
     }
 }
 
@@ -1421,9 +1489,10 @@ impl Api {
     }
 }
 
-/// Restart the worker after the token or the toggle changed.
+/// Restart the worker after the token or the toggle changed. The generation
+/// bump inside `start` retires the previous supervisor deterministically —
+/// no sleep can guarantee a 3s-cadence loop notices a 150ms flag.
 pub fn restart(data_root: PathBuf) {
     stop();
-    std::thread::sleep(std::time::Duration::from_millis(150));
     start(data_root);
 }

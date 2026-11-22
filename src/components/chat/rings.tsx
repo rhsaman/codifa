@@ -1,9 +1,14 @@
 
 export const CTX_POPOVER_WIDTH = 300;
 
-/** Client-side mirror of the server's GOAL_MAX_EXTRA_TURNS (backend/goals.py).
- *  The server is authoritative; this just avoids firing one wasted turn on a
- *  stale [GOAL CONTINUES] marker. Keep in sync with the backend value. */
+/** Cap on goal-loop AUTO-continue turns for an unmet goal.
+ *
+ *  This is now the ONLY enforcement: the Python judge that owned the
+ *  authoritative server-side cap (backend/goals.py, GOAL_MAX_EXTRA_TURNS) was
+ *  deleted in 7e962ab and never ported to the native engine — the goal/goal_turns
+ *  request fields the client still sends are ignored by the Rust backend. The
+ *  counter behind this cap counts loop pings only (see Chat.tsx send()); user
+ *  sends never burn it. Resume resets it via setGoal. */
 export const MAX_GOAL_TURNS = 15;
 
 /** Reason text after a backend goal marker, e.g. "[GOAL CONTINUES] <reason>".

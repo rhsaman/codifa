@@ -26,6 +26,8 @@ type SendFn = (
     skills?: string[]
     plugins?: string[]
   },
+  /** Owner-private Social turn: the answer must never reach the customer. */
+  privateMode?: boolean,
 ) => void
 
 const registry = new Map<string, SendFn>()
@@ -83,7 +85,7 @@ export function sendQueuedNext(chatId: string): boolean {
     mcpServers: next.mcpServers,
     skills: next.skills,
     plugins: next.plugins,
-  })
+  }, next.privateMode)
   return true
 }
 
@@ -110,6 +112,7 @@ export function sendPendingSteerNext(chatId: string): boolean {
       skills: pending.skills,
       plugins: pending.plugins,
     },
+    pending.privateMode,
   )
   return true
 }

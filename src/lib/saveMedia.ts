@@ -11,7 +11,7 @@ export async function downloadMedia(
   dataUrl?: string,
 ): Promise<"saved" | "downloaded" | "cancelled"> {
   const name = virtualPath.split("/").pop() || "media";
-  if (api.saveMediaAs) {
+  if (api.hasNativeSaveMediaAs()) {
     const dest = await api.saveMediaAs(virtualPath, name, dataUrl);
     return dest ? "saved" : "cancelled";
   }

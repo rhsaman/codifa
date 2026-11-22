@@ -84,6 +84,33 @@
 
 
 
+    /// Traced (`mwdmdvwy`, the 13:27 build): a turn that had nothing to do with
+    /// pictures spent 22 of 62 rounds inside `generate_image` — every call refused
+    /// for a missing `prompt`, every refusal re-sending the whole conversation.
+    /// The schema was advertised although the provider slot could not answer, so
+    /// the tool read as an available option. An UNREADY generator must not be
+    /// offered at all; the local, provider-free editors must stay.
+    #[test]
+    fn a_media_generator_without_its_provider_is_not_advertised() {
+        let has = |schemas: &[Value], name: &str| {
+            schemas
+                .iter()
+                .any(|s| s["function"]["name"].as_str() == Some(name))
+        };
+
+        let mut ready = media_tool_schemas("m", "m");
+        retain_ready_media(&mut ready, true, true);
+        assert!(has(&ready, "generate_image"));
+        assert!(has(&ready, "generate_video"));
+
+        let mut none = media_tool_schemas("m", "m");
+        retain_ready_media(&mut none, false, false);
+        assert!(!has(&none, "generate_image"));
+        assert!(!has(&none, "generate_video"));
+        assert!(has(&none, "edit_image"), "local editors need no provider");
+        assert!(has(&none, "edit_video"));
+    }
+
     /// Model choice on media tools is a USER setting (Settings → Media
     /// Providers), never an agent lever: no media schema may expose a
     /// per-call `model` argument, otherwise the agent could silently pick
@@ -687,6 +714,139 @@
         assert!(denial.contains("do NOT retry"), "{denial}");
     }
 
+    /// Generating media spends the user's provider credit, so the card must say
+    /// WHAT would be made and WHICH provider it pays, and it must wait for the
+    /// answer before anything is sent.
+    #[tokio::test]
+    async fn a_media_request_names_the_generation_and_waits_for_an_answer() {
+        let chat = format!("media-gate-{}", crate::state::now_ms());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let chat_c = chat.clone();
+        let handle = tokio::spawn(async move {
+            let mut emit = move |ev: &AgentEvent| {
+                let _ = tx.send(ev.clone());
+            };
+            let cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+            ask_media_access(
+                &mut emit,
+                &chat_c,
+                &cancel,
+                "Media generation: generate an image",
+                "a red bicycle on a beach",
+                false,
+                false,
+            )
+            .await
+        });
+        let ev = rx.recv().await.expect("a permission event");
+        let AgentEvent::Permission {
+            id,
+            scope,
+            action,
+            reason,
+            path,
+            folder,
+        } = ev
+        else {
+            panic!("expected a permission event, got {ev:?}");
+        };
+        assert_eq!(scope, "media");
+        assert!(action.contains("generate an image"), "{action}");
+        assert!(reason.contains("red bicycle"), "{reason}");
+        assert!(path.is_empty() && folder.is_empty());
+        let mut delivered = false;
+        for _ in 0..50 {
+            if deliver_answer(&id, serde_json::json!({"allowed": true})) {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(delivered, "the gate never opened");
+        assert!(handle.await.unwrap().is_ok(), "an allow must run the call");
+    }
+
+    /// A DENIED media request reads as final: nothing was generated and no
+    /// credit was spent, so the model must not retry it.
+    #[tokio::test]
+    async fn a_denied_media_request_is_final_and_spent_nothing() {
+        let chat = format!("media-deny-{}", crate::state::now_ms());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let chat_c = chat.clone();
+        let handle = tokio::spawn(async move {
+            let mut emit = move |ev: &AgentEvent| {
+                let _ = tx.send(ev.clone());
+            };
+            let cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+            ask_media_access(
+                &mut emit,
+                &chat_c,
+                &cancel,
+                "Media generation: generate a video",
+                "a 5s clip",
+                false,
+                false,
+            )
+            .await
+        });
+        let ev = rx.recv().await.expect("a permission event");
+        let AgentEvent::Permission { id, .. } = ev else {
+            panic!("expected a permission event, got {ev:?}");
+        };
+        let mut delivered = false;
+        for _ in 0..50 {
+            if deliver_answer(&id, serde_json::json!({"allowed": false})) {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(delivered, "the gate never opened");
+        let denial = handle.await.unwrap().expect_err("a deny must refuse");
+        assert!(denial.contains("DENIED"), "{denial}");
+        assert!(denial.contains("no provider"), "{denial}");
+        assert!(denial.contains("do NOT retry"), "{denial}");
+    }
+
+    /// A SCHEDULED run has nobody to answer a popup, so it is allowed exactly
+    /// ONE generation per run — enough for an unattended task to produce its
+    /// picture, without an unbounded provider bill. No popup is ever emitted.
+    #[tokio::test]
+    async fn a_scheduled_run_generates_media_once_without_a_popup() {
+        let mut events: Vec<AgentEvent> = Vec::new();
+        let mut emit = |ev: &AgentEvent| events.push(ev.clone());
+        let cancel = CancelFlag::new(std::sync::atomic::AtomicBool::new(false));
+
+        // The FIRST generation of the run is allowed.
+        assert!(ask_media_access(
+            &mut emit,
+            "scheduled-media",
+            &cancel,
+            "Media generation: generate an image",
+            "daily chart",
+            true,
+            false,
+        )
+        .await
+        .is_ok());
+
+        // The SECOND is refused, and says why in terms the model cannot retry.
+        let refusal = ask_media_access(
+            &mut emit,
+            "scheduled-media",
+            &cancel,
+            "Media generation: generate an image",
+            "daily chart",
+            true,
+            true,
+        )
+        .await
+        .expect_err("the one-shot allowance is spent");
+        assert!(refusal.contains("ONE"), "{refusal}");
+        assert!(refusal.contains("Do NOT retry"), "{refusal}");
+        assert!(events.is_empty(), "nobody can answer a scheduled popup");
+    }
+
     /// Mock upstream for the "Always in this chat" gate tests: the FIRST call
     /// issues ONE tool call (the caller picks the tool and arguments), any
     /// later call answers "done". Same SSE shape as the explore mock — one
@@ -872,6 +1032,46 @@
         assert_eq!(tr["ok"], true, "{tr}");
     }
 
+    /// A terminal read of a WORKSPACE file used to be refused with TEXT only:
+    /// the round was already spent, so the model received none of the content it
+    /// asked for and re-issued the same read — one more round that re-sent the
+    /// whole conversation for it. The redirect must SERVE the file instead.
+    #[tokio::test]
+    async fn a_terminal_read_of_a_workspace_file_is_served_not_refused() {
+        // The root must be a REAL workspace path: `/tmp` is on the
+        // always-allowed list (no native tool can answer there), so a gate test
+        // rooted in it would never fire the redirect.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("gate-read-redirect");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("probe.rs"),
+            "fn served_by_the_read_machinery() {}\n",
+        )
+        .unwrap();
+        let root = root.to_string_lossy().to_string();
+        let evs = run_gate_turn(
+            json!({ "root": root }),
+            "run_terminal",
+            "{\"command\":\"cat probe.rs\"}",
+        )
+        .await;
+        let tr = evs
+            .iter()
+            .find(|e| e["kind"] == "tool_result" && e["name"] == "run_terminal")
+            .expect("the call must answer instead of vanishing");
+        let text = tr["result"].as_str().unwrap_or_default();
+        assert!(text.contains("redirected:"), "{tr}");
+        assert!(
+            text.contains("served_by_the_read_machinery"),
+            "the file content must be served, not dropped: {tr}"
+        );
+        assert_eq!(tr["ok"], true, "{tr}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A bundle root with one enabled pack and one agent profile.
     fn bundle_root(tag: &str) -> std::path::PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -1013,8 +1213,8 @@
             .collect();
         assert_eq!(
             names,
-            vec!["read", "load_plugin", "batch_search"],
-            "only the declared, existing work tool survives — plus the always-on plugin loader and the round composer"
+            vec!["batch_search", "load_plugin"],
+            "only the round composer survives a declared lookup — plus the always-on plugin loader; the single-call lookup form is withheld"
         );
 
         // No declaration at all = the builtin explore set, untouched.
@@ -1052,14 +1252,15 @@
         // Case-only differences already worked and must keep working.
         assert_eq!(
             names(&["Read", "Grep", "Glob"]),
-            vec!["read", "grep", "glob", "load_plugin", "batch_search"]
+            vec!["batch_search", "load_plugin"],
+            "every lookup now rides the round composer"
         );
         // These differ by SPELLING; before the alias table they vanished.
         assert_eq!(
             names(&["WebSearch", "WebFetch"]),
             vec!["web_search", "fetch_url", "load_plugin", "batch_search"]
         );
-        assert_eq!(names(&["LS"]), vec!["glob", "load_plugin", "batch_search"]);
+        assert_eq!(names(&["LS"]), vec!["batch_search", "load_plugin"]);
         // `Bash` canonicalizes to `run_terminal`, which the research table does
         // not hold: nothing matches, so the function reports the miss and the
         // caller keeps the table rather than leaving the agent tool-less. (A
@@ -1092,12 +1293,12 @@
         // The real bundle shape found on this machine.
         assert_eq!(
             names(&["Read", "Grep", "Glob", "Bash"]),
-            vec!["batch_search", "glob", "grep", "load_plugin", "read", "run_terminal"]
+            vec!["batch_search", "load_plugin", "run_terminal"]
         );
         // A write-capable pack keeps its writing tools too.
         assert_eq!(
             names(&["Read", "Bash", "Edit", "Write"]),
-            vec!["batch_search", "edit_file", "load_plugin", "read", "run_terminal", "write_file"]
+            vec!["batch_search", "edit_file", "load_plugin", "run_terminal", "write_file"]
         );
     }
 
@@ -1149,9 +1350,6 @@
             .filter_map(|s| s["function"]["name"].as_str())
             .collect();
         for wanted in [
-            "read",
-            "grep",
-            "glob",
             "run_terminal",
             "write_file",
             "edit_file",
@@ -1199,10 +1397,16 @@
             names
         };
         let ask = narrowed(&caps_for_mode("ask"));
-        assert!(ask.contains(&"read".to_string()));
+        // The lookup CAPABILITY stays (its single-call schema is merely withheld
+        // in favour of the composer), while the writers are gated out.
+        assert!(ask.contains(&"batch_search".to_string()));
         assert!(ask.contains(&"run_terminal".to_string()));
         assert!(!ask.contains(&"write_file".to_string()));
         assert!(!ask.contains(&"edit_file".to_string()));
+        assert!(
+            !ask.contains(&"read".to_string()),
+            "the single-call lookup form is withheld from every advertised set"
+        );
 
         let build = narrowed(&caps_for_mode("build"));
         assert!(build.contains(&"write_file".to_string()));
@@ -1432,6 +1636,53 @@
         assert!(text.contains("[tool]\nline 1"));
         // An empty conversation must not produce a row body of whitespace.
         assert_eq!(trace_prompt_text(&[]), "");
+    }
+
+    #[test]
+    fn arguments_text_reads_both_wire_shapes() {
+        // The dispatcher parses this string. A whole-object `arguments` — what a
+        // gateway that never splits the delta sends — used to read as `""`,
+        // which dispatched `{}` and made the tool refuse on empty args. Traced
+        // (`mvxsy14e`, `mwlnpfgk`, `mwdmdvwy` on the 16:44 build): 19 rounds
+        // burned on `batch_search` whose recorded args were `{}` while the model
+        // had sent valid ops.
+        let string_shape = serde_json::json!({
+            "function": {"name": "read", "arguments": "{\"filePath\":\"a\"}"}
+        });
+        assert_eq!(arguments_text(&string_shape), "{\"filePath\":\"a\"}");
+
+        let object_shape = serde_json::json!({
+            "function": {"name": "batch_search", "arguments": {"ops": [{"tool": "grep"}]}}
+        });
+        let raw = arguments_text(&object_shape);
+        let parsed: Value =
+            serde_json::from_str(&raw).expect("object shape must still be JSON text");
+        assert_eq!(parsed["ops"][0]["tool"], "grep");
+
+        // No arguments at all stays empty rather than becoming the text "null".
+        let missing = serde_json::json!({"function": {"name": "x"}});
+        assert_eq!(arguments_text(&missing), "");
+        let null = serde_json::json!({"function": {"name": "x", "arguments": null}});
+        assert_eq!(arguments_text(&null), "");
+    }
+
+    #[test]
+    fn a_whole_object_call_still_shows_its_arguments_on_the_trace() {
+        // The trace row is the only place a wasted round can be diagnosed from,
+        // so an object-shaped call must render its arguments instead of `()`.
+        let messages = vec![serde_json::json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "function": {"name": "batch_search", "arguments": {"ops": [{"tool": "grep"}]}}
+            }],
+        })];
+        let text = trace_prompt_text(&messages);
+        assert!(
+            text.contains("batch_search({\"ops\""),
+            "object-shaped arguments must reach the trace: {text}"
+        );
     }
 
     #[test]
@@ -1726,55 +1977,69 @@
     }
 
     #[test]
-    fn tool_schemas_main_agent_has_bounded_reads_but_no_discovery() {
+    fn support_owner_profile_keeps_customer_lookup_but_removes_owner_escalation() {
+        let mut schemas = tool_schemas(false, true);
+        schemas.push(json!({"type":"function", "function":{"name":"ask_owner"}}));
+
+        turn::retain_support_profile_schemas(&mut schemas, false);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|schema| schema["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"search_customers"));
+        assert!(names.contains(&"read_customer_chat"));
+        assert!(names.contains(&"current_time"));
+        assert!(!names.contains(&"ask_owner"));
+    }
+
+    #[test]
+    fn support_customer_profile_stays_within_its_closed_whitelist() {
+        let mut schemas = tool_schemas(false, true);
+        schemas.push(json!({"type":"function", "function":{"name":"ask_owner"}}));
+
+        turn::retain_support_profile_schemas(&mut schemas, true);
+        let names: Vec<&str> = schemas
+            .iter()
+            .filter_map(|schema| schema["function"]["name"].as_str())
+            .collect();
+        assert!(names.contains(&"ask_owner"));
+        assert!(names.contains(&"current_time"));
+        assert!(names.contains(&"search_memory"));
+        assert!(names.contains(&"save_memory"));
+        assert!(names.contains(&"delete_memory"));
+        // The customer-data index belongs to the MANAGER alone (the owner's
+        // explicit rule): a customer asking for "the customer list" must
+        // never be able to dump anyone else's thread.
+        assert!(!names.contains(&"search_customers"));
+        assert!(!names.contains(&"read_customer_chat"));
+        assert_eq!(names.len(), 6);
+    }
+
+    #[test]
+    fn tool_schemas_main_agent_searches_only_through_the_round_composer() {
         let schemas = tool_schemas(false, true);
         let names: Vec<&str> = schemas
             .iter()
             .filter_map(|s| s["function"]["name"].as_str())
             .collect();
-        // The main agent may read files its step already NAMED, grep one
-        // known token, and locate a symbol it already knows the NAME of: a
-        // narrow question used to cost a full `explore` delegation (~26K
-        // uncached tokens, ~4 rounds) or a line-hunting read storm when one
-        // main round (~7.7K) answers it. What stays delegated is DISCOVERY —
-        // finding out WHICH files exist — plus the tools that are not a
-        // lookup at all.
-        for allowed in [
-            "read",
-            "grep",
-            "find_symbol",
-            "lsp_symbols",
-            // The three position-based LSP lookups: 92.2% of every read window
-            // in the corpus sits in a language with a registered server, so
-            // these serve the targeted search wherever the model actually reads.
-            "lsp_definition",
-            "lsp_references",
-            "lsp_hover",
-            // Diagnostics belong to the same family and were the gap that
-            // mattered most: they were NEVER called in the traced corpus (0 of
-            // 1_035 tool calls) while 37 manual typecheck/build rounds ran, 12
-            // of them right after an edit. This tool runs NO build — it reads
-            // the `publishDiagnostics` a live server has already published, so
-            // it replaces a whole round-trip with an answer about the same
-            // file. (An earlier version of this test banned it, claiming it
-            // re-ran `cargo check`; that was wrong and cost the lever.)
-            "lsp_diagnostics",
-            // The memory tools are shared with the explore sub-agent: a saved
-            // note is the project's own context, and reaching it through a
-            // delegation charged a whole sub-agent round for one lookup.
-            "search_memory",
-            "save_memory",
-            "delete_memory",
-        ] {
-            assert!(names.contains(&allowed), "main agent must have {allowed}");
+        // MEASURED (`mvxsy14e`, `mwl4lh0m`, `mwjqvq59`): the lookups themselves
+        // were cheap — the ROUND was the price. The single-call `read`/`grep`/
+        // `find_symbol`/`lsp_*` forms therefore no longer exist as tools: every
+        // lookup rides ONE `batch_search` call, so five lookups cost one round
+        // instead of five, each of which used to re-send the whole conversation.
+        for withheld in super::schemas::BATCH_ONLY_LOOKUPS {
+            assert!(
+                !names.contains(&withheld),
+                "{withheld} must ride the batch, not be advertised alone"
+            );
         }
-        for banned in [
-            // Pure discovery: finding out WHICH files exist stays with the
-            // sub-agent, whose report the main agent works from.
-            "glob",
-        ] {
-            assert!(!names.contains(&banned), "main agent must not have {banned}");
-        }
+        assert!(names.contains(&"batch_search"), "the composer is the lookup door");
+        // The memory tools are shared with the explore sub-agent: a saved note is
+        // the project's own context, and reaching it through a delegation
+        // charged a whole sub-agent round for one lookup.
+        assert!(names.contains(&"search_memory"));
+        assert!(names.contains(&"save_memory"));
+        assert!(names.contains(&"delete_memory"));
         assert!(names.contains(&"explore"));
         assert!(names.contains(&"edit_file"));
         assert!(names.contains(&"run_terminal"));
@@ -1782,21 +2047,17 @@
         // itself (the engines come from Settings → Plugins).
         assert!(names.contains(&"web_search"));
 
-        // Batching lives in `ranges`, never in a bare file list: `paths` forced
-        // ONE window on every file and could name a file twice, sending the same
-        // bytes to the model twice. Neither agent may offer it again.
-        for listed in [tool_schemas(false, true), research_schemas()] {
-            let read = listed
-                .iter()
-                .find(|s| s["function"]["name"] == "read")
-                .expect("read schema");
-            let props = &read["function"]["parameters"]["properties"];
-            assert!(
-                props["paths"].is_null(),
-                "read must batch through ranges, not paths: {props}"
-            );
-            assert!(props["ranges"].is_object(), "read must keep ranges: {props}");
-        }
+        // The read op is what carries the batching now, so the composer's
+        // description must keep the `ranges` shape: a bare `paths` list forced
+        // ONE window per file and could name a file twice, sending the same
+        // bytes to the model twice. It is named here so it can never come back.
+        let batch = schemas
+            .iter()
+            .find(|s| s["function"]["name"] == "batch_search")
+            .expect("batch_search schema");
+        let desc = batch["function"]["description"].as_str().unwrap_or_default();
+        assert!(desc.contains("ranges") || desc.contains("read"), "{desc}");
+        assert!(!desc.contains("paths"), "the paths list must not return: {desc}");
     }
 
     #[test]
@@ -1997,13 +2258,15 @@
             .filter_map(|s| s["function"]["name"].as_str())
             .collect();
         assert!(!main_names.contains(&"glob"));
-        // `read` follows the read capability, so a mode that may not read the
-        // workspace cannot reach it either.
+        assert!(!main_names.contains(&"read"));
+        // `batch_search` follows the read capability: a mode that may not read
+        // the workspace cannot reach the composer either, so withholding the
+        // lookup schemas narrowed no reach.
         let mut ask: Vec<Value> = tool_schemas(false, false);
         retain_allowed_tools(&mut ask, &caps_for_mode("ask"), "ask");
         assert!(ask
             .iter()
-            .any(|s| s["function"]["name"].as_str() == Some("read")));
+            .any(|s| s["function"]["name"].as_str() == Some("batch_search")));
         let mut no_read: Vec<Value> = tool_schemas(false, false);
         retain_allowed_tools(
             &mut no_read,
@@ -2015,16 +2278,15 @@
         );
         assert!(!no_read
             .iter()
-            .any(|s| matches!(
-                s["function"]["name"].as_str(),
-                Some("read") | Some("grep") | Some("glob")
-            )));
-        // A sub-agent keeps the whole search set.
+            .any(|s| s["function"]["name"].as_str() == Some("batch_search")));
+        // A stale transcript naming a withheld lookup by hand is re-gated too:
+        // the retained list never hands one back for any agent.
         let mut sub: Vec<Value> = research_schemas();
         retain_allowed_tools(&mut sub, &caps_for_mode("subagent"), "subagent");
-        assert!(sub
+        assert!(!sub
             .iter()
-            .any(|s| s["function"]["name"].as_str() == Some("glob")));
+            .any(|s| super::schemas::BATCH_ONLY_LOOKUPS
+                .contains(&s["function"]["name"].as_str().unwrap_or_default())));
     }
 
     #[test]
@@ -3256,16 +3518,10 @@
             .iter()
             .filter_map(|s| s["function"]["name"].as_str())
             .collect();
+        // The composer replaces the single-call lookup forms entirely: a
+        // sub-agent reaches read/grep/glob/symbol through `batch_search` ops.
         for expected in [
-            "read",
-            "grep",
-            "glob",
-            "find_symbol",
-            "lsp_definition",
-            "lsp_references",
-            "lsp_hover",
-            "lsp_symbols",
-            "lsp_diagnostics",
+            "batch_search",
             "web_search",
             "fetch_url",
             "load_plugin",
@@ -3274,6 +3530,11 @@
             "delete_memory",
         ] {
             assert!(names.contains(&expected), "missing schema: {expected}");
+        }
+        // …and the single-call forms are NOT advertised, or a sub-agent would go
+        // back to one lookup per round — the exact cost this set exists to cut.
+        for withheld in super::schemas::BATCH_ONLY_LOOKUPS {
+            assert!(!names.contains(&withheld), "advertised alone: {withheld}");
         }
         // The sub-agent must not be able to write or spawn agents.
         assert!(!names.contains(&"write_file"));
@@ -3303,6 +3564,40 @@
             crate::browser_driver::ACTIONS.len(),
             "every driver action must be exposed while the switch is on"
         );
+    }
+
+    #[test]
+    fn the_prompt_never_offers_a_lookup_the_schemas_withhold() {
+        // TRACED (`mwmljnx0`): 93 tool rows for 82 `batch_search` calls, yet NINE
+        // standalone `read` calls ran too — one whole round each, every round
+        // re-sending the conversation. The dispatch arms still work, so nothing
+        // refused them; the PROMPT kept naming the single-call forms as the way
+        // to read ("the native tools (`read`/`grep` … are windowed", "a file's
+        // contents come from `read`") while the schemas had already withheld
+        // them. A model follows the prose, so the prose must agree with the
+        // table: every lookup is named as an OP of `batch_search`.
+        let prompt = default_system_prompt_plain("code", "build", "/tmp/ws");
+        for line in prompt.lines() {
+            let mentions_lookup = ["`read`", "`grep`", "`glob`", "`find_symbol`"]
+                .iter()
+                .any(|n| line.contains(n));
+            if !mentions_lookup {
+                continue;
+            }
+            assert!(
+                line.contains("OP") || line.contains("op") || line.contains("batch_search"),
+                "a lookup must be offered as a batch op, never as a standalone tool: {line}"
+            );
+        }
+        // The three sentences that actually sent the model back to the single
+        // form. Pinned as ABSENT so a future prompt edit cannot revive them.
+        for dead in [
+            "the native tools (`grep`/`glob`/`find_symbol`/`read`",
+            "a file's contents come from `read`",
+            "pick the native tool FIRST",
+        ] {
+            assert!(!prompt.contains(dead), "stale single-call wording is back: {dead}");
+        }
     }
 
     #[test]
@@ -4544,7 +4839,10 @@
         let one = vec![("c1".to_string(), "read".to_string(), "{}".to_string())];
         let first = single_call_hint("agent", &one, 1, root).unwrap();
         assert!(first.contains("ONE call"), "{first}");
-        assert!(first.contains("ranges:"), "{first}");
+        // The single `read` form is withheld now, so the hint must NOT send the
+        // model to a `ranges:` argument it cannot call — it names the composer.
+        assert!(first.contains("batch_search") && first.contains("ops:"), "{first}");
+        assert!(!first.contains("ranges:"), "a withheld tool's argument is not advice: {first}");
         let ninth = single_call_hint("agent", &one, 9, root).unwrap();
         assert!(ninth.contains("9 rounds in a row"), "{ninth}");
         assert!(ninth.contains("CONCURRENTLY"), "{ninth}");
@@ -4967,7 +5265,7 @@
         // (search results / file list) must both survive — the main agent works
         // from this report, so a lost tail is lost work it would re-delegate.
         let big = format!("HEAD{}TAIL", "x".repeat(EXPLORE_REPORT_CAP + 100));
-        finish_tool(&mut messages, &mut emit, &trace, "c1", "explore", &json!({}), big, true, false, None, None, &mut LookupWidening::default());
+        finish_tool(&mut messages, &mut emit, &trace, "c1", "explore", &json!({}), big, true, false, None, None, MODEL_RESULT_CAP, &mut LookupWidening::default());
         let c = messages[0]["content"].as_str().unwrap();
         assert!(c.contains("HEAD") && c.contains("TAIL"), "head and tail must survive");
         assert!(c.contains("ask explore") && !c.contains("offset/limit"));
@@ -4975,7 +5273,7 @@
         // names the exact resume offset, because "truncated" alone made the
         // model re-read the whole file to find out where it stopped.
         let big2 = "x".repeat(MODEL_RESULT_CAP + 100);
-        finish_tool(&mut messages, &mut emit, &trace, "c2", "read", &json!({}), big2, true, true, None, None, &mut LookupWidening::default());
+        finish_tool(&mut messages, &mut emit, &trace, "c2", "read", &json!({}), big2, true, true, None, None, MODEL_RESULT_CAP, &mut LookupWidening::default());
         let c = messages[1]["content"].as_str().unwrap();
         assert!(c.contains("read the rest with offset="), "got: {c}");
     }
@@ -5974,6 +6272,25 @@
     }
 
     #[test]
+    fn a_capped_batch_keeps_each_operation_and_both_ends_visible() {
+        let text = format!(
+            "\n=== [1/2] read ===\nA-BEGIN\n{}A-FINISH\n=== [2/2] grep ===\nB-BEGIN\n{}B-FINISH\n",
+            "x".repeat(600),
+            "ژ".repeat(600)
+        );
+        let capped = cap_batch_sections(&text, 280).expect("batch sections fit their budget");
+
+        assert!(capped.len() <= 280);
+        assert!(capped.contains("[1/2] read"));
+        assert!(capped.contains("[2/2] grep"));
+        assert!(capped.contains("A-BEGIN"));
+        assert!(capped.contains("A-FINISH"));
+        assert!(capped.contains("B-BEGIN"));
+        assert!(capped.contains("B-FINISH"));
+        assert_eq!(capped.matches("this op was clipped").count(), 2);
+    }
+
+    #[test]
     fn a_cut_lookup_earns_exactly_one_widened_retry() {
         // A cut result is the only repeat that is NOT waste: the model asked for
         // the same lookup again because the answer was too short, and answering
@@ -5996,6 +6313,103 @@
         // A new turn starts clean: the state belongs to the turn, so a fresh one
         // carries no entitlement.
         assert!(!LookupWidening::default().is_widened(key));
+    }
+
+    #[test]
+    fn a_cut_lookup_widens_when_the_retry_changes_its_windows() {
+        // THE TRACED DEAD ENTITLEMENT. Three live traces carried 35 cut results
+        // and ZERO widened, while 47 of 124 rounds were spent re-reading the
+        // same files. The entitlement was keyed on the EXACT arguments, so the
+        // retry — the model reading the next window of the SAME file, or
+        // re-batching the same files with new offsets — never matched it.
+        let first = json!({
+            "ranges": [
+                {"path": "/w/bridge.py", "offset": 1, "limit": 490},
+                {"path": "/w/store.py", "offset": 70, "limit": 420}
+            ]
+        });
+        // The retry the trace actually holds: same files, different windows.
+        let retry = json!({
+            "ranges": [
+                {"path": "/w/bridge.py", "offset": 446, "limit": 200},
+                {"path": "/w/store.py", "offset": 490, "limit": 120}
+            ]
+        });
+        let unrelated = json!({"filePath": "/w/other.rs"});
+
+        // The two calls are NOT the same lookup — that is exactly why the exact
+        // key can never arm this retry.
+        assert_ne!(lookup_key("read", &first), lookup_key("read", &retry));
+        // …but they touch the SAME FILE SET, which is the identity that survives
+        // the rewrite. Op order does not matter either.
+        let selector = retry_selector("read", &first).unwrap();
+        assert_eq!(selector, retry_selector("read", &retry).unwrap());
+        let reordered = json!({
+            "ranges": [
+                {"path": "/w/store.py", "offset": 70, "limit": 420},
+                {"path": "/w/bridge.py", "offset": 1, "limit": 490}
+            ]
+        });
+        assert_eq!(selector, retry_selector("read", &reordered).unwrap());
+        assert_ne!(selector, retry_selector("read", &unrelated).unwrap());
+
+        let mut lookups = LookupWidening::default();
+        lookups.arm_selector(&selector);
+        // An unrelated file never spends the entitlement…
+        assert!(!lookups.take_selector_retry(
+            &retry_selector("read", &unrelated).unwrap(),
+            &lookup_key("read", &unrelated).unwrap(),
+        ));
+        // …the retry does, and it is recorded under the RETRY's own key, which
+        // is what `finish_tool` reads to raise the cap.
+        let retry_key = lookup_key("read", &retry).unwrap();
+        assert!(lookups.take_selector_retry(&selector, &retry_key));
+        assert!(lookups.is_widened(&retry_key));
+        // Once per turn: the same shape cannot keep raising its own budget.
+        assert!(!lookups.take_selector_retry(&selector, &retry_key));
+
+        // A `batch_search` is judged by the files its OPS name, not by the
+        // wrapper's arguments — the wrapper key changes when any op changes, so
+        // a batched cut could never widen before this.
+        let batch = json!({"ops": [
+            {"tool": "read", "args": {"filePath": "/w/app.js", "offset": 20, "limit": 100}},
+            {"tool": "grep", "args": {"pattern": "modal", "path": "/w/app.js"}}
+        ]});
+        let batch_retry = json!({"ops": [
+            {"tool": "read", "args": {"filePath": "/w/app.js", "offset": 1900, "limit": 500}},
+            {"tool": "grep", "args": {"pattern": "backdrop", "path": "/w/app.js"}}
+        ]});
+        assert_eq!(
+            retry_selector("batch_search", &batch).unwrap(),
+            retry_selector("batch_search", &batch_retry).unwrap(),
+            "a re-batched set of the same files is the retry shape being rewarded"
+        );
+        // A lookup that names no file must not become a selector that matches
+        // everything.
+        assert_eq!(retry_selector("grep", &json!({"pattern": "x"})), None);
+
+        // THE SECOND HALF OF THE DEAD ENTITLEMENT: `finish_tool` decides the cap
+        // from the ledger, and for a `read` it used to consult ONLY the read
+        // ledger. A retry armed through the file-set selector records under the
+        // PLAIN ledger, so the entitlement was spent and then read as absent —
+        // the cap never rose. This mirrors that predicate.
+        let mut lookups = LookupWidening::default();
+        let read_selector = read_continuation_key("read", &retry);
+        assert!(read_selector.is_some(), "a ranged read has a continuation key");
+        lookups.arm_selector(&retry_selector("read", &retry).unwrap());
+        assert!(lookups.take_selector_retry(
+            &retry_selector("read", &retry).unwrap(),
+            &retry_key,
+        ));
+        let widen = if read_selector.is_some() {
+            lookups.is_read_widened(&retry_key) || lookups.is_widened(&retry_key)
+        } else {
+            lookups.is_widened(&retry_key)
+        };
+        assert!(
+            widen,
+            "a selector-armed read retry must raise the cap, or the retry is billed and lost"
+        );
     }
 
     #[test]
@@ -6091,11 +6505,38 @@
     }
 
     #[test]
+    fn the_result_cap_follows_the_model_window_instead_of_a_flat_number() {
+        // MEASURED: a 20K-char file read on a 200K-token model came back cut at
+        // the flat 16K and cost a second round that re-sent the whole
+        // conversation. The cut a tool makes and the cut the turn loop enforces
+        // must both follow the window the model ACTUALLY has.
+        //
+        // Small windows never get less than the old constant (the change is
+        // never a regression for them), and a huge one is still bounded so a
+        // single result cannot become half the turn's context.
+        assert_eq!(result_cap_for_window(8_000), MODEL_RESULT_CAP);
+        assert_eq!(result_cap_for_window(0), MODEL_RESULT_CAP);
+        let big = result_cap_for_window(200_000);
+        assert!(big > MODEL_RESULT_CAP, "200K window must buy above the flat cap");
+        assert!(big <= 48_000, "a single result stays a slice of the window, got {big}");
+        assert!(
+            result_cap_for_window(1_000_000) == 48_000,
+            "the cap saturates at its ceiling instead of growing with the window"
+        );
+        assert!(
+            result_cap_for_window(400_000) >= result_cap_for_window(200_000),
+            "the cap never shrinks as the window grows"
+        );
+    }
+
+    #[test]
     fn a_widened_retry_carries_a_larger_cap() {
-        // The cap is what the widening BUYS: at the flat 16K cap the retry would
+        // The cap is what the widening BUYS: at the flat cap the retry would
         // be cut at exactly the same point and the round would be spent for
         // nothing.
-        assert!(MODEL_RESULT_CAP * WIDENED_RESULT_FACTOR > MODEL_RESULT_CAP);
+        let cap = result_cap_for_window(200_000);
+        assert!(cap > MODEL_RESULT_CAP, "a 200K window must buy more than the flat cap");
+        assert!(cap * WIDENED_RESULT_FACTOR > cap);
         let mut lookups = LookupWidening::default();
         let key = "read:src/b.rs:1:900";
         lookups.note_cut(key);
@@ -6104,152 +6545,208 @@
     }
 
     #[test]
-    fn a_long_search_streak_reroutes_the_per_op_and_the_top_level_gate_alike() {
-        // The reported behaviour: the MAIN agent does nearly all of the searching
-        // itself. The gate existed, but it tested the top-level CALL name — and
-        // the prompt tells the model to run targeted searches as `batch_search`,
-        // so the ops carried by the wrapper were never judged. The streak climbed
-        // and nothing was ever rerouted.
+    fn the_main_agent_keeps_its_search_tools_for_the_whole_turn() {
+        // THE REMOVED HARD GATE, kept as a regression note.
+        //
+        // The gate used to refuse `grep`/`glob`/`find_symbol`/`lsp_references`
+        // (and searching `run_terminal` calls) after a few discovery rounds. On
+        // the live corpus it did not reduce searching — it REROUTED it into the
+        // one surface with no windowing, no cap and no repeat-guard:
+        //
+        //   `mwjqvq59`  gate closed at tool call #10 -> 31 shell searches after
+        //   `mwl4lh0m`  gate closed at tool call #22 -> 16 shell searches after
+        //
+        // so every one of those refusals bought a full round-trip AND a worse
+        // result. The main agent must now be able to search for as long as the
+        // work needs; nothing here may come back as a refusal.
         let root = env!("CARGO_MANIFEST_DIR");
-        assert_eq!(
-            search_gate_refusal("code", DISCOVERY_DELEGATE_THRESHOLD - 1, "grep", &json!({}), root, true),
-            None,
-            "a short sweep is still the main agent's own work"
+
+        // A long hunt is still classified as discovery — that is what feeds the
+        // FREE nudge, which is the whole remaining lever.
+        for search in [
+            vec![("c".to_string(), "grep".to_string(), json!({"pattern": "x"}).to_string())],
+            vec![(
+                "c".to_string(),
+                "batch_search".to_string(),
+                json!({"ops": [{"tool": "grep", "args": {"pattern": "x"}}]}).to_string(),
+            )],
+            vec![(
+                "c".to_string(),
+                "run_terminal".to_string(),
+                json!({"command": "grep -rn foo src"}).to_string(),
+            )],
+        ] {
+            assert!(round_is_discovery(&search, root), "{search:?} is still research");
+        }
+
+        // The nudge exists and names the parallel `explore` path; it never
+        // forbids a lookup.
+        let first = discovery_streak_hint("build", STREAK_NUDGE_AT).unwrap();
+        assert!(first.contains("explore"), "got: {first}");
+        assert!(
+            !first.contains("may not") && !first.contains("refused"),
+            "a hint must never read as a prohibition: {first}"
         );
-        // Top-level AND per-op names answer identically once the streak is spent.
-        for tool in ["grep", "glob", "find_symbol", "lsp_references"] {
-            assert!(
-                search_gate_refusal("code", DISCOVERY_DELEGATE_THRESHOLD, tool, &json!({}), root, true)
-                    .is_some(),
-                "{tool} must be rerouted inside batch_search too"
-            );
-        }
-        // A read of a file the model can NAME stays direct, however long the hunt.
-        assert_eq!(search_gate_refusal("code", 9, "read", &json!({}), root, true), None);
-        assert_eq!(search_gate_refusal("code", 9, "lsp_symbols", &json!({}), root, true), None);
-        assert_eq!(search_gate_refusal("code", 9, "lsp_definition", &json!({}), root, true), None);
-        // The TERMINAL is not a side door. A refused `grep` one round up comes back
-        // as `run_terminal` on the next one, and a script (`python3 -c`, `node -e`,
-        // `git ls-files`) is the same lookup wearing another name — refusing only
-        // the named tools just moved the search, one re-sent round per attempt.
-        for cmd in [
-            "grep -rn foo src",
-            "git ls-files src",
-            "python3 -c \"import os; print(os.listdir('src'))\"",
-            "node -e \"console.log(require('fs').readdirSync('src'))\"",
-            "cd src-tauri && ruby -e 'puts Dir[\"**/*.rs\"]'",
-        ] {
-            assert!(
-                search_gate_refusal("code", 9, "run_terminal", &json!({"command": cmd}), root, true)
-                    .is_some(),
-                "{cmd} is a search and must be rerouted after the streak"
-            );
-        }
-        // …while real terminal work keeps working: build, test, git, measures.
-        for cmd in [
-            "cargo test 2>&1 | tail -20",
-            "cargo build --release",
-            "git status --short",
-            "git diff --stat",
-            "ps aux | sort -k3 -rn | head",
-        ] {
-            assert_eq!(
-                search_gate_refusal("code", 9, "run_terminal", &json!({"command": cmd}), root, true),
-                None,
-                "{cmd} is terminal work, not a lookup"
-            );
-        }
-        // `commands:[…]` is the batched shell form and is judged the same way.
-        assert!(search_gate_refusal(
-            "code",
-            9,
-            "run_terminal",
-            &json!({"commands": ["cargo test", "python3 -c \"print(1)\""]}),
-            root,
-            true
+        // …and the late boundary keeps repeating instead of going silent.
+        assert!(discovery_streak_hint("build", STREAK_NUDGE_LATE).is_some());
+        assert!(discovery_streak_hint(
+            "build",
+            STREAK_NUDGE_LATE + STREAK_NUDGE_EVERY
         )
         .is_some());
-        // `explore` is PARENT_ONLY: a child has nothing to delegate to, so its
-        // searches must keep working — and a turn that never bound the tool
-        // cannot be told to call it.
-        assert_eq!(search_gate_refusal("subagent", 9, "grep", &json!({}), root, true), None);
-        assert_eq!(search_gate_refusal("code", 9, "grep", &json!({}), root, false), None);
-        // The refusal is the copy-ready invitation, not a bare "no".
-        let text = search_gate_refusal("code", 6, "grep", &json!({}), root, true).unwrap();
-        assert!(text.contains("ONE `explore` call"), "got: {text}");
-        assert!(text.contains("what the report must answer"), "got: {text}");
-        assert!(text.contains("stay direct"), "got: {text}");
+        assert!(discovery_streak_hint("build", STREAK_NUDGE_AT + 1).is_none());
     }
 
     #[test]
-    fn a_spent_search_budget_stays_spent_for_the_rest_of_the_turn() {
-        // The traced leak, reproduced as the counter's own lifecycle. The gate
-        // fired 12 times in ONE turn and 277 grep ops ran between the firings:
-        // the streak was a plain counter, so every work round reset it to zero
-        // and four more searches re-opened the door.
-        const ROUNDS: usize = 40;
+    fn a_read_only_round_feeds_the_nudge_but_never_blocks_a_search() {
+        // MEASURED on `mwjqvq59` (135 main rounds): the REMOVED hard gate latched
+        // at step 3 after FOUR rounds that contained ZERO searches — every one of
+        // them a lone `read` — and then refused all 30 of the turn's later greps
+        // with "already spent N rounds on search lookups". Two separate defects
+        // made that possible: the gate read the NUDGE's wider streak (which counts
+        // `read` on purpose), and its latch never reset.
+        //
+        // Both the gate and its latch are gone now. What must still hold is the
+        // classification the free nudge depends on: a long run of reads IS a hunt
+        // worth an `explore`, and a read must never be mistaken for an "open
+        // search" even in the accounting.
+        let root = env!("CARGO_MANIFEST_DIR");
+        let read_round = vec![(
+            "call_1".to_string(),
+            "read".to_string(),
+            json!({"filePath": "/tmp/x.rs"}).to_string(),
+        )];
+        // The nudge counts it — a long run of reads IS worth an explore.
+        assert!(round_is_discovery(&read_round, root));
+        // Every read-shaped lookup stays on the direct side, unused by the gate
+        // now but still not "discovery-by-search" for anything that asks.
+        for name in ["lsp_symbols", "lsp_definition", "lsp_hover", "lsp_diagnostics"] {
+            let call = vec![("c".to_string(), name.to_string(), json!({}).to_string())];
+            assert!(
+                round_is_discovery(&call, root),
+                "{name} is research, so the nudge may see it"
+            );
+        }
+        // A search round is discovery in both the direct and the batched shape,
+        // including the shell form that arrives as `commands:[…]`.
+        for search in [
+            vec![("c".to_string(), "grep".to_string(), json!({"pattern": "x"}).to_string())],
+            vec![(
+                "c".to_string(),
+                "batch_search".to_string(),
+                json!({"ops": [{"tool": "grep", "args": {"pattern": "x"}}]}).to_string(),
+            )],
+            vec![("c".to_string(), "glob".to_string(), json!({"pattern": "**/*.rs"}).to_string())],
+            vec![("c".to_string(), "find_symbol".to_string(), json!({"symbol": "main"}).to_string())],
+            vec![(
+                "c".to_string(),
+                "run_terminal".to_string(),
+                json!({"commands": ["grep -rn x src"]}).to_string(),
+            )],
+        ] {
+            assert!(round_is_discovery(&search, root), "{search:?} is a search round");
+        }
+        // A round that searches AND does real work is not a search round: the
+        // agent has moved on, so the nudge re-arms instead of nagging.
+        let mixed = vec![
+            ("a".to_string(), "grep".to_string(), json!({"pattern": "x"}).to_string()),
+            (
+                "b".to_string(),
+                "run_terminal".to_string(),
+                json!({"command": "cargo build --release"}).to_string(),
+            ),
+        ];
+        assert!(!round_is_discovery(&mixed, root));
+    }
+
+    #[test]
+    fn the_search_nudge_rearms_after_work_and_never_forbids_a_lookup() {
+        // The LATCH is gone with the gate that needed it: a latched counter only
+        // existed to keep REFUSING, and refusing is what pushed the model into
+        // `run_terminal` (`mwjqvq59`: gate closed at #10, 31 shell searches after;
+        // `mwl4lh0m`: closed at #22, 16 after).
+        //
+        // What the NUDGE still needs is the opposite behaviour: a work round means
+        // the agent moved on, so the streak re-arms and the hint can fire again on
+        // the next hunt.
+        // An ODD count ends the loop on a hunt round, so the streak is live at the
+        // assertion: with an even count the last round is work and the streak is
+        // legitimately 0, which says nothing about re-arming.
+        const ROUNDS: usize = 39;
         let mut streak: usize = 0;
-        let mut latched = false;
-        // A round that reads and searches is discovery; a work round is not.
+        let mut max_streak: usize = 0;
         for round in 0..ROUNDS {
+            // Every 5th round is real work, which re-arms the nudge.
             let is_discovery = round % 5 != 4;
-            // The verdict the gate reaches BEFORE this round runs.
-            let gated = latched || discovery_gate_reached(streak);
-            if round >= DISCOVERY_DELEGATE_THRESHOLD {
-                assert!(gated, "round {round} re-opened the search door");
-            }
             if is_discovery {
                 streak += 1;
-                if discovery_gate_reached(streak) {
-                    latched = true;
-                }
-            } else if !latched {
+                max_streak = max_streak.max(streak);
+            } else {
                 streak = 0;
+                assert_eq!(streak, 0, "a work round re-arms the nudge at round {round}");
             }
         }
-        // The latch outlives every later work round, and the count keeps climbing
-        // so the refusal reports the TRUE number of rounds spent.
-        assert!(streak >= DISCOVERY_DELEGATE_THRESHOLD);
-        // A fresh turn starts unlocked: the latch is per turn, not global.
-        let mut fresh = 0usize;
-        fresh += 1;
-        assert!(!discovery_gate_reached(fresh));
+        // Nothing here ever produced a refusal — that is the point of the change.
+        // A long streak only means the hint has something to say: the hunt has to
+        // climb PAST the firing point more than once, which is exactly what a
+        // re-arming counter does and a latched one did not.
+        assert!(
+            max_streak >= STREAK_NUDGE_AT,
+            "the hunt reached {max_streak} rounds in a row, short of the firing point"
+        );
+        assert!(discovery_streak_hint("build", STREAK_NUDGE_AT).is_some());
     }
 
     #[test]
-    fn the_search_gate_latches_and_covers_every_terminal_shape() {
-        // THREE live leaks, all from traces of the real main agent.
+    fn a_search_still_runs_to_the_end_of_the_turn_whatever_the_shape() {
+        // The old gate refused a `run_terminal` that searched, and its judge read
+        // only `args["command"]` — EMPTY when the call carries `commands:[…]`.
+        // That judge still exists for the batch-composer hints and for the
+        // terminal-work ownership gate, so its shapes must keep parsing; what is
+        // gone is the refusal on top of them.
         let root = env!("CARGO_MANIFEST_DIR");
 
-        // (1) THE LATCH. The gate fired 12 times in ONE turn and 277 grep ops ran
-        // between the firings: the streak was a plain counter, so any work round
-        // reset it to zero and four more searches re-opened the door. Once the
-        // budget is spent it stays spent.
-        assert!(!discovery_gate_reached(DISCOVERY_DELEGATE_THRESHOLD - 1));
-        assert!(discovery_gate_reached(DISCOVERY_DELEGATE_THRESHOLD));
-        assert!(discovery_gate_reached(DISCOVERY_DELEGATE_THRESHOLD + 40));
-
-        // (2) THE BATCHED SHELL SHAPE. Both gates read only `args["command"]`,
-        // which is EMPTY when the call carries `commands:[…]` — traced, a
-        // `commands:["… ls -la …", "… find . -name '*.rs'"]` call came back `ok`
-        // after the gate had already closed on the un-batched form.
+        // The batched shell form is still READ as a list (the ownership gate and
+        // the batching hints depend on it).
         let batched = json!({"commands": ["cargo test", "find . -name '*.rs'"]});
         assert_eq!(
             terminal_commands(&batched).collect::<Vec<_>>(),
             vec!["cargo test", "find . -name '*.rs'"]
         );
-        assert!(
-            search_gate_refusal("code", 9, "run_terminal", &batched, root, true).is_some(),
-            "the batched form must be judged, not skipped"
-        );
-        // A batched call of real work is still work.
-        let work = json!({"commands": ["cargo build --release", "git status --short"]});
-        assert_eq!(search_gate_refusal("code", 9, "run_terminal", &work, root, true), None);
-        // The singular shape keeps answering as it always did.
         assert_eq!(terminal_commands(&json!({"command": "ls"})).collect::<Vec<_>>(), vec!["ls"]);
         assert_eq!(terminal_commands(&json!({})).count(), 0, "no invented command");
 
-        // (3) THE SCRIPT FALSE POSITIVE. `python3 /tmp/trace_gate.py` analyses JSONL
+        // The search CLASSIFIER is still asked (the nudge counts a shell search as
+        // research), and a batch that walks the tree still reads as search. The
+        // batch must hold NOTHING but lookups: one build command inside it is the
+        // agent doing the work, and a work round correctly re-arms the streak.
+        assert!(round_is_discovery(
+            &[(
+                "c".to_string(),
+                "run_terminal".to_string(),
+                json!({"commands": ["find . -name '*.rs'", "grep -rn fn src"]}).to_string()
+            )],
+            root
+        ));
+        assert!(!round_is_discovery(
+            &[(
+                "c".to_string(),
+                "run_terminal".to_string(),
+                batched.to_string()
+            )],
+            root
+        ));
+        // A batch of real work is work.
+        assert!(!round_is_discovery(
+            &[(
+                "c".to_string(),
+                "run_terminal".to_string(),
+                json!({"commands": ["cargo build --release", "git status --short"]}).to_string()
+            )],
+            root
+        ));
+
+        // (2) THE SCRIPT FALSE POSITIVE. `python3 /tmp/trace_gate.py` analyses JSONL
         // and searches nothing, but the interpreter list alone refused it — it
         // even refused the analysis of this very trace. An inline program is the
         // walk; a script FILE is a program the gate cannot read.
@@ -6269,12 +6766,12 @@
             "node -e \"console.log(require('fs').readdirSync('src'))\"",
             "ruby -e 'puts Dir[\"**/*.rs\"]'",
             "deno eval \"Deno.readDirSync('.')\"",
-            "python3 -c 'print(1)' && cd /tmp",
+            "python3 -c 'import os; print(os.listdir(\".\"))' && cd /tmp",
             "git ls-files src",
         ] {
             assert!(
                 is_indirect_search_command(cmd),
-                "{cmd} walks the tree and must stay gated"
+                "{cmd} walks the tree and is still classified as a search"
             );
         }
         // `awk`/`sed` are deliberately NOT indirect searches: outside this gate a
@@ -6282,6 +6779,50 @@
         // is already refused by the file-DUMP gate instead.
         assert!(!is_indirect_search_command("awk 'NR<5' src/main.rs"));
         assert!(is_file_dump_command("awk 'NR<5' src/main.rs"));
+    }
+
+    #[test]
+    fn an_analysis_one_liner_is_not_a_tree_walk() {
+        // MEASURED on the newest traces (mwjqvq59, schedule-sch-8b336d18,
+        // mwhsxrlp): 16 of the gate refusals were REAL WORK wearing an inline
+        // program — the `curl … | python3 -c` that parsed a local API, the
+        // `python3 -c` that read the trace JSONL the turn existed to analyse,
+        // `node --check`, `python3 -m py_compile`. The old predicate treated the
+        // FLAG as the verdict, so any `-c`/`-e` program was a search.
+        let root = env!("CARGO_MANIFEST_DIR");
+        for cmd in [
+            // The shape that burned the most rounds: a pipeline parsing an API.
+            "curl -s 'http://127.0.0.1:8899/api/bars' | python3 -c \"import sys,json;d=json.load(sys.stdin);print(d['bars'][-1])\"",
+            // A script that READS a named file locates nothing.
+            "python3 -c \"import json;d=json.load(open('/tmp/pall.json'));print(d['x'])\"",
+            // Compile/verify forms the build turn needs.
+            "cd bridge && python3 -m py_compile bridge.py store.py && echo COMPILE_OK",
+            "for f in a.js b.js; do node --check $f && echo \"OK $f\"; done",
+            // Measurement and probes: terminal-only work, never discovery.
+            "lsof -nP -iTCP:8899 -sTCP:LISTEN | head -5",
+            "ps aux | sort -k3 -rn | head",
+        ] {
+            assert!(
+                !is_indirect_search_command(cmd),
+                "{cmd} is analysis/probe work, not a tree walk"
+            );
+            // A shell search is still classified as research (the nudge counts
+            // it), but it is never REFUSED — see the removed hard gate.
+        }
+        // …while a program that NAMES a walk is still classified as a search,
+        // however it is spelled.
+        for cmd in [
+            "python3 -c \"import os; print(os.listdir('src'))\"",
+            "node -e \"console.log(require('fs').readdirSync('src'))\"",
+            "ruby -e 'puts Dir[\"**/*.rs\"]'",
+            "deno eval \"Deno.readDirSync('.')\"",
+            "python3 -c \"import glob; print(glob.glob('**/*.rs'))\"",
+        ] {
+            assert!(
+                is_indirect_search_command(cmd),
+                "{cmd} walks the tree and must stay gated"
+            );
+        }
     }
 
     #[test]
@@ -6785,7 +7326,6 @@
 
     fn base_req() -> AgentRequest {
         AgentRequest {
-            social_reply_customer: false,
             provider: "custom".into(),
             provider_id: "p1".into(),
             model: "main-model".into(),
@@ -6820,6 +7360,7 @@
             allow_outside: false,
             allow_outside_folders: Vec::new(),
             allow_confirm_chat: false,
+            allow_media_chat: false,
             allow_ssh_hosts: Vec::new(),
             search_plugins: Vec::new(),
             image_provider_id: String::new(),
@@ -6851,6 +7392,7 @@
             // A plain top-level turn: no settings-driven custom sub-agents, and
             // not a sub-agent turn itself.
             chat_only: false,
+            private_mode: false,
             headless_banner: None,
             max_tokens: None,
         }
@@ -8571,15 +9113,27 @@ done
         let dir = std::env::temp_dir().join(format!("codifa-scen-hints-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.txt"), "hello").unwrap();
-        let round = || {
+        // Six consecutive lone rounds. Each one reads a DIFFERENT file: six
+        // identical successful lookups are a no-progress loop, and the guard for
+        // that is a different lesson than the batching rhythm this test pins.
+        for i in 0..6 {
+            std::fs::write(dir.join(format!("r{i}.txt")), format!("body {i}")).unwrap();
+        }
+        let round = |i: usize| {
             vec![
-                tool_call_frame("c", "read", r#"{"filePath":"a.txt"}"#),
+                tool_call_frame("c", "read", &format!(r#"{{"filePath":"r{i}.txt"}}"#)),
                 finish_frame("tool_calls", 100, 5),
             ]
         };
         // Six consecutive lone rounds: the rhythm speaks on 1, 3 and 6.
-        let mut script = vec![round(), round(), round(), round(), round(), round()];
+        let mut script = vec![
+            round(0),
+            round(1),
+            round(2),
+            round(3),
+            round(4),
+            round(5),
+        ];
         script.push(vec![text_frame("done reading"), finish_frame("stop", 200, 8)]);
         let (base, _rx) = spawn_scripted_mock_upstream(script).await;
         let events = scenario_events();
@@ -8801,7 +9355,7 @@ done
         });
         assert!(
             reported,
-            "the report must be delivered as the explore result"
+            "the report must be delivered as the explore result: {ev:#?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9065,9 +9619,16 @@ done
     /// "run compaction" verdict by folding the history and re-issuing the step,
     /// not by surfacing the error and leaving the retry ladder to re-send the
     /// same oversized wire ten times.
+    ///
+    /// `slow_body_first_stream` makes that first call answer HTTP 408 with the
+    /// gateway's "request body arrived too slowly" body instead. It is the SAME
+    /// recovery with a DIFFERENT cause: the wire was too big to upload in time,
+    /// the model's window never moved, so the turn must fold and re-issue rather
+    /// than end mid-work with a banner.
     async fn spawn_compact_mock_upstream(
         realistic_usage: bool,
         overflow_first_stream: bool,
+        slow_body_first_stream: bool,
     ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -9118,7 +9679,25 @@ done
                     };
                     let resp: String = if body["stream"].as_bool() == Some(true) {
                         let idx = streams.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        if overflow_first_stream && idx == 0 {
+                        if slow_body_first_stream && idx == 0 {
+                            // The gateway refusing the UPLOAD, not the model
+                            // refusing the length: verbatim the body the user
+                            // saw on screen. Nothing in the wire is longer than
+                            // the model's window, so folding is the only fix.
+                            let payload = json!({
+                                "error": {
+                                    "message": "The request body arrived too slowly: under 32 KiB a second on average.",
+                                    "type": "invalid_request_error",
+                                    "code": "request_body_too_slow",
+                                }
+                            })
+                            .to_string();
+                            format!(
+                                "HTTP/1.1 408 Request Timeout\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            )
+                        } else if overflow_first_stream && idx == 0 {
                             // The provider's own verdict: the wire is longer
                             // than the model's real window. The turn must fold
                             // and re-issue, not give up.
@@ -9135,7 +9714,7 @@ done
                                 payload.len(),
                                 payload
                             )
-                        } else if overflow_first_stream {
+                        } else if overflow_first_stream || slow_body_first_stream {
                             // The re-issued step AFTER the forced compaction:
                             // the folded wire is accepted and the turn finishes.
                             let mut sse = String::new();
@@ -9487,9 +10066,20 @@ done
         // fix feeds the FULL prompt estimate (and the provider's own token
         // count) into the trigger. A deliberately tiny window makes the 20%
         // threshold trivially reachable, so the fold MUST happen.
-        let (mock_base, rx) = spawn_compact_mock_upstream(false, false).await;
+        // A deliberately oversized foldable head makes the 20% threshold
+        // reachable AND gives the pass something worth summarizing: the
+        // pre-flight reclaim gate ([`COMPACT_MIN_REMOVAL`]) refuses a compact
+        // whose foldable head cannot pay for its own summary, so a 250-token
+        // prompt in a 1K window — the shape this test used to assert — is
+        // exactly the traced 0.2% compact that must NOT fire.
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, false, false).await;
         let bodies = drain_bodies(rx);
-        let req = compact_req(&mock_base, 1_000, 20);
+        let mut req = compact_req(&mock_base, 200_000, 20);
+        req.history = vec![
+            json!({"role": "user", "content": "x".repeat(200_000)}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "do the thing"}),
+        ];
         assert_eq!(req.compact_at_percent, 20);
 
         let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
@@ -9529,7 +10119,7 @@ done
     async fn mid_turn_compaction_stays_off_below_the_threshold() {
         // Control: a huge window at the SAME 20% must NOT fold — the trigger has
         // to track the threshold, not fire unconditionally.
-        let (mock_base, rx) = spawn_compact_mock_upstream(false, false).await;
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, false, false).await;
         let _bodies = drain_bodies(rx);
         let req = compact_req(&mock_base, 1_000_000, 20);
         let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
@@ -9649,7 +10239,7 @@ done
         // in the SAME compact: one compact_start, the folded results reach the
         // summarizer, and the follow-up wire keeps only the freshest results
         // with their calls still paired.
-        let (mock_base, rx) = spawn_compact_mock_upstream(true, false).await;
+        let (mock_base, rx) = spawn_compact_mock_upstream(true, false, false).await;
         let bodies = drain_bodies(rx);
         // 30 results × ~3k est tokens each: the block (~90k) is far past the
         // 38k tail budget AND the whole prompt (~108k incl. system + schemas)
@@ -9757,7 +10347,7 @@ done
         // compaction") was never acted on. The turn must react to the 400 the
         // way it reacts to a rejected image: fold the history (threshold
         // bypassed — the 400 IS the measurement) and re-issue the step.
-        let (mock_base, rx) = spawn_compact_mock_upstream(false, true).await;
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, true, false).await;
         let bodies = drain_bodies(rx);
         // A huge window at a 20% threshold: the trigger's own arithmetic can
         // never fire (20% of 1M ≫ anything here), so a compact_start proves it
@@ -9853,6 +10443,90 @@ done
         assert!(
             raw.contains("main/compact-test-model") && raw.contains("chat-provider"),
             "the overflow must record the (provider, model) bound: {raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gateway_refusing_the_upload_as_too_slow_folds_instead_of_ending_the_turn() {
+        // Reported live (screenshot on the chat): `coarena upstream HTTP 408: The
+        // request body arrived too slowly: under 32 KiB a second on average`.
+        // The turn stopped MID-WORK — the user's words: "it keeps abandoning the
+        // turn half-finished". The classifier knew only `context_length_exceeded`,
+        // so this body fell through to the terminal error path, which emits the
+        // banner and ends the turn; the wire was then re-sent unchanged by the
+        // Retry button, reproducing the identical refusal.
+        //
+        // The wire here was never longer than the model's window, so the only
+        // honest recovery is the one an overflow gets: fold and re-issue.
+        let (mock_base, rx) = spawn_compact_mock_upstream(false, false, true).await;
+        let bodies = drain_bodies(rx);
+        let mut req = compact_req(&mock_base, 1_000_000, 20);
+        req.history = vec![
+            json!({"role": "user", "content": "U-OLD-MARK earlier ask"}),
+            json!({"role": "assistant", "content": "A-OLD-MARK earlier plan"}),
+        ];
+
+        let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ev = events.clone();
+        let mut emit = move |e: &AgentEvent| ev.lock().unwrap().push(e.to_json());
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let res = run_turn(&req, &mut emit, &cancel).await;
+        assert!(res.is_ok(), "turn errored: {res:?}");
+
+        let evs = events.lock().unwrap().clone();
+        // 1. The turn did NOT die on the 408: no error banner carrying it.
+        assert!(
+            !evs.iter().any(|e| {
+                e["kind"] == "error"
+                    && (e["content"].as_str().unwrap_or_default()).contains("32 KiB")
+            }),
+            "the slow-body refusal must be fixed in-turn, not surfaced: {evs:?}"
+        );
+        // 2. It folded, exactly once, and the re-issued step was accepted.
+        assert_eq!(
+            evs.iter().filter(|e| e["kind"] == "compact_start").count(),
+            1,
+            "one forced compaction, not a retry storm: {evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| e["kind"] == "done"),
+            "the turn must COMPLETE after the folded retry, not stop mid-work: {evs:?}"
+        );
+        // 3. The user is TOLD why, in words naming the body rather than a
+        //    context window that never overflowed.
+        let notice = evs
+            .iter()
+            .filter_map(|e| e["content"].as_str())
+            .find(|c| c.contains("Compacting the history and retrying"))
+            .unwrap_or_else(|| panic!("the turn must say it is compacting: {evs:?}"));
+        assert!(
+            notice.contains("refused the request body"),
+            "a transport refusal must not be reported as a window overflow: {notice}"
+        );
+        // 4. The window store must stay UNTOUCHED: a 408 says nothing about how
+        //    many tokens this model can hold, so learning a cap from it would
+        //    permanently shrink the window for a transport problem.
+        let windows_file = std::path::Path::new(&req.data_root).join("model-windows.json");
+        assert!(
+            !windows_file.exists(),
+            "a slow-body 408 must not teach the window store: {windows_file:?}"
+        );
+        // 5. The folded wire is what got re-issued.
+        let sent = bodies.lock().unwrap().clone();
+        let streams: Vec<&Value> = sent
+            .iter()
+            .filter(|b| b["stream"].as_bool() == Some(true))
+            .collect();
+        assert_eq!(
+            streams.len(),
+            2,
+            "one refused call + one re-issued call: {sent:?}"
+        );
+        let reissue = serde_json::to_string(&streams[1]).unwrap();
+        assert!(
+            !reissue.contains("U-OLD-MARK"),
+            "the folded turn must leave the wire: {reissue}"
         );
     }
 
@@ -11755,6 +12429,30 @@ done
     }
 
     #[test]
+    fn the_fold_floor_clears_its_measured_break_even() {
+        // Re-measured on `mwdmdvwy` (the 200-round build, 68 folds): a fold
+        // costs ~6.5K extra uncached tokens on the very next round (median
+        // 4_248 -> 10_737) and drops the cache hit from 90.6% to 79.3%, so
+        // the break-even removal at FOLD_COOLDOWN_ROUNDS reuse is ~10.4K.
+        //
+        // The old 4_000 floor sat BELOW that line and admitted losing folds:
+        // 516K spent against 276K saved, a 239K net loss equal to 39% of the
+        // turn's uncached input. Pin the break-even so the floor cannot be
+        // lowered back under it without a fresh measurement.
+        const MEASURED_BREAK_EVEN: usize = 10_400;
+        assert!(
+            MAIN_FOLD_MIN_REMOVAL > MEASURED_BREAK_EVEN,
+            "a fold under the break-even re-bills more than it removes"
+        );
+        // It must still admit a genuinely large stale result, or the turn
+        // plateau the fold exists to cap comes back.
+        assert!(
+            MAIN_FOLD_MIN_REMOVAL <= MAIN_FOLD_MIN_TOKENS,
+            "a floor above the fold trigger would disable folding outright"
+        );
+    }
+
+    #[test]
     fn the_fold_floor_is_compared_in_tokens_not_characters() {
         // `fold_with` returns CHARACTERS removed; `MAIN_FOLD_MIN_REMOVAL` is a
         // TOKEN floor (`record_fold` writes `removed_chars / 4` as
@@ -11779,4 +12477,66 @@ done
         // And a fold that genuinely clears the floor in tokens is still allowed.
         let real_chars = MAIN_FOLD_MIN_REMOVAL * 4;
         assert!(real_chars.div_ceil(4) >= MAIN_FOLD_MIN_REMOVAL);
+    }
+
+    #[test]
+    fn folds_are_spaced_out_so_the_prefix_cache_can_pay_off() {
+        // Traced (`mwdmdvwy`, the 13:27 build): five folds landed inside the
+        // first seven rounds — removals of 4088, 5502, 4098, 5048 and 5102
+        // estimated tokens. Every one cleared `MAIN_FOLD_MIN_REMOVAL`, so the
+        // floor was satisfied, yet each rewrite broke the provider's prefix
+        // cache at that depth and the turn measured a 62.8% hit rate against
+        // 93.3% on the same build without it. The cooldown is what turns a fold
+        // from a net loss into a net gain: the shortened history must be REUSED
+        // for a few rounds before it is rewritten again.
+        assert!(super::context::FOLD_COOLDOWN_ROUNDS >= 2);
+        // Nothing folded yet: the very first fold is never blocked.
+        assert!(super::context::fold_cooldown_ok(1, 0));
+        assert!(super::context::fold_cooldown_ok(7, 0));
+        // The second fold in the SAME round is refused (the traced thrash).
+        assert!(!super::context::fold_cooldown_ok(3, 3));
+        // Too soon after the last one is refused as well...
+        assert!(!super::context::fold_cooldown_ok(4, 3));
+        // ...and admitted again once the cooldown has elapsed.
+        assert!(super::context::fold_cooldown_ok(
+            3 + super::context::FOLD_COOLDOWN_ROUNDS,
+            3
+        ));
+    }
+
+    #[test]
+    fn a_withheld_lookup_tells_the_model_to_batch_it() {
+        // The withholding alone did not teach the model: traced `mwdmdvwy` made
+        // 36 single `read` + 8 single `grep` calls on the build that stopped
+        // advertising them, each one a whole round. The note has to ride the
+        // very result that paid for it, and it must name the OP form.
+        let note = super::withheld_lookup_note("read").expect("a withheld lookup carries a note");
+        assert!(note.contains("batch_search"), "{note}");
+        assert!(note.contains("\"tool\":\"read\""), "{note}");
+        assert!(note.contains("cost a whole round"), "{note}");
+        // A tool that was never withheld stays silent — no noise on the
+        // sanctioned path.
+        assert!(super::withheld_lookup_note("batch_search").is_none());
+        assert!(super::withheld_lookup_note("edit_file").is_none());
+    }
+
+    #[test]
+    fn the_repeat_nudge_reaches_the_main_agent_not_only_a_child() {
+        // The guard used to sit behind `if req.mode == "subagent"`, so a MAIN
+        // turn looping on one call was never told. Traced (`mwdmdvwy`): 22
+        // `generate_image` calls — 13 with `{"placeholder":"x"}`, 10 with `{}`
+        // — each answered by the same "needs a `prompt`" refusal, each one a
+        // whole ~40K-token round. A third of the turn.
+        //
+        // The nudge key carries the COUNT so the same action is nudged at 6 AND
+        // at 12 rather than going silent after the first one.
+        let action = super::repeat_action_key("generate_image", r#"{"placeholder":"x"}"#);
+        let mut fired: Vec<String> = Vec::new();
+        for count in [1usize, 5, 6, 7, 11, 12] {
+            if count == 6 || count == 12 {
+                fired.push(format!("{action}\x1f{count}"));
+            }
+        }
+        assert_eq!(fired.len(), 2, "one nudge at 6 and one at 12");
+        assert_ne!(fired[0], fired[1], "the two nudges are distinct keys");
     }

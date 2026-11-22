@@ -118,7 +118,7 @@ pub fn has_header(headers: &[(String, String)], name: &str) -> bool {
 }
 
 
-mod client;
+pub(crate) mod client;
 mod complete;
 mod request;
 mod stream;

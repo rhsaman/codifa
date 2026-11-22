@@ -237,6 +237,22 @@ export function SocialPanel() {
   const connected = Boolean(status?.running)
   const enabledCount = bots.filter((b) => b.enabled).length
   const masterOn = social.enabled !== false
+  // The support context auto-compact budget (tokens). Buffered locally and
+  // persisted on blur/Enter: persist() rewrites settings.json per call and a
+  // keystroke each is far too chatty.
+  const compactStored = social.compactAtTokens
+  const [compactDraft, setCompactDraft] = useState<string | null>(null)
+  const compactValue = compactDraft ?? (compactStored === undefined ? '' : String(compactStored))
+  const persistCompact = (raw: string) => {
+    const n = Number.parseInt(raw.trim(), 10)
+    if (Number.isFinite(n) && n >= 1000) {
+      setSocial({ compactAtTokens: n })
+    } else if (raw.trim() === '') {
+      // Back to the backend default: omit the key entirely.
+      setSocial({ compactAtTokens: undefined })
+    }
+    setCompactDraft(null)
+  }
 
   // Each business tells its own state, like a personal bot does.
   const stateOf = (b: SocialBotEntry): 'off' | 'idle' | 'live' =>
@@ -312,6 +328,33 @@ export function SocialPanel() {
               />
               <span className="plugin-switch-track" />
             </label>
+          </div>
+        </div>
+
+        <div className="settings-row">
+          <div className="settings-row-label">
+            <div className="settings-row-title">Support context auto-compact</div>
+            <div className="settings-row-desc">
+              When a support conversation passes this many tokens, its OLDER turns fold into a
+              short digest and only the recent tail rides to the model — the customer transcript
+              itself stays untouched. Default: 20000 (leave empty for the default). Applies from
+              the next message.
+            </div>
+          </div>
+          <div className="settings-row-control">
+            <input
+              value={compactValue}
+              onChange={(e) => setCompactDraft(e.target.value)}
+              onBlur={(e) => persistCompact(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+              }}
+              placeholder="20000"
+              inputMode="numeric"
+              dir="ltr"
+              style={{ width: 110, textAlign: 'right' }}
+              aria-label="Support context auto-compact budget in tokens"
+            />
           </div>
         </div>
 

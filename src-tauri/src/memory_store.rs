@@ -102,6 +102,21 @@ pub fn resolve_customer(r:&Path,b:&str,platform:&str,platform_id:&str,phone:&str
         Ok(customer)
     })
 }
+/// The phone a channel account already shared, read back through the
+/// customers index: a RETURNING customer landing on a fresh thread (the old
+/// one deleted, or a second channel) must never re-do the share-contact
+/// dance — the gate stamps the thread from here and lets them talk.
+pub fn known_customer_phone(r:&Path,b:&str,platform:&str,platform_id:&str)->Option<String>{
+    crate::db::with_conn(r,|c|{
+        Ok(c.query_row(
+            "SELECT cu.phone FROM customer_channels ch JOIN customers cu ON cu.id=ch.customer_id \
+             WHERE ch.business_id=?1 AND ch.platform=?2 AND ch.platform_id=?3 AND cu.phone<>''",
+            params![b,platform,platform_id],
+            |x|x.get(0),
+        ).ok())
+    }).ok().flatten()
+}
+
 pub fn add(r:&Path,content:&str,kind:&str,s:&Scope,source:&str)->Result<Value,String>{
     let text=trim_content(content); if text.is_empty(){return Ok(json!({"ok":false,"saved":false,"reason":"empty"}))}
     let (scope,b,o)=s.parts();let mid=id();let ts=now();
@@ -209,13 +224,22 @@ pub fn thread_workspace(chat_id:&str)->String{format!("soc::{chat_id}")}
 /// customer thread's private notes belong to the CUSTOMER that thread spoke
 /// for; the notes an owner answer left behind when no customer was resolved
 /// are keyed by the thread itself. Both go with the thread.
+/// The customer a support thread's private memory belongs to.
+///
+/// The PHONE identity (`customerRef`, the resolved `customers.id`) wins over the
+/// raw platform id: the platform id changes when the same person writes from the
+/// other channel, and a memory keyed on it would be orphaned by that switch.
+pub fn customer_key(soc:&serde_json::Map<String,Value>)->Option<String>{
+    let pick=|k:&str|soc.get(k).map(|v|v.as_i64().map(|n|n.to_string()).or_else(||v.as_str().map(str::to_owned)).unwrap_or_default()).filter(|v|!v.is_empty());
+    pick("customerRef").or_else(||pick("customerId"))
+}
 pub fn forget_chat(r:&Path,chat_id:&str)->Result<(),String>{
     // The thread's own key first — it exists even when the row is already gone.
     let _=forget_workspace(r,&thread_workspace(chat_id))?;
     let Some(body)=crate::db::chat_body(r,chat_id,None,None).ok().flatten() else{return Ok(())};
     let soc=body.get("social");
     let bot=soc.and_then(|s|s.get("botId")).and_then(Value::as_str).unwrap_or_default();
-    let customer=soc.and_then(|s|s.get("customerId")).map(|v|v.as_i64().map(|n|n.to_string()).or_else(||v.as_str().map(str::to_owned)).unwrap_or_default()).unwrap_or_default();
+    let customer=soc.and_then(Value::as_object).and_then(customer_key).unwrap_or_default();
     if bot.is_empty()||customer.is_empty(){return Ok(())}
     if let Some(business)=business_for_bot(r,bot)?{let _=forget_customer(r,&business,&customer)?;}
     Ok(())
@@ -257,6 +281,16 @@ pub fn unbind_bot(r:&Path,bot:&str)->Result<Option<String>,String>{
 /// bot's shared scope (`soc::bot::<id>`) becomes that business's knowledge;
 /// every other row becomes a private note of its old project key. The file is
 /// renamed afterwards, so a second boot cannot import it twice.
+/// The old file stored "Q: …\nA: …" pairs. Only the answer half is business
+/// knowledge — the customer's question never is. A note with no answer half is
+/// taken whole, so nothing is lost silently.
+fn legacy_answer(text:&str)->String{
+    let lines:Vec<&str>=text.lines().collect();
+    match lines.iter().position(|l|l.trim_start().starts_with("A:")){
+        Some(at)=>lines[at..].join("\n").trim().trim_start_matches("A:").trim().to_string(),
+        None=>text.trim().to_string(),
+    }
+}
 pub fn migrate_legacy(r:&Path,legacy:&Path)->Result<usize,String>{
     if !legacy.is_file(){return Ok(0)}
     let text=std::fs::read_to_string(legacy).map_err(|e|format!("legacy memory unreadable: {e}"))?;
@@ -273,7 +307,12 @@ pub fn migrate_legacy(r:&Path,legacy:&Path)->Result<usize,String>{
             let business=format!("business:{bot}");
             if ensure_business(r,&business,&business).is_err(){continue}
             let _=bind_bot(r,&business,bot);
-            if save_knowledge(r,&business,"fact",&content,"migrated").is_ok(){moved+=1}
+            // The customer's QUESTION is never business knowledge, and a note
+            // that still names one customer is not either: it stays in the
+            // renamed file instead of leaking into the shared base.
+            let text=legacy_answer(&content);
+            if text.is_empty()||answer_has_customer_data(&text,"","","",None){continue}
+            if save_knowledge(r,&business,"fact",&text,"migrated").is_ok(){moved+=1}
         }else if !project.is_empty(){
             let mid=id_for_legacy(&content);
             let inserted=crate::db::with_conn(r,|c|Ok(c.execute("INSERT OR IGNORE INTO memories(id,scope,owner_id,memory_type,content,source,created_at,updated_at) VALUES(?1,'workspace',?2,?3,?4,?5,?6,?6)",params![mid,project,kind,content,source,now()])?));

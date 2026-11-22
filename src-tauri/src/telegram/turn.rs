@@ -65,7 +65,13 @@ pub(crate) enum TurnProfile {
     Personal,
     /// Customer support: chat-only. No tools but the agent's own memory, no
     /// gates (headless, banner suppressed), the business's system prompt.
-    Support { system_prompt: String },
+    Support {
+        system_prompt: String,
+        /// Whether this really IS a customer. The owner's own linked account
+        /// reaches this same profile (its own bot), and hiding the machine
+        /// surface from them leaves an assistant that cannot look anything up.
+        chat_only: bool,
+    },
 }
 
 /// Everything a bot turn needs besides settings — one struct so the personal
@@ -313,9 +319,6 @@ pub(crate) fn assemble_candidates(
 
     let build = |kind: &str, model: &str, base: &str, keys: &[String], pid: &str| {
         crate::agent::AgentRequest {
-            // The Telegram turn relays through its own path, never through the
-            // support-chat delivery flag.
-            social_reply_customer: false,
             provider: kind.to_string(),
             provider_id: pid.to_string(),
             model: model.to_string(),
@@ -337,7 +340,7 @@ pub(crate) fn assemble_candidates(
             // business's own (turn.rs uses it verbatim when non-empty).
             system_prompt: match profile {
                 TurnProfile::Personal => String::new(),
-                TurnProfile::Support { system_prompt } => system_prompt.clone(),
+                TurnProfile::Support { system_prompt, .. } => system_prompt.clone(),
             },
             system_suffix: String::new(),
             skills: match profile {
@@ -369,6 +372,9 @@ pub(crate) fn assemble_candidates(
             // Never pre-approved: personal gates must reach the Telegram card,
             // support turns carry no tools that could open one.
             allow_confirm_chat: false,
+            // Media generation always asks: a personal chat turn shows the card
+            // on the Telegram side like any other gate.
+            allow_media_chat: false,
             allow_ssh_hosts: Vec::new(),
             allow_browser,
             allow_create: false,
@@ -457,13 +463,16 @@ pub(crate) fn assemble_candidates(
                 TurnProfile::Personal => None,
                 // Chat-only: files, terminal and web stay unreachable — but
                 // the agent's own memory (per-customer notes) stays open.
-                TurnProfile::Support { .. } => Some(crate::agent::ToolCaps {
+                // The owner's own thread is not a customer boundary, so it
+                // keeps the ordinary surface.
+                TurnProfile::Support { chat_only: true, .. } => Some(crate::agent::ToolCaps {
                     read_files: false,
                     write_files: false,
                     run_terminal: false,
                     web: false,
                     memory: true,
                 }),
+                TurnProfile::Support { chat_only: false, .. } => None,
             },
             // Personal: NOT headless — the whole point is answerable gates.
             // Support: headless (a customer cannot answer a gate), but the
@@ -473,7 +482,13 @@ pub(crate) fn assemble_candidates(
                 TurnProfile::Personal => None,
                 TurnProfile::Support { .. } => Some(false),
             },
-            chat_only: matches!(profile, TurnProfile::Support { .. }),
+            chat_only: match profile {
+                TurnProfile::Personal => false,
+                TurnProfile::Support { chat_only, .. } => *chat_only,
+            },
+            // A Telegram customer turn is addressed TO the customer: the answer
+            // is always relayed, so a bot or WhatsApp turn is never private.
+            private_mode: false,
         }
     };
 
@@ -678,9 +693,35 @@ mod tests {
             &ctx,
             &TurnProfile::Support {
                 system_prompt: "SHOP PROMPT".into(),
+                chat_only: true,
             },
         )
         .unwrap();
+        // A CUSTOMER turn stays inside the chat-only whitelist: no files, no
+        // terminal, no customer search. `chat_only` is what run_turn reads to
+        // install that whitelist, so this flag IS the boundary.
+        assert!(cands[0].chat_only, "a customer keeps the chat-only whitelist");
+        assert!(cands[0].cap.is_some(), "and the machine surface stays capped");
+
+        // The OWNER's own linked account is NOT a customer: it must be able to
+        // look the business's customers up, or it answers "no customers" while
+        // the DB holds their threads.
+        let owner = assemble_candidates(
+            &ctx,
+            &TurnProfile::Support {
+                system_prompt: "SHOP PROMPT".into(),
+                chat_only: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            !owner[0].chat_only,
+            "the owner's own thread keeps the full tool surface"
+        );
+        assert!(
+            owner[0].cap.is_none(),
+            "no customer caps on the owner's own thread"
+        );
         let c = &cands[0];
         assert_eq!(c.system_prompt, "SHOP PROMPT", "the business prompt verbatim");
         assert!(c.headless, "nobody can answer a gate");

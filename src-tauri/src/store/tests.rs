@@ -242,3 +242,163 @@
         let doc_rows = vec![serde_json::json!({"title": "no id", "updatedAt": 4.0})];
         assert!(pick_migration_v3(doc_rows, vec![]).is_empty());
     }
+
+    /// A write whose load could not decrypt hands tokens back as `""`; that
+    /// blank must never overwrite the stored ciphertext, or the bot goes silent
+    /// for good (the personal-bot token loss).
+    #[test]
+    fn blank_secret_keeps_the_stored_ciphertext() {
+        let stored = serde_json::json!({"enabled": true, "token": "enc:v1:kept", "botUsername": "shop_bot"});
+        let mut incoming = serde_json::json!({"enabled": false, "token": "", "botUsername": ""});
+        keep_stored_blank_secrets(&mut incoming, &stored);
+        assert_eq!(incoming["token"], "enc:v1:kept");
+        // An incoming blank is preserved when there is no stored ciphertext;
+        // a newly-configured secret can still be explicitly empty.
+        let mut fresh = serde_json::json!({"token": ""});
+        keep_stored_blank_secrets(&mut fresh, &serde_json::json!({}));
+        assert_eq!(fresh["token"], "");
+        // A blank non-secret is a real value: the field is clearable.
+        assert_eq!(incoming["botUsername"], "");
+        // Every other incoming field still wins.
+        assert_eq!(incoming["enabled"], false);
+    }
+
+    #[test]
+    fn individual_telegram_setting_keeps_stored_ciphertext_when_incoming_token_is_blank() {
+        let mut settings = serde_json::Map::from_iter([(
+            "telegram".to_string(),
+            serde_json::json!({"enabled": true, "token": "enc:v1:kept"}),
+        )]);
+
+        set_machine_setting(
+            &mut settings,
+            "telegram".to_string(),
+            serde_json::json!({"enabled": true, "token": ""}),
+        );
+
+        assert_eq!(settings["telegram"]["token"], "enc:v1:kept");
+    }
+
+    /// The bot rows nest their tokens (`bots[].token`), so the guard has to walk
+    /// arrays by `id` — a blank token on a row must not erase that row's secret,
+    /// while a row the payload omits stays deleted.
+    #[test]
+    fn blank_secret_walks_bot_rows_by_id() {
+        let stored = serde_json::json!({
+            "enabled": true,
+            "bots": [
+                {"id": "main", "token": "enc:v1:main"},
+                {"id": "shop", "token": "enc:v1:shop"},
+            ],
+        });
+        let mut incoming = serde_json::json!({
+            "enabled": true,
+            "bots": [{"id": "shop", "token": ""}],
+        });
+        keep_stored_blank_secrets(&mut incoming, &stored);
+        let bots = incoming["bots"].as_array().unwrap();
+        assert_eq!(bots.len(), 1, "a dropped row is a deliberate delete");
+        assert_eq!(bots[0]["id"], "shop");
+        assert_eq!(bots[0]["token"], "enc:v1:shop");
+    }
+
+    /// A token the owner actually typed (non-blank) always wins, and a stored
+    /// blank never resurrects over it.
+    #[test]
+    fn non_blank_secret_always_wins() {
+        let stored = serde_json::json!({"token": "enc:v1:old"});
+        let mut incoming = serde_json::json!({"token": "123:NEW"});
+        keep_stored_blank_secrets(&mut incoming, &stored);
+        assert_eq!(incoming["token"], "123:NEW");
+
+        // Nothing stored to fall back on: the blank stays blank rather than
+        // inventing a value.
+        let mut incoming = serde_json::json!({"token": ""});
+        keep_stored_blank_secrets(&mut incoming, &serde_json::json!({}));
+        assert_eq!(incoming["token"], "");
+    }
+
+    /// The incident behind this test: the Bot panel saves the whole
+    /// `telegram` block from its own state (no proxy field of its own), and
+    /// that save wiped `telegram.proxy` — every bot silently fell back onto
+    /// the dead direct path while the log flipped `socks5… -> direct`. A
+    /// snapshot that does not MENTION the proxy must preserve the stored one;
+    /// an explicit `"proxy": ""` still means direct.
+    #[test]
+    fn a_settings_write_without_proxy_keeps_the_stored_bot_proxy() {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "telegram".to_string(),
+            serde_json::json!({ "enabled": true, "proxy": "socks5://127.0.0.1:1080" }),
+        );
+
+        // A Bot-panel save: the block carries NO proxy key at all.
+        set_machine_setting(
+            &mut map,
+            "telegram".into(),
+            serde_json::json!({ "enabled": true, "bots": [] }),
+        );
+        assert_eq!(
+            map["telegram"]["proxy"],
+            "socks5://127.0.0.1:1080",
+            "an absent proxy key must preserve the stored proxy"
+        );
+
+        // An explicit empty string is a deliberate DIRECT choice.
+        set_machine_setting(
+            &mut map,
+            "telegram".into(),
+            serde_json::json!({ "enabled": true, "proxy": "" }),
+        );
+        assert_eq!(map["telegram"]["proxy"], "", "explicit empty = direct");
+    }
+
+    /// THE INCIDENT, twice: adding a Bale bot saved a bots list that carried
+    /// no Telegram entry, and the Telegram bot vanished from settings — the
+    /// poller died with it. The bots list rides a UNION now: stored bots the
+    /// snapshot does not mention survive, and only an explicit tombstone
+    /// (`deletedBots`, written by the Remove button) deletes for real.
+    #[test]
+    fn a_partial_bots_snapshot_never_deletes_the_other_platform() {
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "telegram".into(),
+            serde_json::json!({ "enabled": true, "bots": [
+                { "id": "bot-tg", "platform": "telegram", "username": "codifa_bot",
+                  "token": "enc:tg", "enabled": true },
+                { "id": "bot-bale", "platform": "bale", "username": "karinoai_bot",
+                  "token": "enc:bale", "enabled": true, "proxy": "" }
+            ] }),
+        );
+
+        // The Bale-era snapshot: the Telegram entry is MISSING from it.
+        set_machine_setting(
+            &mut map,
+            "telegram".into(),
+            serde_json::json!({ "enabled": true, "bots": [
+                { "id": "bot-bale", "platform": "bale", "username": "karinoai_bot",
+                  "token": "enc:bale", "enabled": true, "proxy": "" }
+            ] }),
+        );
+        let bots = map["telegram"]["bots"].as_array().unwrap();
+        assert_eq!(bots.len(), 2, "the union resurrects the missing platform");
+        assert!(
+            bots.iter().any(|b| b["platform"] == "telegram"),
+            "the Telegram bot must survive a Bale-only snapshot"
+        );
+
+        // An EXPLICIT tombstone (the Remove button) deletes for real.
+        set_machine_setting(
+            &mut map,
+            "telegram".into(),
+            serde_json::json!({ "enabled": true,
+                "deletedBots": ["telegram:codifa_bot"],
+                "bots": [
+                    { "id": "bot-bale", "platform": "bale", "username": "karinoai_bot",
+                      "token": "enc:bale", "enabled": true, "proxy": "" }
+                ] }),
+        );
+        let bots = map["telegram"]["bots"].as_array().unwrap();
+        assert_eq!(bots.len(), 1, "the tombstoned bot stays deleted");
+        assert!(bots.iter().all(|b| b["platform"] == "bale"));
+    }

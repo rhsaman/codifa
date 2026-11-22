@@ -199,7 +199,7 @@ pub(super) const READ_BLOCK_MIN: usize = 1_200;
 
 /// Default window of a `read` that names no offset/limit: ALL remaining lines.
 /// The result budget is the real bound — `numbered_window_capped_of` cuts at
-/// `MODEL_RESULT_CAP` and states the exact resume offset, so no arbitrary
+/// the turn's window-derived budget and states the exact resume offset, so no arbitrary
 /// 400-line ceiling hides the rest of a file the user asked to read.
 pub(crate) const DEFAULT_READ_OFFSET: usize = 1;
 pub(crate) const DEFAULT_READ_LIMIT: usize = usize::MAX;
@@ -336,7 +336,8 @@ pub(super) fn merge_read_targets(targets: Vec<(String, usize, usize, bool)>) -> 
 
 /// `read_window_block` with a char budget for THIS block.
 ///
-/// The turn loop caps every tool result at `agent::MODEL_RESULT_CAP` before it
+/// The turn loop caps every tool result at the turn's window-derived budget
+/// (`agent::result_cap_for_window`) before it
 /// reaches the model, and that cap is a flat TAIL cut. A batched `read` merges
 /// several windows into one string, so any batch of 4+ windows silently lost
 /// its last windows: traced on the real corpus, 4 of the 5 capped reads were

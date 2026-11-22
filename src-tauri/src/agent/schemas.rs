@@ -7,6 +7,43 @@ use super::*;
 /// a narrow question from costing either a shell detour or a full `explore`
 /// delegation. DISCOVERY stays delegated: `glob` is withheld (see
 /// `retain_allowed_tools` and `denied_by_caps`).
+/// The lookup tools that are NEVER advertised on their own: every one of them
+/// rides the `batch_search` executor as an op instead.
+///
+/// MEASURED (`mvxsy14e`, `mwl4lh0m`, `mwjqvq59`): of ~427 model rounds, the
+/// majority were a SINGLE-call exploration step, and each one re-sends the whole
+/// conversation (~7.7K uncached tokens early, tens of thousands late). The
+/// lookups themselves were cheap — the ROUND was the price, and ~7.9K steps
+/// around `read`/`grep` were serial calls that could have shared one. A capped
+/// result made it worse: 23 of 23 cut results forced a follow-up round, and
+/// those rounds alone were 11-17% of every uncached token spent. So the
+/// single-call form is withheld: `batch_search` is the only door, and the same
+/// lookups land in ONE round instead of five.
+///
+/// The dispatch arms stay (`read`, `grep`, … still RUN as ops). Only the
+/// advertised schema goes away, which is what a model can actually pick.
+pub(super) const BATCH_ONLY_LOOKUPS: [&str; 9] = [
+    "read",
+    "grep",
+    "glob",
+    "find_symbol",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_symbols",
+    "lsp_diagnostics",
+];
+
+/// Withhold every [`BATCH_ONLY_LOOKUPS`] schema from an advertised set.
+pub(super) fn retain_batch_only_lookups(schemas: &mut Vec<Value>) {
+    schemas.retain(|s| {
+        s["function"]["name"]
+            .as_str()
+            .map(|n| !BATCH_ONLY_LOOKUPS.contains(&n))
+            .unwrap_or(true)
+    });
+}
+
 pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value> {
     // Per-tool schemas: the model only sees the args each tool actually
     // accepts — a shared all-fields block made it emit empty filler
@@ -67,7 +104,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             // The schema is where the model learns the DIVISION OF LABOUR: the
             // backend refuses a shell read/search (MEASURED: the model reached
             // for `cat`/`sed -n` whenever the tool list did not say so).
-            "Run shell command(s) in the workspace with a timeout. For terminal-only work: system-level measures (du, df, ps, lsof, env), builds, tests, git, and paths outside the workspace (a shell find/ls there is fine when a glob/grant does not cover it — inside the workspace file discovery is `glob`). It does NOT read workspace files and does NOT locate files — those are `read` and `grep`/`glob`/`find_symbol`. It is NOT a web reader: a page's TEXT is `fetch_url` (urls:[…] takes SEVERAL pages in ONE call) — curl only downloads (-o), probes (-I) and API/authenticated calls (-H/-d/-X); a curl that dumps a page's text is refused. For a long-running process (dev server, watcher) set background=true: detached, output to a log, returns at once — never mute curl/wget (-s/-q hides progress). SEVERAL commands: pass `commands` — they run IN ORDER in this ONE call (one result block each); never spend one round-trip per inspection.",
+            "Run shell command(s) in the workspace with a timeout. For terminal-only work: system-level measures (du, df, ps, lsof, env), builds, tests, git, and paths outside the workspace (a shell find/ls there is fine when a glob/grant does not cover it — inside the workspace file discovery is `glob`). It does NOT read workspace files and does NOT locate files — those are `batch_search` ops (`read`, `grep`, `glob`, `find_symbol`). It is NOT a web reader: a page's TEXT is `fetch_url` (urls:[…] takes SEVERAL pages in ONE call) — curl only downloads (-o), probes (-I) and API/authenticated calls (-H/-d/-X); a curl that dumps a page's text is refused. For a long-running process (dev server, watcher) set background=true: detached, output to a log, returns at once — never mute curl/wget (-s/-q hides progress). SEVERAL commands: pass `commands` — they run IN ORDER in this ONE call (one result block each); never spend one round-trip per inspection.",
             json!({
                 "command": {"type": "string"},
                 "commands": {"type": "array", "items": {"type": "string"}, "description": "Several commands run IN ORDER in this ONE call — one result block per command. Batch every independent inspection here instead of one call each."},
@@ -188,7 +225,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "batch_search",
-            "SEARCH composer — run SEVERAL read-only lookups IN ORDER in this ONE call, a whole search phase in one round-trip: ops=[{\"tool\": \"grep\", \"args\": {...}}, {\"tool\": \"read\", ...}, {\"tool\": \"find_symbol\", ...}, {\"tool\": \"run_terminal\", ...}]. Batchable: read, grep, glob, find_symbol, the lsp_* lookups, run_terminal (read-only commands), update_plan, current_time, system_stats (max 10). WRITES ARE NOT BATCH OPS: `edit_file` and `write_file` are refused here — they carry their whole family in ONE call of their own (files:[{path, content}], edits:[{path, old_string, new_string, replace_all}]) so the snapshot, the diff and the out-of-workspace permit still happen. Plan the WHOLE search phase here; a wave that needs a result you do not have yet waits for your next round.",
+            "SEARCH composer — run SEVERAL read-only lookups IN ORDER in this ONE call, a whole search phase in one round-trip: ops=[{\"tool\": \"grep\", \"args\": {...}}, {\"tool\": \"read\", ...}, {\"tool\": \"find_symbol\", ...}, {\"tool\": \"run_terminal\", ...}]. Batchable: read, grep, glob, find_symbol, the lsp_* lookups, run_terminal (read-only commands), update_plan, current_time, system_stats (max 10). WRITES ARE NOT BATCH OPS — `edit_file` and `write_file` are refused here. Plan the WHOLE search phase here; a wave that needs a result you do not have yet waits for your next round.",
             json!({
                 "ops": {
                     "type": "array",
@@ -436,7 +473,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         .chain(lsp_position_schemas())
         .chain(extra.drain(..))
         .collect();
-    let out: Vec<Value> = schemas
+    let mut out: Vec<Value> = schemas
         .iter()
         // `plugin` is the ONE authoring door: skills and connectors are created
         // inside a bundle through `plugin action=create/update`, never through a
@@ -470,6 +507,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
     // still read at the call site in `turn.rs`, and dropping it here would make
     // that difference invisible to the next reader.
     let _ = allow_create;
+    retain_batch_only_lookups(&mut out);
     out
 }
 
@@ -519,6 +557,28 @@ An unattended run cannot create, edit, toggle or delete one.",
 /// ordered fallbacks); a tool-supplied override would let it silently pick
 /// other providers' models and spend the user's credit elsewhere. Model
 /// choice is a USER setting, never an agent lever.
+/// Advertise a media GENERATOR only when its provider slot can actually answer.
+///
+/// The media schemas used to be appended on every desktop turn. An unconfigured
+/// slot then answered "not configured" to every call, but the schema itself still
+/// read as an available option — and a weak model with nothing image-related to
+/// do reached for it anyway. Traced (`mwdmdvwy`, the 13:27 build): a turn about a
+/// local model sidecar spent 22 of its 62 rounds inside `generate_image`, each
+/// one a whole round re-sending the conversation. A generator that cannot run is
+/// not an option, so it is not advertised.
+///
+/// `edit_image`/`edit_video` stay: they are local ffmpeg work, need no provider,
+/// and refusing them would take away a tool that does work here.
+pub(super) fn retain_ready_media(schemas: &mut Vec<Value>, image_ready: bool, video_ready: bool) {
+    schemas.retain(|s| {
+        match s["function"]["name"].as_str().unwrap_or_default() {
+            "generate_image" => image_ready,
+            "generate_video" => video_ready,
+            _ => true,
+        }
+    });
+}
+
 pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Vec<Value> {
     let img = if image_default.trim().is_empty() {
         "(no default — the tool errors until one is set in Settings)"
@@ -546,7 +606,7 @@ pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Ve
                     "prompt": {"type": "string", "description": "What the image shows — be concrete (subject, style, lighting)"},
                     "size": {"type": "string", "description": "Optional WxH like 1024x1024; omit to let the provider default"},
                     "output": {"type": "string", "description": "Optional workspace-relative save path; default media/<stamp>.png"}
-                })},
+                }), "required": ["prompt"]},
             },
         }),
         json!({
@@ -591,7 +651,7 @@ pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Ve
                     "seconds": {"type": "integer", "description": "Clip length in seconds (providers cap it, often 4-12)"},
                     "size": {"type": "string", "description": "Optional WxH or aspect like 1280x720"},
                     "output": {"type": "string", "description": "Optional save path; default media/clip-<stamp>.mp4"}
-                })},
+                }), "required": ["prompt"]},
             },
         }),
         json!({
@@ -1506,6 +1566,7 @@ pub(super) fn research_schemas() -> Vec<Value> {
     {
         out.push(schema);
     }
+    retain_batch_only_lookups(&mut out);
     out
 }
 

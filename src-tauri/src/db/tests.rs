@@ -34,6 +34,38 @@ fn msgs(pairs: &[(&str, &str)]) -> Value {
     )
 }
 
+/// A FULL-BODY snapshot must not erase `extra` keys it does not carry.
+///
+/// `upsert_chat`'s UPDATE used to assign `extra = excluded.extra` — a wholesale
+/// replace — while `update_chat_meta` and `patch_chat` MERGE. A support thread's
+/// `social` block rides that column, reply MODE included, so any full-body write
+/// whose snapshot omitted the block silently wiped the owner's Auto/Manual flips:
+/// the row fell back to its old value while the app showed the new one, and the
+/// support bot then handled the owner's next message with the wrong mode (Manual
+/// relays their text VERBATIM to the customer).
+#[test]
+fn full_body_upsert_keeps_extra_keys_it_does_not_carry() {
+    let root = scratch("full-extra");
+    let uid = default_user_id(&root).unwrap();
+    let mut first = body("c", 1.0, msgs(&[("user", "hi")]));
+    first["social"] = serde_json::json!({"botId": "sb-1", "mode": "manual"});
+    upsert_chat(&root, &first, &uid).unwrap();
+    // A newer FULL transcript whose snapshot carries no `social` at all.
+    let second = body("c", 5.0, msgs(&[("user", "hi"), ("assistant", "hello")]));
+    assert!(upsert_chat(&root, &second, &uid).unwrap());
+    let full = chat_body(&root, "c", None, None).unwrap().unwrap();
+    assert_eq!(
+        full["messages"].as_array().unwrap().len(),
+        2,
+        "a full body still replaces the transcript",
+    );
+    assert_eq!(
+        full["social"]["mode"], "manual",
+        "a snapshot without `social` must not erase the stored reply mode",
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// `default_user_id` seeds exactly one user and stays stable across calls.
 #[test]
 fn default_user_is_created_once() {
@@ -200,6 +232,11 @@ fn message_meta_round_trips() {
     assert_eq!(back[0]["compacted"], serde_json::json!(true));
     assert_eq!(back[0]["toolCalls"][0]["n"], serde_json::json!(1));
     assert_eq!(back[0]["createdAt"], serde_json::json!(5.0));
+
+    let private_meta = serde_json::json!({"privateMode": true});
+    append_message(&root, "c", "user", "internal question", Some(&private_meta)).unwrap();
+    let appended = read_messages(&root, "c", None).unwrap();
+    assert_eq!(appended[1]["privateMode"], serde_json::json!(true));
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -23,6 +23,11 @@ export const api = {
   selectFolder: () => window.coder.selectFolder(),
   saveMediaAs: (path: string, defaultName?: string, dataUrl?: string) =>
     window.coder.saveMediaAs?.(path, defaultName, dataUrl) ?? null,
+  /** True only when the bridge really carries the native save dialog (the
+   *  desktop shell). Web mode has none, and a stub answering `null` is
+   *  indistinguishable from "user cancelled" — so `downloadMedia` asks this
+   *  instead of testing `api.saveMediaAs`, which is always a function. */
+  hasNativeSaveMediaAs: (): boolean => Boolean(window.coder.saveMediaAs),
   selectFile: (startDir?: string) => window.coder.selectFile(startDir),
   importFile: (absPath: string): Promise<string | null> => window.coder.importFile(absPath),
   fsList: (root: string, rel: string): Promise<FileEntry[]> => window.coder.fsList(root, rel),
@@ -70,9 +75,19 @@ export const api = {
     window.coder.setCurrentUser?.(userId, pin) ?? Promise.resolve(true),
   storeGet: <T>(key: string): Promise<T | null> => window.coder.storeGet<T>(key),
   storeSet: (key: string, value: unknown): Promise<boolean> => window.coder.storeSet(key, value),
+  /** Set ONE support thread's reply mode straight on its row — see
+   *  `setChatSocialMode` in store.ts for why this must not ride `persist()`. */
+  socialSetThreadMode: (chatId: string, mode: 'auto' | 'manual'): Promise<boolean> =>
+    window.coder.socialSetThreadMode?.(chatId, mode) ?? Promise.resolve(false),
+  /** ASK-CARD answer: the owner's reply to an escalated question, delivered
+   *  without ever typing into the customer chat's composer. */
+  socialAnswerQuestion: (chatId: string, answer: string): Promise<boolean> =>
+    window.coder.socialAnswerQuestion?.(chatId, answer) ?? Promise.resolve(false),
   chatGet: <T>(id: string, opts?: { before?: number; limit?: number }): Promise<T | null> =>
     window.coder.chatGet<T>(id, opts),
   getDataPath: (): Promise<string> => window.coder.getDataPath(),
+  defaultWorkspaceDir: (): Promise<string> =>
+    window.coder.defaultWorkspaceDir?.() ?? Promise.resolve(''),
   hasSettingsFile: (): Promise<boolean> => window.coder.hasSettingsFile(),
   moveDataPath: (p: string): Promise<string> => window.coder.moveDataPath(p),
   onSidecarChanged: (cb: () => void): (() => void) => window.coder.onSidecarChanged(cb),

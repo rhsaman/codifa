@@ -73,40 +73,128 @@ pub(super) fn header_wait_secs() -> u64 {
 /// however many providers are configured — the pool is keyed by origin.
 pub(super) static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
-/// Shared provider HTTP client (no proxy, like the sidecar). Cloning is cheap:
+/// The app-wide proxy (`settings.network.proxy` + its on/off toggle): when ON,
+/// every shared-client call — model streams, STT/TTS, web search, the bot
+/// fallback — dials through it. Deliberately SEPARATE from the bots' own
+/// `telegram.proxy`: the bot transport may detour while model traffic stays
+/// direct, or the reverse. Empty/None = direct.
+static APP_PROXY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+/// One cached client per proxy URL: rebuilding a reqwest client per call would
+/// drop the pooled sockets the same way the old per-call client did.
+static PROXIED_CLIENT: std::sync::RwLock<Option<(String, Client)>> =
+    std::sync::RwLock::new(None);
+
+/// Flip the app-wide proxy (empty/None = direct). Called at boot and on every
+/// settings write, so the toggle lands without an app restart.
+pub fn set_app_proxy(proxy: Option<String>) {
+    let proxy = proxy.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    if let Ok(mut g) = APP_PROXY.write() {
+        if *g != proxy {
+            eprintln!(
+                "[network] app proxy -> {}",
+                proxy.as_deref().unwrap_or("direct")
+            );
+            *g = proxy;
+        }
+    }
+}
+
+fn app_proxy() -> Option<String> {
+    APP_PROXY.read().ok().and_then(|g| g.clone())
+}
+
+/// Resolve the proxy settings into BOTH transports at once: the app-wide
+/// proxy (`network.proxy` gated by `network.proxyEnabled`) and the bot proxy
+/// (`telegram.proxy`, falling back to the app-wide one when unset — the
+/// platform that strangles api.telegram.org usually leaves the model
+/// gateways alone, but one switch covers both). Either block may be absent
+/// (a partial payload): that block keeps its current transport. One hook
+/// covers boot AND live settings writes.
+pub fn apply_proxy_settings(network: Option<&Value>, telegram: Option<&Value>) {
+    let url = network
+        .and_then(|n| n.get("proxy"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let enabled = network
+        .and_then(|n| n.get("proxyEnabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let app_proxy = url.filter(|_| enabled);
+    set_app_proxy(app_proxy.clone());
+    // An EXPLICIT empty bot proxy means direct (a domestic platform that must
+    // not detour through a foreign exit); an ABSENT one falls back to the
+    // app-wide proxy. The distinction is the whole per-bot override.
+    let bot_proxy = match telegram.and_then(|t| t.get("proxy")) {
+        Some(Value::String(p)) => {
+            let p = p.trim();
+            (!p.is_empty()).then(|| p.to_string())
+        }
+        _ => app_proxy.clone(),
+    };
+    crate::telegram::api::set_proxy(bot_proxy);
+}
+
+/// The shared reqwest client knobs, optionally through a proxy. reqwest bakes
+/// the proxy in at build time, so a proxied client cannot reuse the shared
+/// `no_proxy` one.
+pub fn build_shared_client(proxy: Option<&str>) -> Client {
+    let mut b = Client::builder()
+        .no_proxy()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        // TCP keepalive is NOT a deadline on the model: a slow-but-connected
+        // provider keeps answering the probes and is never cut off. It only lets
+        // the OS notice a half-open connection (VPN/proxy switch, a gateway that
+        // died without a FIN) and surface a transport error, which the retry
+        // path then handles. Without it such a socket stayed silent forever.
+        .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
+        // Hold idle sockets open between steps and turns so a follow-up
+        // call reuses the established connection instead of re-dialing.
+        // The idle cap MUST stay below the SERVER's own keep-alive
+        // window (node's http server closes idle sockets after ~5s,
+        // nginx after 75s): a reused socket the server already closed
+        // is a black hole — the request is written into the void and
+        // sits until the header budget expires. Measured on the local
+        // 9router gateway: the first turn after a pause paid a ~50s
+        // dead wait, then the retry on a fresh connection answered in
+        // 4s. Re-dialing costs ~0ms on a localhost gateway, so a short
+        // idle window keeps the reuse benefit and never hands a request
+        // a corpse. 4s sits strictly BELOW node's default
+        // keepAliveTimeout (5s) — the 9router gateway closes idle
+        // sockets there, and a socket idle 5-8s was still being reused
+        // and hung.
+        .pool_idle_timeout(std::time::Duration::from_secs(4))
+        .pool_max_idle_per_host(4);
+    if let Some(url) = proxy {
+        match reqwest::Proxy::all(url) {
+            Ok(p) => b = b.proxy(p),
+            Err(e) => eprintln!("[network] bad proxy {url:?}: {e} — dialing direct"),
+        }
+    }
+    b.build().expect("reqwest client")
+}
+
+/// Shared provider HTTP client (no proxy, like the sidecar) — or the
+/// app-wide proxied client when `network.proxy` is ON. Cloning is cheap:
 /// the handle is reference-counted and shares the pool.
 pub fn http_client() -> Client {
+    if let Some(url) = app_proxy() {
+        if let Ok(g) = PROXIED_CLIENT.read() {
+            if let Some((u, c)) = g.as_ref() {
+                if *u == url {
+                    return c.clone();
+                }
+            }
+        }
+        let client = build_shared_client(Some(&url));
+        if let Ok(mut g) = PROXIED_CLIENT.write() {
+            *g = Some((url, client.clone()));
+        }
+        return client;
+    }
     HTTP_CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .connect_timeout(std::time::Duration::from_secs(15))
-                // TCP keepalive is NOT a deadline on the model: a slow-but-connected
-                // provider keeps answering the probes and is never cut off. It only lets
-                // the OS notice a half-open connection (VPN/proxy switch, a gateway that
-                // died without a FIN) and surface a transport error, which the retry
-                // path then handles. Without it such a socket stayed silent forever.
-                .tcp_keepalive(Some(std::time::Duration::from_secs(30)))
-                // Hold idle sockets open between steps and turns so a follow-up
-                // call reuses the established connection instead of re-dialing.
-                // The idle cap MUST stay below the SERVER's own keep-alive
-                // window (node's http server closes idle sockets after ~5s,
-                // nginx after 75s): a reused socket the server already closed
-                // is a black hole — the request is written into the void and
-                // sits until the header budget expires. Measured on the local
-                // 9router gateway: the first turn after a pause paid a ~50s
-                // dead wait, then the retry on a fresh connection answered in
-                // 4s. Re-dialing costs ~0ms on a localhost gateway, so a short
-                // idle window keeps the reuse benefit and never hands a request
-                // a corpse. 4s sits strictly BELOW node's default
-                // keepAliveTimeout (5s) — the 9router gateway closes idle
-                // sockets there, and a socket idle 5-8s was still being reused
-                // and hung.
-                .pool_idle_timeout(std::time::Duration::from_secs(4))
-                .pool_max_idle_per_host(4)
-                .build()
-                .expect("reqwest client")
-        })
+        .get_or_init(|| build_shared_client(None))
         .clone()
 }
 
@@ -421,6 +509,43 @@ pub(super) fn rejects_parallel_tool_calls(status: u16, body: &str) -> bool {
 pub fn context_length_exceeded(err: &str) -> bool {
     let e = err.trim().to_ascii_lowercase();
     e.contains("context_length_exceeded") || e.contains("maximum context length")
+}
+
+/// Whether the provider refused the REQUEST BODY itself for arriving too slowly
+/// (a 408 such as "The request body arrived too slowly: under 32 KiB a second on
+/// average"), or refused it as too large (a 413).
+///
+/// This is NOT a model-side rejection and NOT a window fact: the wire was simply
+/// too big to upload inside the gateway's own receive budget. Re-sending the same
+/// body unchanged reproduces the refusal exactly — traced live, where the turn
+/// was abandoned MID-WORK: the error banner appeared, the wire was re-sent as it
+/// was, and the user got no final answer. The caller must shrink the history
+/// first, which is the same recovery [`context_length_exceeded`] asks for; the
+/// difference is that the model's window never changed, so nothing may be taught
+/// to the window store.
+///
+/// Deliberately narrow: a plain timeout ("no response within", idle stream) is a
+/// slow MODEL, where a smaller body buys nothing, and stays out.
+pub fn request_body_too_slow(err: &str) -> bool {
+    let e = err.trim().to_ascii_lowercase();
+    // The gateway giving up on RECEIVING the body has two shipped phrasings and
+    // both were traced live: "The request body arrived too slowly: under 32 KiB
+    // a second on average" (7 of the 9 slow-body refusals on the corpus) and
+    // "The request body stopped arriving" (the other 2). Only the first was
+    // matched at first, so the second still fell through to the terminal error
+    // and dropped the turn mid-work. Both carry `request body`, so the pair is
+    // matched together instead of enumerating the tail of each sentence.
+    (e.contains("request body") && (e.contains("too slow") || e.contains("stopped arriving")))
+        // 413 in its shipped wordings: Go/nginx/proxies ("Request Entity Too
+        // Large"), Express/Fastify ("request entity too large"), and the
+        // OpenAI-compatible gateways ("payload too large", "request body too
+        // large"). The SIZE word alone is not enough — "output too large" is a
+        // `max_tokens` cap, where a smaller history buys nothing and folding
+        // would throw context away for a limit that never changed.
+        || (e.contains("too large")
+            && ["body", "entity", "payload", "request", "upload"]
+                .iter()
+                .any(|w| e.contains(w)))
 }
 
 /// Whether a failed model call means "THIS model cannot serve us", i.e. the only

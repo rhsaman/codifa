@@ -299,6 +299,7 @@ pub fn router(state: AppState) -> Router {
         app = app
             .route("/web/call", post(crate::webapi::web_call))
             .route("/web/upload", post(crate::webapi::web_upload))
+            .route("/web/download", get(crate::webapi::web_download))
             .route("/ws/terminal", get(crate::webapi::terminal_ws));
     }
 

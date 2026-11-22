@@ -1,0 +1,18 @@
+# Codifa web/server edition.
+#
+#   docker compose up -d
+#   docker compose logs -f      # the ?token= URL is printed on the first line
+#   docker compose down
+services:
+  codifa:
+    image: codifa-server:2.1.2
+    container_name: codifa
+    ports:
+      - "8787:8787"
+    volumes:
+      # Chats, settings, the web token and downloaded model weights.
+      - codifa-data:/data
+    restart: unless-stopped
+
+volumes:
+  codifa-data:

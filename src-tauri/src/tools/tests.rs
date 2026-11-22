@@ -2210,3 +2210,73 @@ fn tmp_batch_ops_error_names_the_malformed_spot() {
     assert_eq!(ok[0]["tool"], json!("read"));
 }
 
+#[test]
+fn a_regex_escape_inside_a_stringified_ops_array_is_repaired_not_refused() {
+    // The single most common unusable batch on the live corpus (traced
+    // `mwdmdvwy`: 4 of 7): the model writes a REGEX inside the stringified ops
+    // array, so its own escaping (`\.`, `\(`, `\|`) is exactly what JSON
+    // rejects. The intent is unambiguous — repair the escapes and run the ops
+    // instead of spending a whole round on a one-backslash correction.
+    let encoded = r#"[{"tool":"grep","args":{"pattern":"\.emit\(|handle\.emit\(","path":"src"}}]"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": encoded}))
+        .expect("a regex-escaped ops array must be repaired, not refused");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["tool"], json!("grep"));
+    // The repaired pattern keeps the character the model meant (a literal dot,
+    // not the single-backslash-escaped byte JSON rejected).
+    let pattern = ops[0]["args"]["pattern"].as_str().unwrap_or_default();
+    assert!(pattern.contains("emit"), "{pattern}");
+
+    // A payload that is broken for a reason repair cannot fix is still reported
+    // with its exact spot — never silently “repaired” into nonsense.
+    let broken = json!({"ops": r#"[{"args": {"filePath": "a.rs"}, "tool": "read"}, {"args": {"pattern": "broken "sidebar-}, "tool": "grep"}]"#});
+    let err = crate::tools::dispatch::batch_ops(&broken).unwrap_err();
+    assert!(err.contains("not valid JSON"), "{err}");
+}
+
+#[test]
+fn a_structurally_broken_stringified_ops_array_is_repaired_not_refused() {
+    // The single biggest source of wasted rounds on the post-install corpus
+    // (traced Nov 20): 59 `batch_search` calls were refused as "not valid
+    // JSON", and the rounds that followed them billed 754_206 uncached tokens.
+    // Three shapes carried that number, and each one is MECHANICAL — the model's
+    // intent is unambiguous, so a repair is strictly better than a retry round.
+
+    // (1) Missing comma between two ops.
+    let missing_comma = r#"[{"tool":"read","args":{"filePath":"a.rs"}} {"tool":"grep","args":{"pattern":"x"}}]"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": missing_comma}))
+        .expect("a missing comma must be repaired");
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[1]["tool"], json!("grep"));
+
+    // (2) Trailing comma before the closer.
+    let trailing = r#"[{"tool":"read","args":{"filePath":"a.rs"}},]"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": trailing}))
+        .expect("a trailing comma must be repaired");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["tool"], json!("read"));
+
+    // (3) Clipped tail: the model ran out of output mid-array. The op it DID
+    // finish is complete, so recover it instead of demanding a fresh round.
+    let clipped = r#"[{"tool":"read","args":{"filePath":"a.rs"}}"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": clipped}))
+        .expect("a clipped array must yield the ops that were finished");
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["args"]["filePath"], json!("a.rs"));
+
+    // A repair never invents data: a half-written STRING at the cut point stays
+    // a hard error with its exact spot, because closing it would guess content.
+    let half_string = r#"[{"tool":"grep","args":{"pattern":"unterminated"#;
+    let err = crate::tools::dispatch::batch_ops(&json!({"ops": half_string})).unwrap_err();
+    assert!(err.contains("not valid JSON"), "{err}");
+
+    // The escape repair and the structural repair compose: one payload carrying
+    // both faults must still run.
+    let both = r#"[{"tool":"grep","args":{"pattern":"\.emit\("}}, {"tool":"read","args":{"filePath":"a.rs"}}]"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": both}))
+        .expect("both faults in one payload must be repaired together");
+    assert_eq!(ops.len(), 2);
+    let pattern = ops[0]["args"]["pattern"].as_str().unwrap_or_default();
+    assert!(pattern.contains("emit"), "{pattern}");
+}
+

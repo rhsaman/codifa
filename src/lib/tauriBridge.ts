@@ -20,6 +20,11 @@ import type {
   UpdateProgress,
   UserInfo,
 } from '../types/coderApi'
+import type {
+  LocalModelEntry,
+  LocalModelsProgress,
+  LocalModelsStatus,
+} from '../types/localModels'
 
 /** Tauri commands reject non-identical arg names; snake_case args are passed
  *  explicitly in each invoke below. */
@@ -49,6 +54,7 @@ const bridge: CoderApi = {
   probeSidecar: () => invoke<boolean>('sidecar_probe'),
   secretsGetKey: () => invoke<string>('secrets_get_key'),
   getEnv: (key) => invoke<string | null>('get_env', { key }),
+  defaultWorkspaceDir: () => invoke<string>('default_workspace_dir'),
   telegramStatus: () => invoke<TelegramStatusInfo>('telegram_status'),
   telegramTestToken: (token: string, platform?: 'telegram' | 'bale', apiBase?: string) =>
     invoke<{ ok: boolean; username: string; name: string; id: number | null }>('telegram_test_token', {
@@ -65,7 +71,32 @@ const bridge: CoderApi = {
   telegramUnlink: (userId: string) =>
     invoke<{ ok: boolean; links: TelegramLinkInfo[] }>('telegram_unlink', { userId }),
   telegramApply: () => invoke<TelegramStatusInfo>('telegram_apply'),
+  localModelsStatus: () => invoke<LocalModelsStatus>('local_models_server_status'),
+  localModelsList: (modelsDir) => invoke<LocalModelEntry[]>('local_models_list', { modelsDir }),
+  localModelsStart: (request) =>
+    invoke<LocalModelsStatus>('local_models_start', { request }),
+  localModelsStop: () => invoke<LocalModelsStatus>('local_models_stop'),
+  localModelsDownload: (modelId, modelsDir, hfToken) =>
+    invoke<LocalModelEntry[]>('local_models_download', { modelId, modelsDir, hfToken }),
+  localModelsDelete: (modelId, modelsDir) =>
+    invoke<LocalModelEntry[]>('local_models_delete', { modelId, modelsDir }),
+  localModelsLog: (lines) => invoke<string>('local_models_log_tail', { lines: lines ?? 200 }),
+  localModelsProbe: (port) => invoke<boolean>('local_models_probe', { port }),
+  localModelsProviderSnippet: (port) =>
+    invoke<Record<string, string>>('local_models_provider_snippet', { port }),
+  localModelsOpenFolder: (modelsDir) =>
+    invoke<string>('local_models_open_folder', { modelsDir }),
+  onLocalModelsProgress: (cb) =>
+    Promise.resolve(
+      eventSubscribe<LocalModelsProgress>('local-models:progress', (p) => cb(p)),
+    ),
   socialStatus: () => invoke<SocialStatusInfo>('social_status'),
+  socialSetThreadMode: (chatId: string, mode: 'auto' | 'manual') =>
+    invoke<boolean>('social_set_thread_mode', { chatId, mode }),
+  /** ASK-CARD answer: the owner's reply to an escalated question, delivered
+   *  without ever typing into the customer chat's composer. */
+  socialAnswerQuestion: (chatId: string, answer: string) =>
+    invoke<boolean>('social_answer_question', { chatId, answer }),
   /** What this business LEARNED (owner answers + explicit saves). */
   socialKnowledge: (botId: string) =>
     invoke<LearnedKnowledgeRow[]>('social_knowledge', { botId }),

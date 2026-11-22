@@ -1,0 +1,80 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "id": "omni-voice",
+      "kind": "tts",
+      "name": "OmniVoice",
+      "note": "High quality Persian voice cloning + voice design.",
+      "engine": "omnivoice",
+      "repo": "k2-fsa/OmniVoice",
+      "revision": "main",
+      "prefix": "omnivoice",
+      "files": [
+        "config.json",
+        "model.safetensors",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "chat_template.jinja",
+        "audio_tokenizer/config.json",
+        "audio_tokenizer/model.safetensors",
+        "audio_tokenizer/preprocessor_config.json"
+      ]
+    },
+    {
+      "id": "cilla-lite",
+      "kind": "tts",
+      "name": "Cilla Lite",
+      "note": "Small, fast Persian TTS (pocket-tts). The download needs a Hugging Face token while the repo is gated; playback does not.",
+      "engine": "pocket",
+      "repo": "mehdi-hf/cilla-lite",
+      "revision": "main",
+      "prefix": "cilla-lite",
+      "gated": true,
+      "files": [
+        "config.yaml",
+        "model.safetensors",
+        "tokenizer.model",
+        "normalize_fa.py",
+        "speak_fa.py",
+        "prompts/voice1.wav",
+        "prompts/voice2.wav"
+      ]
+    },
+    {
+      "id": "whisper-fa-turbo",
+      "kind": "stt",
+      "name": "Whisper large-v3 turbo (Persian, q5_0)",
+      "note": "GGML build used by whisper.cpp for Persian dictation.",
+      "engine": "whisper.cpp",
+      "repo": "hasanghaffari93/whisper-large-v3-turbo-persian-ggml-q5_0",
+      "revision": "main",
+      "prefix": "whisper",
+      "files": ["ggml-persian-v3-turbo-q5_0.bin"]
+    },
+    {
+      "id": "whisper-turbo-q5",
+      "kind": "stt",
+      "name": "Whisper large-v3 turbo (multilingual, q5_0)",
+      "note": "Upstream whisper.cpp multilingual turbo weights.",
+      "engine": "whisper.cpp",
+      "repo": "ggerganov/whisper.cpp",
+      "revision": "main",
+      "prefix": "whisper",
+      "files": ["ggml-large-v3-turbo-q5_0.bin"],
+      "alternates": [["ggml-large-v3-turbo.bin"]]
+    },
+    {
+      "id": "silero-vad",
+      "kind": "vad",
+      "name": "Silero VAD v6.2 (ggml)",
+      "note": "Strips non-speech before decoding; keeps dictation accurate.",
+      "engine": "whisper.cpp",
+      "repo": "ggml-org/whisper-vad",
+      "revision": "main",
+      "prefix": "whisper",
+      "files": ["ggml-silero-v6.2.0.bin"],
+      "alternates": [["silero-v6.2.0-ggml.bin"]]
+    }
+  ]
+}

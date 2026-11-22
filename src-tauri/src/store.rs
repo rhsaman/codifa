@@ -193,6 +193,9 @@ pub const MACHINE_KEYS: &[&str] = &[
     // the pty shell binary and the skill-catalog budget.
     "terminalShell",
     "skillCatalogMaxChars",
+    // The app-wide proxy (network.proxy + its on/off toggle): a transport
+    // fact of the MACHINE, not of whoever happens to be signed in.
+    "network",
 ];
 
 /// Whether a settings key belongs to the machine (settings.json) or to the
@@ -591,6 +594,10 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                         // (a stale renderer snapshot) must not resurrect it.
                         let dead = map.get("deleted_providers").cloned().unwrap_or(Value::Null);
                         map.insert(k, drop_deleted_providers(merged, &dead));
+                    } else if k == "telegram" || k == "social" {
+                        // A blank token can mean decryption failed, so preserve
+                        // the stored ciphertext instead of disabling the bot.
+                        set_machine_setting(&mut map, k, v);
                     } else if is_machine_key(&k) {
                         map.insert(k, v);
                     } else {
@@ -709,6 +716,8 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                     .unwrap_or_default();
                 crate::appstate::purge_workspaces(&data_root, &roots, &tombstones);
                 map.insert("deleted_workspaces".to_string(), value);
+            } else if key == "telegram" || key == "social" {
+                set_machine_setting(&mut map, key, value);
             } else {
                 // Tombstone keys and any other store keys are stored verbatim
                 // so the next write can consult them.
@@ -718,6 +727,9 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
         // Publish the document ONCE and let the cache and the writer share that
         // single allocation through an `Arc` — the old code kept a private copy
         // in each, so every mid-stream store_set duplicated the whole document.
+        // Before it ships: resolve the transports out of the NEW document, so
+        // the proxy toggles (network / telegram) land live, no restart.
+        crate::llm::client::apply_proxy_settings(map.get("network"), map.get("telegram"));
         let shared = Arc::new(map);
         {
             let mut cache = cache_slot().lock().unwrap();
@@ -835,6 +847,182 @@ fn merge_providers(lists: impl IntoIterator<Item = Value>) -> Value {
         }
     }
     Value::Array(order.into_iter().filter_map(|id| best.remove(&id)).collect())
+}
+
+/// Replace blank-string secret leaves in `incoming` with the value already
+/// stored, so a payload produced by a load that could not decrypt (every
+/// `enc:v1:` secret handed back as `""`) cannot erase the only copy.
+/// Recurses through objects and arrays because the bot lists nest their tokens
+/// (`bots[].token`, `social.bots[].token`). A non-blank incoming value always
+/// wins: that is the owner typing a new token or explicitly clearing it via a
+/// non-empty field.
+/// Stable identity of ONE personal/social bot for the union: platform plus
+/// the username (fallback: the entry id). A token change keeps the identity —
+/// the same bot re-tokened, not a new one.
+fn bot_identity(b: &Value) -> String {
+    let platform = b
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("telegram");
+    let name = b
+        .get("username")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().trim_start_matches('@').to_string())
+        .or_else(|| {
+            b.get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_default();
+    format!("{platform}:{name}")
+}
+
+fn bot_tombstones(block: Option<&Value>) -> Vec<String> {
+    block
+        .and_then(|b| b.get("deletedBots"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+/// Union the personal/social bots across a settings write: a stale renderer
+/// snapshot (a panel mounted before the other platform's bot was added) used
+/// to SAVE OVER the list and silently DELETE the missing platform's bot — the
+/// Telegram bot vanished twice the moment a Bale bot was added. Every stored
+/// bot the snapshot does not mention survives; the snapshot's entries win on
+/// identity conflicts; a tombstone (`deletedBots`, written by the Remove
+/// button in EITHER the stored or the incoming block) deletes for real.
+fn merge_bots(stored: &Value, incoming: Value, tombstones: &[String]) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    if let Value::Array(items) = incoming {
+        for b in items {
+            let id = bot_identity(&b);
+            if !id.is_empty() {
+                seen.push(id);
+            }
+            out.push(b);
+        }
+    }
+    if let Value::Array(list) = stored {
+        for b in list {
+            let id = bot_identity(b);
+            if id.is_empty() || seen.iter().any(|s| *s == id) {
+                continue;
+            }
+            if tombstones.iter().any(|t| t == &id) {
+                continue; // removed for real via the Remove button
+            }
+            seen.push(id.clone());
+            out.push(b.clone());
+        }
+    }
+    Value::Array(out)
+}
+
+fn set_machine_setting(
+    map: &mut serde_json::Map<String, Value>,
+    key: String,
+    mut incoming: Value,
+) {
+    let stored = map.get(&key).cloned().unwrap_or(Value::Null);
+    keep_stored_blank_secrets(&mut incoming, &stored);
+    // A settings snapshot that does not MENTION the proxy must not silently
+    // strip it: the Bot panel saves the whole `telegram` block from its own
+    // state and has no proxy field of its own — one save from that panel
+    // wiped the bot proxy, and every bot fell back onto the dead direct path
+    // (the incident: `bot api proxy -> socks5…` at boot, then `-> direct` on
+    // the reconcile's first pass). An explicit `"proxy": ""` still clears it —
+    // the same absent-vs-empty contract the per-bot override uses.
+    if key == "telegram" || key == "social" {
+        let tombstones = {
+            let mut t = bot_tombstones(Some(&stored));
+            for x in bot_tombstones(Some(&incoming)) {
+                if !t.contains(&x) {
+                    t.push(x);
+                }
+            }
+            t
+        };
+        let stored_bots = stored.get("bots").cloned().unwrap_or(Value::Null);
+        if let Some(new) = incoming.as_object_mut() {
+            match new.get_mut("bots") {
+                // The union: stored bots the snapshot does not mention survive.
+                Some(incoming_bots) => {
+                    *incoming_bots = merge_bots(&stored_bots, incoming_bots.take(), &tombstones);
+                }
+                // A payload without the list must not drop it either.
+                None => {
+                    if !stored_bots.is_null() {
+                        new.insert("bots".into(), stored_bots);
+                    }
+                }
+            }
+        }
+    }
+    if key == "telegram" {
+        if let Some(new) = incoming.as_object_mut() {
+            if !new.contains_key("proxy") {
+                if let Some(kept) = stored.as_object().and_then(|o| o.get("proxy")) {
+                    new.insert("proxy".into(), kept.clone());
+                }
+            }
+        }
+    }
+    // The SAME trap on the Social block: the panel's snapshot carries no
+    // `compactAtTokens` — a save from it must not reset the support context
+    // budget to the default.
+    if key == "social" {
+        if let Some(new) = incoming.as_object_mut() {
+            if !new.contains_key("compactAtTokens") {
+                if let Some(kept) = stored.as_object().and_then(|o| o.get("compactAtTokens")) {
+                    new.insert("compactAtTokens".into(), kept.clone());
+                }
+            }
+        }
+    }
+    map.insert(key, incoming);
+}
+
+fn keep_stored_blank_secrets(incoming: &mut Value, stored: &Value) {
+    match (incoming, stored) {
+        (Value::Object(new), Value::Object(old)) => {
+            for (k, v) in new.iter_mut() {
+                // Only keys that HOLD a secret: a blank `botUsername` or
+                // `apiBase` is a legitimate value, not a lost ciphertext.
+                let is_secret = k == "token" || k.ends_with("Token") || k.ends_with("_token");
+                let old_v = old.get(k);
+                if is_secret && v.as_str() == Some("") {
+                    if let Some(kept) = old_v.filter(|o| o.as_str().is_some_and(|s| !s.is_empty())) {
+                        *v = kept.clone();
+                        continue;
+                    }
+                }
+                if let Some(old_v) = old_v {
+                    keep_stored_blank_secrets(v, old_v);
+                }
+            }
+        }
+        (Value::Array(new), Value::Array(old)) => {
+            // Pair rows by `id` and recurse. Rows are NEVER added back: dropping
+            // a row is how the owner deletes a bot, and a missing row is
+            // indistinguishable from a deliberately removed one.
+            for row in new.iter_mut() {
+                let Some(id) = row.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(old_row) = old
+                    .iter()
+                    .find(|o| o.get("id").and_then(Value::as_str) == Some(id))
+                {
+                    keep_stored_blank_secrets(row, old_row);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Remove tombstoned provider ids (`deleted_providers`) from a provider array.

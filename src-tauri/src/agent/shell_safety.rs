@@ -280,6 +280,32 @@ pub(super) fn shell_targets(cmd: &str) -> Vec<String> {
 /// `grep`, that failed on the same path, and one answer was billed twice
 /// (MEASURED: 14 of 33 traced refusals named such a path).
 ///
+/// Calls that prove an inline interpreter program is WALKING a tree. The FLAG
+/// alone is not the verdict: `python3 -c` says only that a program is inline,
+/// and the corpus is full of `python3 -c "import json; print(json.load(…))"`
+/// ANALYSIS that locates nothing. Measured on the newest traces, the flag test
+/// alone produced 16 false refusals across four turns — including the script
+/// reading the trace files the turn existed to analyse, and the
+/// `curl … | python3 -c` that parsed a local API.
+const DISCOVERY_CALLS: [&str; 7] = [
+    "listdir",
+    "scandir",
+    "os.walk",
+    "glob",
+    "readdir",
+    "dir[",
+    "ls-files",
+];
+
+/// Whether an inline interpreter program's TEXT walks or lists a tree.
+///
+/// Matched case-insensitively against the program token(s): `os.listdir`,
+/// `fs.readdirSync`, `Dir["**/*.rs"]`, `glob.glob`, `os.walk`.
+fn program_walks(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    DISCOVERY_CALLS.iter().any(|c| lower.contains(c))
+}
+
 /// Whether a shell command LOCATES files through something other than the
 /// obvious verbs — an interpreter one-liner, or `git`'s own tree search.
 ///
@@ -292,6 +318,11 @@ pub(super) fn shell_targets(cmd: &str) -> Vec<String> {
 /// Deliberately a SEPARATE predicate: outside that gate a script that happens to
 /// read a file is ordinary work and must keep working. This only answers "would
 /// this command look for files", never "may this command run".
+///
+/// The FLAG alone is not the verdict — a program that only READS its own
+/// arguments (`python3 -c "json.load(open('/tmp/x'))"`) locates nothing and is
+/// ordinary work, so the program text must also name a walk (see
+/// [`DISCOVERY_CALLS`]).
 pub(super) fn is_indirect_search_command(cmd: &str) -> bool {
     // Interpreters that can walk the tree in ONE line: `python3 -c`, `node -e`,
     // `perl -e`, `ruby -e`. `awk`/`sed` are deliberately NOT here — outside the
@@ -338,14 +369,18 @@ pub(super) fn is_indirect_search_command(cmd: &str) -> bool {
                 // subcommand form of the same one-liner.
                 Some(verb) if INTERPRETERS.contains(&verb) => {
                     let rest = &stage.words[i + 1..];
-                    (verb == "deno" && rest.first().is_some_and(|w| w == "eval"))
+                    let inline = (verb == "deno" && rest.first().is_some_and(|w| w == "eval"))
                         || rest.iter().any(|w| {
                             w == "--eval"
                                 || w == "--print"
                                 || (w.starts_with('-')
                                     && !w.starts_with("--")
                                     && w[1..].chars().any(|c| matches!(c, 'c' | 'e' | 'r')))
-                        })
+                        });
+                    // Inline is only half of it: the program has to WALK (see
+                    // `DISCOVERY_CALLS`), or every analysis one-liner the turn
+                    // needs is refused as a search.
+                    inline && rest.iter().any(|w| program_walks(w))
                 }
                 Some("git") => stage
                     .words
@@ -768,12 +803,25 @@ pub(super) fn is_file_dump_command(cmd: &str) -> bool {
 /// the workspace. A `cd <dir>` statement moves the base, so the same relative
 /// target is judged in the directory it is really read from.
 pub(super) fn workspace_file_read(cmd: &str, root: &str) -> bool {
+    !workspace_file_read_targets(cmd, root).is_empty()
+}
+
+/// The workspace files a dumping command would have printed, in order.
+///
+/// The refusal for [`workspace_file_read`] used to be TEXT ONLY: the round was
+/// spent and the model learned the right tool but received none of the content
+/// it asked for, so it re-issued the same read and re-sent the whole
+/// conversation for it. Returning the targets lets the caller SERVE them through
+/// the same bounded `read` machinery the refusal points at, so the round buys
+/// the answer it was spent on.
+pub(super) fn workspace_file_read_targets(cmd: &str, root: &str) -> Vec<String> {
     // The SAME quote-aware stages the search gate uses. shell_statements split
     // on every `;` — including one inside a sed program (`sed 's/[0-9;]*m//g'`)
     // — and judged the program TEXT a file target, refusing `sed … /tmp/x.log`
     // as a workspace dump (mvrv45fv r29Today). Stages drop redirect plumbing
     // and keep statements intact, so the dumper scan below sees real words.
     let mut base = root.to_string();
+    let mut out: Vec<String> = Vec::new();
     for stage in shell_stages(cmd) {
         let words = &stage.words;
         let Some(verb) = words.first() else { continue };
@@ -828,10 +876,12 @@ pub(super) fn workspace_file_read(cmd: &str, root: &str) -> bool {
         // out-of-tree read was refused as a "workspace file dump" — a false
         // refusal the native `read` then failed on for the very same path.
         if !always_allowed_target(&abs) && crate::tools::is_inside_root(root, &abs) {
-            return true;
+            if !out.contains(&abs) {
+                out.push(abs);
+            }
         }
     }
-    false
+    out
 }
 
 /// `curl`/`wget` — the two verbs whose job is fetching a body over HTTP.
@@ -1126,7 +1176,12 @@ const VERIFY_PROGRAMS: [&str; 21] = [
 /// probe chain and does not belong here either; the caller decides that, this
 /// only judges "does it change anything".
 pub(super) fn is_research_command(cmd: &str, root: &str) -> bool {
-    if !is_shell_read_only(cmd, root) {
+    // A FILE SEARCH is research in the shell too. `is_shell_read_only` excludes
+    // it (the turn loop refuses such a command), but the discovery STREAK must
+    // still read it as locating: `grep -rn foo src` classifies exactly like the
+    // `grep` tool, and counting it as work would report a long hunt as a short
+    // one — the blind spot this predicate exists to close.
+    if !is_shell_read_only(cmd, root) && !is_file_search_command(cmd, root) {
         return false;
     }
     !split_unquoted(cmd, &[';', '|', '&', '\n']).iter().any(|seg| {

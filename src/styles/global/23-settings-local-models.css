@@ -1,0 +1,210 @@
+/* ════ Settings → Local models ════════════════════════════════════════
+   The speech server runs as a separate process, so this tab only starts and
+   stops it and manages its weights. Reuses .settings-group / .settings-row for
+   the layout and adds the model cards, the live status line and the transfer
+   bar. */
+
+.lm-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: 8px;
+}
+
+/* ---- server: status line + start/stop ---- */
+
+.lm-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+
+.lm-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--border);
+  flex: none;
+}
+
+.lm-dot[data-state='running'] {
+  background: var(--success, #3fb950);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--success, #3fb950) 22%, transparent);
+}
+
+.lm-dot[data-state='starting'],
+.lm-dot[data-state='stopping'] {
+  background: var(--accent);
+  animation: lm-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes lm-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* ---- the URL to paste into a Media provider ---- */
+
+.lm-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.lm-url {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+/* ---- transfer / download bar ---- */
+
+.lm-bar {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.lm-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
+/* ---- model cards ---- */
+
+.lm-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+
+.lm-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lm-card.is-installed {
+  border-color: color-mix(in srgb, var(--accent) 38%, var(--border));
+}
+
+.lm-card-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lm-card-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.lm-kind {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.lm-card-size {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.lm-card-note {
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.45;
+}
+
+.lm-card-repo {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lm-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+/* ---- inline messages ---- */
+
+.lm-alert {
+  font-size: 12.5px;
+  line-height: 1.5;
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  word-break: break-word;
+}
+
+.lm-alert-error {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  color: var(--danger);
+}
+
+.lm-alert-ok {
+  border-color: color-mix(in srgb, var(--success, #3fb950) 45%, var(--border));
+  color: var(--success, #3fb950);
+}
+
+/* The sidecar's raw stdout/stderr: a monospace block that wraps instead of
+   scrolling sideways, because the interesting line is often the last one. */
+.lm-log {
+  margin: 0;
+  max-height: 240px;
+  overflow: auto;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+}
+
+.lm-empty {
+  font-size: 12.5px;
+  color: var(--text-dim);
+  padding: 6px 0;
+}

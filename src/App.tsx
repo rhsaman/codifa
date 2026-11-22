@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, Suspense, lazy } from 'react'
 import { chatWorkspaceKey, useStore } from './lib/store'
 import { api } from './lib/fs'
+import { autoStartLocalModels } from './lib/localModels'
 import { UserHub } from './components/UserHub'
 import { ChatWindows } from './components/ChatWindows'
 
@@ -436,6 +437,17 @@ export default function App() {
       setLoadError(err instanceof Error ? err.message : String(err))
     })
   }, [load])
+
+  // Boot the speech sidecar once, when the user enabled it. It runs in its own
+  // process, so its model weights never land in this process's memory.
+  const localModelsCfg = useStore((s) => s.localModels)
+  const settingsHydrated = useStore((s) => s.settingsHydrated)
+  useEffect(() => {
+    if (!settingsHydrated) return
+    void autoStartLocalModels(localModelsCfg)
+    // Deps are the persisted switch only: a port or model change applies on the
+    // next start rather than tearing down a running server mid-sentence.
+  }, [settingsHydrated, localModelsCfg.autoStart])
 
   // Resolve the desk BEFORE hydrating: open the hub when nobody is signed
   // in (fresh boot after a sign-out), otherwise mirror the signed-in row for

@@ -135,7 +135,9 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  text-align: left;
+  /* `start` follows each card's own resolved dir (dir="auto" in Chat.tsx)
+     instead of pinning every card to one edge. */
+  text-align: start;
 }
 
 .empty-mode {
@@ -171,7 +173,8 @@
 }
 
 .empty-mode .mode-menu-cap {
-  margin-left: auto;
+  /* Logical margin: the cap trails the row in both directions. */
+  margin-inline-start: auto;
   flex: none;
 }
 
@@ -188,14 +191,16 @@
   border-radius: 4px;
 }
 
-.chat-messages[data-dir="rtl"] .empty-mode,
-.chat-messages[data-dir="rtl"] .empty-hint {
-  text-align: right;
-}
-
-.chat-messages[data-dir="rtl"] .empty-mode .mode-menu-cap {
-  margin-left: 0;
-  margin-right: auto;
+/* No fixed-direction overrides for the empty-state copy. The transcript
+   container carries a STATIC data-dir="rtl" (APP_DIR), so a
+   `[data-dir="rtl"] { text-align: right }` rule forced the English mode
+   descriptions — the ones the empty chat always shows — to the right edge and
+   broke their line wrapping. Each card and each text node now carries
+   dir="auto", and `text-align: start` resolves against that, so English lays
+   out LTR and Persian RTL from the same markup. */
+.empty-mode-desc,
+.empty-hint {
+  text-align: start;
 }
 
 .composer {

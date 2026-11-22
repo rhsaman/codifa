@@ -28,6 +28,7 @@ pub(crate) fn test_set_turn_running(chat_id: &str, running: bool) {
     }
 }
 
+mod batch_guard;
 mod caps;
 mod checkpoint;
 mod context;
@@ -43,6 +44,8 @@ mod turn;
 mod types;
 mod vision;
 
+#[cfg(test)]
+mod batch_guard_tests;
 #[cfg(test)]
 mod tests;
 use turn::*;
@@ -75,4 +78,4 @@ pub use turn::run_turn;
 #[allow(unused_imports)] // original API surface, preserved verbatim
 pub use subagent::{retry_ladder_live, nudge_subagent_retry, set_live_slot_entry};
 pub(crate) use caps::{provider_model_thinking_levels, provider_model_reasoning};
-pub(crate) use context::{resolve_compact_window, DEFAULT_CONTEXT_WINDOW, provider_context_window, MODEL_RESULT_CAP};
+pub(crate) use context::{resolve_compact_window, DEFAULT_CONTEXT_WINDOW, provider_context_window, MODEL_RESULT_CAP, result_cap_for_window};

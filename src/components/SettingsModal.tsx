@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import type { MarketplaceKind, McpServerConfig, McpTransport, ProviderConfig, ProviderHeader, ProviderKind, RunMode, SearchConsoleConfig, SearchPluginConfig, SearchPluginKind, ThinkingLevel, ToolFallback } from '../types'
 import type { MarketplaceSource, PluginInfo } from '../types'
 import { useStore, flushStateNow, providerApiKeys, DEFAULT_MARKETPLACES, setPersistSuspended } from '../lib/store'
+import { LocalModelsTab } from './settings/LocalModelsTab'
 import { SubagentsTab } from './settings/SubagentsTab'
 import { getSkillFile, listMcp, listSkills, providerHeaders, syncSkill } from '../lib/api'
 import {
@@ -186,6 +187,13 @@ export function SettingsModal({
   const setDisableTextSuggestions = useStore((s) => s.setDisableTextSuggestions)
   const terminalShell = useStore((s) => s.settings.terminalShell ?? DEFAULT_TERMINAL_SHELL)
   const setTerminalShell = useStore((s) => s.setTerminalShell)
+  const networkProxyEnabled = useStore((s) => s.settings.network?.proxyEnabled ?? true)
+  const setNetworkProxy = useStore((s) => s.setNetworkProxy)
+  const networkProxyStored = useStore((s) => s.settings.network?.proxy ?? '')
+  // The proxy URL is buffered locally and persisted on blur/Enter: persist()
+  // rewrites settings.json per call, and a keystroke each is far too chatty.
+  const [proxyDraft, setProxyDraft] = useState<string | null>(null)
+  const proxyUrl = proxyDraft ?? networkProxyStored
   const theme = useStore((s) => s.theme)
   const setTheme = useStore((s) => s.setTheme)
 
@@ -256,7 +264,7 @@ export function SettingsModal({
     return d
   })
 
-  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram' | 'social'>(initialTab as any || 'providers')
+  const [tab, setTab] = useState<'providers' | 'auth' | 'plugins' | 'modes' | 'appearance' | 'extensions' | 'marketplaces' | 'storage' | 'tools' | 'subagents' | 'models' | 'general' | 'telegram' | 'social' | 'localModels'>(initialTab as any || 'providers')
   // `initialTab` is a mount-time snapshot, so a shortcut fired while the modal
   // is ALREADY mounted (the sidebar footer glyphs) could not move the tab. The
   // store value is reactive: follow it whenever it CHANGES.
@@ -1174,6 +1182,18 @@ export function SettingsModal({
           <rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" />
           <rect x="8.5" y="14" width="7" height="7" rx="1.5" />
           <path d="M6.5 10v2.5h11V10M12 12.5V14" />
+        </svg>
+      ),
+    },
+    {
+      id: 'localModels',
+      label: 'Local models',
+      group: 'Models',
+      icon: (
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <rect x="4" y="4" width="16" height="16" rx="2.5" />
+          <path d="M9 9h6v6H9z" />
+          <path d="M12 4v2M12 18v2M4 12h2M18 12h2" />
         </svg>
       ),
     },
@@ -2548,6 +2568,8 @@ export function SettingsModal({
 
         {tab === 'subagents' && <SubagentsTab />}
 
+        {tab === 'localModels' && <LocalModelsTab />}
+
         {tab === 'tools' && (
         <>
           <div className="field">
@@ -2793,6 +2815,52 @@ export function SettingsModal({
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="field">
+              <div className="field-head">
+                <label>App-wide proxy</label>
+                <label
+                  className="plugin-switch"
+                  title={networkProxyEnabled ? 'Turn the app proxy off' : 'Turn the app proxy on'}
+                >
+                  <input
+                    type="checkbox"
+                    checked={networkProxyEnabled}
+                    onChange={(e) => {
+                      setProxyDraft(null)
+                      setNetworkProxy(proxyUrl, e.target.checked)
+                    }}
+                    aria-label="Turn the app-wide proxy on or off"
+                  />
+                  <span className="plugin-switch-track" />
+                </label>
+              </div>
+              <div className="hint">
+                Routes EVERY app request — model providers, speech, web search — through this proxy
+                when the switch is on. <code>socks5://127.0.0.1:1080</code> or <code>http://…</code>.
+                Applies immediately, no restart. Separate from the Bot tab's own proxy: the bots fall
+                back to this one only when they have none of their own.
+              </div>
+              <input
+                value={proxyUrl}
+                onChange={(e) => setProxyDraft(e.target.value)}
+                onBlur={() => {
+                  if (proxyDraft !== null) {
+                    setNetworkProxy(proxyDraft, networkProxyEnabled)
+                    setProxyDraft(null)
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+                }}
+                placeholder="socks5://127.0.0.1:1080"
+                disabled={!networkProxyEnabled}
+                dir="ltr"
+                spellCheck={false}
+                autoComplete="off"
+                aria-label="App-wide proxy URL"
+              />
             </div>
 
             <div className="field">

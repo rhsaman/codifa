@@ -513,7 +513,7 @@ impl Server {
             .spawn()
             .map_err(|e| {
                 format!(
-                    "LSP unavailable: could not start {} ({e}) — the language server is not installed or not on PATH. Use grep + read for {language} files instead of retrying.",
+                    "LSP unavailable: could not start {} ({e}) — the language server is not installed or not on PATH. Put `grep` + `read` in ONE `batch_search` for {language} files instead of retrying.",
                     cmd[0]
                 )
             })?;
@@ -742,11 +742,11 @@ impl Server {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err("LSP server did not finish starting (initialize timed out) — it may still be indexing; retry, or use grep + read for now".into());
+                return Err("LSP server did not finish starting (initialize timed out) — it may still be indexing; retry, or issue `grep` + `read` as ops of ONE `batch_search`".into());
             }
             let msg = self.next_message(remaining).map_err(|e| {
                 if e == "timed out" {
-                    "LSP server did not finish starting (initialize timed out) — it may still be indexing; retry, or use grep + read for now".to_string()
+                    "LSP server did not finish starting (initialize timed out) — it may still be indexing; retry, or issue `grep` + `read` as ops of ONE `batch_search`".to_string()
                 } else {
                     e
                 }
@@ -846,7 +846,7 @@ impl Server {
                     // start that over — which is exactly why LSP never got warm.
                     // The late response is not a desync risk: every message we
                     // send carries its own id and unmatched ones are skipped.
-                    format!("{method} timed out after {}s — the language server is still indexing; retry, or use grep + read for now", REQUEST_TIMEOUT.as_secs())
+                    format!("{method} timed out after {}s — the language server is still indexing; retry, or issue `grep` + `read` as ops of ONE `batch_search`", REQUEST_TIMEOUT.as_secs())
                 } else {
                     e
                 }
@@ -1511,7 +1511,7 @@ pub fn locate_symbol(
     let abs = resolve_safe(root, file_path, true, permit)?;
     let text = std::fs::read_to_string(&abs).map_err(|e| format!("cannot read {file_path}: {e}"))?;
     find_symbol_position(&text, symbol, hint_line).ok_or_else(|| {
-        format!("symbol {symbol:?} not found in {file_path} — check the spelling, or grep for it first")
+        format!("symbol {symbol:?} not found in {file_path} — check the spelling, or `grep` for it as an op of ONE `batch_search`")
     })
 }
 

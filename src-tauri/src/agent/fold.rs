@@ -34,8 +34,12 @@ pub(super) fn estimate_message_tokens(m: &Value) -> usize {
     if let Some(calls) = m.get("tool_calls").and_then(|t| t.as_array()) {
         for c in calls {
             // The name is a handful of bytes; the arguments are the payload.
+            // `arguments_text` (not `.as_str()`) because a gateway may send the
+            // arguments as a whole object, which `.as_str()` reads as ZERO bytes
+            // — that under-counted the history and left the fold trigger
+            // believing a fatter prompt than it measured.
             chars += c["function"]["name"].as_str().map(str::len).unwrap_or(0);
-            chars += c["function"]["arguments"].as_str().map(str::len).unwrap_or(0);
+            chars += super::turn::arguments_text(c).len();
         }
     }
     chars.div_ceil(4)
@@ -235,8 +239,8 @@ pub(super) fn fold_with(
                     c["id"].as_str(),
                     c["function"]["name"].as_str(),
                 ) {
-                    let args = c["function"]["arguments"].as_str().unwrap_or("{}");
-                    call_meta.insert(id.to_string(), (name.to_string(), args.to_string()));
+                    let args = super::turn::arguments_text(c);
+                    call_meta.insert(id.to_string(), (name.to_string(), args));
                 }
             }
         }
@@ -705,6 +709,22 @@ pub(super) fn split_oversized_tail(tail: &[Value], budget: usize) -> (Vec<Value>
     kept.push(anchor);
     kept.extend(tail[keep_from..].iter().cloned());
     (folded, kept)
+}
+
+/// Net prompt tokens one mid-turn auto-compact can reclaim — the pre-flight
+/// check `turn.rs` applies before paying for the summarizer.
+///
+/// The rebuild is `system + summary + kept tail`, so the saving is exactly what
+/// moves into `older` (the folded head plus the tail results
+/// [`split_oversized_tail`] gave up) minus the summary that replaces it, whose
+/// wire cost is bounded by [`COMPACT_MAX_OUTPUT`]. A history that is already a
+/// summary therefore reclaims ~0 and must not be compacted again: traced
+/// `mwdmdvwy-cezc1s12`, one such pass saved 455 of 245K tokens while billing a
+/// full-price summarizer call, and every following step re-triggered it.
+pub(super) fn compact_reclaim_tokens(older: &[Value], folded_from_tail: &[Value]) -> usize {
+    estimate_wire_tokens(older)
+        .saturating_add(estimate_wire_tokens(folded_from_tail))
+        .saturating_sub(COMPACT_MAX_OUTPUT)
 }
 
 pub(super) fn compact_subagent_messages(messages: &mut Vec<Value>, ctx: usize) {

@@ -6,9 +6,55 @@
 //! works without a code change and no credential is ever hard-coded.
 
 use serde_json::{json, Value};
+use std::sync::RwLock;
 
 /// Default Bot API origin (overridable through `telegram.apiBase`).
 pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
+
+/// The proxy every bot API client dials through (`socks5://host:port`,
+/// `http://host:port`), set from `settings.telegram.proxy`.
+///
+/// Why this exists: the provider client is deliberately `no_proxy`, and in a
+/// network where api.telegram.org is intermittently strangled by the ISP, the
+/// bot's own long-polls go over that same strangled direct path — the app
+/// shows "Connecting…" forever while the machine's own proxy (xray et al) sits
+/// idle on localhost. One setting routes the bridge around it. An empty
+/// string clears it (direct again).
+static API_PROXY: RwLock<Option<String>> = RwLock::new(None);
+
+/// Point every bot API client at `proxy` (or back at direct with `None`/empty).
+pub fn set_proxy(proxy: Option<String>) {
+    let proxy = proxy.filter(|p| !p.trim().is_empty());
+    if let Ok(mut g) = API_PROXY.write() {
+        if *g != proxy {
+            let p = proxy.clone();
+            eprintln!(
+                "[telegram] bot api proxy -> {}",
+                p.as_deref().unwrap_or("direct")
+            );
+            *g = p;
+        }
+    }
+}
+
+fn current_proxy() -> Option<String> {
+    API_PROXY.read().ok().and_then(|g| g.clone())
+}
+
+/// The effective bot proxy as a stable string ("" = direct) — the poller keys
+/// ride on it, so a transport change RESPAWNS the workers instead of leaving
+/// them on the old dial path.
+pub fn proxy_tag() -> String {
+    current_proxy().unwrap_or_default()
+}
+
+/// The bot API client: the provider client's timeouts/keepalive, optionally
+/// through the configured proxy. A proxy needs its OWN client — reqwest bakes
+/// the proxy in at build time, so the shared `no_proxy` client cannot be
+/// reused for this.
+fn build_client(proxy: Option<&str>) -> reqwest::Client {
+    crate::llm::client::build_shared_client(proxy)
+}
 
 pub struct Api {
     token: String,
@@ -18,6 +64,35 @@ pub struct Api {
 
 impl Api {
     pub fn new(token: &str, base: &str) -> Self {
+        Self::finish(token, base, match current_proxy() {
+            Some(p) => build_client(Some(&p)),
+            None => crate::llm::http_client(),
+        })
+    }
+
+    /// Explicitly DIRECT: ignores the global proxy even when one is set — a
+    /// domestic platform (Bale) must not detour through a foreign exit node.
+    pub fn direct(token: &str, base: &str) -> Self {
+        Self::finish(token, base, crate::llm::http_client())
+    }
+
+    /// Dial through ONE specific proxy URL (`socks5://…` / `http://…`).
+    pub fn with_proxy(token: &str, base: &str, proxy: &str) -> Self {
+        Self::finish(token, base, build_client(Some(proxy))
+        )
+    }
+
+    /// The handle a bot dials through: an explicit `proxy` on the bot entry
+    /// wins (`""` = direct), otherwise the global `telegram.proxy` applies.
+    pub fn for_bot(token: &str, base: &str, bot: &Value) -> Self {
+        match bot.get("proxy").and_then(Value::as_str) {
+            Some("") => Self::direct(token, base),
+            Some(p) => Self::with_proxy(token, base, p),
+            None => Self::new(token, base),
+        }
+    }
+
+    fn finish(token: &str, base: &str, http: reqwest::Client) -> Self {
         let base = base.trim();
         Self {
             token: token.trim().to_string(),
@@ -26,7 +101,7 @@ impl Api {
             } else {
                 base.trim_end_matches('/').to_string()
             },
-            http: crate::llm::http_client(),
+            http,
         }
     }
 

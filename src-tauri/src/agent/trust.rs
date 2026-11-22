@@ -286,6 +286,74 @@ ask the user to do the desktop step themselves."
     )
 }
 
+/// What a SCHEDULED run is told once it has spent its one generation.
+const HEADLESS_MEDIA_ONE_SHOT: &str =
+    "This SCHEDULED run has already generated its ONE image/video, which is the limit for an \
+unattended run (nobody is here to approve another). Do NOT retry — finish with the file you \
+already produced and report it. The user can ask for more in an interactive chat.";
+
+/// Ask the user to approve ONE media generation (`generate_image`, `edit_image`,
+/// `generate_video`), then report whether it may run.
+///
+/// The provider is a PAID API, so nothing is generated on the agent's own
+/// initiative: the first such call of a turn pops a card, the caller latches the
+/// answer for the rest of the turn, and the chat's "Always in this chat" grant
+/// skips the popup entirely.
+///
+/// A SCHEDULED (headless) run has nobody to answer — refusing outright would
+/// leave an unattended task unable to produce the one picture or clip it exists
+/// for, so it is allowed exactly ONE generation per run and refused after that.
+/// That keeps "post a chart every morning" working without an unbounded bill.
+///
+/// `Ok(())` = the generation may run; `Err(<model-facing text>)` = it must not.
+pub(super) async fn ask_media_access(
+    emit: &mut (dyn FnMut(&AgentEvent) + Send),
+    chat_id: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    action: &str,
+    reason: &str,
+    headless: bool,
+    already_used: bool,
+) -> Result<(), String> {
+    let reason = reason.trim();
+    let reason = if reason.is_empty() {
+        "The agent wants to generate a media file with your configured provider."
+    } else {
+        reason
+    };
+    if headless {
+        if already_used {
+            eprintln!("[tool] media: refused (one generation per scheduled run: {reason})");
+            return Err(HEADLESS_MEDIA_ONE_SHOT.to_string());
+        }
+        return Ok(());
+    }
+    let gate = next_gate_id();
+    emit(&AgentEvent::Permission {
+        id: gate.clone(),
+        action: action.trim().to_string(),
+        // A generation has no path or folder: the prompt is the whole story.
+        path: String::new(),
+        reason: reason.to_string(),
+        scope: "media".to_string(),
+        folder: String::new(),
+    });
+    match await_answer(&gate, chat_id, cancel).await {
+        Some(v) if v["allowed"].as_bool().unwrap_or(false) => Ok(()),
+        _ => Err(denied_media(reason)),
+    }
+}
+
+/// The answer to a DENIED media request. Like [`denied_desktop`] it must not
+/// read as a transient tool error the model retries: nothing was generated, and
+/// no provider credit was spent.
+pub(super) fn denied_media(reason: &str) -> String {
+    format!(
+        "The user DENIED this media generation ({reason}). Nothing was generated and no provider \
+credit was spent — do NOT retry it. Finish without the file, or ask the user to allow it."
+    )
+}
+
 /// Every SSH destination a shell command would connect to, in first-seen
 /// order, deduplicated.
 ///

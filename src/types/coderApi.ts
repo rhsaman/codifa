@@ -5,6 +5,13 @@
  * bridge (src/lib/tauriBridge.ts) and the web test harness stub conform to it.
  */
 
+import type {
+  LaunchRequest,
+  LocalModelEntry,
+  LocalModelsStatus,
+  LocalModelsProgress,
+} from './localModels'
+
 export interface FileEntry {
   name: string
   kind: 'file' | 'dir' | 'link'
@@ -37,6 +44,13 @@ export interface TelegramSettings {
   apiBase: string
   /** The personal bots list. Empty = migrate the flat block above on read. */
   bots?: TelegramBotEntry[]
+  /** Bot transport proxy (`socks5://…`/`http://…`), resolved backend-side every
+   *  reconcile pass. Absent = fall back to `network.proxy`; `""` = direct. */
+  proxy?: string
+  /** Identities removed via the Remove button (`platform:username`), so the
+   *  backend's bots union deletes them for real instead of resurrecting them
+   *  from a stale snapshot. */
+  deletedBots?: string[]
 }
 
 /** One customer-support bot (Settings → Social): a business's name, its bot
@@ -65,6 +79,9 @@ export interface SocialBotEntry {
 
 /** The machine-level `social` settings block. */
 export interface SocialSettings {
+  /** Support context auto-compact budget, in tokens (`social.compactAtTokens`).
+   *  Absent = the backend default (20000). */
+  compactAtTokens?: number
   /** Master switch: off pauses EVERY support bot's poller at once. Absent =
    *  on, so installs saved before the switch keep working. */
   enabled: boolean
@@ -201,6 +218,11 @@ export interface CoderApi {
     platform?: 'telegram' | 'bale',
   ): Promise<{ code: string; url: string; username: string }>
   socialStatus(): Promise<SocialStatusInfo>
+  /** Set ONE support thread's reply mode (`auto` | `manual`) straight on the row. */
+  socialSetThreadMode?(chatId: string, mode: 'auto' | 'manual'): Promise<boolean>
+  /** ASK-CARD answer: the owner's reply to an escalated question, delivered
+   *  without ever typing into the customer chat's composer. */
+  socialAnswerQuestion?(chatId: string, answer: string): Promise<boolean>
   /** Rows this business learned (owner answers + explicit saves), oldest last. */
   socialKnowledge?(botId: string): Promise<LearnedKnowledgeRow[]>
   /** Forget ONE learned row. The owner's own click is the authority. */
@@ -213,12 +235,40 @@ export interface CoderApi {
   telegramUnlink(userId: string): Promise<{ ok: boolean; links: TelegramLinkInfo[] }>
   telegramApply(): Promise<TelegramStatusInfo>
   getEnv(key: string): Promise<string | null>
+  /** Settings → Local models: the bundled speech sidecar. The sidecar is a
+   *  SEPARATE process, so these only start/stop it and read its catalog — a
+   *  browser reaches the identical commands through the server's dispatcher. */
+  localModelsStatus(): Promise<LocalModelsStatus>
+  localModelsList(modelsDir: string): Promise<LocalModelEntry[]>
+  localModelsStart(request: LaunchRequest): Promise<LocalModelsStatus>
+  localModelsStop(): Promise<LocalModelsStatus>
+  localModelsDownload(
+    modelId: string,
+    modelsDir: string,
+    hfToken: string,
+  ): Promise<LocalModelEntry[]>
+  localModelsDelete(modelId: string, modelsDir: string): Promise<LocalModelEntry[]>
+  localModelsLog(lines?: number): Promise<string>
+  localModelsProbe(port: number): Promise<boolean>
+  localModelsProviderSnippet(port: number): Promise<Record<string, string>>
+  /** Show the weights folder in the OS file manager. Desktop only — the web
+   *  bridge rejects it because the folder is a SERVER path. */
+  localModelsOpenFolder(modelsDir: string): Promise<string>
+  /** Download progress. Serve mode has no event bus, so it answers a no-op
+   *  unsubscribe and the panel re-reads the catalog on its own. */
+  onLocalModelsProgress(
+    cb: (p: LocalModelsProgress) => void,
+  ): Promise<() => void>
   googleSignIn(
     clientId: string,
     clientSecret: string,
     scope?: string,
   ): Promise<GoogleSignInResult>
   selectFolder(): Promise<string | null>
+  /** Folder a fresh profile's first workspace should point at
+   *  (`~/Codifa/<desk>`), created by the backend on demand. Empty string when
+   *  it cannot be resolved. */
+  defaultWorkspaceDir(): Promise<string>
   /** Native save dialog for one generated media file (virtual media path), or
    *  for in-memory bytes (`dataUrl`, e.g. chat attachments that never touch
    *  disk). Optional: the web bridge has no OS dialog and falls back to a

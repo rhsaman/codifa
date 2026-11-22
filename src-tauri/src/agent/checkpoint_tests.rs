@@ -231,6 +231,37 @@ fn an_expired_snapshot_is_ignored() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The reported bug: an attempt folds stale tool results, then FAILS before
+/// the model ever reads them, and the retry resumes the folded list — so the
+/// content is gone for good and the agent "forgets what it was doing". The
+/// snapshot must carry the PRE-fold bodies; elision is a per-attempt saving,
+/// never a permanent edit to the conversation.
+#[test]
+fn a_retry_resumes_the_bodies_the_failed_attempt_never_read() {
+    let full_body = "x".repeat(6_000);
+    // What the round started with: the whole result, as the tool returned it.
+    let pre = vec![
+        wire("system", "you are an agent"),
+        wire("user", "do the thing"),
+        json!({"role": "tool", "tool_call_id": "call-1", "content": full_body}),
+    ];
+    // What the round actually SENT: the same message, folded to a stub.
+    const STUB: &str = "[folded: an earlier tool result, re-read the file to see it again]";
+    let mut elided = pre.clone();
+    elided[2] = json!({
+        "role": "tool",
+        "tool_call_id": "call-1",
+        "content": STUB,
+    });
+
+    let snapshot = snapshot_for_retry(&pre, &elided);
+    assert_eq!(snapshot.len(), pre.len());
+    // The body survives the retry: this is the whole point.
+    assert_eq!(snapshot[2]["content"].as_str().unwrap().len(), 6_000);
+    // …and the fold stub did NOT leak into the resumed list.
+    assert_ne!(snapshot[2]["content"].as_str().unwrap(), STUB);
+}
+
 /// An empty list is not a resumable turn (and is never written).
 #[test]
 fn an_empty_snapshot_is_never_written() {

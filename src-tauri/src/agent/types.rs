@@ -43,15 +43,6 @@ pub struct AgentRequest {
     pub turn_id: String,
     #[serde(default)]
     pub history: Vec<Value>,
-    /// The owner EXPLICITLY asked for this turn's answer to be delivered to the
-    /// customer (the "reply to this customer" button on the support chat card).
-    ///
-    /// Without it, an Auto-mode message the owner types is private coaching: it
-    /// reaches the customer only while an escalated `ownerQuestion` is still
-    /// open. The flag makes the delivery an explicit decision instead of a side
-    /// effect of whether a card happens to be pending.
-    #[serde(default)]
-    pub social_reply_customer: bool,
     /// "Do it again from scratch": throw away the interrupted-turn checkpoint
     /// instead of resuming it. Set by the retry icon that restarts a user
     /// message; every other retry (auto ladder, inline Retry) resumes.
@@ -173,6 +164,13 @@ pub struct AgentRequest {
     /// auto-denies through the `headless` check that runs FIRST.
     #[serde(default)]
     pub allow_confirm_chat: bool,
+    /// Image/video generation approved "Always in this chat": every
+    /// `generate_image` / `edit_image` / `generate_video` call in this
+    /// conversation skips the provider-credit popup. The renderer keeps the
+    /// grant on the chat and re-sends it every turn; scheduled runs never send
+    /// it, and their one-shot allowance is enforced by the gate itself.
+    #[serde(default)]
+    pub allow_media_chat: bool,
     /// SSH destinations granted "Always in this chat". The `run_terminal` gate
     /// skips them alongside the turn-local answers and the persisted
     /// `trusted-hosts.json` hosts — this grant lives on the chat, not on disk,
@@ -306,6 +304,9 @@ pub struct AgentRequest {
     /// `cap: Some(ToolCaps)` all-false (files/terminal/web off).
     #[serde(default)]
     pub chat_only: bool,
+    /// Owner's private assistant turn in a Social customer thread; do not relay or apply customer guidance.
+    #[serde(default)]
+    pub private_mode: bool,
     /// Say the headless banner? `None` follows `headless`. The support worker
     /// runs headless (nobody can answer a gate mid-turn) but its turns DO talk
     /// to a customer — the scheduler banner ("there is NO user here") must not
@@ -450,13 +451,13 @@ pub(super) fn batch_op_refusal(
                 && terminal_commands(args).any(|c| is_file_search_command(c, root))
             {
                 return Some(
-                    "the terminal does not locate files. Use `grep` (one token, with path= and include=), `glob` (file names), or `find_symbol` (a symbol's definition AND every usage in ONE call) as another op of this batch."
+                    "the terminal does not locate files. Put `grep` (one token, with path= and include=), `glob` (file names), or `find_symbol` (a symbol's definition AND every usage in ONE call) in `batch_search` as ops."
                         .to_string(),
                 );
             }
             if (mode != "subagent" || can_read) && terminal_commands(args).any(|c| workspace_file_read(c, root)) {
                 return Some(
-                    "the terminal does not read workspace files. Use `read` with ranges=[{path,offset,limit}] as another op of this batch — it takes SEVERAL files and windows in ONE call."
+                    "the terminal does not read workspace files. Put a `read` op with ranges=[{path,offset,limit}] in `batch_search` — it takes SEVERAL files and windows in ONE call."
                         .to_string(),
                 );
             }
@@ -692,7 +693,19 @@ pub(super) fn retain_subagent_tools(schemas: &mut Vec<Value>, declared: &[String
     if declared.is_empty() {
         return true;
     }
-    let wanted: Vec<String> = declared.iter().map(|d| canonical_subagent_tool(d)).collect();
+    let mut wanted: Vec<String> = declared.iter().map(|d| canonical_subagent_tool(d)).collect();
+    // A declaration names the capability, not the transport: a profile
+    // saying "Read, Grep, Glob" is asking for lookups, and the single-call
+    // forms are withheld from every advertised set. Dropping the whole
+    // declaration would strip the child of the ONLY door to those lookups,
+    // so a withheld name keeps the composer instead.
+    if wanted
+        .iter()
+        .any(|d| super::schemas::BATCH_ONLY_LOOKUPS.contains(&d.as_str()))
+        && !wanted.iter().any(|d| crate::tools::is_batch_tool(d))
+    {
+        wanted.push(crate::tools::BATCH_TOOL.to_string());
+    }
     let mut kept: Vec<Value> = schemas
         .iter()
         .filter(|s| {
@@ -761,7 +774,11 @@ pub(super) fn retain_allowed_tools(schemas: &mut Vec<Value>, caps: &ToolCaps, mo
         // exist stays with the sub-agent, whose report is what the main agent
         // works from (67% of all tool calls are raw search, all of it in
         // explore). A sub-agent keeps the full set.
-        !(n == "glob" && mode != "subagent")
+        // The single-call lookup forms are withheld for EVERY agent (see
+        // `schemas::BATCH_ONLY_LOOKUPS`): they ride `batch_search` as ops, so a
+        // stale transcript or a narrowed profile that still names one by hand is
+        // re-gated here rather than spending a round on a dead tool.
+        !super::schemas::BATCH_ONLY_LOOKUPS.contains(&n) && !(n == "glob" && mode != "subagent")
     })
 }
 
@@ -881,6 +898,9 @@ impl AgentRequest {
             // SSH gate.
             allow_computer_chat: self.allow_computer_chat,
             allow_confirm_chat: false,
+            // Media generation spends the user's provider credit, so the grant
+            // stays parent-only like the confirmation one.
+            allow_media_chat: false,
             allow_ssh_hosts: Vec::new(),
             search_plugins: self.search_plugins.clone(),
             // Media slots ride along: an explore that generates a preview image
@@ -927,12 +947,12 @@ impl AgentRequest {
             // mid-turn stream error must surface to the ladder as Err there too.
             headless: self.headless,
             headless_banner: self.headless_banner,
+            // Private mode routes the PARENT turn's answer away from the
+            // customer; a sub-agent never relays anything, so it starts off.
+            private_mode: false,
             // Media tooling is the parent's decision; a support parent strips
             // it for the whole tree.
             chat_only: self.chat_only,
-            // A sub-agent never relays to a customer: delivery is the parent
-            // turn's decision, taken once on the finished answer.
-            social_reply_customer: false,
             max_tokens: self.max_tokens,
         }
     }

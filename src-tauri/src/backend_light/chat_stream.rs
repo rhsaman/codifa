@@ -187,11 +187,10 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
         let done_flag = turn_done;
         // SOCIAL owner-message routing FIRST — the semantics of a message the
         // owner types in a `soc-…` chat depend on the thread's mode:
-        //   • MANUAL  = the owner replying BY HAND: NO agent turn at all — the
+        //   • MANUAL = the owner replying BY HAND: NO agent turn at all — the
         //     raw text goes straight to the customer, then the stream ends.
-        //   • AUTO    = the owner GUIDING the agent: the turn runs with the
-        //     OWNER as the audience and NOTHING is relayed — the customer only
-        //     ever hears from the agent when THEY write.
+        //   • AUTO   = the owner instructs the agent, and the agent's answer IS
+        //     the customer's reply — it is recorded in the thread and relayed.
         // (A personal `tg-…` chat below keeps its answer relay.)
         // Set when an AUTO `soc-` turn answers a CUSTOMER: its text is relayed.
         let mut relay_soc_answer = false;
@@ -213,7 +212,20 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                         .map(String::from)
                 })
                 .unwrap_or_else(|| "auto".into());
-            if mode == "manual" {
+            // The OWNER's OWN thread is their ASSISTANT chat in the app: a
+            // plain full-surface turn — no guidance prefix, no support persona,
+            // no customer relay (relay_soc_answer stays false), no wait line.
+            // Questions about customers answered HERE run through the
+            // customer-data tools; the customer chat itself stays
+            // customers-only. Backend-decided so the composer's private
+            // toggle cannot silently flip a customer thread into a leak.
+            let is_owner_chat = info
+                .as_ref()
+                .and_then(|b| b.get("social"))
+                .and_then(|s0| s0.get("isOwner"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if mode == "manual" && !req.private_mode && !is_owner_chat {
                 let text = req.prompt.trim().to_string();
                 // A manual reply is whatever the owner wrote AND attached: the
                 // composer's files are part of the answer, not decoration.
@@ -237,6 +249,9 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                             Vec::new(),
                             files,
                             false,
+                            // The renderer already persisted the composer text
+                            // into the thread — no second guidance note.
+                            false,
                         )
                         .await;
                     });
@@ -248,26 +263,59 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            // AUTO has TWO jobs, and WHICH one this message is depends on
-            // whether an escalation is waiting:
-            //   • a pending `ownerQuestion` = the owner is ANSWERING that
-            //     customer: the agent turns their words into the customer's
-            //     reply, it is relayed below, and the card clears.
-            //   • no pending question = the owner is COACHING their agent
-            //     (knowledge, tone, policy). That is a PRIVATE conversation:
-            //     nothing is relayed, so the customer never sees the owner's
-            //     words and the agent can be steered from the app at will.
-            // Relaying every AUTO message made the app unusable for coaching —
-            // the owner had no way to say anything to the agent alone.
-            let answering_customer = info
-                .as_ref()
-                .and_then(|b| b.get("social"))
-                .and_then(|s0| s0.get("ownerQuestion"))
-                .is_some();
-            // Deliver when the customer is actually WAITING (an escalated
-            // question is open) or when the owner explicitly asked for it.
-            relay_soc_answer =
-                crate::social::owner_turn_reaches_customer(answering_customer, req.social_reply_customer);
+            // AUTO is ONE flow: the owner instructs the agent and the agent's
+            // answer is what the customer receives — whether or not an
+            // escalation card is open. Gating this on the card made every other
+            // Auto message "private coaching", so the owner typed an answer and
+            // the waiting customer heard nothing. MANUAL never reaches here: its
+            // raw text was already relayed before the turn.
+            if req.private_mode || is_owner_chat {
+                // Private owner turns use the normal assistant/tool surface but
+                // never inherit customer-facing support restrictions or delivery.
+                req.chat_only = false;
+            } else {
+                relay_soc_answer = crate::social::owner_turn_reaches_customer(&mode);
+                // A CUSTOMER-thread turn from the app runs the LEAN support
+                // surface: chat-only tools, the business's own prompt, no
+                // plugin/sub-agent scaffolding. The traced app turns burned
+                // ~45k chars of tool catalog per message on a chat that answers
+                // from the business prompt and memory — the token burn the
+                // owner complained about.
+                req.chat_only = true;
+                req.skills = Vec::new();
+                req.plugins = Vec::new();
+                req.cap = Some(crate::agent::ToolCaps {
+                    read_files: false,
+                    write_files: false,
+                    run_terminal: false,
+                    web: false,
+                    memory: true,
+                });
+                req.headless = true;
+                req.headless_banner = Some(false);
+                if let Some(bot) =
+                    crate::social::bot_of_thread(std::path::Path::new(&req.data_root), &req.chat_id)
+                {
+                    let business_prompt = bot
+                        .get("systemPrompt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if !business_prompt.is_empty() {
+                        // The support system prompt is the business's OWN text
+                        // and nothing else — the SUPPORT CONTRACT rides on
+                        // chat_only inside run_turn.
+                        req.system_prompt = business_prompt;
+                    }
+                }
+                // Same budget on the wire the renderer sent: old turns fold
+                // into the digest, the newest tail rides verbatim.
+                crate::social::fold_history_for_budget(
+                    &mut req.history,
+                    crate::social::support_compact_budget(std::path::Path::new(&req.data_root)),
+                );
+            }
             let (cname, cphone) = info
                 .as_ref()
                 .and_then(|b| b.get("social").and_then(Value::as_object))
@@ -282,23 +330,12 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                     )
                 })
                 .unwrap_or(("", ""));
-            if !relay_soc_answer {
-                // Private coaching: the owner is the audience, so the turn is a
-                // conversation with them and its text stays in the app.
-                req.system_suffix = format!(
-                    "The person typing is the BUSINESS OWNER — your operator, NOT a customer. \
-They are coaching you about this support thread: their message is a PRIVATE instruction and \
-the CUSTOMER NEVER SEES IT. Answer the owner directly, in their language, as their assistant: \
-explain what you would tell the customer, confirm the policy or fact you will follow, and say \
-when you have taken it on board. Do NOT write a customer-facing reply and do NOT greet anyone. \
-The customer on this thread: {} (phone {}, provided by the platform — NEVER ask for it).",
-                    cname, cphone
-                );
-                req.prompt = format!(
-                    "[PRIVATE COACHING FROM THE BUSINESS OWNER — the customer does not see this]: {}",
-                    req.prompt
-                );
-            } else {
+            // AUTO: the agent's answer IS the customer's reply, so the prompt
+            // asks for a customer-facing answer. This used to branch on an open
+            // escalation card and treat every other Auto message as "private
+            // coaching" — the owner typed an answer, the agent answered the
+            // OWNER, and the waiting customer heard nothing.
+            if !req.private_mode && !is_owner_chat {
                 // The reply is DELIVERED to the customer, so it must read as one:
                 // written for them, and never mentioning the owner's instructions.
                 // A thread that already has an assistant reply was greeted once —
@@ -342,23 +379,14 @@ just told you to convey."
         // calls run_turn directly), so an answer is never relayed twice.
         let relay_acc = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
         let relay_aborted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // A gate the owner ANSWERED during this turn (the agent confirmed a
-        // customer-facing answer with them) marks the final answer as
-        // DELIVERABLE: guidance-only turns stay in the app, confirmed ones go
-        // to the customer.
-        let gated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let acc = std::sync::Arc::clone(&relay_acc);
         let aborted_flag = std::sync::Arc::clone(&relay_aborted);
-        let gated_flag = std::sync::Arc::clone(&gated);
         let mut emit = move |ev: &agent::AgentEvent| {
             match ev {
                 agent::AgentEvent::Text { content } => {
                     if let Ok(mut buf) = acc.lock() {
                         buf.push_str(content);
                     }
-                }
-                agent::AgentEvent::Ask { .. } | agent::AgentEvent::Permission { .. } => {
-                    gated_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 // A Stop button press: the partial text must NOT reach the
                 // phone — the user explicitly ended the turn early.
@@ -370,7 +398,23 @@ just told you to convey."
             let line = format!("data: {}\n\n", ev.to_json());
             let _ = tx.send(Ok(axum::body::Bytes::from(line)));
         };
-        if let Err(e) = agent::run_turn(&req, &mut emit, &cancel).await {
+        // The customer's "typing…" must survive the WHOLE turn: the chat
+        // action expires in ~5 seconds, so a minutes-long AUTO turn showed a
+        // dead header from its first heartbeat on — while this very turn's
+        // answer is what will be relayed to them.
+        let typing_task = if relay_soc_answer {
+            Some(crate::social::spawn_typing_keepalive(
+                std::path::Path::new(&req.data_root).to_path_buf(),
+                req.chat_id.clone(),
+            ))
+        } else {
+            None
+        };
+        let turn = agent::run_turn(&req, &mut emit, &cancel).await;
+        if let Some(t) = typing_task {
+            t.abort();
+        }
+        if let Err(e) = turn {
             let payload = serde_json::json!({"kind": "error", "content": e});
             let _ = tx_err.send(Ok(axum::body::Bytes::from(format!(
                 "data: {payload}\n\n"
@@ -380,7 +424,18 @@ just told you to convey."
             // on top of the real error.
             let done = agent::AgentEvent::Done { aborted: false }.to_json();
             let _ = tx_err.send(Ok(axum::body::Bytes::from(format!("data: {done}\n\n"))));
+            // The AUTO answer the customer was owed never existed — the logs
+            // caught dead LLM keys leaving a customer in silence. The wait
+            // line goes out and the question returns to the owner's bots.
+            if relay_soc_answer {
+                let root = req.data_root.clone();
+                let chat = req.chat_id.clone();
+                tokio::spawn(async move {
+                    crate::social::auto_turn_failed(std::path::Path::new(&root), &chat).await;
+                });
+            }
         } else if (req.chat_id.starts_with("tg-") || relay_soc_answer)
+            && !req.private_mode
             && !relay_aborted.load(std::sync::atomic::Ordering::Relaxed)
         {
             // A personal-bot (`tg-…`) chat: the answer reaches the owner's
@@ -392,7 +447,15 @@ just told you to convey."
                 .lock()
                 .map(|buf| buf.trim().to_string())
                 .unwrap_or_default();
-            if !text.is_empty() {
+            if text.is_empty() && relay_soc_answer {
+                // The turn "succeeded" but said nothing — the same silence
+                // with the same fix as a hard error.
+                let root = req.data_root.clone();
+                let chat = req.chat_id.clone();
+                tokio::spawn(async move {
+                    crate::social::auto_turn_failed(std::path::Path::new(&root), &chat).await;
+                });
+            } else if !text.is_empty() {
                 let root = req.data_root.clone();
                 let chat = req.chat_id.clone();
                 let to_customer = relay_soc_answer;

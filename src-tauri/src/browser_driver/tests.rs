@@ -255,6 +255,36 @@
     }
 
     #[test]
+    fn navigate_accepts_the_address_under_every_key_a_model_picks() {
+        // 49 navigate calls on the post-install corpus died as "navigate needs a
+        // url" while carrying the address under a different key — each one a full
+        // round re-sending the history. The schema keeps `url`; the reader accepts
+        // the spellings instead of charging a round to teach it.
+        assert_eq!(
+            navigate_url(&json!({"url": "https://a/"})).as_deref(),
+            Some("https://a/")
+        );
+        for key in ["target", "href", "link", "address", "u", "path"] {
+            let got = navigate_url(&json!({key: "https://b/"}));
+            assert_eq!(got.as_deref(), Some("https://b/"), "key {key}");
+        }
+        // A stringified argument object — the address sits one level down.
+        assert_eq!(
+            navigate_url(&json!(r#"{"url":"https://c/"}"#)).as_deref(),
+            Some("https://c/")
+        );
+        // A bare address as the whole argument.
+        assert_eq!(
+            navigate_url(&json!("https://d/")).as_deref(),
+            Some("https://d/")
+        );
+        // Whitespace and a truly missing address are still refused, so the error
+        // keeps protecting against a navigate that would go nowhere.
+        assert_eq!(navigate_url(&json!({"url": "   "})), None);
+        assert_eq!(navigate_url(&json!({})), None);
+    }
+
+    #[test]
     fn the_tool_name_the_action_name_and_the_schema_agree() {
         // Three surfaces are generated from ACTIONS (tool name, `action_of`
         // suffix, schema properties). A row that one of them misses ships a tool

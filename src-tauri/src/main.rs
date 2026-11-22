@@ -34,6 +34,7 @@ mod git;
 mod llm;
 mod media;
 mod ladder;
+mod local_models;
 mod media_gen;
 mod media_edit;
 mod model_windows;
@@ -85,6 +86,10 @@ fn shutdown_children(app: &tauri::AppHandle) {
     // Chromium sessions are per-chat and outlive the panel, so they must be
     // reaped here or every visited chat leaves a browser process behind.
     browser::kill_all_sessions();
+    // The local speech server holds gigabytes of model weights and spawns
+    // whisper-server as a grandchild: leaking it would keep a second copy of
+    // those weights resident after the app is gone.
+    local_models::kill_sidecar(app);
     // Language servers are the largest off-process memory the app holds (a warm
     // tsserver/rust-analyzer keeps a whole project index resident).
     lsp::shutdown_all();
@@ -217,6 +222,7 @@ fn main() {
         .manage(pty::TerminalState::new())
         .manage(pty::TerminalMasters::new())
         .manage(Quitting(std::sync::atomic::AtomicBool::new(false)))
+        .manage(local_models::LocalModels::new())
         .invoke_handler(tauri::generate_handler![
             // store
             store::store_get,
@@ -224,6 +230,17 @@ fn main() {
             store::chat_get,
             // dialogs
             commands::select_folder,
+            // local models sidecar (Settings → Local models)
+            local_models::local_models_server_status,
+            local_models::local_models_start,
+            local_models::local_models_stop,
+            local_models::local_models_list,
+            local_models::local_models_download,
+            local_models::local_models_delete,
+            local_models::local_models_open_folder,
+            local_models::local_models_log_tail,
+            local_models::local_models_probe,
+            local_models::local_models_provider_snippet,
             commands::save_media_as,
             commands::select_file,
             // files
@@ -254,6 +271,7 @@ fn main() {
             // store / data path
             commands::get_data_path,
             commands::has_settings_file,
+            commands::default_workspace_dir,
             commands::move_data_path,
             // backup (Settings → Storage)
             backup::create_backup,
@@ -274,6 +292,8 @@ fn main() {
             telegram::commands::telegram_apply,
             // social support bots (Settings → Social)
             social::social_status,
+            social::social_set_thread_mode,
+            social::social_answer_question,
             social::social_knowledge,
             social::social_knowledge_forget,
             social::social_knowledge_edit,
@@ -423,6 +443,20 @@ fn main() {
                 // bridges) BEFORE booting them: their "chat changed" events
                 // must reach the renderer from the very first message.
                 webmode::set_ui_app(app.handle().clone());
+                // Proxies (settings.network.proxy = app-wide, with its on/off
+                // toggle; settings.telegram.proxy = bots only, falling back to
+                // the app-wide one): the bridge's long-polls dial
+                // api.telegram.org DIRECTLY, and an ISP that strangles that
+                // path left the bridge "Connecting…" forever while the
+                // machine's own proxy sat idle on localhost. One resolver owns
+                // both transports.
+                {
+                    let doc: serde_json::Value = std::fs::read_to_string(root.join("settings.json"))
+                        .ok()
+                        .and_then(|raw| serde_json::from_str(&raw).ok())
+                        .unwrap_or(serde_json::Value::Null);
+                    crate::llm::client::apply_proxy_settings(doc.get("network"), doc.get("telegram"));
+                }
                 // Telegram bridge: a long-poll worker that turns Telegram
                 // messages into real agent turns. Started only when the user
                 // left it enabled, and stoppable without an app restart.

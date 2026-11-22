@@ -22,6 +22,7 @@ import {
   stripBidiMarks,
 } from "../lib/bidi";
 import { fixArrowDirections, rehypeArrows } from "../lib/arrowDir";
+import { stripGoalMarkerLines, stripGoalMarkerSegments } from "../lib/goal";
 import { rehypeLtrIslands, isolateLtrRuns, dirByText } from "../lib/ltrIslands";
 import { copyToClipboard } from "../lib/clipboard";
 import { dedupDocPaths, extractInlinePathParts, filePathFromHref, isDocPath, looksLikeFilePath, splitPathLine } from "../lib/fileTypes";
@@ -36,6 +37,7 @@ import { chatMessageViewPropsEqual } from "../lib/messageViewEqual";
 import { friendlyTtsError, speakableMessageText, useTtsPlayback } from "../lib/tts";
 import type { SpeakProviderOpts } from "../lib/api";
 import { providerDisplayName } from "../lib/provider-meta";
+import { localTtsRung } from "../lib/localModels";
 import { lspStatusLabel, useStore } from "../lib/store";
 import { getMode } from "../lib/modes";
 import { splitSections } from "../lib/sections";
@@ -617,6 +619,10 @@ export const ChatMessageView = memo(
       voice,
     });
     const chain: SpeakProviderOpts[] = [];
+    // The bundled local server goes first when it is up: same `custom` shape a
+    // hand-entered Media provider has, so nothing downstream needs to know.
+    const localRung = localTtsRung(st.localModels);
+    if (localRung) chain.push(localRung);
     const primary = providers.find((p) => p.id === st.ttsProviderId);
     if (primary) chain.push(toSpeakOpts(primary, st.ttsModel, st.ttsVoice));
     for (const fb of st.ttsFallbacks ?? []) {
@@ -676,8 +682,15 @@ export const ChatMessageView = memo(
   // model history and "Copy message" keep the full text.
   const display = planDisplay(message);
   const planDoc = !isUser && !isSummary ? display.planDoc : undefined;
-  const displayContent = display.content;
-  const displaySegments = display.segments;
+  // Goal status lines ([GOAL CONTINUES] …, lib/goal) are machine-parsed loop
+  // control, never prose: the bubble hides them while the stored content keeps
+  // them for model history, Retry and the loop's own reason parsing.
+  const displayContent =
+    !isUser && !isSummary ? stripGoalMarkerLines(display.content) : display.content;
+  const displaySegments =
+    !isUser && !isSummary && display.segments
+      ? stripGoalMarkerSegments(display.segments)
+      : display.segments;
   // Non-code documents created or edited this turn (write_document plus doc
   // edits via edit_file/write_file). Rendered as clickable chips below.
   const docPaths = useMemo(() => {

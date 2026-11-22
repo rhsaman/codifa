@@ -71,6 +71,34 @@ pub(crate) fn snapshot_scope(mode: &str, chat_id: &str, turn_key: &str) -> Optio
     Some(chat_id.to_string())
 }
 
+/// The exact list a round must snapshot for a later retry.
+///
+/// In-turn elision (`fold_stale_tool_results`) rewrites OLD tool results into
+/// short stubs before the model reads them, on the promise that the SAME round
+/// reuses the smaller prompt. When that round fails instead (provider error,
+/// hang, Stop) the elided content was never consumed — so snapshotting the
+/// elided list would make the loss permanent: the retry can never see a body
+/// the failed attempt paid for and never used.
+///
+/// Traced on chat `mwjqvq59`: every retry resumed a list ~4.5K tokens SMALLER
+/// than the attempt that produced it (input 76_790 -> 75_113 -> 69_514 while
+/// the message count GREW 153 -> 155 -> 161). That is the reported "context
+/// shrinks after a retry and the agent forgets what it was doing".
+///
+/// `pre` is the round's list BEFORE elision, `elided` what it actually sent
+/// (same messages, smaller bodies). The retry resuming `pre` re-folds for its
+/// own cost, which is exactly what a fresh attempt of the same round does.
+pub(crate) fn snapshot_for_retry(pre: &[Value], elided: &[Value]) -> Vec<Value> {
+    // Elision rewrites bodies in place, never adds or drops messages: a length
+    // change would mean the two lists are not the same round.
+    debug_assert_eq!(
+        pre.len(),
+        elided.len(),
+        "a round's pre-elision and sent lists must describe the same messages"
+    );
+    pre.to_vec()
+}
+
 /// Folder under the data root holding one snapshot per chat.
 const CHECKPOINT_DIR: &str = "turn-checkpoint";
 

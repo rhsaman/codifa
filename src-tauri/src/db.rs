@@ -799,21 +799,38 @@ pub fn upsert_chat(data_root: &Path, body: &Value, fallback_user: &str) -> Resul
     let user = if fallback_user.trim().is_empty() { s.user_id.as_str() } else { fallback_user };
     let updated = if s.updated > 0.0 { s.updated } else { now_ms() };
     with_conn(data_root, |conn| {
-        let prev: Option<(f64, String)> = conn
+        let prev: Option<(f64, String, String)> = conn
             .query_row(
-                "SELECT updated_at, user_id FROM chats WHERE id = ?1",
+                "SELECT updated_at, user_id, extra FROM chats WHERE id = ?1",
                 rusqlite::params![s.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok();
-        if let Some((_, owner)) = &prev {
+        if let Some((_, owner, _)) = &prev {
             if !owner.is_empty() && owner != user {
                 return Ok(false); // another desk owns this chat id
             }
         }
-        if prev.map(|(p, _)| p > updated).unwrap_or(false) {
+        if prev.as_ref().map(|(p, _, _)| *p > updated).unwrap_or(false) {
             return Ok(false); // stale snapshot: stored row stays
         }
+        // MERGE `extra` onto the stored one — the SAME rule `update_chat_meta`
+        // and `patch_chat` already follow. This UPDATE used to assign
+        // `extra = excluded.extra`, i.e. a wholesale replace, so any full-body
+        // snapshot that did not carry a key erased it: a support thread's
+        // `social` block (its reply MODE, its customer identity) disappeared the
+        // moment the renderer persisted the chat without it, `mode_of` then fell
+        // back to whatever was left, and the owner's Auto/Manual flip looked like
+        // it reset itself.
+        let mut extra: Map<String, Value> = prev
+            .as_ref()
+            .and_then(|(_, _, raw)| serde_json::from_str::<Value>(raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if let Ok(Value::Object(incoming)) = serde_json::from_str::<Value>(&s.extra) {
+            merge_extra_json(&mut extra, incoming);
+        }
+        let extra = Value::Object(extra).to_string();
         let tx = conn.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO chats
@@ -830,7 +847,7 @@ pub fn upsert_chat(data_root: &Path, body: &Value, fallback_user: &str) -> Resul
                 updated_at = excluded.updated_at",
             rusqlite::params![
                 s.id, user, s.root, s.slug, s.title, s.mode, s.model, s.provider_id,
-                s.pinned as i64, s.draft, s.extra, s.created, updated,
+                s.pinned as i64, s.draft, extra, s.created, updated,
             ],
         )?;
         // Only a body that owns the WHOLE transcript may replace it. A paged

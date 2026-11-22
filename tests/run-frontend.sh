@@ -108,6 +108,7 @@ repoAddress|tests/repoAddress.test.ts|-
 cmdContext|tests/cmdContext.test.ts|-
 subagentRules|tests/subagentRules.test.ts|-
 transcribe|tests/transcribe.test.ts|--packages=external --external:electron
+localModels|tests/localModels.test.ts|--packages=external --external:electron
 voice|tests/voice.test.ts|-
 liveVoiceLease|tests/liveVoiceLease.test.ts|
 webResults|tests/webResults.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
@@ -133,6 +134,7 @@ chatBodyPaging|tests/chatBodyPaging.test.ts|--packages=external --external:elect
 sidebar|tests/sidebar.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --alias:src/lib/store=./src/lib/store --external:electron
 workspaceViews|tests/workspaceViews.test.ts|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 moveWorkspace|tests/moveWorkspace.test.ts|--packages=external --external:electron
+defaultWorkspace|tests/defaultWorkspace.test.ts|--packages=external --external:electron
 usage|tests/usage.test.ts|-
 bidi|tests/bidi.test.ts|-
 ltrIslands|tests/ltrIslands.test.ts|-
@@ -142,6 +144,7 @@ chartBlock|tests/chartBlock.test.ts|--jsx=automatic --packages=external --alias:
 fileTypes|tests/fileTypes.test.ts|-
 tabBar|tests/tabBar.test.ts|
 slash|tests/slash.test.ts|--packages=external --external:electron
+goal|tests/goal.test.ts|--packages=external --external:electron
 chatTree|tests/chatTree.test.ts|
 webkitDeadKey|tests/webkitDeadKey.test.ts|
 fileDrag|tests/fileDrag.test.ts|

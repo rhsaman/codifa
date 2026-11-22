@@ -1,0 +1,53 @@
+# Build inputs live in the image (Dockerfile copies them explicitly); everything
+# here is regenerated inside or is host-only state.
+
+# Host build trees — 6 GB+, never sent to the build context.
+src-tauri/target/
+target/
+node_modules/
+
+# The host crate cache is COPIED IN by the Dockerfile (COPY .docker-cargo) so
+# the build resolves offline. It must stay VISIBLE to the context for that COPY
+# to resolve — the transfer is local (host → Docker VM), not over the network.
+
+# `dist/` is intentionally INCLUDED: the renderer is built on the host (npm run
+# build) and embedded into the binary by tauri::generate_context!, so the image
+# build must see it. It is platform-independent.
+
+# Local model weights and the Python virtualenv are DOWNLOADED at runtime into
+# the data volume from Settings → Local models. A venv is machine-specific and a
+# weights folder is gigabytes; neither belongs in the context.
+src-tauri/local-models-server/.venv/
+src-tauri/local-models-server/__pycache__/
+**/__pycache__/
+src-tauri/local-models/**/*.gguf
+src-tauri/local-models/**/*.bin
+src-tauri/local-models/**/*.onnx
+# src-tauri/bin is NOT excluded: tauri.conf.json lists `bin` as a bundled
+# resource, so the compile expects the folder to exist. Its ffmpeg payload is
+# ~50 MB, which is cheap next to the 6 GB build tree above.
+
+# VCS and editor state
+.git/
+.gitignore
+.github/
+.vscode/
+.idea/
+*.md.bak
+
+# Local runtime data and logs
+.codifa/
+*.log
+media/
+tests/ui/*.png
+.review-migration-backup/
+.ruff_cache/
+.zcode/
+
+# Host artifacts that must not leak into a build
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+*.zip
+*.tar.gz

@@ -21,10 +21,12 @@
 import type {
   CoderApi,
   FileEntry,
+  LearnedKnowledgeRow,
   OpResult,
   SearchMatch,
   TerminalSessionInfo,
 } from '../types/coderApi'
+import type { LocalModelEntry, LocalModelsStatus } from '../types/localModels'
 
 const ORIGIN = window.location.origin
 
@@ -193,10 +195,41 @@ async function uploadWebFile(id: string): Promise<string | null> {
   return data.path
 }
 
+/** The web stand-in for the native FILE picker: a real browser file dialog on
+ *  THIS machine. Each pick becomes a synthetic `webfile:` id (same as a drop),
+ *  which `importFile` later uploads to the server. Null when cancelled. */
+function pickWebFiles(): Promise<string[] | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement('input')
+    input.type = 'file'
+    input.multiple = true
+    input.style.display = 'none'
+    let settled = false
+    const done = (v: string[] | null) => {
+      if (settled) return
+      settled = true
+      input.remove()
+      resolve(v)
+    }
+    input.addEventListener('change', () => {
+      const files = Array.from(input.files ?? [])
+      done(files.length ? files.map((f) => bridge.getPathForFile(f)) : null)
+    })
+    input.addEventListener('cancel', () => done(null))
+    document.body.appendChild(input)
+    input.click()
+  })
+}
+
 let lastPromptedPath = ''
 
 /** The web stand-in for the native folder/file dialog: the user types the
- *  absolute SERVER path, validated through fs_list before it is accepted. */
+ *  absolute SERVER path, validated through `fs_stat` before it is accepted.
+ *
+ *  It must be `fs_stat` and not `fs_list`: a listing answers an EMPTY array for
+ *  a directory that does not exist, so it cannot tell "empty folder" from "no
+ *  such folder" — a bare name like `work` was accepted and every tool call then
+ *  failed with `root does not exist: work`. */
 async function promptForServerPath(
   kind: 'folder' | 'file',
 ): Promise<string | string[] | null> {
@@ -204,15 +237,21 @@ async function promptForServerPath(
     const value = window.prompt(
       attempt === 0
         ? `Enter the absolute ${kind} path on the server:`
-        : 'Path not found on the server — try again:',
+        : `Not a ${kind} on the server (paths must start with /) — try again:`,
       lastPromptedPath,
     )
     if (value == null) return null
     const trimmed = value.trim()
     if (!trimmed) return null
     lastPromptedPath = trimmed
+    // A relative name is never a server path: the workspace root has to be
+    // absolute or every later fs/tool call resolves against nothing.
+    if (!trimmed.startsWith('/')) continue
     try {
-      await call<FileEntry[]>('fs_list', { root: trimmed, rel: '' })
+      const st = await call<{ exists: boolean; isDir: boolean }>('fs_stat', { path: trimmed })
+      if (!st.exists) continue
+      if (kind === 'folder' && !st.isDir) continue
+      if (kind === 'file' && st.isDir) continue
       return kind === 'file' ? [trimmed] : trimmed
     } catch {
       // fall through to the next prompt
@@ -255,7 +294,43 @@ const bridge: CoderApi = {
       running: boolean
       checkedAt: number
     }>,
+  socialSetThreadMode: (chatId: string, mode: string) =>
+    call('social_set_thread_mode', { chatId, mode }) as Promise<boolean>,
   telegramApply: () => call('telegram_apply'),
+  socialAnswerQuestion: (chatId, answer) =>
+    call<boolean>('social_answer_question', { chatId, answer }),
+  socialKnowledge: (botId) =>
+    call<LearnedKnowledgeRow[]>('social_knowledge', { botId }),
+  socialKnowledgeForget: (botId, id) =>
+    call<boolean>('social_knowledge_forget', { botId, id }),
+  socialKnowledgeEdit: (botId, id, content) =>
+    call<void>('social_knowledge_edit', { botId, id, content }),
+  socialBusinessDelete: (botId) => call<number>('social_business_delete', { botId }),
+
+  // Settings → Local models. The sidecar is a process on the SERVER, so the
+  // browser drives it through the same dispatcher the desktop IPC wraps.
+  localModelsStatus: () => call<LocalModelsStatus>('local_models_server_status'),
+  localModelsList: (modelsDir) =>
+    call<LocalModelEntry[]>('local_models_list', { modelsDir }),
+  localModelsStart: (request) =>
+    call<LocalModelsStatus>('local_models_start', { request }),
+  localModelsStop: () => call<LocalModelsStatus>('local_models_stop'),
+  localModelsDownload: (modelId, modelsDir, hfToken) =>
+    call<LocalModelEntry[]>('local_models_download', { modelId, modelsDir, hfToken }),
+  localModelsDelete: (modelId, modelsDir) =>
+    call<LocalModelEntry[]>('local_models_delete', { modelId, modelsDir }),
+  localModelsLog: (lines) =>
+    call<string>('local_models_log_tail', { lines: lines ?? 200 }),
+  localModelsProbe: (port) => call<boolean>('local_models_probe', { port }),
+  localModelsProviderSnippet: (port) =>
+    call<Record<string, string>>('local_models_provider_snippet', { port }),
+  localModelsOpenFolder: async () => {
+    throw new Error(
+      'Opening a folder needs the desktop app — the weights live in the server\'s data volume.',
+    )
+  },
+  onLocalModelsProgress: async () => () => {},
+
   // Serve mode has no Tauri event bus; the panel reloads on its own.
   onTelegramChat: () => () => {},
   getEnv: (key) => call<string | null>('get_env', { key }),
@@ -267,7 +342,7 @@ const bridge: CoderApi = {
   },
 
   selectFolder: async () => (await promptForServerPath('folder')) as string | null,
-  selectFile: async () => (await promptForServerPath('file')) as string[],
+  selectFile: () => pickWebFiles(),
 
   importFile: async (absPath) => {
     if (absPath.startsWith('webfile:')) return uploadWebFile(absPath)
@@ -347,6 +422,7 @@ const bridge: CoderApi = {
   chatGet: <T>(id: string, opts?: { before?: number; limit?: number }) =>
     call<T | null>('chat_get', { id, ...opts }),
   getDataPath: () => call<string>('get_data_path'),
+  defaultWorkspaceDir: () => call<string>('default_workspace_dir'),
   hasSettingsFile: () => call<boolean>('has_settings_file'),
 
   openExternal: (url) => {

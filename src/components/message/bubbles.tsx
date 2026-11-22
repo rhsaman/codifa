@@ -113,8 +113,16 @@ export function UserMessageBubble({
             </div>
           </div>
         ) : (
+        <>
+        {message.privateMode && (
+          /* Owner-only turn: this text never reaches the customer, so the bubble
+             must say so instead of looking like a normal customer reply. */
+          <div className="user-private-chip" title="Only you and the assistant see this">
+            Private · the customer never sees this
+          </div>
+        )}
         <div
-          className={`chat-message user-text${clamped ? " clamped" : ""}`}
+          className={`chat-message user-text${clamped ? " clamped" : ""}${message.privateMode ? " private" : ""}`}
           dir={detectDir(replyBody)}
         >
           {/* Reply-quote block: dimmed text behind a start-side bar, then the
@@ -134,6 +142,7 @@ export function UserMessageBubble({
             ? perLineDir(cachedPrepare(message.id, body) || "(empty)")
             : null}
         </div>
+        </>
         )}
         {!isEditing && isLong && (
           <button

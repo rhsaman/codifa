@@ -1109,9 +1109,6 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         .collect();
 
     let req = crate::agent::AgentRequest {
-        // A scheduled run has no customer waiting; a support turn that should
-        // reach one is always the live chat path, never the scheduler.
-        social_reply_customer: false,
         provider: provider_kind,
         provider_id,
         model,
@@ -1147,6 +1144,8 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         // A scheduled run has no listener, so it is never spoken.
         system_suffix: String::new(),
         skills: task_skills,
+        // A scheduled run has no Social thread and never relays to a customer.
+        private_mode: false,
         // The bundle's skills are already attached above; a scheduled run has
         // no interactive plugin session, so no active-plugin note is emitted.
         plugins: Vec::new(),
@@ -1175,6 +1174,10 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         // deny-first default.
         allow_computer_chat: false,
         allow_confirm_chat: false,
+        // Media generation is the ONE paid action an unattended run may take:
+        // nobody is here to approve a popup, so the gate itself allows exactly
+        // one image/video per run (see `ask_media_access`) instead of refusing.
+        allow_media_chat: false,
         allow_ssh_hosts: Vec::new(),
         // The browser is OPT-IN per task (`allow_browser` in the schedule JSON,
         // the editor's checkbox): a scheduled turn drives the SAME shared

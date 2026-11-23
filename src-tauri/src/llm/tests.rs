@@ -45,6 +45,7 @@
                 None,
                 &mut sink,
                 None,
+                None,
             )
             .await
             .expect_err("header timeout must produce an error")
@@ -505,7 +506,7 @@
             .build()
             .unwrap()
             .block_on(async {
-                stream_chat(&http_client(), &c, &msgs, None, &mut sink, None).await
+                stream_chat(&http_client(), &c, &msgs, None, &mut sink, None, None).await
             })
             .expect("a keyless local stream must run");
         assert_eq!(acc.text, "hi");
@@ -563,6 +564,7 @@
                     &msgs,
                     Some(&tools),
                     &mut sink,
+                    None,
                     None,
                 )
                 .await

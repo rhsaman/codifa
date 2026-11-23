@@ -239,7 +239,9 @@ console.log('3) a steer never cuts the in-flight step (delivered at the next bou
   )
   check(
     'the agent forwards the reasoning state to the pill',
-    agentSrc.includes('emit(&AgentEvent::Thinking { active })'),
+    // The stream sink reborrows the turn's emitter (the steer delivery further
+    // down still needs it), so the call may go through either binding.
+    /emit(_for_sink)?\(&AgentEvent::Thinking \{ active \}\)/.test(agentSrc),
   )
 }
 

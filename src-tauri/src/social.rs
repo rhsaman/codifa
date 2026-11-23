@@ -535,11 +535,15 @@ async fn handle_support_update(
             };
             let _ = chat::append(data_root, "", &chat_id, "user", &note, None);
             emit_chat_changed(&chat_id);
+            // DISMISS the button, do not merely stop re-sending it: a custom
+            // keyboard is STICKY on both platforms, so omitting `reply_markup`
+            // (what `None` did) left "📱 اشتراک شماره تماس" on screen forever —
+            // the customer who had just shared their number kept being asked.
             let _ = api
                 .send_message(
                     customer_id,
                     "✅ ثبت شد. حالا سوال‌تان را بفرستید تا کمک کنیم.",
-                    None,
+                    Some(hide_keyboard()),
                 )
                 .await;
             // A question typed BEFORE the phone was shared is buffered in the
@@ -2110,6 +2114,16 @@ fn chat_turn_lock(chat_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
+/// The `reply_markup` that TAKES A CUSTOM KEYBOARD DOWN.
+///
+/// Telegram and Bale keep a `keyboard` on screen until a later message says
+/// `remove_keyboard`; an absent `reply_markup` is not a dismissal. The customer
+/// who had just shared their number therefore still saw the share-contact
+/// button on every later look.
+fn hide_keyboard() -> Value {
+    json!({ "remove_keyboard": true })
+}
+
 /// Stamp the platform-shared phone onto the thread's social tag (idempotent:
 /// the newest share wins — a customer may correct their number).
 fn stamp_customer_phone(data_root: &Path, chat_id: &str, phone: &str) {
@@ -2834,6 +2848,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// After the number arrives the button must GO, not fade: a custom keyboard
+    /// outlives the message that sent it, so the confirmation has to dismiss it
+    /// explicitly.
+    #[test]
+    fn a_shared_phone_dismisses_the_keyboard() {
+        assert_eq!(hide_keyboard(), json!({ "remove_keyboard": true }));
+    }
 
     /// The reply mode defaults to AUTO and flips persistently.
     #[test]

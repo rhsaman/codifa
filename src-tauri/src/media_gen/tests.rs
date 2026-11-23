@@ -447,6 +447,56 @@
     }
 
     #[test]
+    fn media_input_accepts_both_media_spellings() {
+        // A generated image lands in the CHAT folder and its result line reads
+        // `media/<chat>/<file>`. Both that spelling and the shortened
+        // `media/<file>` must reach the SAME file: the shortened one is what a
+        // caller copies when it drops the chat component, and it used to be
+        // appended to the chat folder whole (`<chat>/media/<file>`), so it
+        // could never match.
+        let tmp = std::env::temp_dir().join(format!("codifa-mtest-{}", uuid::Uuid::new_v4()));
+        let data_root = tmp.join("data");
+        let chat_dir = data_root
+            .join(MEDIA_DIR)
+            .join(crate::skills::safe_file("c1", "chat"));
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(tmp.join("ws")).unwrap();
+        let target = chat_dir.join("banner.png");
+        std::fs::write(&target, b"x").unwrap();
+
+        let data_root = data_root.to_string_lossy().into_owned();
+        let ws = tmp.join("ws").to_string_lossy().into_owned();
+        let virtual_path = media_virtual("c1", "banner.png");
+
+        assert_eq!(
+            resolve_media_input(&ws, &data_root, "c1", &virtual_path).unwrap(),
+            target
+        );
+        assert_eq!(
+            resolve_media_input(&ws, &data_root, "c1", "media/banner.png").unwrap(),
+            target
+        );
+        assert_eq!(
+            resolve_media_input(&ws, &data_root, "c1", "banner.png").unwrap(),
+            target
+        );
+
+        // A miss still refuses — and the message names the folder plus one
+        // REAL file, so the next call can copy a path that works instead of
+        // repeating the one that does not.
+        let err = resolve_media_input(&ws, &data_root, "c1", "media/nope.png").unwrap_err();
+        assert!(err.contains("no such file: media/nope.png"), "{err}");
+        assert!(err.contains("banner.png"), "{err}");
+
+        // The shortened spelling cannot smuggle a traversal either: `..`
+        // survives the prefix strip, so it hits the same containment check.
+        assert!(resolve_media_input(&ws, &data_root, "c1", "media/../banner.png").is_ok());
+        assert!(resolve_media_input(&ws, &data_root, "c1", "media/../../banner.png").is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn composite_region_touches_only_the_patch() {
         // A 10x10 base, all red; a 4x4 all-blue patch pasted at (3,3) with
         // NO feather — everything outside (3..7, 3..7) must stay EXACTLY red,

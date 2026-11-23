@@ -230,7 +230,59 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             ON memories(scope, business_id, owner_id, updated_at DESC);
 
         "#,
-    )
+    )?;
+    // Ownership arrived after the multi-desk hub did: `role` promotes exactly
+    // ONE desk to owner, and that desk is the only one allowed to create,
+    // delete or re-key the others. The oldest desk is the person who set the
+    // install up, so an upgraded database promotes it here instead of leaving
+    // every install without an owner (which would lock management out).
+    ensure_column(conn, "users", "role", "TEXT NOT NULL DEFAULT 'member'")?;
+    // Web sign-in credentials: every desk gets its own username and password,
+    // so the shared server password no longer identifies nobody. The digest is
+    // PBKDF2 over the per-desk salt (see `webauth`), never the plain password.
+    ensure_column(conn, "users", "username", "TEXT")?;
+    ensure_column(conn, "users", "password_hash", "TEXT")?;
+    ensure_column(conn, "users", "password_salt", "TEXT")?;
+    // Usernames are the login handle, so they must be unique when present.
+    // SQLite has no ADD CONSTRAINT, hence a partial unique index.
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username \
+         ON users(username COLLATE NOCASE) WHERE username IS NOT NULL;",
+    )?;
+    let owners: i64 =
+        conn.query_row("SELECT COUNT(*) FROM users WHERE role = 'owner'", [], |r| r.get(0))?;
+    if owners == 0 {
+        conn.execute(
+            "UPDATE users SET role = 'owner' \
+             WHERE id = (SELECT id FROM users ORDER BY created_at ASC, id ASC LIMIT 1)",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+/// Add `column` to `table` when an older database does not have it yet.
+///
+/// `CREATE TABLE IF NOT EXISTS` never widens a table that already exists, and
+/// SQLite has no `ADD COLUMN IF NOT EXISTS`, so widening a live store needs
+/// this explicit probe.
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|c| c == column);
+    drop(stmt);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+    }
+    Ok(())
 }
 
 fn now_ms() -> f64 {
@@ -336,7 +388,9 @@ fn ensure_first_user(conn: &Connection) -> rusqlite::Result<String> {
     let id = format!("u-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let ts = now_ms();
     conn.execute(
-        "INSERT INTO users (id, name, created_at) VALUES (?1, ?2, ?3)",
+        // The desk created by a fresh install OWNS it: nobody else is asked
+        // for a token to become the owner, so the first run must claim it.
+        "INSERT INTO users (id, name, role, created_at) VALUES (?1, ?2, 'owner', ?3)",
         rusqlite::params![id, default_user_name(), ts],
     )?;
     Ok(id)
@@ -346,7 +400,7 @@ fn ensure_first_user(conn: &Connection) -> rusqlite::Result<String> {
 pub fn list_users(data_root: &Path) -> Result<Vec<Value>, String> {
     with_conn(data_root, |conn| {
         let mut stmt = conn.prepare(
-            "SELECT id, name, color, pin_hash, telegram_user_id, created_at
+            "SELECT id, name, color, pin_hash, telegram_user_id, created_at, role, username
              FROM users ORDER BY created_at ASC, id ASC",
         )?;
         let rows = stmt
@@ -359,6 +413,10 @@ pub fn list_users(data_root: &Path) -> Result<Vec<Value>, String> {
                     "hasPin": pin.map(|p| !p.is_empty()).unwrap_or(false),
                     "telegramUserId": r.get::<_, Option<i64>>(4)?,
                     "createdAt": r.get::<_, f64>(5)?,
+                    "role": r.get::<_, Option<String>>(6)?
+                        .unwrap_or_else(|| "member".to_string()),
+                    // Present only when the desk can sign in to the web app.
+                    "username": r.get::<_, Option<String>>(7)?,
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -373,7 +431,10 @@ pub fn add_user(data_root: &Path, name: &str, color: &str) -> Result<Value, Stri
         let id = format!("u-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let trimmed = name.trim();
         conn.execute(
-            "INSERT INTO users (id, name, color, created_at) VALUES (?1, ?2, ?3, ?4)",
+            // An explicitly added desk is always a member: ownership is
+            // never granted by creating a desk, only by being the first one.
+            "INSERT INTO users (id, name, color, role, created_at) \
+             VALUES (?1, ?2, ?3, 'member', ?4)",
             rusqlite::params![id, if trimmed.is_empty() { default_user_name() } else { trimmed.to_string() }, color, now_ms()],
         )?;
         Ok(json!({
@@ -382,8 +443,35 @@ pub fn add_user(data_root: &Path, name: &str, color: &str) -> Result<Value, Stri
             "color": color,
             "hasPin": false,
             "telegramUserId": Value::Null,
+            "role": "member",
         }))
     })
+}
+
+/// The desk that owns this install (the oldest one, promoted by the schema).
+///
+/// Ownership is a property of the DATA, not of the session: the web password
+/// is shared by every browser, so it proves "someone with the password" and
+/// says nothing about WHO. This is what the management guard checks instead.
+pub fn owner_id(data_root: &Path) -> Option<String> {
+    with_conn(data_root, |conn| {
+        Ok(conn
+            .query_row(
+                "SELECT id FROM users WHERE role = 'owner' \
+                 ORDER BY created_at ASC, id ASC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .ok())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Is this desk the owner? Creating, deleting and re-keying a desk decides who
+/// can read which data, so those actions are the owner's alone.
+pub fn is_owner(data_root: &Path, user_id: &str) -> bool {
+    owner_id(data_root).as_deref() == Some(user_id)
 }
 
 /// Delete a user together with their settings blob, chats and messages.
@@ -473,6 +561,160 @@ pub fn set_pin(data_root: &Path, user_id: &str, pin: Option<&str>) -> Result<boo
             }
         }
     })
+}
+
+/// Store (or clear, with `None`) one desk's web credentials.
+///
+/// `hash` is the already-derived PBKDF2 digest and `salt` its salt, both hex:
+/// hashing belongs to `webauth`, which owns the cost factor, while this layer
+/// only persists. An empty `username` clears the credential so the desk cannot
+/// sign in to the web app until the owner sets it again.
+pub fn set_credentials(
+    data_root: &Path,
+    user_id: &str,
+    username: Option<&str>,
+    hash: Option<&str>,
+    salt: Option<&str>,
+) -> Result<bool, String> {
+    let username = username.map(str::trim).filter(|u| !u.is_empty());
+    if username.is_some() && (hash.is_none() || salt.is_none()) {
+        return Err("a username needs a password to go with it".to_string());
+    }
+    with_conn(data_root, |conn| {
+        let n = conn.execute(
+            "UPDATE users SET username = ?2, password_hash = ?3, password_salt = ?4 \
+             WHERE id = ?1",
+            rusqlite::params![user_id, username, hash, salt],
+        )?;
+        Ok(n > 0)
+    })
+}
+
+/// The credentials of one desk by its id.
+pub fn credentials_by_user(data_root: &Path, user_id: &str) -> Option<Credential> {
+    with_conn(data_root, |conn| {
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT id, password_hash, password_salt FROM users \
+                 WHERE id = ?1 AND password_hash IS NOT NULL AND password_salt IS NOT NULL",
+                rusqlite::params![user_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        Ok(row.map(|(user_id, hash, salt)| Credential { user_id, hash, salt }))
+    })
+    .ok()
+    .flatten()
+}
+
+/// A desk's login handle, if it has one.
+pub fn username_of(data_root: &Path, user_id: &str) -> Option<String> {
+    with_conn(data_root, |conn| {
+        Ok(conn
+            .query_row(
+                "SELECT username FROM users WHERE id = ?1",
+                rusqlite::params![user_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten())
+    })
+    .ok()
+    .flatten()
+}
+
+/// Give the FIRST (owner) desk its credentials on a fresh install.
+///
+/// Refuses when any desk already has a password, so this can never be used to
+/// take over an install that is already claimed — the check and the write share
+/// one transaction.
+pub fn claim_first_credential(
+    data_root: &Path,
+    username: &str,
+    hash: &str,
+    salt: &str,
+) -> Result<String, String> {
+    let handle = username.trim().to_string();
+    if handle.is_empty() {
+        return Err("choose a username".to_string());
+    }
+    with_conn(data_root, |conn| {
+        let tx = conn.unchecked_transaction()?;
+        let taken: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users WHERE password_hash IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        if taken > 0 {
+            // Signalled out of the closure: `with_conn` only carries SQL errors.
+            return Ok(None);
+        }
+        let owner: String = tx.query_row(
+            "SELECT id FROM users WHERE role = 'owner' \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        // The username IS the display name: one identity, shown the same way on
+        // the hub card, in the sidebar and on the sign-in form. Setting it here
+        // keeps the desk from appearing under the placeholder name it was seeded
+        // with (`default_user_name`) while signing in under a different one.
+        tx.execute(
+            "UPDATE users SET username = ?2, password_hash = ?3, password_salt = ?4, \
+             name = ?2 \
+             WHERE id = ?1",
+            rusqlite::params![owner, handle, hash, salt],
+        )?;
+        tx.commit()?;
+        Ok(Some(owner))
+    })
+    .and_then(|claimed| claimed.ok_or_else(|| "this server already has a password".to_string()))
+}
+
+/// The credentials a login attempt must be checked against.
+pub struct Credential {
+    pub user_id: String,
+    pub hash: String,
+    pub salt: String,
+}
+
+/// Look a desk up by its login handle, case-insensitively.
+pub fn credentials_by_username(data_root: &Path, username: &str) -> Option<Credential> {
+    let handle = username.trim();
+    if handle.is_empty() {
+        return None;
+    }
+    with_conn(data_root, |conn| {
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT id, password_hash, password_salt FROM users \
+                 WHERE username = ?1 COLLATE NOCASE \
+                   AND password_hash IS NOT NULL AND password_salt IS NOT NULL",
+                rusqlite::params![handle],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        Ok(row.map(|(user_id, hash, salt)| Credential { user_id, hash, salt }))
+    })
+    .ok()
+    .flatten()
+}
+
+/// How many desks can sign in to the web app.
+///
+/// `0` means a fresh install (or one where the owner has not set a password
+/// yet), which is what the login page uses to choose between the owner-setup
+/// form and the normal sign-in form.
+pub fn credential_count(data_root: &Path) -> i64 {
+    with_conn(data_root, |conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM users \
+             WHERE username IS NOT NULL AND password_hash IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap_or(0)
 }
 
 /// Whether `pin` opens `user_id`'s desk (a user without a PIN accepts any).
@@ -1244,6 +1486,25 @@ fn load_messages(conn: &Connection, chat_id: &str) -> rusqlite::Result<Vec<Value
 
 /// ONE chat as the full body the renderer's `chat_get` expects — metadata
 /// columns + (when `limit` is set) the tail window of messages with
+/// Whether `chat_id` belongs to `user_id`'s desk.
+///
+/// Serve mode receives chat ids from the browser, and an id is not a capability:
+/// this is what stops one signed-in desk from reading another's conversation.
+pub fn chat_belongs_to(data_root: &Path, chat_id: &str, user_id: &str) -> bool {
+    if chat_id.trim().is_empty() || user_id.trim().is_empty() {
+        return false;
+    }
+    with_conn(data_root, |conn| {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM chats WHERE id = ?1 AND user_id = ?2",
+            rusqlite::params![chat_id, user_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    })
+    .unwrap_or(false)
+}
+
 /// `bodyStart`/`bodyTotal`, matching the old file-backed contract exactly.
 pub fn chat_body(
     data_root: &Path,

@@ -53,15 +53,23 @@ pub fn is_turn_running(chat_id: &str) -> bool {
 
 
 /// Mid-turn steer inbox: chat_id -> messages typed while that turn is running.
-/// The loop drains it before every model call, so a steer lands in the SAME turn
-/// with the whole conversation already in `messages` above it — the model keeps
-/// every tool result it had produced instead of restarting from the steer alone
-/// (the "steering forgets what it was doing" bug).
+/// The loop interrupts only an in-flight model stream, then drains it into the
+/// SAME turn above the existing conversation. Prior tool results and any partial
+/// assistant prose are retained, while unfinished tool calls are discarded.
 pub(super) fn steer_inbox() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<SteerMessage>>> {
     static INBOX: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, Vec<SteerMessage>>>,
     > = std::sync::OnceLock::new();
     INBOX.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Per-chat interrupt flags for in-flight model streams. Tool execution is not
+/// interrupted; it finishes before the queued steer is delivered.
+pub(super) fn steer_interrupts() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>> {
+    static INTERRUPTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+    > = std::sync::OnceLock::new();
+    INTERRUPTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Monotonic id for a user-answer gate (`ask_user` / `confirm_action`).
@@ -162,12 +170,9 @@ pub(super) async fn await_answer(
 /// Returns false when no turn is running — the caller should tell the renderer
 /// so it re-sends the message as a normal next turn.
 ///
-/// DELIVERY POLICY: a steer NEVER cuts in-flight work. It is queued here and
-/// delivered at the NEXT step boundary (top of the loop in `run_turn`, or right
-/// after the model's final answer) — the current model call and the tool batch
-/// it produced always run to completion first. Interrupting the stream or
-/// skipping the batch's remaining calls used to leave the agent's work
-/// half-done; the Stop button remains the path for aborting NOW.
+/// DELIVERY POLICY: a steer interrupts in-flight model generation so it can be
+/// included in the next model request. It does not interrupt a tool batch. The
+/// Stop button remains the path for aborting NOW.
 ///
 /// `images` arrives as the renderer's loose entries (path string or
 /// `{path, dataUrl}`) and is resolved HERE so the inline copy wins and a temp
@@ -197,36 +202,42 @@ pub fn push_steer(
     if !steer.is_deliverable() {
         return false;
     }
-    steer_inbox()
-        .lock()
-        .unwrap()
-        .entry(chat_id.to_string())
-        .or_default()
-        .push(steer);
+    let mut inbox = steer_inbox().lock().unwrap();
+    inbox.entry(chat_id.to_string()).or_default().push(steer);
+    if let Some(interrupt) = steer_interrupts().lock().unwrap().get(chat_id) {
+        interrupt.store(true, Ordering::Release);
+    }
     true
 }
 
 /// Drop a queued steer the user deleted before the agent read it.
+/// The interrupt stays raised while any other steer remains queued.
 pub fn cancel_steer(chat_id: &str, id: &str) {
-    if let Some(list) = steer_inbox().lock().unwrap().get_mut(chat_id) {
+    let mut inbox = steer_inbox().lock().unwrap();
+    if let Some(list) = inbox.get_mut(chat_id) {
         list.retain(|s| s.id != id);
+        if list.is_empty() {
+            inbox.remove(chat_id);
+            if let Some(interrupt) = steer_interrupts().lock().unwrap().get(chat_id) {
+                interrupt.store(false, Ordering::Release);
+            }
+        }
     }
 }
 
 /// Take (and clear) every steer queued for this chat.
 pub(super) fn drain_steers(chat_id: &str) -> Vec<SteerMessage> {
-    steer_inbox()
-        .lock()
-        .unwrap()
-        .remove(chat_id)
-        .unwrap_or_default()
+    let mut inbox = steer_inbox().lock().unwrap();
+    let steers = inbox.remove(chat_id).unwrap_or_default();
+    if let Some(interrupt) = steer_interrupts().lock().unwrap().get(chat_id) {
+        interrupt.store(false, Ordering::Release);
+    }
+    steers
 }
 
 /// Is a steer still waiting to be delivered for this chat?
 ///
-/// The steer SIGNAL stays raised after `cancel_steer` (a generation counter is
-/// monotonic), so a cancelled steer must be distinguished from a live one
-/// before telling the model "read the user's new message".
+/// A queued steer is present and may need to interrupt the active model stream.
 pub(super) fn steer_pending(chat_id: &str) -> bool {
     steer_inbox()
         .lock()
@@ -320,13 +331,9 @@ pub(super) fn drop_steers(chat_id: &str, emit: &mut (dyn FnMut(&AgentEvent) + Se
 }
 
 /// RAII marker for a running turn: registers the chat for `/chat/steer` and
-/// guarantees the inbox is cleared however `run_turn` exits (normal return,
-/// early `return Ok(())`, or a panic unwinding the task).
-///
-/// The inbox wipe on Drop is the LAST-resort cleanup: every exit path reports
-/// still-queued steers with `drop_steers` BEFORE returning, so the renderer is
-/// told to re-send them as the next turn. A steer that lands in the tiny window
-/// after that final report is the only one the wipe ever erases.
+/// unregisters the chat however `run_turn` exits (normal return, early
+/// `return Ok(())`, or a panic unwinding the task). Pending messages are handled
+/// by the explicit deliver/drop paths; Drop does not silently erase them.
 pub(super) struct SteerGuard {
     chat_id: String,
 }
@@ -335,10 +342,21 @@ impl SteerGuard {
     pub(super) fn new(chat_id: &str) -> Self {
         if !chat_id.trim().is_empty() {
             running_turns().lock().unwrap().insert(chat_id.to_string());
+            steer_interrupts().lock().unwrap().insert(
+                chat_id.to_string(),
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            );
         }
         SteerGuard {
             chat_id: chat_id.to_string(),
         }
+    }
+
+    pub(super) fn interrupt_flag(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        if self.chat_id.trim().is_empty() {
+            return None;
+        }
+        steer_interrupts().lock().unwrap().get(&self.chat_id).cloned()
     }
 }
 
@@ -346,8 +364,9 @@ impl Drop for SteerGuard {
     fn drop(&mut self) {
         if !self.chat_id.trim().is_empty() {
             running_turns().lock().unwrap().remove(&self.chat_id);
+            steer_interrupts().lock().unwrap().remove(&self.chat_id);
         }
-        // A steer nobody consumed must not leak into the next turn of this chat.
-        steer_inbox().lock().unwrap().remove(&self.chat_id);
+        // Do not erase queued steers here: every accepted message must either be
+        // delivered in-turn or reported as dropped so the renderer can re-send it.
     }
 }

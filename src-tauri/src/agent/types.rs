@@ -76,7 +76,7 @@ pub struct AgentRequest {
     pub chat_id: String,
     #[serde(default)]
     pub mcp_servers: Value,
-    /// Connectors the model already asked for through `use_mcp` in this chat.
+    /// Connectors the model already asked for through `load_plugin` in this chat.
     ///
     /// Their schemas are NOT inlined until the connector is named here, which is
     /// what keeps a switched-on-but-unused connector at one prompt line instead

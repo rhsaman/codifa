@@ -12,6 +12,32 @@
         default_system_prompt(run_mode, mode, root, &TerminalClaims::default())
     }
 
+    #[test]
+    fn stdin_script_execution_is_mutating_in_read_only_modes() {
+        for command in [
+            "python3 - <<'PY'\nopen('x', 'w').close()\nPY",
+            "node - <<'JS'\nrequire('fs').writeFileSync('x', '')\nJS",
+            "bash <<'SH'\necho unsafe\nSH",
+            "sh -s <<'SH'\necho unsafe\nSH",
+            "printf 'echo unsafe' | bash",
+        ] {
+            assert!(is_mutating_command(command), "{command:?} must be refused");
+        }
+        for command in ["python script.py", "node --version", "bash script.sh"] {
+            assert!(!is_mutating_command(command), "{command:?} is not stdin code");
+        }
+    }
+
+    #[test]
+    fn concise_response_rule_is_present_in_chat_and_code_asks() {
+        for run_mode in ["chat", "code"] {
+            for mode in ["ask", "plan", "build"] {
+                let prompt = default_system_prompt_plain(run_mode, mode, "/tmp");
+                assert!(prompt.contains("RESPONSE LENGTH: default to a concise, direct answer"));
+            }
+        }
+    }
+
 
     #[test]
     fn a_running_item_is_ticked_when_the_turn_ends_successfully() {
@@ -107,8 +133,44 @@
         retain_ready_media(&mut none, false, false);
         assert!(!has(&none, "generate_image"));
         assert!(!has(&none, "generate_video"));
-        assert!(has(&none, "edit_image"), "local editors need no provider");
-        assert!(has(&none, "edit_video"));
+        // `edit_image` SPENDS provider credit like a generation, so it goes
+        // with the same flag; only the local ffmpeg editor survives.
+        assert!(!has(&none, "edit_image"), "edit_image needs an image provider");
+        assert!(has(&none, "edit_video"), "edit_video is local ffmpeg");
+    }
+
+    /// A media call whose arguments cannot succeed is a bad request, settled
+    /// BEFORE the paid permission gate. Traced `mwq8tsce`: three `edit_image`
+    /// calls with junk arguments each popped a paid card, because `path` was
+    /// only validated inside the provider call — after the user had already
+    /// been asked to spend credit.
+    #[test]
+    fn a_media_call_with_unusable_arguments_never_reaches_the_paid_gate() {
+        let stamp = crate::state::now_ms();
+        let tmp = std::env::temp_dir().join(format!("codifa-argtest-{stamp}"));
+        let data_root = tmp.join("data");
+        let chat_dir = data_root
+            .join(crate::media_gen::MEDIA_DIR)
+            .join(crate::skills::safe_file("c1", "chat"));
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(chat_dir.join("real.png"), b"x").unwrap();
+        let data_root_s = data_root.to_string_lossy().into_owned();
+        let ws = tmp.join("ws").to_string_lossy().into_owned();
+
+        let err = |args: Value| media_arg_error("edit_image", &args, &ws, &data_root_s, "c1");
+        // No prompt, no path, and a path that names nothing: all refused.
+        assert!(err(json!({"prompt": "noop"})).is_some());
+        assert!(err(json!({"path": "x", "prompt": "x"})).is_some());
+        assert!(err(json!({"path": "nonexistent", "prompt": "noop"})).is_some());
+        // A real input passes, in both spellings a tool result can carry.
+        assert!(err(json!({"path": "real.png", "prompt": "p"})).is_none());
+        assert!(err(json!({"path": "media/real.png", "prompt": "p"})).is_none());
+        // Generators only need a non-empty prompt.
+        let gen = |args: Value| media_arg_error("generate_image", &args, &ws, &data_root_s, "c1");
+        assert!(gen(json!({"prompt": "  "})).is_some());
+        assert!(gen(json!({"prompt": "a cat"})).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Model choice on media tools is a USER setting (Settings → Media
@@ -1342,6 +1404,41 @@
     /// delegation, planning, user interaction, artifacts, schedules, authoring,
     /// media or `use_mcp`. `load_plugin` IS allowed: a sub-agent loads any
     /// installed toolbox on its own, exactly like the main agent.
+    /// `load_plugin` is the ONE door that loads a toolbox: its skills AND its
+    /// connectors. A separate `use_mcp` taught the model to reach for the wrong
+    /// one first — traced `mws9uea6` spent four `use_mcp` calls hunting a
+    /// quarantined connector before a `load_plugin` did the real work, and every
+    /// one of those rounds re-sent the whole conversation.
+    ///
+    /// The name still DISPATCHES (a transcript written before the merge keeps
+    /// working) but it must never be advertised again.
+    #[test]
+    fn use_mcp_is_never_advertised_but_still_dispatches() {
+        for schemas in [
+            tool_schemas(false, false),
+            tool_schemas(true, true),
+            subagent_schemas(),
+            research_schemas(),
+        ] {
+            let names: Vec<&str> = schemas
+                .iter()
+                .filter_map(|s| s["function"]["name"].as_str())
+                .collect();
+            assert!(!names.contains(&"use_mcp"), "use_mcp must not be advertised");
+            assert!(names.contains(&"load_plugin"), "load_plugin is the one door");
+        }
+        // …and the door really carries a connector: the schema names `server`,
+        // so a standalone connector (one belonging to no plugin) stays reachable.
+        let load = tool_schemas(false, false)
+            .into_iter()
+            .find(|s| s["function"]["name"] == "load_plugin")
+            .expect("load_plugin schema");
+        assert!(
+            load["function"]["parameters"]["properties"]["server"].is_object(),
+            "load_plugin must carry the connector door: {load}"
+        );
+    }
+
     #[test]
     fn the_subagent_universe_excludes_parent_only_tools() {
         let schemas = subagent_schemas();
@@ -2962,6 +3059,7 @@
             "cat /tmp/codifa-probe.log",
             "tail -20 /var/log/system.log",
             "cargo test 2>&1 | tail -20",
+            "cargo test --no-run | tail -n 45",
             "git diff | head -40",
             "ls -la",
             "du -sh *",
@@ -2971,6 +3069,10 @@
                 "{cmd:?} reads outside the workspace or filters output — allowed"
             );
         }
+        let targets = workspace_file_read_targets("sed -n '99,175p' src/main.rs", root);
+        assert_eq!(targets, vec![(format!("{root}/src/main.rs"), 99, 77)]);
+        // A filter stage consumes its upstream input; its count is not a file path.
+        assert!(workspace_file_read_targets("cargo test --no-run | tail -n 45", root).is_empty());
         // `sed -i` REWRITES: that is the mutation gate's business, not this one.
         assert!(!workspace_file_read("sed -i 's/a/b/' src/main.rs", root));
         // Redirect SHIMS must not become the read target. The raw last-token
@@ -3459,6 +3561,8 @@
         for cmd in [
             r#"node -e "require('fs').writeFileSync('a','b')""#,
             "python3 -c \"open('a','w')\"",
+            "python3 - <<'PY'\nopen('a','w').close()\nPY",
+            "node - <<'JS'\nrequire('fs').writeFileSync('a','b')\nJS",
             "sh -c 'rm -rf src'",
             "bash -c 'echo x > f'",
             "eval $(cat script)",
@@ -3598,6 +3702,49 @@
         ] {
             assert!(!prompt.contains(dead), "stale single-call wording is back: {dead}");
         }
+    }
+
+    #[test]
+    fn the_prompt_makes_zero_lookups_the_default() {
+        // TRACED: a one-message request with its whole input in the text ("make
+        // me a banner", "write me an article") opened with `glob`/`grep`
+        // inventory rounds over the workspace, hunting a font, a template or a
+        // logo the user never named. Nothing in the tool table forced those
+        // rounds: the prompt opened its search section with TOOL ORDER — how to
+        // search — so searching read as the first move of every turn, and the
+        // old "There is NO search budget to exhaust: search as long as the work
+        // needs" line licensed as many rounds as the model felt like spending.
+        //
+        // The rule that kills it must come BEFORE the ordering table (the model
+        // reads top-down), must name the build-from-the-request case, and the
+        // budget sentence must stay dead.
+        let prompt = default_system_prompt_plain("code", "build", "/tmp/ws");
+        let zero = prompt
+            .find("SEARCH IS NOT THE DEFAULT")
+            .expect("the zero-search default must ride the prompt");
+        let order = prompt
+            .find("TOOL ORDER for finding anything")
+            .expect("the lookup ordering must survive");
+        assert!(
+            zero < order,
+            "the zero-search default must precede TOOL ORDER — otherwise how-to-search \
+             is the first thing read and every turn starts by searching"
+        );
+        assert!(
+            prompt.contains("the correct number of lookups is ZERO"),
+            "the default must be stated as a number, not as advice"
+        );
+        // The concrete shape of a task whose input is entirely in the message.
+        for buildable in ["banner", "article", "document"] {
+            assert!(
+                prompt.contains(buildable),
+                "the rule must name a built-from-the-request deliverable ({buildable})"
+            );
+        }
+        assert!(
+            !prompt.contains("NO search budget to exhaust"),
+            "the unlimited-search licence is back — it is what the zero default replaced"
+        );
     }
 
     #[test]
@@ -4668,6 +4815,48 @@
         // ...while the same lone write DOES count once `batch` is bound, which is
         // exactly the custom-profile case the old blanket guard hid.
         assert!(super::single_call_is_serial_with(&full, &one("edit_file"), root));
+    }
+
+    /// The protocol message must never NAME a tool this turn did not bind.
+    ///
+    /// Traced: an Ask turn (read-only, `write_files == false`) received the
+    /// writer paragraph verbatim, answered it with `edit_file`, and lost the
+    /// round to "no such tool exists" — the user read that as the agent "editing
+    /// a file in Ask mode". The rule is the one `single_call_hint_with` already
+    /// follows: only name the families really advertised.
+    #[test]
+    fn the_protocol_names_only_the_families_this_turn_bound() {
+        let caps = |names: &[&str]| {
+            let owned: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            super::BatchCapability::from_advertised(&owned)
+        };
+        let body = |c: &super::BatchCapability| {
+            super::batch_protocol_message(c)
+                .expect("a batching turn always gets the protocol")
+                ["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        // Read-only (Ask, or a narrowed child): the writer names stay out — naming
+        // a tool even to forbid it is what makes a weak model call it.
+        let read_only = caps(&["batch_search", "read", "grep", "run_terminal"]);
+        assert!(!read_only.has_writer, "{read_only:?}");
+        let text = body(&read_only);
+        assert!(!text.contains("edit_file"), "a read-only turn must not name the writer: {text}");
+        assert!(!text.contains("write_file"), "{text}");
+        assert!(
+            text.contains("READ-ONLY"),
+            "it must state the limit instead of going silent: {text}"
+        );
+
+        // Build: the per-family write wording is exactly what it needs.
+        let writer = caps(&["batch_search", "read", "edit_file", "write_file"]);
+        assert!(writer.has_writer, "{writer:?}");
+        let text = body(&writer);
+        assert!(text.contains("edit_file") && text.contains("write_file"), "{text}");
+        assert!(!text.contains("READ-ONLY"), "{text}");
     }
 
     /// A lone READ-ONLY shell round is batchable and must be named as such.
@@ -8487,6 +8676,19 @@
         test_set_turn_running(chat, false);
     }
 
+    #[test]
+    fn cancelling_last_steer_clears_stream_interrupt() {
+        let chat = "steer-cancelled-interrupt-chat";
+        let _guard = SteerGuard::new(chat);
+        assert!(push_steer(chat, "s1", "change direction", Vec::new(), Vec::new()));
+        assert!(steer_interrupts().lock().unwrap()[chat].load(Ordering::Acquire));
+
+        cancel_steer(chat, "s1");
+
+        assert!(!steer_interrupts().lock().unwrap()[chat].load(Ordering::Acquire));
+        assert!(!steer_pending(chat));
+    }
+
     #[tokio::test]
     async fn history_images_are_re_read_and_reach_the_model() {
         // The renderer sends a past message's images as PATHS (inline copies are
@@ -12174,6 +12376,13 @@ done
         assert!(
             CODING_RULES.contains("## 7. Debugging protocol"),
             "the asset must carry every section — the debugging protocol last"
+        );
+        // The comment budget is the rule that keeps a write from burying the
+        // code: it has one entry point (this asset) and no other guard, so a
+        // section that silently dropped out would ship the noise again.
+        assert!(
+            CODING_RULES.contains("## 9. Comments and docstrings"),
+            "the comment rule must survive — it is what keeps the codebase clean"
         );
         assert!(
             !CODING_RULES.contains("---"),

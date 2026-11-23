@@ -4,10 +4,14 @@
 //! because reaching its loopback port already requires being the local user.
 
 export type WebAuthStatus = {
+  needsSetup: boolean
   passwordSet: boolean
   authenticated: boolean
   lockedSeconds: number
   minPasswordLength: number
+  /** The signed-in desk's login handle, so Settings can show WHICH account it
+   *  is about to re-key. `null` when no desk is signed in. */
+  username: string | null
 }
 
 export type WebAuthError = { error: string }
@@ -49,7 +53,30 @@ export function saveWebPassword(next: string, current = ''): Promise<{ ok: boole
   })
 }
 
+export function switchDesk(userId: string): Promise<{ ok: boolean; desk: string }> {
+  return request<{ ok: boolean; desk: string }>('/web/auth/switch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId }),
+  })
+}
+
 export async function signOutOfWeb(): Promise<void> {
   await request<{ ok: boolean }>('/web/auth/logout', { method: 'POST' })
   window.location.replace('/login')
+}
+
+/**
+ * Rotate the server's access link.
+ *
+ * Needs the current password AND the current link (the request already carries
+ * the `codifa_token` cookie). Every previously saved `?token=` URL stops working
+ * immediately, so the caller must hand the returned link out again.
+ */
+export function regenerateAccessToken(password: string): Promise<{ ok: boolean; token: string }> {
+  return request<{ ok: boolean; token: string }>('/web/auth/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  })
 }

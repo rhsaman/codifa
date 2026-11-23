@@ -95,26 +95,50 @@ pub(super) fn post_edit_diagnostics(root: &str, path: &str, permit: Option<&Valu
 ///
 /// Skipped on a miss (the hint covers that case) and bounded, because this
 /// rides on a result the model is already paying for.
+///
+/// A MULTI-identifier pattern (`A|B|C`) is fetched too, one symbol per
+/// alternative. MEASURED on trace `mwq8tsce`: 21 plain-identifier hints fired
+/// and only 12 blocks were attached — 13 of the 21 patterns were
+/// multi-identifier, so the hint promised "`find_symbol` answers it in ONE
+/// call" and no answer ever came. The model then spent the next rounds grepping
+/// those names one at a time, which is exactly the cost this lever exists to
+/// remove. The alternatives are bounded by `MAX_GREP_ALTERNATIVES` (the same
+/// ceiling grep itself enforces) and the block by ONE shared budget, so a
+/// pattern with many names cannot grow the result.
 pub(super) fn identifier_symbol_block(root: &str, pattern: &str, result: &str) -> String {
     const SYMBOL_BLOCK_CAP: usize = 2_500;
     if result.starts_with("no matches") {
         return String::new();
     }
     let alts: Vec<&str> = pattern.split('|').map(str::trim).filter(|p| !p.is_empty()).collect();
-    // Several alternatives mean several different questions; only a single
-    // identifier has one definite answer to fetch.
-    if alts.len() != 1 || !is_bare_identifier(alts[0]) {
+    // Every alternative must be an identifier: one non-identifier means the
+    // pattern is a real regex and grep is the only tool that can answer it.
+    if alts.is_empty() || !alts.iter().all(|a| is_bare_identifier(a)) {
         return String::new();
     }
-    let Ok(text) = find_symbol(Path::new(root), alts[0], "", "") else {
-        return String::new();
-    };
-    if text.starts_with("no matches") {
-        return String::new();
+    let mut out = String::new();
+    for symbol in alts.iter().take(MAX_GREP_ALTERNATIVES) {
+        let room = SYMBOL_BLOCK_CAP.saturating_sub(out.chars().count());
+        if room == 0 {
+            break;
+        }
+        let Ok(text) = find_symbol(Path::new(root), symbol, "", "") else {
+            continue;
+        };
+        if text.starts_with("no matches") {
+            continue;
+        }
+        let shown: String = text.chars().take(room).collect();
+        let cut = if shown.chars().count() < text.chars().count() {
+            "\n…(truncated)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "\n\n{IDENTIFIER_SYMBOL_MARK}{symbol} — same round, no extra call]\n{shown}{cut}"
+        ));
     }
-    let shown: String = text.chars().take(SYMBOL_BLOCK_CAP).collect();
-    let cut = if shown.chars().count() < text.chars().count() { "\n…(truncated)" } else { "" };
-    format!("\n\n{IDENTIFIER_SYMBOL_MARK}{0} — same round, no extra call]\n{shown}{cut}", alts[0])
+    out
 }
 
 /// Outline of the FIRST file a `grep` hit, attached to the SAME result.

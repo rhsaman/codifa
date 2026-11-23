@@ -1882,6 +1882,24 @@ pub(super) fn batch_protocol_message(caps: &BatchCapability) -> Option<Value> {
         return None;
     }
     let content = if caps.has_lookup {
+        // The wording below NAMES the writer tools. Handing it to a turn that has
+        // no writer (Ask mode, a read-only child) makes the model call a name it
+        // was never given: traced, the model answered exactly this directive with
+        // `edit_file` and lost the round to "no such tool exists". So the write
+        // family is named only when it is really advertised, and a read-only turn
+        // gets the opposite instruction instead.
+        let write_clause = if caps.has_writer {
+            "`edit_file` and `write_file` are NOT batch ops: they carry their whole \
+             family in ONE call of their own (files:[{path, content}], \
+             edits:[{path, old_string, new_string, replace_all}]) so the diff, the \
+             Review row and the out-of-workspace permit still happen. "
+        } else {
+            // The forbidden names are NOT mentioned even to forbid them: naming a
+            // tool is what makes a weak model call it, and the refusal then costs
+            // a whole round. State the LIMIT, not the missing names.
+            "This turn is READ-ONLY: nothing can be written or edited here, so hand \
+             the change over as text instead of attempting it. "
+        };
         format!(
             "{BATCH_PROTOCOL_HEAD}\n\
              For this task, your FIRST reply that makes tool calls must be ONE `batch_search` \
@@ -1891,10 +1909,8 @@ pub(super) fn batch_protocol_message(caps: &BatchCapability) -> Option<Value> {
              together in one round-trip; a dependent second wave (calls that needed a \
              result you just got) goes in your NEXT reply. A reply with a single \
              independent tool call wastes a whole round-trip — never send one. \
-             `edit_file` and `write_file` are NOT batch ops: they carry their whole \
-             family in ONE call of their own (files:[{{path, content}}], \
-             edits:[{{path, old_string, new_string, replace_all}}]) so the diff, the \
-             Review row and the out-of-workspace permit still happen. `load_plugin`, the \
+             {write_clause}\
+             `load_plugin`, the \
              `browser_*` tools and MCP connector tools are NOT batchable either: they \
              change the tool set or act on one shared page in order, so call them \
              directly in your next reply."

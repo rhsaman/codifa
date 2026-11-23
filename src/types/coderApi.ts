@@ -191,6 +191,14 @@ export interface UserInfo {
   createdAt?: number
   /** Set by the backend for the signed-in desk (boot check + after switches). */
   isCurrent?: boolean
+  /** `owner` manages the other desks (create / delete / re-key). Only the
+   *  install's owner gets it, so the hub hides management controls otherwise. */
+  role?: 'owner' | 'member'
+  /** True when THIS viewer may manage users. Set by the backend per request. */
+  isOwner?: boolean
+  /** Web sign-in handle. `null`/absent means the desk cannot sign in to the
+   *  web app yet — the owner sets it from the hub. */
+  username?: string | null
 }
 
 export interface CoderApi {
@@ -198,12 +206,24 @@ export interface CoderApi {
   /** Multi-user desks (the hub). Optional: only the desktop shell has them —
    *  the web bridge answers a single always-signed-in desk instead. */
   usersList?(): Promise<UserInfo[]>
-  usersAdd?(name: string, color?: string): Promise<UserInfo | null>
+  usersAdd?(
+    name: string,
+    color?: string,
+    pin?: string | null,
+    username?: string | null,
+    password?: string | null,
+  ): Promise<UserInfo | null>
   /** Deletes the desk's app data only. The registered workspace FOLDERS on
    *  disk (the user's real project code) are never touched. */
   usersRemove?(userId: string): Promise<boolean>
   usersSetPin?(userId: string, pin: string | null): Promise<boolean>
+  /** Re-key a desk's sign-in password. The username is NOT changed. Owner only. */
+  usersSetPassword?(userId: string, password: string): Promise<boolean>
   usersVerifyPin?(userId: string, pin: string): Promise<boolean>
+  /** Whether this viewer may add/remove/re-key desks. Optional: an older
+   *  backend does not answer, and the hub then shows the controls (the
+   *  command's own guard still refuses). */
+  usersCanManage?(): Promise<boolean>
   currentUser?(): Promise<UserInfo | null>
   setCurrentUser?(userId: string | null, pin?: string | null): Promise<boolean>
   probeSidecar(): Promise<boolean>

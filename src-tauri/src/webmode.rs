@@ -34,6 +34,11 @@ pub struct ServeConfig {
 static SERVE: OnceLock<ServeConfig> = OnceLock::new();
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static TOKEN: OnceLock<String> = OnceLock::new();
+/// The CURRENT access token. `TOKEN` holds the boot value; regenerating swaps
+/// this one, so `token_matches` (and every reader) picks the new value without a
+/// restart. A `RwLock` rather than `OnceLock` because the owner can rotate it
+/// from Settings → Security — a stolen link must be revocable.
+static LIVE_TOKEN: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 /// The desktop window's handle, mirrored unconditionally at setup — handle-free
 /// threads (the bot workers) use it to emit events to the renderer. Separate
 /// from `APP` on purpose: `APP` stays serve-only so every `webmode::app()`
@@ -184,7 +189,49 @@ pub fn ensure_token(data_root: &std::path::Path) -> &'static str {
 }
 
 pub fn token() -> Option<&'static str> {
+    // A regenerated token wins over the boot value. Read under the lock, then
+    // leak the copy so the signature stays `Option<&'static str>` like before —
+    // this is called at most once per request and the value is tiny and
+    // long-lived, so the leak is bounded by the number of regenerations.
+    if let Ok(g) = LIVE_TOKEN.read() {
+        if let Some(t) = g.as_deref() {
+            return Some(Box::leak(t.to_string().into_boxed_str()));
+        }
+    }
     TOKEN.get().map(String::as_str)
+}
+
+/// Replace the access token (owner-initiated rotation from Settings → Security).
+///
+/// Every saved `?token=` link stops working the moment this returns, and the
+/// caller is responsible for persisting the new value and handing it back to the
+/// owner — the old one is not recoverable. Sessions are NOT touched: they are
+/// signed with the password secret, so rotating the link does not sign anyone
+/// out except the links themselves.
+pub fn regenerate_token(data_root: &std::path::Path) -> Result<String, String> {
+    use rand::Rng;
+    let t: String = (0..48)
+        .map(|_| {
+            const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+            CHARS[rand::thread_rng().gen_range(0..CHARS.len())] as char
+        })
+        .collect();
+    persist_token(data_root, &t)?;
+    let mut g = LIVE_TOKEN.write().map_err(|_| "token store is poisoned".to_string())?;
+    *g = Some(t.clone());
+    Ok(t)
+}
+
+/// Write the token file the way `ensure_token` does: 0600, in the data root.
+fn persist_token(data_root: &std::path::Path, token: &str) -> Result<(), String> {
+    let path = data_root.join("web-token");
+    std::fs::write(&path, token).map_err(|e| format!("could not save the new token: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Mark the exit as explicit (restart_app): the parked main thread may stop.

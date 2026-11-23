@@ -12,7 +12,7 @@
 //! So connectors are exposed the way skills are: the system prompt carries a
 //! one-line-per-connector INDEX (name + tool count + a few tool names), and the
 //! connector's real schemas are only appended to the tool array once the turn
-//! declares it needs them, through the `use_mcp` tool.
+//! declares it needs them, through `load_plugin`'s `server` argument.
 //!
 //! The split is deliberately per-TURN, never per-round: the tool array must
 //! stay byte-identical across the rounds of one turn or the prefix cache breaks
@@ -72,10 +72,10 @@ pub fn index_section(connectors: &[ConnectorEntry]) -> String {
 
     let mut out = String::from(
         "\n\n=== MCP CONNECTORS (available on demand) ===\n\
-         Each connector below is switched on, but its tools are NOT loaded yet: \
-         loading every connector's whole catalogue up front costs tens of \
-         thousands of tokens on every round trip. To use one, call `use_mcp` \
-         with its server name — the tools appear on the NEXT call of this turn.\n",
+         Switched on, but NOT loaded: a whole catalogue costs tens of thousands \
+         of tokens per round trip. Call `load_plugin` with the server name (no \
+         `slug`) and the tools appear on the NEXT call; a plugin's own connectors \
+         load with that plugin's `slug`.\n",
     );
     for c in sorted {
         let sample: Vec<&str> = c.tools.iter().take(SAMPLE_TOOLS).map(String::as_str).collect();
@@ -115,7 +115,7 @@ pub fn owner_of<'a>(connectors: &'a [ConnectorEntry], tool: &str) -> Option<&'a 
     hit
 }
 
-/// Resolve a `use_mcp` argument to a real server name.
+/// Resolve a `load_plugin` `server` argument to a real server name.
 ///
 /// Accepts the exact server name, any case/space variant of it, and a plain
 /// misspelling is NOT guessed — the caller answers with the real list instead,
@@ -187,7 +187,7 @@ mod tests {
         ]);
         assert!(section.contains("- docker (2 tools): list_containers, start_vm"));
         assert!(section.contains("- proxmox (1 tools): a"));
-        assert!(section.contains("use_mcp"), "{section}");
+        assert!(section.contains("load_plugin"), "{section}");
     }
 
     #[test]
@@ -234,7 +234,7 @@ mod tests {
         let section = index_section(&on);
         assert!(section.contains("docker"), "{section}");
         assert!(!section.contains("proxmox"), "{section}");
-        // …and the off one is not resolvable, so `use_mcp` cannot reach it.
+        // …and the off one is not resolvable, so `load_plugin` cannot reach it.
         assert_eq!(resolve_server(&on, "proxmox"), None);
         assert_eq!(resolve_server(&on, "docker"), Some("docker".to_string()));
     }

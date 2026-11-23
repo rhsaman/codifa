@@ -67,6 +67,19 @@ pub fn get_data_root(app: &tauri::AppHandle) -> PathBuf {
 }
 
 fn resolve(app: &tauri::AppHandle) -> PathBuf {
+    // An explicit data root wins over everything. The rest of the codebase
+    // already honours this (`tools/paths.rs`, `trace.rs`, `browser`), so a
+    // process that sets it must not end up with the store in ~/.codifa while
+    // its traces sit somewhere else. It is also what makes a throwaway
+    // instance possible without touching the owner's real data.
+    for key in ["CODIFA_DATA_DIR", "CODER_DATA_DIR"] {
+        if let Ok(dir) = std::env::var(key) {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
+    }
     let pf = pointer_file(app);
     if let Ok(raw) = fs::read_to_string(&pf) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {

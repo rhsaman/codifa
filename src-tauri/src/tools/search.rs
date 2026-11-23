@@ -288,7 +288,23 @@ pub fn grep_scope_in(
         .output()
         .map_err(|e| format!("ripgrep (rg) is required but could not be run: {e}"))?;
     if raw.status.code() == Some(2) {
-        return Err(String::from_utf8_lossy(&raw.stderr).trim().to_string());
+        let stderr = String::from_utf8_lossy(&raw.stderr);
+        // An INVALID REGEX is a syntax mistake, not a data answer: traced across
+        // the corpus, 10 rounds were spent on rg's bare parse error (a group the
+        // model opened and never closed), each one re-sending the whole
+        // conversation to learn "that was not a regex". The error now carries the
+        // fix — search the text literally instead of re-guessing the syntax — so
+        // the retry lands in the same round count but with a working pattern.
+        if stderr.contains("regex parse error") {
+            let escaped = regex::escape(pattern);
+            return Err(format!(
+                "invalid regex {pattern:?} — {} . Search the LITERAL text instead: \
+                 pattern={escaped:?} (a regex-escaped spelling), or drop the brackets/parens \
+                 you did not mean to group with. Do not send the same pattern again.",
+                stderr.trim().lines().next().unwrap_or("rg rejected the syntax")
+            ));
+        }
+        return Err(stderr.trim().to_string());
     }
 
     let (out, shown, total_matches, files_with_matches) =

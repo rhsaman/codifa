@@ -5,7 +5,7 @@
 #   docker compose down
 services:
   codifa:
-    image: codifa-server:2.1.2
+    image: codifa-server:2.2.0
     container_name: codifa
     ports:
       - "8787:8787"

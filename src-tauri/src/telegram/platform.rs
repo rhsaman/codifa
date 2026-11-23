@@ -86,6 +86,21 @@ impl Platform {
             Platform::Bale => api_base.is_some_and(|s| !s.trim().is_empty()),
         }
     }
+
+    /// Whether this platform actually RENDERS the HTML parse mode.
+    ///
+    /// Telegram does. Bale accepts the field without complaint and then shows
+    /// the markup verbatim — a `/status` reply arrived as `<b>وضعیت</b>` on the
+    /// phone, tags and all, because it silently ignores `parse_mode` instead of
+    /// rejecting the body (the rejection path in `send_message` exists for
+    /// that). A platform that lies about what it parsed cannot be repaired by a
+    /// fallback, so its bodies are flattened BEFORE sending.
+    pub(crate) fn parses_html(self) -> bool {
+        match self {
+            Platform::Telegram => true,
+            Platform::Bale => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +137,14 @@ mod tests {
         assert!(!Platform::Bale.uses_global_proxy(None));
         assert!(!Platform::Bale.uses_global_proxy(Some("   ")));
         assert!(Platform::Bale.uses_global_proxy(Some("https://bots.example.ir")));
+    }
+
+    /// Bale shows the tags on screen, so it must never be handed any.
+    #[test]
+    fn only_telegram_parses_html() {
+        assert!(Platform::Telegram.parses_html());
+        assert!(!Platform::Bale.parses_html());
+        // An unknown platform string falls back to Telegram, which parses.
+        assert!(Platform::parse("wat").parses_html());
     }
 }

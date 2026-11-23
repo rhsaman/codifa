@@ -1120,6 +1120,8 @@ button {
   gap: 10px;
   font-size: 13px;
   color: var(--text-dim);
+  /* The sign-out row anchors its hairline to this box. */
+  position: relative;
 }
 
 .settings-modal .settings-tab:hover {
@@ -1129,6 +1131,29 @@ button {
 
 .settings-modal .settings-tab:active {
   background: color-mix(in srgb, var(--text) 11%, transparent);
+}
+
+/* Sign out: the last row of the navigation column, pinned to the bottom.
+   `margin-top: auto` pushes it past every tab group, and the hairline above
+   separates it from the list it does not belong to. Serve mode only. */
+.settings-modal .settings-signout {
+  margin-top: auto;
+  color: var(--text-dim);
+}
+
+.settings-modal .settings-signout::before {
+  content: '';
+  position: absolute;
+  top: -6px;
+  left: 12px;
+  right: 12px;
+  height: 1px;
+  background: color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.settings-modal .settings-signout:hover {
+  background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+  color: var(--danger, #e5484d);
 }
 
 .settings-modal .settings-tab:focus-visible {

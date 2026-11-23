@@ -57,6 +57,33 @@
   font-size: 12.5px;
 }
 
+.user-hub-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Leaving the served app. Deliberately quieter than “+ Add user”: signing out
+   is the escape hatch, not the action most visits want. */
+.user-hub-signout {
+  border: 1px solid var(--border, #2a2a33);
+  background: transparent;
+  color: var(--text-dim, #9aa3b2);
+  border-radius: 8px;
+  padding: 7px 12px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.user-hub-signout:hover:not(:disabled) {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+  color: var(--text, #e6e8ec);
+}
+.user-hub-signout:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .user-hub-add {
   border: 1px solid var(--border, #2a2a33);
   background: transparent;
@@ -132,12 +159,31 @@
   white-space: nowrap;
 }
 
+/* Lock toggle on a desk card: shows the current lock state (🔒/🔓) and opens
+   the PIN sheet. Same corner as the delete × but one row lower, so the two
+   never overlap. */
 .user-desk-pin {
-  font-size: 10px;
-  opacity: 0.7;
+  font-size: 12px;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  opacity: 0.5;
   position: absolute;
   top: 8px;
-  right: 10px;
+  right: 8px;
+  cursor: pointer;
+  transition: opacity 0.12s ease, border-color 0.12s ease;
+}
+.user-desk:hover .user-desk-pin,
+.user-desk-pin:focus-visible,
+.user-desk:focus-within .user-desk-pin {
+  opacity: 1;
+}
+.user-desk-pin:hover:not(:disabled) {
+  border-color: var(--border, #2a2a33);
 }
 
 /* "Active" badge: accent background, --on-accent label (readable on any theme). */
@@ -293,6 +339,19 @@
 }
 .user-hub-color.picked {
   border-color: var(--text, #fff);
+}
+
+/* Optional PIN field in the add form: the field plus one hint line telling the
+   user what an empty box means. */
+.user-hub-pin-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.user-hub-pin-hint {
+  font-size: 11px;
+  color: var(--text-dim, inherit);
+  opacity: 0.85;
 }
 
 /* The machine-level Telegram card under the user grid. */

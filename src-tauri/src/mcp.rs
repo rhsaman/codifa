@@ -21,11 +21,84 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// How long one JSON-RPC round-trip may take before the server is considered
 /// wedged (killed and dropped from the cache).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// JSON-Schema keys that carry no information the MODEL can act on.
+///
+/// A connector ships its schemas for other MCP clients too, and the verbose
+/// dialect that costs nothing on disk costs real tokens here: the tool array is
+/// re-sent on EVERY round-trip of the turn. Measured on `mws9uea6`, one
+/// `load_plugin` activated a connector whose 216 tools added 479_435 chars
+/// (~120K tokens) to the array, paid again on each of the turn's later rounds.
+///
+/// Only ANNOTATIONS are dropped — `title`, `$schema`, `examples`, `default`,
+/// `$comment`, `deprecated`, `readOnly`/`writeOnly`. The structural keys
+/// (`type`, `properties`, `required`, `enum`, `items`, `description`,
+/// `minimum`, `format`, …) are left EXACTLY as sent, so the model still sees
+/// every parameter name, type and explanation it needs to fill the call in.
+const SCHEMA_NOISE_KEYS: [&str; 8] = [
+    "title",
+    "$schema",
+    "$id",
+    "$comment",
+    "examples",
+    "default",
+    "deprecated",
+    "readOnly",
+];
+
+/// Drop the annotation-only keys from a connector's `inputSchema`.
+///
+/// Recursive because they appear at any depth (`items`, `anyOf`, nested
+/// `properties`). An EMPTY object/array produced by the removal is dropped too,
+/// so a schema does not grow braces that mean nothing. A `required` entry is
+/// never touched: it is semantics, not annotation.
+fn strip_schema_noise(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|k, _| !SCHEMA_NOISE_KEYS.contains(&k.as_str()));
+            for (_, v) in map.iter_mut() {
+                strip_schema_noise(v);
+            }
+        }
+        Value::Array(items) => {
+            for v in items.iter_mut() {
+                strip_schema_noise(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The connector's `inputSchema`, cleaned for the wire.
+///
+/// Falls back to an empty object schema when the server sent nothing usable, so
+/// a tool is never advertised with a `null` parameter block (the model then
+/// guesses the arguments and every call is refused).
+fn wire_input_schema(schema: Option<&Value>) -> Value {
+    let mut params = match schema {
+        Some(v) if v.is_object() => v.clone(),
+        _ => Map::new().into(),
+    };
+    strip_schema_noise(&mut params);
+    // A server that sent nothing usable (or something that was not an object at
+    // all) still gets a well-formed empty object schema. A `null` or a bare `{}`
+    // there makes the model guess every argument, and each guess is a refused
+    // round — so both keys are guaranteed here, not assumed.
+    if !params.is_object() {
+        params = Map::new().into();
+    }
+    let map = params.as_object_mut().expect("normalised above");
+    map.entry("type")
+        .or_insert_with(|| Value::String("object".to_string()));
+    map.entry("properties")
+        .or_insert_with(|| Value::Object(Map::new()));
+    params
+}
 /// Protocol revision we advertise; servers negotiate down as needed.
 const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Prefix of every MCP-backed tool name.
@@ -205,7 +278,7 @@ fn with_session<T>(
 // user's browser on the provider's sign-in page, and `discover` re-walks the
 // connectors every DISCOVERY_TTL — so an enabled-but-unauthenticated connector
 // popped the same sign-in tab every five minutes with nobody having asked for
-// it. Only an EXPLICIT request (the model's `use_mcp`, which releases the
+// it. Only an EXPLICIT request (the model's `load_plugin`, which releases the
 // quarantine and re-walks so the user can sign in) may reach the real opener;
 // every other walk runs with the opener shimmed away.
 thread_local! {
@@ -427,7 +500,7 @@ static DISCOVERY_CACHE: std::sync::Mutex<Option<(String, std::time::Instant, Dis
 /// way to stop it short of switching its whole plugin off. A failing connector
 /// is therefore quarantined once per process: it contributes no tools and is
 /// reported with its reason, and only a configuration change (which changes its
-/// key) or an explicit `use_mcp` retry makes it spawn again.
+/// key) or an explicit `load_plugin` retry makes it spawn again.
 static QUARANTINE: std::sync::Mutex<Vec<(String, Instant, String)>> =
     std::sync::Mutex::new(Vec::new());
 
@@ -440,7 +513,7 @@ static LAST_SERVERS: std::sync::Mutex<Option<Value>> = std::sync::Mutex::new(Non
 const QUARANTINE_FILE: &str = "mcp-quarantine.json";
 
 /// How long a PERSISTED quarantine survives. Within one run a failed connector
-/// stays out until its configuration changes or `use_mcp` asks for it; across
+/// stays out until its configuration changes or `load_plugin` asks for it; across
 /// runs a day is enough that a sign-in completed elsewhere is picked up without
 /// the user having to edit the connector by hand.
 const QUARANTINE_PERSIST_SECS: u64 = 24 * 60 * 60;
@@ -747,7 +820,7 @@ fn build(
                 quarantine(server, cfg, &e);
                 failures.push(format!(
                     "MCP connector {server:?} is unavailable this turn: {e}. It is not retried \
-                     again in this session unless its configuration changes or `use_mcp` asks \
+                     again in this session unless its configuration changes or `load_plugin` asks \
                      for it explicitly."
                 ));
             }
@@ -807,8 +880,7 @@ fn build(
                 "function": {
                     "name": name,
                     "description": format!("[MCP connector {server}] {desc}"),
-                    "parameters": t.get("inputSchema").cloned()
-                        .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                    "parameters": wire_input_schema(t.get("inputSchema")),
                 }
             }));
         }
@@ -895,6 +967,85 @@ pub fn call_tool(servers: &Value, name: &str, args: &Value) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connector ships its `inputSchema` for other MCP clients too, and the
+    /// verbose dialect costs nothing on disk but real tokens here: the tool array
+    /// is re-sent on EVERY round-trip of the turn. Traced `mws9uea6`: one
+    /// `load_plugin` activated a connector whose 216 tools added 479_435 chars
+    /// (~120K tokens) to the array, paid again on every later round.
+    ///
+    /// Only ANNOTATIONS are dropped. The structural keys — `type`, `properties`,
+    /// `required`, `enum`, `items`, `description` — must survive untouched, or the
+    /// model has to GUESS an argument and the call is refused, which costs more
+    /// than the schema ever did.
+    #[test]
+    fn an_input_schema_loses_only_its_annotations() {
+        let raw = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "title": "GenerateImageArgs",
+            "type": "object",
+            "description": "What to generate",
+            "properties": {
+                "prompt": {
+                    "title": "Prompt",
+                    "type": "string",
+                    "description": "What the image shows",
+                    "examples": ["a red fox"]
+                },
+                "size": {
+                    "title": "Size",
+                    "type": "string",
+                    "description": "WxH",
+                    "default": "1024x1024",
+                    "enum": ["512x512", "1024x1024"]
+                },
+                "mode": {
+                    "type": "string",
+                    "deprecated": true,
+                    "readOnly": false
+                }
+            },
+            "required": ["prompt"]
+        });
+        let wire = wire_input_schema(Some(&raw));
+
+        // Annotations are gone, at every depth.
+        let text = wire.to_string();
+        for noise in [
+            "\"$schema\"",
+            "\"title\"",
+            "\"examples\"",
+            "\"default\"",
+            "\"deprecated\"",
+            "\"readOnly\"",
+        ] {
+            assert!(!text.contains(noise), "{noise} survived: {text}");
+        }
+        // Semantics are intact: every parameter, its type, its description and
+        // the required list still reach the model.
+        assert_eq!(wire["type"], "object");
+        assert_eq!(wire["required"][0], "prompt");
+        assert_eq!(wire["properties"]["prompt"]["type"], "string");
+        assert_eq!(
+            wire["properties"]["prompt"]["description"],
+            "What the image shows"
+        );
+        assert_eq!(wire["properties"]["size"]["enum"][1], "1024x1024");
+        assert_eq!(wire["properties"]["mode"]["type"], "string");
+        assert_eq!(wire["description"], "What to generate");
+    }
+
+    /// A connector that sends no usable schema must still be advertised with an
+    /// object parameter block: a `null` there makes the model guess every
+    /// argument, and each guess is a refused round.
+    #[test]
+    fn a_missing_input_schema_falls_back_to_an_object() {
+        for missing in [None, Some(json!(null)), Some(json!("not-an-object"))] {
+            let wire = wire_input_schema(missing.as_ref());
+            assert_eq!(wire["type"], "object", "{wire}");
+            assert!(wire["properties"].is_object(), "{wire}");
+        }
+    }
 
     #[test]
     fn split_name_parses_server_and_tool() {
@@ -1060,7 +1211,7 @@ mod tests {
     }
 
     /// The quarantine must not be a dead end: an EXPLICIT request (the model
-    /// calling `use_mcp`, i.e. a human-driven retry) releases it and the next
+    /// calling `load_plugin`, i.e. a human-driven retry) releases it and the next
     /// walk spawns the connector again.
     #[test]
     fn an_explicit_retry_releases_a_quarantined_connector() {

@@ -177,7 +177,10 @@ pub fn dispatch_bounded_with(
                     let file = r["path"].as_str().unwrap_or(path.as_str()).to_string();
                     if file.is_empty() {
                         return Err(
-                            "read: a `ranges` entry names no file — give every entry a `path` (or pass one top-level filePath)".into(),
+                            "read: a `ranges` entry names no file and no top-level filePath was \
+                             given — add `path` to every entry (or one `filePath` for all of \
+                             them). This is the SAME call: do not re-issue it unchanged."
+                                .into(),
                         );
                     }
                     targets.push((
@@ -200,6 +203,11 @@ pub fn dispatch_bounded_with(
                 }
             }
             if !targets.is_empty() {
+                // An entry with NO `path` of its own reuses the top-level file, so
+                // a batch that omitted BOTH is the one shape that still spends a
+                // round. The refusal now names the exact correction instead of
+                // just the fault: the model retries immediately, and a bare "names
+                // no file" left it guessing which of the two places to fix.
                 // A batch whose top-level `filePath` names a DIRECTORY resolves
                 // each RELATIVE `ranges` entry against it. MEASURED
                 // (mvrv45fv r0+r29): `filePath=<src dir>` with
@@ -361,7 +369,26 @@ into one union — those lines are all above; do NOT re-read them]"
             Ok(format!("{block}{}", outline_note_once(&abs, &path)))
         }
         "grep" => {
-            let mut patterns = vec![s("pattern")];
+            // The model spells the search term `query` far more often than
+            // `pattern`: traced (`mws9uea6-sko1xhtj`) 44 of 44 grep ops carried
+            // `query` and NOT ONE carried `pattern`, so every one was refused as
+            // "empty pattern" — 34 refused rounds, each re-sending the whole
+            // conversation, plus the retry that finally spelled it right. The
+            // alias costs one lookup here and removes the entire class. `query`
+            // leaks in from `lsp_symbols`, whose schema really does take it.
+            let mut patterns = vec![{
+                let mut term = s("pattern");
+                if term.is_empty() {
+                    for key in ["query", "q", "regex", "term", "search"] {
+                        let candidate = s(key);
+                        if !candidate.is_empty() {
+                            term = candidate;
+                            break;
+                        }
+                    }
+                }
+                term
+            }];
             if let Some(extra) = args["patterns"].as_array() {
                 patterns.extend(extra.iter().filter_map(|p| p.as_str().map(String::from)));
             }
@@ -405,11 +432,19 @@ into one union — those lines are all above; do NOT re-read them]"
             // instruction), and the symbol answer sits ABOVE it because a real
             // definition+usages payload is worth more than an outline when a
             // huge grep result forces one of them out.
-            Ok(format!(
-                "{result}{}{}{}",
-                grep_outline_block(root, &result, permit),
-                identifier_symbol_block(root, &joined, &result),
+            // The symbol answer and the hint are alternatives, not both: the
+            // hint exists to NAME `find_symbol` as the cheaper next step, so
+            // printing it under a payload that already IS that answer spends
+            // tokens telling the model to fetch what it is holding.
+            let symbol_block = identifier_symbol_block(root, &joined, &result);
+            let followup = if symbol_block.is_empty() {
                 grep_followup_hint(&joined, &result)
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "{result}{}{symbol_block}{followup}",
+                grep_outline_block(root, &result, permit)
             ))
         }
         "find_symbol" => {
@@ -422,20 +457,39 @@ into one union — those lines are all above; do NOT re-read them]"
             }
             let pattern = patterns.into_iter().find(|p| !p.is_empty()).unwrap_or_default();
             if pattern.is_empty() {
-                return Err("empty pattern: pass pattern='...' or patterns=[...]".into());
+                // Name the correction in the error itself: the model retries
+                // IMMEDIATELY, so a refusal that does not say what to send buys a
+                // second wasted round. Traced: 34 of these, every one a whole
+                // conversation re-sent.
+                return Err(
+                    "empty pattern: pass pattern='...' or patterns=[...] — this call had no \
+                     search term at all. `query` is also accepted as the term."
+                        .into(),
+                );
             }
+            // A missing `path` searches the workspace ROOT instead of refusing.
+            // `glob_scope_in` already defaults an empty scope to the root and the
+            // walk is bounded (`MAX_FILES` entries, `MAX_SEARCH_RESULTS` hits), so
+            // the refusal bought no safety — it only cost a round. Traced
+            // (`mws9uea6-sko1xhtj`): 59 glob ops, 57 of them without `path`, and
+            // 51 came back "Workspace-wide glob is not allowed" — every one a
+            // whole conversation re-sent to learn nothing.
             let scope = s("path");
-            if scope.is_empty() {
-                return Err("Workspace-wide glob is not allowed. Provide path=... to scope the search".into());
-            }
+            let defaulted_scope = scope.is_empty();
             let max = search("max_results", 40);
             let hits = glob_scope_in(Path::new(root), &scope, &pattern, max, permit)?;
+            let scoped = if defaulted_scope { "." } else { scope.as_str() };
+            let note = if defaulted_scope {
+                "\n(no `path` was given, so this searched the workspace root — pass path to narrow the next one)"
+            } else {
+                ""
+            };
             if hits.is_empty() {
                 Ok(format!(
-                    "no matches for {pattern:?} under {scope:?}. glob lists FILES only (never directories), skips hidden dirs and node_modules/target/dist/build, and `**/` matches zero or more directories. This answer is final — do not retry variations: use grep, or read a directory path to list its entries."
+                    "no matches for {pattern:?} under {scoped:?}. glob lists FILES only (never directories), skips hidden dirs and node_modules/target/dist/build, and `**/` matches zero or more directories. This answer is final — do not retry variations: use grep, or read a directory path to list its entries.{note}"
                 ))
             } else {
-                Ok(hits.join("\n"))
+                Ok(format!("{}{note}", hits.join("\n")))
             }
         }
         "write_file" => {

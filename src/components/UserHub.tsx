@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/fs'
+import { isWebMode } from '../lib/webBridge'
 import { resetDeskState, useStore } from '../lib/store'
 import type { UserInfo } from '../types'
 
@@ -35,11 +36,28 @@ export function UserHub() {
   const [pin, setPin] = useState('')
   const [pinError, setPinError] = useState('')
   const [adding, setAdding] = useState(false)
+  // The desk's login handle IS its name: one field, one identity. A desk picked
+  // here is also what appears in the sidebar chip and on its chats.
   const [newName, setNewName] = useState('')
   const [newColor, setNewColor] = useState(COLORS[3])
+  const [newPassword, setNewPassword] = useState('')
+  // The desktop app still locks a desk with a PIN (it has no server login to
+  // ask for). Serve mode does not: there the password IS the credential, so
+  // the field would only be a second lock over the same door.
+  const webMode = isWebMode()
+  const [newPin, setNewPin] = useState('')
+  // Which desk's password is being changed (null = that sheet is closed).
+  const [pwEditFor, setPwEditFor] = useState<UserInfo | null>(null)
+  const [pwEditValue, setPwEditValue] = useState('')
+  const [pwEditError, setPwEditError] = useState('')
   const [confirmRemove, setConfirmRemove] = useState<UserInfo | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // Management (create / delete / re-key) belongs to the install's owner. The
+  // backend refuses it for anyone else; this flag only keeps the UI from
+  // offering an action that would come back as an error. Defaults to true so
+  // an older backend (which has no guard) keeps working unchanged.
+  const [canManage, setCanManage] = useState(true)
   const deskUser = useStore((s) => s.deskUser)
   const pinInputRef = useRef<HTMLInputElement>(null)
 
@@ -56,6 +74,13 @@ export function UserHub() {
       })
   }, [])
   useEffect(refresh, [refresh])
+
+  useEffect(() => {
+    api
+      .usersCanManage()
+      .then(setCanManage)
+      .catch(() => setCanManage(true))
+  }, [])
 
   // The signed-in user leads the grid; everyone else keeps the backend order.
   const sorted = useMemo(
@@ -76,12 +101,16 @@ export function UserHub() {
     setPinFor(null)
     setAdding(false)
     setConfirmRemove(null)
+    setPwEditFor(null)
   }, [])
 
   const openAdd = () => {
     setAdding(true)
     setNewName('')
     setNewColor(COLORS[3])
+    setNewPassword('')
+    setNewPin('')
+    setError('')
   }
 
   /** Enter a desk: sign in, drop the previous desk's in-memory state, close
@@ -92,7 +121,14 @@ export function UserHub() {
     try {
       const ok = await api.setCurrentUser(u.id, verifiedPin ?? null)
       if (!ok) {
-        setPinError('Wrong PIN')
+        // An owner opens any desk without a password; everyone else owns exactly
+        // the desk they signed in with, so the refusal is about switching, not
+        // about a wrong PIN.
+        setError(
+          webMode
+            ? 'Only the owner can open another user’s desk.'
+            : 'Wrong PIN',
+        )
         return
       }
       useStore.getState().setDeskUser(u)
@@ -111,7 +147,10 @@ export function UserHub() {
   const clickUser = (u: UserInfo) => {
     if (busy) return
     setError('')
-    if (u.hasPin) {
+    // A PIN is the DESKTOP lock (the hub there replaces a local sign-in). In
+    // serve mode the session already names this browser's desk, so asking for it
+    // would contradict the way this page signed in.
+    if (!webMode && u.hasPin) {
       setPinFor(u)
       setPin('')
       setPinError('')
@@ -147,14 +186,60 @@ export function UserHub() {
     setBusy(true)
     setError('')
     try {
-      const created = await api.usersAdd(newName.trim() || 'user', newColor)
+      // Validate at the form: the server rejects a username without a password,
+      // and saying so here is clearer than a server error after a round-trip.
+      if (!newName.trim()) {
+        setError('The username is required.')
+        return
+      }
+      if (!webMode && !newPassword && !newPin.trim()) {
+        setError('Set a password (or a PIN) so this user can sign in.')
+        return
+      }
+      if (webMode && !newPassword) {
+        setError('The password is required.')
+        return
+      }
+      const created = await api.usersAdd(
+        newName.trim(),
+        newColor,
+        // Desktop keeps its PIN lock; serve mode sends none (the password is
+        // the credential there).
+        webMode ? null : newPin.trim() || null,
+        newName.trim(),
+        newPassword,
+      )
       if (created) {
         setAdding(false)
         setNewName('')
+        setNewPin('')
+        setNewPassword('')
         refresh()
       } else {
         setError('Could not create the user')
       }
+    } catch (e) {
+      // The backend now RETURNS the reason (a database error, a PIN that is
+      // too short). Showing it is the whole point: the old flow swallowed it
+      // and the form could only say "Could not create the user".
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** Change one desk's sign-in password (owner only). */
+  const savePassword = async () => {
+    if (!pwEditFor || busy) return
+    setBusy(true)
+    setPwEditError('')
+    try {
+      await api.usersSetPassword(pwEditFor.id, pwEditValue)
+      setPwEditFor(null)
+      setPwEditValue('')
+      refresh()
+    } catch (e) {
+      setPwEditError(e instanceof Error ? e.message : String(e))
     } finally {
       setBusy(false)
     }
@@ -191,7 +276,7 @@ export function UserHub() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (pinFor || adding || confirmRemove) {
+      if (pinFor || adding || confirmRemove || pwEditFor) {
         closeSheets()
         return
       }
@@ -199,7 +284,7 @@ export function UserHub() {
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [pinFor, adding, confirmRemove, canBack, busy, back, closeSheets])
+  }, [pinFor, adding, confirmRemove, pwEditFor, canBack, busy, back, closeSheets])
 
   const removingActive =
     confirmRemove != null && (confirmRemove.isCurrent === true || deskUser?.id === confirmRemove.id)
@@ -217,9 +302,17 @@ export function UserHub() {
             <h1>Who is using Codifa?</h1>
             <p>Pick a user. Each user has their own workspaces and chats.</p>
           </div>
-          <button type="button" className="user-hub-add" onClick={openAdd} disabled={busy}>
-            + Add user
-          </button>
+          <div className="user-hub-head-actions">
+            <button
+              type="button"
+              className="user-hub-add"
+              onClick={openAdd}
+              disabled={busy}
+              hidden={!canManage}
+            >
+              + Add user
+            </button>
+          </div>
         </header>
 
         {error ? (
@@ -228,10 +321,22 @@ export function UserHub() {
           </div>
         ) : null}
 
+        {!canManage ? (
+          <p className="user-hub-note">
+            Adding, removing and re-keying users is limited to the owner of this install.
+          </p>
+        ) : null}
+
         {loaded && users.length === 0 ? (
           <div className="user-hub-empty">
             <p>No users yet. Create the first one to start.</p>
-            <button type="button" className="user-hub-add" onClick={openAdd} disabled={busy}>
+            <button
+              type="button"
+              className="user-hub-add"
+              onClick={openAdd}
+              disabled={busy}
+              hidden={!canManage}
+            >
               + Create a user
             </button>
           </div>
@@ -244,7 +349,7 @@ export function UserHub() {
                   className="user-desk-main"
                   onClick={() => clickUser(u)}
                   disabled={busy}
-                  title={u.hasPin ? `${u.name} (locked with a PIN)` : u.name}
+                  title={u.name}
                 >
                   <span
                     className="user-desk-avatar"
@@ -256,7 +361,10 @@ export function UserHub() {
                   <span className="user-desk-name">{u.name}</span>
                   <span className="user-desk-meta">
                     {u.isCurrent ? <span className="user-desk-current">Active</span> : null}
-                    {u.hasPin ? (
+                    {/* Serve mode authenticates with the username + password
+                        pair, so a PIN is not a lock there — showing one would
+                        claim a protection the browser never asks for. */}
+                    {!webMode && u.hasPin ? (
                       <span className="user-desk-chip" title="Locked with a PIN">
                         🔒 PIN
                       </span>
@@ -275,15 +383,31 @@ export function UserHub() {
                   title="Delete this user and everything of theirs"
                   onClick={() => setConfirmRemove(u)}
                   disabled={busy}
+                  hidden={!canManage}
                 >
                   ×
+                </button>
+                <button
+                  type="button"
+                  className="user-desk-pin"
+                  aria-label={`Change the password for ${u.name}`}
+                  title="Change this user’s password"
+                  onClick={() => {
+                    setPwEditFor(u)
+                    setPwEditValue('')
+                    setPwEditError('')
+                  }}
+                  disabled={busy}
+                  hidden={!canManage}
+                >
+                  🔑
                 </button>
               </div>
             ))}
           </div>
         )}
 
-        {pinFor || adding || confirmRemove ? (
+        {pinFor || adding || confirmRemove || pwEditFor ? (
           <div className="user-hub-backdrop" onClick={closeSheets} aria-hidden="true" />
         ) : null}
 
@@ -330,6 +454,8 @@ export function UserHub() {
         {adding ? (
           <div className="user-hub-sheet" role="dialog" aria-modal="true" aria-label="Add a user">
             <h2>Add a user</h2>
+            {/* One identity, one field: the username below IS the name shown on
+                the card, in the sidebar and on the desk's chats. */}
             <div className="user-hub-name-row">
               {/* Live preview: the avatar the card will show, in the picked colour. */}
               <span className="user-desk-avatar" style={{ background: newColor }} aria-hidden="true">
@@ -337,14 +463,17 @@ export function UserHub() {
               </span>
               <input
                 autoFocus
+                autoComplete="username"
+                autoCapitalize="none"
+                spellCheck={false}
                 value={newName}
                 maxLength={32}
                 onChange={(e) => setNewName(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') void addUser()
                 }}
-                placeholder="Name"
-                aria-label="User name"
+                placeholder="Username"
+                aria-label="Username for the new user"
               />
             </div>
             <div className="user-hub-colors" role="group" aria-label="Avatar color">
@@ -360,12 +489,92 @@ export function UserHub() {
                 />
               ))}
             </div>
+            {/* One credential pair, nothing else: the username above is the
+                identity, and this password is what opens it in the browser. */}
+            <label className="user-hub-field-label" htmlFor="new-desk-password">
+              Password
+            </label>
+            <input
+              id="new-desk-password"
+              type="password"
+              autoComplete="new-password"
+              value={newPassword}
+              maxLength={128}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="At least 8 characters"
+              aria-label="Password for the new user"
+            />
+            <span className="user-hub-pin-hint">
+              Signs in with the username and this password.
+            </span>
+            {/* The desktop app needs a PIN because it has no server login to
+                ask for; serve mode deliberately omits it — the password above
+                already guards the door. */}
+            {webMode ? null : (
+              <div className="user-hub-pin-row">
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPin}
+                  maxLength={64}
+                  onChange={(e) => setNewPin(e.target.value)}
+                  placeholder="PIN (optional)"
+                  aria-label="PIN for the new user"
+                />
+                <span className="user-hub-pin-hint">
+                  {newPin.trim() ? 'Required to sign in.' : 'Leave empty for an open desk.'}
+                </span>
+              </div>
+            )}
             <div className="user-hub-sheet-actions">
               <button type="button" onClick={() => setAdding(false)} disabled={busy}>
                 Cancel
               </button>
               <button type="button" className="primary" onClick={() => void addUser()} disabled={busy}>
                 Add user
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        {pwEditFor ? (
+          <div
+            className="user-hub-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Change password"
+          >
+            <h2>Change the password for “{pwEditFor.name}”</h2>
+            <p className="user-hub-note">
+              Its username stays “{pwEditFor.username ?? pwEditFor.name}”. The new password takes
+              effect on the next sign-in.
+            </p>
+            <input
+              type="password"
+              autoComplete="new-password"
+              autoFocus
+              value={pwEditValue}
+              maxLength={128}
+              onChange={(e) => {
+                setPwEditValue(e.target.value)
+                if (pwEditError) setPwEditError('')
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void savePassword()
+              }}
+              placeholder="New password (at least 8 characters)"
+            />
+            {pwEditError ? (
+              <div className="user-hub-error" role="alert">
+                {pwEditError}
+              </div>
+            ) : null}
+            <div className="user-hub-sheet-actions">
+              <button type="button" onClick={() => setPwEditFor(null)} disabled={busy}>
+                Cancel
+              </button>
+              <button type="button" className="primary" onClick={() => void savePassword()} disabled={busy}>
+                Save
               </button>
             </div>
           </div>

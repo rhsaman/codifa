@@ -62,14 +62,18 @@ export const api = {
   getPathForFile: (file: File): string => window.coder.getPathForFile(file),
   // Multi-user desks (desktop only — the web bridge answers a single desk).
   usersList: () => window.coder.usersList?.() ?? Promise.resolve([]),
-  usersAdd: (name: string, color?: string) =>
-    window.coder.usersAdd?.(name, color) ?? Promise.resolve(null),
+  usersAdd: (name: string, color?: string, pin?: string | null,
+    username?: string | null, password?: string | null) =>
+    window.coder.usersAdd?.(name, color, pin, username, password) ?? Promise.resolve(null),
   usersRemove: (userId: string) =>
     window.coder.usersRemove?.(userId) ?? Promise.resolve(false),
   usersSetPin: (userId: string, pin: string | null) =>
     window.coder.usersSetPin?.(userId, pin) ?? Promise.resolve(false),
+  usersSetPassword: (userId: string, password: string) =>
+    window.coder.usersSetPassword?.(userId, password) ?? Promise.resolve(false),
   usersVerifyPin: (userId: string, pin: string) =>
     window.coder.usersVerifyPin?.(userId, pin) ?? Promise.resolve(true),
+  usersCanManage: () => window.coder.usersCanManage?.() ?? Promise.resolve(true),
   currentUser: () => window.coder.currentUser?.() ?? Promise.resolve(null),
   setCurrentUser: (userId: string | null, pin?: string | null) =>
     window.coder.setCurrentUser?.(userId, pin) ?? Promise.resolve(true),

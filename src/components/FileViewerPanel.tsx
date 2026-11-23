@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import { detectDir } from "../lib/bidi";
 import { rehypeLtrIslands } from "../lib/ltrIslands";
 import { onGitChange } from "../lib/liveEvents";
@@ -22,6 +22,13 @@ import { useVimScroll } from "../lib/useVimScroll";
 import { isEditableTarget } from "../lib/panePointer";
 import { isWebMode } from "../lib/webBridge";
 import { downloadServerFile } from "../lib/webDownload";
+import type { CodeEditorHandle } from "./CodeEditor";
+
+// CodeMirror and its grammars are only fetched when the user presses Edit, so a
+// session that never edits pays nothing for them (bundle size or memory).
+const CodeEditor = lazy(() => import("./CodeEditor"));
+/** Larger files stay read-only: an editable buffer costs several times the text. */
+const MAX_EDIT_CHARS = 2_000_000;
 
 /** Native PDF pane: WKWebView renders PDFs itself, so the viewer shows the
  *  file through a Blob object URL instead of backend-rasterized page images.
@@ -326,7 +333,16 @@ export function FileViewerPanel({
     html?: string;
     pages?: string[];
     error?: string;
+    /** Plain text read straight from the file by fs:read — the only content
+     *  that may be written back (rendered Word/Excel/CSV text must not be). */
+    editable?: boolean;
   }>({ loading: true });
+  const [editing, setEditing] = useState(false);
+  // Read by the selection/comment handlers, which outlive a single render.
+  const editingRef = useRef(false);
+  editingRef.current = editing;
+  // The (root, rel) pair that was actually read: saving writes back to exactly it.
+  const readTargetRef = useRef<{ root: string; rel: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [extNote, setExtNote] = useState<string | null>(null);
   // Close workspace matches shown when the path doesn't exist — model output
@@ -450,6 +466,8 @@ export function FileViewerPanel({
   // focus/typing; closes only via Enter (send), Esc (cancel), outside press
   // with empty draft, or file change.
   const refreshSelection = (target?: EventTarget | null) => {
+    // The editor owns selection while editing: a drag there is not a comment.
+    if (editingRef.current) return;
     // Rendered markdown has no line rows: selection comments (which quote
     // line ranges) only make sense in the raw view.
     if (isMarkdownFile && mdView === "md") return;
@@ -634,6 +652,8 @@ export function FileViewerPanel({
       const key = ev.key.toLowerCase();
       if ((ev.ctrlKey || ev.metaKey) && key === "f") {
         if (ev.defaultPrevented) return;
+        // While editing, Ctrl+F is the editor's own find panel.
+        if (editingRef.current) return;
         // A find pressed over the FILES tree belongs to the tree's name
         // filter, not to this document (a split view can show both at once).
         const tgt = ev.target as HTMLElement | null;
@@ -734,25 +754,28 @@ export function FileViewerPanel({
         // A trailing ":42" / ":42-45" line suffix inside the path would miss
         // the file — strip it (the line reaches the viewer via its own prop).
         const cleanPath = normPath(filePath.replace(/:\d+(?:-\d+)?$/, ""));
-        const readPath = (rel: string) =>
-          cleanPath.startsWith("/")
-            ? api.fsRead(
-                cleanPath.slice(0, cleanPath.lastIndexOf("/")) || "/",
-                cleanPath.slice(cleanPath.lastIndexOf("/") + 1),
-              )
-            : api.fsRead(root, rel);
-        let res = await readPath(cleanPath);
+        let target = cleanPath.startsWith("/")
+          ? {
+              root: cleanPath.slice(0, cleanPath.lastIndexOf("/")) || "/",
+              rel: cleanPath.slice(cleanPath.lastIndexOf("/") + 1),
+            }
+          : { root, rel: cleanPath };
+        let res = await api.fsRead(target.root, target.rel);
         if (res?.content == null) {
           // The chip may carry a bare or stale path (a scoped grep returns
           // "toolNesting.test.ts", a moved file keeps its name). Resolve it
           // against the workspace index before declaring it missing.
           const hit = resolveWorkspacePath(cleanPath, await workspaceFiles(root));
-          if (hit) res = await api.fsRead(root, hit.rel);
+          if (hit) {
+            target = { root, rel: hit.rel };
+            res = await api.fsRead(root, hit.rel);
+          }
         }
         if (!alive) return;
+        if (res?.content != null) readTargetRef.current = target;
         setState(
           res?.content != null
-            ? { loading: false, content: res.content }
+            ? { loading: false, content: res.content, editable: true }
             : {
                 loading: false,
                 // Name the attempted path and root: a bare "not found" made
@@ -976,6 +999,92 @@ export function FileViewerPanel({
 
   useVimScroll(rootRef);
 
+  // ── In-app editing ─────────────────────────────────────────────────────────
+  // CodeMirror (lazy) edits a COPY of the text; the file on disk is only touched
+  // by an explicit save. The editor reads its initial text once, so the live
+  // refresh above (agent edits bump docRev) can never overwrite what is typed —
+  // a disk change while editing raises the conflict banner instead.
+  const editorRef = useRef<CodeEditorHandle | null>(null);
+  const [editBase, setEditBase] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const diskChanged = editing && state.content != null && state.content !== editBase;
+  const canEdit =
+    state.editable === true &&
+    state.content != null &&
+    !binary &&
+    state.content.length <= MAX_EDIT_CHARS;
+
+  // A different file takes over this panel: leave edit mode.
+  useEffect(() => {
+    setEditing(false);
+    setDirty(false);
+    setEditNotice(null);
+    setConfirmDiscard(false);
+  }, [absPath]);
+
+  const startEditing = () => {
+    if (!canEdit || state.content == null) return;
+    setEditBase(state.content);
+    setDirty(false);
+    setEditNotice(null);
+    setConfirmDiscard(false);
+    setSearchOpen(false);
+    setQuery("");
+    setEditing(true);
+  };
+  const leaveEditing = () => {
+    setEditing(false);
+    setDirty(false);
+    setEditNotice(null);
+    setConfirmDiscard(false);
+    // Hand the keyboard back to the pane so the vim scroll keys work at once.
+    requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
+  };
+  /** Write the buffer to the file it was read from. `force` overrides a change
+   *  made on disk meanwhile. Resolves false when nothing was written. */
+  const saveEdit = async (force = false): Promise<boolean> => {
+    const handle = editorRef.current;
+    const target = readTargetRef.current;
+    if (!handle || !target || saving) return false;
+    // The conflict banner is already on screen; never write over a newer file
+    // without the user choosing Overwrite.
+    if (diskChanged && !force) return false;
+    const text = handle.getText();
+    setSaving(true);
+    setEditNotice(null);
+    try {
+      const ok = await api.fsWrite(target.root, target.rel, text);
+      if (!ok) {
+        setEditNotice("Could not write the file.");
+        return false;
+      }
+      handle.markSaved();
+      setEditBase(text);
+      useStore.getState().bumpDocRev(absPath);
+      return true;
+    } catch (err) {
+      setEditNotice(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setSaving(false);
+    }
+  };
+  /** Leave the editor; unsaved work asks first unless `force` (vim `:q!`). */
+  const requestExit = (force: boolean) => {
+    if (dirty && !force) {
+      setConfirmDiscard(true);
+      return;
+    }
+    leaveEditing();
+  };
+  const reloadFromDisk = () => {
+    leaveEditing();
+    useStore.getState().bumpDocRev(absPath);
+  };
+
   // A file opened from Ctrl+P, a chat chip or the explorer must land FOCUSED.
   // The pane mounts fresh while the caret is still wherever it was (the
   // quick-open box, the composer), and WebKit does not move focus on a click
@@ -1136,7 +1245,7 @@ export function FileViewerPanel({
             )}
           </form>
         )}
-        {isMarkdownFile && state.content != null && !binary && (
+        {isMarkdownFile && state.content != null && !binary && !editing && (
           <div className="tv-view-toggle" role="group" aria-label="Render mode">
             <button
               type="button"
@@ -1162,11 +1271,46 @@ export function FileViewerPanel({
             </button>
           </div>
         )}
+        {editing ? (
+          <>
+            <span className="fv-edit-state" aria-live="polite">
+              {saving ? "Saving…" : dirty ? "● Unsaved" : ""}
+            </span>
+            <button
+              type="button"
+              className="fv-edit-btn primary"
+              disabled={!dirty || saving}
+              title="Save (Ctrl/Cmd+S or :w)"
+              onClick={() => void saveEdit()}
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              className="fv-edit-btn"
+              title="Close the editor (:q)"
+              onClick={() => requestExit(false)}
+            >
+              Done
+            </button>
+          </>
+        ) : canEdit ? (
+          <button
+            type="button"
+            className="fv-icon-btn"
+            title="Edit here (vim keys)"
+            aria-label="Edit file"
+            onClick={startEditing}
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
+          </button>
+        ) : null}
         <button
           type="button"
           className="fv-icon-btn"
-          title="Search in this file (Ctrl+F)"
+          title={editing ? "Use / or Ctrl+F inside the editor" : "Search in this file (Ctrl+F)"}
           aria-label="Search in this file"
+          disabled={editing}
           aria-expanded={searchOpen}
           onClick={() => {
             if (!searchOpen && isMarkdownFile) setMdView("raw");
@@ -1178,6 +1322,34 @@ export function FileViewerPanel({
         {/* highlight opens the simple comment box directly; no header trigger */}
         </div>
       </div>
+      {editing && diskChanged && (
+        <div className="fv-edit-banner warn" role="alert" dir="ltr">
+          <span>This file changed on disk while you were editing.</span>
+          <button type="button" onClick={() => void saveEdit(true)}>Overwrite</button>
+          <button type="button" onClick={reloadFromDisk}>Discard mine &amp; reload</button>
+        </div>
+      )}
+      {editing && confirmDiscard && (
+        <div className="fv-edit-banner warn" role="alert" dir="ltr">
+          <span>You have unsaved changes.</span>
+          <button
+            type="button"
+            onClick={async () => {
+              if (await saveEdit()) leaveEditing();
+            }}
+          >
+            Save &amp; close
+          </button>
+          <button type="button" onClick={leaveEditing}>Discard</button>
+          <button type="button" onClick={() => setConfirmDiscard(false)}>Keep editing</button>
+        </div>
+      )}
+      {editing && editNotice && (
+        <div className="fv-edit-banner error" role="alert" dir="ltr">
+          <span>{editNotice}</span>
+          <button type="button" onClick={() => setEditNotice(null)}>Dismiss</button>
+        </div>
+      )}
       {searchOpen && (
         <form
           className="fv-search-bar"
@@ -1321,7 +1493,24 @@ export function FileViewerPanel({
       // grid from the same text content, so the raw text body must stay hidden
       // or every CSV shows twice (table on top, raw lines below). */}
       {state.content != null && !binary && !isImage && !(isGridDoc && sheetTables.length > 0) && (
-        isMarkdownFile && mdView === "md" ? (
+        editing ? (
+          <div className="file-viewer-body fv-editor-body">
+            <Suspense fallback={<div className="file-viewer-note">Loading editor…</div>}>
+              <CodeEditor
+                key={absPath}
+                value={editBase}
+                fileName={fileBasename(cleanFilePath.replace(/:\d+(?:-\d+)?$/, ""))}
+                line={fileLine}
+                onDirtyChange={setDirty}
+                onSave={() => saveEdit()}
+                onExit={requestExit}
+                onReady={(h) => {
+                  editorRef.current = h;
+                }}
+              />
+            </Suspense>
+          </div>
+        ) : isMarkdownFile && mdView === "md" ? (
           <div
             className="file-viewer-body text-viewer-md"
             dir={detectDir(state.content)}

@@ -26,18 +26,52 @@ use crate::webmode;
 use tauri::Manager;
 use tokio::io::AsyncWriteExt;
 
+/// Commands that decide WHO can read which data. In serve mode a signed session
+/// names the desk, but these arms change the desk ROSTER itself, so they need
+/// the operator token — the one credential that belongs to whoever installed
+/// the server.
+fn needs_operator(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "users_add"
+            | "users_remove"
+            | "users_set_pin"
+            | "users_set_password"
+            | "users_verify_pin"
+            | "set_current_user"
+    )
+}
+
 /// `POST /web/call` — `{cmd, args}` dispatch. The async command arms (store,
 /// backups — they use `tauri::async_runtime` internally) run inline; the
 /// blocking fs/backup arms go through `spawn_blocking` so a slow directory
 /// walk never stalls the router's two worker threads.
-pub async fn web_call(Json(body): Json<Value>) -> axum::response::Response {
+pub async fn web_call(
+    headers: axum::http::HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
     let cmd = body
         .get("cmd")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
     let args = body.get("args").cloned().unwrap_or(Value::Null);
+    // Refuse management commands without the operator token. This sits BEFORE
+    // the match so a new arm can never be added to the table and silently
+    // escape the rule.
+    if needs_operator(&cmd) && !crate::webauth::operator_token(&headers) {
+        return Json(json!({
+            "ok": false,
+            "error": "Managing users needs the access token this server printed — \
+                      a signed-in session can read its own data but not change the roster."
+        }))
+        .into_response();
+    }
     let app = || webmode::app().map(|a| a.clone());
+    // The desk this request acts as, taken from the signed session cookie. In
+    // serve mode many browsers share one process, so every desk-scoped arm must
+    // use THIS, never the process-wide "current desk".
+    let desk = crate::webauth::session_desk(&headers).unwrap_or_default();
     let arg = |name: &str| args.get(name).cloned().unwrap_or(Value::Null);
     let s = |name: &str| -> String {
         args.get(name).and_then(Value::as_str).unwrap_or_default().to_string()
@@ -46,17 +80,29 @@ pub async fn web_call(Json(body): Json<Value>) -> axum::response::Response {
     let result: Result<Value, String> = match cmd.as_str() {
         "store_get" => {
             let Some(app) = app() else { return unavailable() };
-            Ok(json!(crate::store::store_get(app, s("key")).await))
+            let desk = crate::webauth::session_desk(&headers);
+            Ok(json!(crate::store::store_get_for(app, s("key"), desk).await))
         }
         "store_set" => {
             let Some(app) = app() else { return unavailable() };
-            Ok(json!(crate::store::store_set(app, s("key"), arg("value")).await))
+            let desk = crate::webauth::session_desk(&headers);
+            Ok(json!(crate::store::store_set_for(app, s("key"), arg("value"), desk).await))
         }
         "chat_get" => {
             let Some(app) = app() else { return unavailable() };
             let before = arg("before").as_u64().map(|n| n as usize);
             let limit = arg("limit").as_u64().map(|n| n as usize);
-            Ok(json!(crate::store::chat_get(app, s("id"), before, limit).await))
+            let id = s("id");
+            // A chat id is not a capability: without this check one signed-in
+            // desk could read another desk's conversation by its id.
+            if !crate::db::chat_belongs_to(
+                &crate::state::current_data_root().unwrap_or_default(),
+                &id,
+                &desk,
+            ) {
+                return Json(json!({ "ok": true, "result": Value::Null })).into_response();
+            }
+            Ok(json!(crate::store::chat_get(app, id, before, limit).await))
         }
         "create_backup" => {
             let Some(app) = app() else { return unavailable() };
@@ -99,6 +145,105 @@ pub async fn web_call(Json(body): Json<Value>) -> axum::response::Response {
             let ok = crate::social::social_answer_question(app, s("chatId"), s("answer")).await;
             Ok(json!(ok))
         }
+        // --- Multi-user desks (the hub) ---
+        // These were MISSING, so the browser bridge stubbed them out and
+        // creating a user on the served app could never work. They delegate to
+        // the same Tauri commands the desktop runs, so the PIN rules and the
+        // error text cannot drift between the two surfaces.
+        "users_list" => {
+            let Some(app) = app() else { return unavailable() };
+            let mut rows = crate::commands::users_list(app).await;
+            // The command marks `isCurrent` from the PROCESS-wide desk, which in
+            // serve mode is whoever happened to sign in last — every browser
+            // shares one process. Re-mark it from THIS request's session, or the
+            // hub would highlight (and act as) the wrong desk.
+            for row in rows.iter_mut() {
+                let mine = row.get("id").and_then(Value::as_str) == Some(desk.as_str());
+                if let Some(o) = row.as_object_mut() {
+                    o.insert("isCurrent".into(), json!(mine));
+                }
+            }
+            // Mark the OWNER desk so the hub can hide the controls a non-owner
+            // would only be refused for. Ownership is a property of the desk
+            // row (`role = 'owner'`), not of this request: the very first desk
+            // seeded on an install is the owner, and it stays the owner no
+            // matter which browser is asking. Purely informational — the
+            // guards above and in the commands are what actually protect them.
+            if let Some(me) = rows
+                .iter_mut()
+                .find(|u| u.get("isCurrent").and_then(Value::as_bool) == Some(true))
+            {
+                let owner = me.get("role").and_then(Value::as_str) == Some("owner");
+                if owner {
+                    if let Some(o) = me.as_object_mut() {
+                        o.insert("isOwner".into(), json!(true));
+                    }
+                }
+            }
+            Ok(json!(rows))
+        }
+        "users_add" => {
+            let Some(app) = app() else { return unavailable() };
+            crate::commands::users_add(
+                app,
+                s("name"),
+                arg("color").as_str().map(String::from),
+                arg("pin").as_str().map(String::from),
+                arg("username").as_str().map(String::from),
+                arg("password").as_str().map(String::from),
+            )
+            .await
+        }
+        "users_remove" => {
+            let Some(app) = app() else { return unavailable() };
+            Ok(json!(crate::commands::users_remove(app, s("userId")).await))
+        }
+        "users_set_pin" => {
+            let Some(app) = app() else { return unavailable() };
+            crate::commands::users_set_pin(app, s("userId"), arg("pin").as_str().map(String::from))
+                .await
+                .map(|ok| json!(ok))
+        }
+        "users_set_password" => {
+            let Some(app) = app() else { return unavailable() };
+            crate::commands::users_set_password(app, s("userId"), s("password"))
+                .await
+                .map(|ok| json!(ok))
+        }
+        "users_can_manage" => {
+            // TWO things must hold, so ask both: the request carries the
+            // operator token (it may drive this server at all) AND the desk it
+            // is signed into owns the install (it may manage the others).
+            // Checking only the token would offer the controls to a member
+            // desk and then refuse every click.
+            let Some(app) = app() else { return unavailable() };
+            let owns = crate::commands::users_can_manage(app).await;
+            Ok(json!(owns && crate::webauth::operator_token(&headers)))
+        }
+        "users_verify_pin" => {
+            let Some(app) = app() else { return unavailable() };
+            Ok(json!(
+                crate::commands::users_verify_pin(app, s("userId"), s("pin")).await
+            ))
+        }
+        // The desk is FIXED by the signed session in serve mode, so these two
+        // cannot be honoured: letting a request set the process-wide desk would
+        // switch every other browser's view to the desk it named.
+        "current_user" => {
+            let Some(app) = app() else { return unavailable() };
+            let _ = app;
+            // The desk is the SESSION's, and the shape must match the desktop
+            // command (a user object, not an id) because the hub renders it.
+            let root = crate::state::current_data_root().unwrap_or_default();
+            let user = crate::db::list_users(&root)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|u| u.get("id").and_then(Value::as_str) == Some(desk.as_str()));
+            Ok(json!(user))
+        }
+        "set_current_user" => Err("the desk is fixed by your sign-in — sign out and \
+                                   back in to switch desks"
+            .to_string()),
         _ => {
             let Some(app) = app() else { return unavailable() };
             let result = tokio::task::spawn_blocking(move || dispatch_sync(app, &cmd, args))

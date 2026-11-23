@@ -359,7 +359,8 @@ pub async fn verify_token(
         .map(String::from)
         .unwrap_or_else(|| p.default_api_base().to_string());
     let api = if p == platform::Platform::Bale {
-        api::Api::direct(token, &base)
+        // Bale renders no HTML: the tags would land on the customer's screen.
+        api::Api::direct(token, &base).without_html()
     } else {
         api::Api::new(token, &base)
     };
@@ -1710,8 +1711,14 @@ pub async fn save_token(
 
 impl Api {
     /// A cheap handle clone for the gate-forwarding task.
+    ///
+    /// The formatting flag travels WITH the handle: a clone that defaulted to
+    /// HTML put the markup back on a platform that would print it (`<b>` on the
+    /// customer's screen) even though the original had been flattened.
     pub(crate) fn clone_handle(&self) -> Api {
-        Api::new(self.token(), self.base())
+        let mut api = Api::new(self.token(), self.base());
+        api.html = self.html;
+        api
     }
 }
 

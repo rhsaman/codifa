@@ -8,7 +8,7 @@
 # Docker needs root on this host, so the script re-execs itself through sudo.
 set -eu
 
-IMAGE="codifa-server:2.1.2"
+IMAGE="codifa-server:2.2.0"
 TARBALL="codifa-server.tar.gz"
 BIND="127.0.0.1"
 
@@ -54,7 +54,10 @@ while [ "$i" -lt 60 ]; do
   sleep 2
 done
 
-TOKEN="$(docker exec codifa cat /data/.codifa/web-token 2>/dev/null || true)"
+# `webmode` persists the token directly in the data root (`HOME=/data`), so the
+# path has no `.codifa` segment — reading the wrong one made a perfectly healthy
+# start look like a failed one.
+TOKEN="$(docker exec codifa cat /data/web-token 2>/dev/null || true)"
 if [ -z "$TOKEN" ]; then
   echo "[install] server did not start; recent logs:" >&2
   docker logs --tail 30 codifa >&2 || true
@@ -70,7 +73,7 @@ cat <<EOF
 
   Dashboard:  http://${HOST_SHOWN}:8787/?token=${TOKEN}
 
-  token file: docker exec codifa cat /data/.codifa/web-token
+  token file: docker exec codifa cat /data/web-token
   logs:       docker logs -f codifa
   stop:       docker stop codifa
 

@@ -112,12 +112,21 @@ const bridge: CoderApi = {
   // Multi-user desks. Explicit nulls: a Tauri command's Option params must be
   // present in the payload, a missing key is rejected.
   usersList: () => invoke<UserInfo[]>('users_list'),
-  usersAdd: (name, color) =>
-    invoke<UserInfo | null>('users_add', { name, color: color ?? null }),
+  usersAdd: (name, color, pin, username, password) =>
+    invoke<UserInfo | null>('users_add', {
+      name,
+      color: color ?? null,
+      pin: pin ?? null,
+      username: username ?? null,
+      password: password ?? null,
+    }),
   usersRemove: (userId) => invoke<boolean>('users_remove', { userId }),
   usersSetPin: (userId, pin) =>
     invoke<boolean>('users_set_pin', { userId, pin: pin ?? null }),
+  usersSetPassword: (userId, password) =>
+    invoke<boolean>('users_set_password', { userId, password }),
   usersVerifyPin: (userId, pin) => invoke<boolean>('users_verify_pin', { userId, pin }),
+  usersCanManage: () => invoke<boolean>('users_can_manage'),
   currentUser: () => invoke<UserInfo | null>('current_user'),
   setCurrentUser: (userId, pin) =>
     invoke<boolean>('set_current_user', { userId, pin: pin ?? null }),

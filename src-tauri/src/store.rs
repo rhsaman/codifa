@@ -524,8 +524,21 @@ fn fallback_user(data_root: &Path) -> String {
     crate::db::current_user_id(data_root)
 }
 
+/// The desk a store operation applies to.
+///
+/// `None` means "the process's signed-in desk", which is what the desktop app
+/// uses. Serve mode passes `Some(desk)` taken from the request's signed session
+/// cookie, because one server process holds MANY browsers signed in as
+/// different desks — falling back to the global there would show one person
+/// another person's chats.
+fn desk_or_default(data_root: &Path, desk: Option<&str>) -> String {
+    match desk {
+        Some(d) if !d.trim().is_empty() => d.to_string(),
+        _ => fallback_user(data_root),
+    }
+}
+
 /// The merged settings view for handle-free readers (Telegram worker,
-/// scheduler, pty, skill router): machine keys from settings.json PLUS the
 /// desk's personal blob. `None` picks the signed-in desk (falling back to the
 /// first user), `Some("")` degrades to the machine view only.
 pub fn merged_settings(
@@ -562,6 +575,11 @@ pub fn merged_desk_settings(data_root: &Path, desk: &str) -> Value {
 
 #[tauri::command]
 pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
+    store_set_for(app, key, value, None).await
+}
+
+/// `store_set` scoped to an explicit desk (serve mode).
+pub async fn store_set_for(app: AppHandle, key: String, value: Value, desk: Option<String>) -> bool {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = write_lock().lock().unwrap();
         // A write needs the document owned; with the cache and the writer thread
@@ -576,7 +594,7 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
             // every user the same workspaces/theme.
             if let Value::Object(incoming) = value {
                 let data_root = get_data_root(&app);
-                let user = fallback_user(&data_root);
+                let user = desk_or_default(&data_root, desk.as_deref());
                 let mut personal = serde_json::Map::new();
                 for (k, v) in incoming {
                     // Providers are UNIONED by id instead of replaced. The old
@@ -627,7 +645,7 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                 // unmentioned chat must stay untouched — the per-row upsert
                 // guarantees exactly that.
                 let data_root = get_data_root(&app);
-                let user = fallback_user(&data_root);
+                let user = desk_or_default(&data_root, desk.as_deref());
                 let dead = map.get("deleted_chats").cloned().unwrap_or(Value::Null);
                 if let Value::Array(rows) = &value {
                     for row in rows {
@@ -673,7 +691,7 @@ pub async fn store_set(app: AppHandle, key: String, value: Value) -> bool {
                 let removed = crate::appstate::delete_chats_full(
                     &data_root,
                     &ids,
-                    &fallback_user(&data_root),
+                    &desk_or_default(&data_root, desk.as_deref()),
                 );
                 for id in &removed {
                     // A deleted Telegram chat must not keep the link
@@ -771,6 +789,11 @@ pub async fn chat_get(
 
 #[tauri::command]
 pub async fn store_get(app: AppHandle, key: String) -> Option<Value> {
+    store_get_for(app, key, None).await
+}
+
+/// `store_get` scoped to an explicit desk (serve mode).
+pub async fn store_get_for(app: AppHandle, key: String, desk: Option<String>) -> Option<Value> {
     tauri::async_runtime::spawn_blocking(move || {
         // A missing store still reports None (not an empty document), so the
         // frontend's "no settings yet" branch keeps working.
@@ -786,7 +809,7 @@ pub async fn store_get(app: AppHandle, key: String) -> Option<Value> {
         // disjoint by construction (store_set splits them on write).
         if key == "settings" {
             let data_root = get_data_root(&app);
-            let user = fallback_user(&data_root);
+            let user = desk_or_default(&data_root, desk.as_deref());
             // The MACHINE keys are authoritative from settings.json: a stale
             // blob copy of a key that later became machine-level (written
             // personal before the split) must not shadow the doc forever.
@@ -807,7 +830,7 @@ pub async fn store_get(app: AppHandle, key: String) -> Option<Value> {
             // are fetched with `chat_get`, so the sidebar/tab list never needs
             // a single transcript in memory.
             let data_root = get_data_root(&app);
-            let user = fallback_user(&data_root);
+            let user = desk_or_default(&data_root, desk.as_deref());
             return Some(match crate::db::list_chats(&data_root, Some(&user)) {
                 Ok(rows) => Value::Array(rows),
                 Err(e) => {

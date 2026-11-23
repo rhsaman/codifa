@@ -25,8 +25,12 @@ import type {
   OpResult,
   SearchMatch,
   TerminalSessionInfo,
+  UserInfo,
 } from '../types/coderApi'
 import type { LocalModelEntry, LocalModelsStatus } from '../types/localModels'
+// The serve-mode session switch lives in the auth client: it is the same
+// cookie the sign-in sets, so one import keeps the credential in one place.
+import { switchDesk } from './webAuth'
 
 // SSR/test harnesses provide a bare `window` with no `location`: read the
 // origin defensively so importing this module never throws.
@@ -415,19 +419,36 @@ const bridge: CoderApi = {
     return id
   },
 
-  // Serve mode is single-desk (one token = one user): the hub is a desktop
-  // concept, so these answer one always-signed-in user and the gate skips.
-  usersList: async () => [
-    { id: 'web', name: 'کاربر', color: '', hasPin: false, isCurrent: true },
-  ],
-  usersAdd: async () => null,
-  usersRemove: async () => false, // serve mode has no desk management
-  usersSetPin: async () => false,
-  usersVerifyPin: async () => true,
-  currentUser: async () => ({
-    id: 'web', name: 'کاربر', color: '', hasPin: false, isCurrent: true,
-  }),
-  setCurrentUser: async () => true,
+  // Serve mode DOES manage desks: the routes exist server-side (`webapi.rs`
+  // dispatches users_* to the same Tauri commands the desktop runs), so a
+  // served install can have several users, each with its own PIN.
+  usersList: () => call<UserInfo[]>('users_list'),
+  usersAdd: (name, color, pin, username, password) =>
+    call<UserInfo | null>('users_add', {
+      name,
+      color: color ?? null,
+      pin: pin ?? null,
+      username: username ?? null,
+      password: password ?? null,
+    }),
+  usersRemove: (userId) => call<boolean>('users_remove', { userId }),
+  usersSetPin: (userId, pin) => call<boolean>('users_set_pin', { userId, pin: pin ?? null }),
+  usersSetPassword: (userId, password) =>
+    call<boolean>('users_set_password', { userId, password }),
+  usersVerifyPin: (userId, pin) => call<boolean>('users_verify_pin', { userId, pin }),
+  usersCanManage: () => call<boolean>('users_can_manage'),
+  currentUser: () => call<UserInfo | null>('current_user'),
+  setCurrentUser: async (userId, _pin) => {
+    // Serve mode: the desk rides in the signed session, so switching desks
+    // means asking the server to re-issue THIS browser's cookie. Owner only.
+    if (!userId) return false
+    try {
+      await switchDesk(userId)
+      return true
+    } catch {
+      return false
+    }
+  },
 
   storeGet: <T>(key: string) => call<T | null>('store_get', { key }),
   storeSet: (key, value) => call<boolean>('store_set', { key, value }),

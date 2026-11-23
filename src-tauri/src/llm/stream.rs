@@ -473,6 +473,7 @@ pub async fn stream_chat(
     tools: Option<&[Value]>,
     on_event: SignalSink<'_>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    steer: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<StreamAcc, (u16, String)> {
     if cfg.api_keys.is_empty() && !kind_allows_keyless(&cfg.provider) {
         return Err((0, "no api key configured".into()));
@@ -487,7 +488,7 @@ pub async fn stream_chat(
     let body = build_request_body(cfg, messages, tools);
     let mut last_err = String::new();
     for key in key_attempt_order(attempts) {
-        match stream_with_key(client, cfg, &key, &body, on_event, cancel).await {
+        match stream_with_key(client, cfg, &key, &body, on_event, cancel, steer).await {
             Ok(acc) => {
                 mark_key_ok(&key);
                 return Ok(acc);
@@ -514,6 +515,7 @@ pub(super) async fn stream_with_key(
     body: &Value,
     on_event: SignalSink<'_>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
+    steer: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<StreamAcc, (u16, String)> {
     let base = normalize_base(&cfg.provider, &cfg.base_url);
     let (url, header_name, header_value) = match cfg.provider.as_str() {
@@ -572,6 +574,7 @@ pub(super) async fn stream_with_key(
         let resp = tokio::select! {
             biased;
             _ = wait_cancel(cancel) => return Err((0u16, "aborted by user".into())),
+            _ = wait_cancel(steer) => return Err((0u16, "aborted by steer".into())),
             _ = tokio::time::sleep(header_wait) => {
                 return Err((
                     0u16,
@@ -643,14 +646,13 @@ pub(super) async fn stream_with_key(
                 return Err((0u16, "aborted by user".into()));
             }
         }
-        // Stop is an EVENT raced against the next chunk, so an abort never
-        // waits for a silent provider to speak first. A mid-turn steer
-        // deliberately does NOT race here: it must not drop the in-flight
-        // request (the model's current call and its tool batch always run to
-        // completion) — it is delivered at the next step boundary instead.
+        // Stop and steer are raced against the next chunk so a silent provider
+        // cannot delay either. A steer aborts only model generation; tool calls
+        // already returned by a completed generation are handled by the agent loop.
         let chunk = tokio::select! {
             biased;
             _ = wait_cancel(cancel) => return Err((0u16, "aborted by user".into())),
+            _ = wait_cancel(steer) => return Err((0u16, "aborted by steer".into())), 
             _ = tokio::time::sleep_until(idle_deadline) => {
                 return Err((
                     0u16,

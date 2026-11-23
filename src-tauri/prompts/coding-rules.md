@@ -63,3 +63,22 @@ Never put secrets or API keys in code.
 ## 8. Before finishing
 
 Review the change for correctness, structure, readability, security, CPU usage, memory usage, performance and maintainability. Fix any error you introduced and leave the codebase clean.
+
+## 9. Comments and docstrings
+
+A comment is a cost the next reader pays, so write none unless one of these is true:
+
+- the code cannot express the reason on its own: a non-obvious WHY (a workaround, a protocol quirk, an ordering constraint that looks wrong but is required),
+- a public API contract that the signature does not already state,
+- a reference the reader needs (an upstream spec, a ticket, a URL).
+
+Everything else is noise. Never:
+
+- restate the code in words (`// increment i`, `// return the user`, `/// Gets the name`),
+- narrate what you just did or what the next line will do, step by step,
+- add banner or section comments inside a function, or number the steps of a body,
+- keep commented-out code or a "removed X" note — the diff already has it,
+- leave TODO/FIXME notes for work you were not asked to do,
+- put a doc block on a private helper whose name already says it.
+
+Shape: one short line that lands on the reason, why before what. A comment that needs three lines to explain one line of code means the CODE is unclear — rewrite the code first and comment only what stays non-obvious.

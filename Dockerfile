@@ -118,7 +118,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /usr/lib/x86_64-linux-gnu/dri \
     && rm -f /usr/lib/x86_64-linux-gnu/libLLVM-15.so.1 \
              /usr/lib/x86_64-linux-gnu/libz3.so.4 \
-             /usr/lib/x86_64-linux-gnu/libz3.so.4.*
+             /usr/lib/x86_64-linux-gnu/libz3.so.4.* \
+    && rm -rf /var/lib/dpkg /var/lib/apt /var/cache/debconf /var/cache/ldconfig \
+    && rm -rf /usr/lib/x86_64-linux-gnu/perl /usr/lib/x86_64-linux-gnu/perl-base \
+    && rm -rf /usr/share/perl /usr/share/perl5 /usr/lib/x86_64-linux-gnu/perl5 \
+    && rm -f /usr/bin/perl /usr/bin/perl5.36.0 \
+    && rm -rf /usr/lib/x86_64-linux-gnu/systemd /usr/lib/systemd \
+    && rm -f /usr/bin/systemctl /usr/bin/systemd-tmpfiles \
+    && rm -rf /usr/share/bash-completion /usr/share/dictionaries-common \
+    && rm -rf /usr/lib/aspell /usr/share/aspell \
+    && rm -rf /usr/share/lintian /usr/share/gcc
 
 # Unprivileged runtime user. The data volume inherits this ownership on first
 # run because Docker seeds an empty named volume from the image directory.

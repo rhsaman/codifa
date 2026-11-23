@@ -17,13 +17,48 @@ fn root(app: &AppHandle) -> std::path::PathBuf {
     get_data_root(app)
 }
 
+/// Refuse user management to every desk except the install's owner.
+///
+/// Delegating this to the renderer would be a hole, not a guard: the very
+/// first request an attacker sends is `/web/call` with `users_remove`, which
+/// never renders a button. So the check lives on the command.
+///
+/// This holds in serve mode too. The operator token proves "this caller may
+/// reach the server", which is NOT the same question as "may this caller
+/// delete someone's desk" — the token is printed in a log and pasted into
+/// URLs, so treating it as a management licence meant one leaked link could
+/// wipe every desk. The web dispatcher still demands the token on top of this
+/// (see `webapi::needs_operator`), so serve mode is strictly narrower.
+fn require_owner(app: &AppHandle) -> Result<(), String> {
+    let data_root = root(app);
+    // In serve mode the asker is the SESSION's desk; in the desktop app there is
+    // no request scope and this falls back to the signed-in desk.
+    let current = crate::webauth::acting_desk(&data_root);
+    if crate::db::is_owner(&data_root, &current) {
+        Ok(())
+    } else {
+        Err("Only the owner of this install can add, remove or re-key users.".to_string())
+    }
+}
+
+/// Whether the caller may manage users — read by the hub to hide the controls
+/// it would only be refused for. A hidden button is not the guard (the command
+/// above is); this keeps the UI honest instead of offering a dead action.
+#[tauri::command]
+pub async fn users_can_manage(app: AppHandle) -> bool {
+    require_owner(&app).is_ok()
+}
+
 /// Summary rows for the hub: `{id, name, color, hasPin, telegramUserId,
 /// createdAt}` plus which one is signed in (`isCurrent`).
 #[tauri::command]
 pub async fn users_list(app: AppHandle) -> Vec<Value> {
     let data_root = root(&app);
+    // Resolved BEFORE the blocking hop: a task-local scope does not follow work
+    // into `spawn_blocking`, so reading it there would silently fall back to the
+    // process-wide desk.
+    let current = crate::webauth::acting_desk(&data_root);
     tauri::async_runtime::spawn_blocking(move || {
-        let current = crate::db::current_user_id(&data_root);
         crate::db::list_users(&data_root)
             .unwrap_or_default()
             .into_iter()
@@ -42,15 +77,73 @@ pub async fn users_list(app: AppHandle) -> Vec<Value> {
 }
 
 /// Create a user and return its summary row.
+///
+/// The optional `pin` locks the new desk from the moment it exists, so the hub
+/// never shows a desk that was meant to be protected as an open one.
+///
+/// The error is RETURNED, not swallowed: the old `.ok()` turned every failure
+/// (a database error, a too-short PIN) into `None`, and the hub could only say
+/// "Could not create the user" with no way to find out why.
 #[tauri::command]
-pub async fn users_add(app: AppHandle, name: String, color: Option<String>) -> Option<Value> {
+pub async fn users_add(
+    app: AppHandle,
+    name: String,
+    color: Option<String>,
+    pin: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+) -> Result<Value, String> {
+    require_owner(&app)?;
     let data_root = root(&app);
+    // Validate the credentials BEFORE touching the database, so a rejected
+    // password never leaves a half-created desk behind.
+    let handle = username
+        .as_deref()
+        .map(|u| u.trim().to_lowercase())
+        .filter(|u| !u.is_empty());
+    let secret = password.as_deref().filter(|p| !p.is_empty());
+    // A username exists to sign in with, so it needs a password — otherwise the
+    // row would carry a handle nobody can ever use. On the desktop both are
+    // optional (a PIN alone can lock a desk); in serve mode the form requires
+    // them, so a browser user always ends up with a complete pair.
+    if handle.is_some() != secret.is_some() {
+        return Err("a username and a password must be set together".to_string());
+    }
+    if let Some(secret) = secret {
+        crate::webauth::check_password_rule(secret)?;
+    }
+    if let (Some(handle), Some(_)) = (&handle, secret) {
+        if crate::db::credentials_by_username(&data_root, handle).is_some() {
+            return Err(format!("the username \"{handle}\" is already taken"));
+        }
+    }
+    let derived = secret.map(crate::webauth::derive);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::db::add_user(&data_root, &name, color.as_deref().unwrap_or_default()).ok()
+        let mut created =
+            crate::db::add_user(&data_root, &name, color.as_deref().unwrap_or_default())?;
+        let id = created
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        // An absent or blank PIN means an open desk, exactly like the hub's
+        // "no PIN" state — `set_pin` treats an empty string as "clear".
+        if let Some(pin) = pin.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            crate::db::set_pin(&data_root, &id, Some(pin))?;
+            if let Some(o) = created.as_object_mut() {
+                o.insert("hasPin".into(), json!(true));
+            }
+        }
+        if let (Some(handle), Some((hash, salt))) = (handle, derived) {
+            crate::db::set_credentials(&data_root, &id, Some(&handle), Some(&hash), Some(&salt))?;
+            if let Some(o) = created.as_object_mut() {
+                o.insert("username".into(), json!(handle));
+            }
+        }
+        Ok(created)
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|e| format!("user creation failed: {e}"))?
 }
 
 /// Delete a user and EVERYTHING that belongs to them:
@@ -112,6 +205,12 @@ pub(crate) fn delete_user_files(data_root: &std::path::Path, user_id: &str, ws_r
 
 #[tauri::command]
 pub async fn users_remove(app: AppHandle, user_id: String) -> bool {
+    // A bool cannot carry a reason, so the refusal is reported as "nothing was
+    // removed" — never as success. The owner check must come BEFORE any
+    // snapshot or cascade work: the body below deletes data.
+    if require_owner(&app).is_err() {
+        return false;
+    }
     let data_root = root(&app);
     tauri::async_runtime::spawn_blocking(move || {
         // Snapshot the desk's registered workspace roots BEFORE anything is
@@ -279,14 +378,66 @@ mod tests {
     }
 }
 
+/// Set (Some) or clear (None/empty) a desk's PIN. The reason a PIN was
+/// rejected — most often "shorter than the minimum" — is returned so the hub
+/// can say it instead of silently doing nothing.
 #[tauri::command]
-pub async fn users_set_pin(app: AppHandle, user_id: String, pin: Option<String>) -> bool {
+pub async fn users_set_pin(
+    app: AppHandle,
+    user_id: String,
+    pin: Option<String>,
+) -> Result<bool, String> {
+    // Re-keying another desk is privilege escalation: whoever sets a PIN knows
+    // it, so this is the owner's action and nobody else's.
+    require_owner(&app)?;
     let data_root = root(&app);
     tauri::async_runtime::spawn_blocking(move || {
-        crate::db::set_pin(&data_root, &user_id, pin.as_deref()).unwrap_or(false)
+        crate::db::set_pin(&data_root, &user_id, pin.as_deref())
     })
     .await
-    .unwrap_or(false)
+    .map_err(|e| format!("PIN update failed: {e}"))?
+}
+
+/// Re-key one desk's web password (owner only).
+///
+/// The handle is NOT changed here: a desk signs in with the username it was
+/// created with, and re-keying that is a different action (it would move the
+/// login out from under whoever is using it). A desk that has no handle cannot
+/// be re-keyed at all, so this says so instead of storing a hash nobody can use.
+#[tauri::command]
+pub async fn users_set_password(
+    app: AppHandle,
+    user_id: String,
+    password: String,
+) -> Result<bool, String> {
+    // Re-keying another desk is privilege escalation, exactly like a PIN.
+    require_owner(&app)?;
+    crate::webauth::check_password_rule(&password)?;
+    let data_root = root(&app);
+    // The handle is the desk's NAME when none is stored yet: a desk created in
+    // the desktop app before web sign-in existed still has a name, and that is
+    // what it will sign in with.
+    let name = crate::db::list_users(&data_root)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|u| u.get("id").and_then(Value::as_str) == Some(user_id.as_str()))
+        .and_then(|u| u.get("name").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let handle = crate::db::username_of(&data_root, &user_id)
+        .or_else(|| Some(name.trim().to_lowercase()).filter(|h| !h.is_empty()))
+        .ok_or_else(|| "this user has no name to sign in with".to_string())?;
+    if crate::db::credentials_by_username(&data_root, &handle)
+        .map(|c| c.user_id != user_id)
+        .unwrap_or(false)
+    {
+        return Err(format!("the username \"{handle}\" is already taken"));
+    }
+    let (hash, salt) = crate::webauth::derive(&password);
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::db::set_credentials(&data_root, &user_id, Some(&handle), Some(&hash), Some(&salt))
+    })
+    .await
+    .map_err(|e| format!("password update failed: {e}"))?
 }
 
 /// Verify a PIN before a desk opens (the hub asks this on switch).
@@ -305,8 +456,9 @@ pub async fn users_verify_pin(app: AppHandle, user_id: String, pin: String) -> b
 #[tauri::command]
 pub async fn current_user(app: AppHandle) -> Option<Value> {
     let data_root = root(&app);
+    // Resolved before the blocking hop for the same reason as `users_list`.
+    let id = crate::webauth::acting_desk(&data_root);
     tauri::async_runtime::spawn_blocking(move || {
-        let id = crate::db::current_user_id(&data_root);
         if id.is_empty() {
             return None;
         }

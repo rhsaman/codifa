@@ -43,6 +43,24 @@ pub(super) fn is_mutating_depth(cmd: &str, depth: usize) -> bool {
         // Strip a leading path so `/bin/rm` is caught as well.
         let cmd = first.rsplit('/').next().unwrap_or(first);
         let args = &words[1..];
+        let reads_script_from_stdin = match cmd {
+            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+                args.iter().any(|arg| {
+                    let arg = arg.trim_matches(['"', '\'']);
+                    arg == "-" || arg.starts_with('-') && arg[1..].contains('s') || arg.starts_with("<<")
+                }) || (args.is_empty() && scrubbed.contains('|'))
+            }
+            "python" | "python3" | "node" | "deno" | "bun" | "ruby" | "perl" => {
+                args.iter().any(|arg| {
+                    let arg = arg.trim_matches(['"', '\'']);
+                    arg == "-" || arg.starts_with("<<")
+                }) || (args.is_empty() && scrubbed.contains('|'))
+            }
+            _ => false,
+        };
+        if reads_script_from_stdin {
+            return true;
+        }
         if MUTATORS.contains(&cmd) {
             return true;
         }
@@ -814,15 +832,18 @@ pub(super) fn workspace_file_read(cmd: &str, root: &str) -> bool {
 /// conversation for it. Returning the targets lets the caller SERVE them through
 /// the same bounded `read` machinery the refusal points at, so the round buys
 /// the answer it was spent on.
-pub(super) fn workspace_file_read_targets(cmd: &str, root: &str) -> Vec<String> {
+pub(super) fn workspace_file_read_targets(cmd: &str, root: &str) -> Vec<(String, usize, usize)> {
     // The SAME quote-aware stages the search gate uses. shell_statements split
     // on every `;` — including one inside a sed program (`sed 's/[0-9;]*m//g'`)
     // — and judged the program TEXT a file target, refusing `sed … /tmp/x.log`
     // as a workspace dump (mvrv45fv r29Today). Stages drop redirect plumbing
     // and keep statements intact, so the dumper scan below sees real words.
     let mut base = root.to_string();
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
     for stage in shell_stages(cmd) {
+        if !stage.owns_input {
+            continue;
+        }
         let words = &stage.words;
         let Some(verb) = words.first() else { continue };
         if verb == "cd" {
@@ -838,12 +859,16 @@ pub(super) fn workspace_file_read_targets(cmd: &str, root: &str) -> Vec<String> 
         // this skip a bare `sed -n 5p` (stdin read) would judge the program
         // text the read target and invent a workspace file.
         let mut args: Vec<&String> = words[1..].iter().collect();
+        let mut window = None;
         if matches!(verb.as_str(), "sed" | "awk" | "gawk") {
             while args.first().is_some_and(|w| w.starts_with('-')) {
                 args.remove(0);
             }
             if !args.is_empty() {
-                args.remove(0); // the program text
+                let program = args.remove(0); // the program text
+                if verb == "sed" {
+                    window = sed_line_window(program);
+                }
             }
         }
         // Stages already dropped `2>/dev/null`, bare `>`/`>>` operators and
@@ -876,12 +901,27 @@ pub(super) fn workspace_file_read_targets(cmd: &str, root: &str) -> Vec<String> 
         // out-of-tree read was refused as a "workspace file dump" — a false
         // refusal the native `read` then failed on for the very same path.
         if !always_allowed_target(&abs) && crate::tools::is_inside_root(root, &abs) {
-            if !out.contains(&abs) {
-                out.push(abs);
+            let (offset, limit) = window.unwrap_or((1, usize::MAX));
+            let target = (abs, offset, limit);
+            if !out.contains(&target) {
+                out.push(target);
             }
         }
     }
     out
+}
+
+/// Parse a simple numeric `sed -n` print address into a 1-based read window.
+fn sed_line_window(program: &str) -> Option<(usize, usize)> {
+    let program = program.trim_matches(['"', '\'']);
+    let address = program.strip_suffix('p')?;
+    let (first, last) = address.split_once(',').unwrap_or((address, address));
+    let first = first.parse::<usize>().ok()?;
+    let last = last.parse::<usize>().ok()?;
+    if first == 0 || last < first {
+        return None;
+    }
+    Some((first, last - first + 1))
 }
 
 /// `curl`/`wget` — the two verbs whose job is fetching a body over HTTP.

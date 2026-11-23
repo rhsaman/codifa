@@ -96,6 +96,9 @@ pub struct Api {
     token: String,
     base: String,
     http: reqwest::Client,
+    /// Whether this platform renders `parse_mode: HTML`. A platform that shows
+    /// the markup verbatim (Bale) sends plain text instead — see `body_text`.
+    pub(crate) html: bool,
 }
 
 impl Api {
@@ -123,20 +126,30 @@ impl Api {
     /// `Platform::uses_global_proxy`) — a domestic platform must not detour
     /// through a foreign exit node.
     pub fn for_bot(token: &str, base: &str, bot: &Value) -> Self {
-        match bot.get("proxy").and_then(Value::as_str) {
+        // The platform decides how this bot's body is FORMATTED, not only where
+        // it dials: one that ignores `parse_mode` must never be handed markup.
+        let platform = super::platform::Platform::parse(
+            bot.get("platform").and_then(Value::as_str).unwrap_or(""),
+        );
+        let mut api = match bot.get("proxy").and_then(Value::as_str) {
             Some("") => Self::direct(token, base),
             Some(p) => Self::with_proxy(token, base, p),
             None => {
-                let platform = super::platform::Platform::parse(
-                    bot.get("platform").and_then(Value::as_str).unwrap_or(""),
-                );
                 if platform.uses_global_proxy(bot.get("apiBase").and_then(Value::as_str)) {
                     Self::new(token, base)
                 } else {
                     Self::direct(token, base)
                 }
             }
-        }
+        };
+        api.html = platform.parses_html();
+        api
+    }
+
+    /// Flatten every body: for a platform that renders no markup.
+    pub fn without_html(mut self) -> Self {
+        self.html = false;
+        self
     }
 
     fn finish(token: &str, base: &str, http: reqwest::Client) -> Self {
@@ -149,6 +162,20 @@ impl Api {
                 base.trim_end_matches('/').to_string()
             },
             http,
+            html: true,
+        }
+    }
+
+    /// The text as THIS platform will display it.
+    ///
+    /// One place decides, so a caller never has to remember which platform
+    /// parses markup: the tags are dropped for a platform that would otherwise
+    /// print them (`<b>وضعیت</b>` on the customer's screen).
+    fn body_text(&self, text: &str) -> String {
+        if self.html {
+            text.to_string()
+        } else {
+            strip_html(text)
         }
     }
 
@@ -278,10 +305,12 @@ impl Api {
     ) -> Result<Value, String> {
         let mut body = json!({
             "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
+            "text": self.body_text(text),
             "disable_web_page_preview": true,
         });
+        if self.html {
+            body["parse_mode"] = json!("HTML");
+        }
         if let Some(kb) = keyboard.clone() {
             body["reply_markup"] = kb;
         }
@@ -322,10 +351,12 @@ impl Api {
         let mut body = json!({
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": text,
-            "parse_mode": "HTML",
+            "text": self.body_text(text),
             "disable_web_page_preview": true,
         });
+        if self.html {
+            body["parse_mode"] = json!("HTML");
+        }
         if let Some(kb) = keyboard.clone() {
             body["reply_markup"] = kb;
         }

@@ -393,8 +393,8 @@
     /// answers those. Naming the tool in prose was refuted (423 of 863 rounds
     /// carried the hint and the next rounds stayed single-call), so the answer is
     /// fetched IN the grep round. The guards below pin why it stays silent for
-    /// everything else: a multi-alternative pattern asks several questions, a
-    /// miss is already covered by the miss hint, and a regex is not an identifier.
+    /// everything else: a miss is already covered by the miss hint, and a regex
+    /// is not an identifier.
     #[test]
     fn identifier_grep_carries_the_symbol_answer_in_the_same_round() {
         let tmp = std::env::temp_dir().join("codifa-ident-block-test");
@@ -402,7 +402,7 @@
         fs::create_dir_all(&tmp).unwrap();
         fs::write(
             tmp.join("a.rs"),
-            "pub fn resolve_slot_chain() {}\nfn other() { resolve_slot_chain(); }\n",
+            "pub fn resolve_slot_chain() {}\nfn other() { resolve_slot_chain(); }\npub fn TracePanel() {}\n",
         )
         .unwrap();
         let root = tmp.to_str().unwrap();
@@ -415,10 +415,16 @@
 
         // A miss is the miss-hint's job — never fetch a symbol twice.
         assert!(identifier_symbol_block(root, "resolve_slot_chain", "no matches").is_empty());
-        // Several alternatives ask several questions; only one has a definite answer.
-        assert!(identifier_symbol_block(root, "LLM|TOOL", hits).is_empty());
+        // SEVERAL identifiers: every one of them is answered. The hint promised
+        // `find_symbol` in ONE call for these, so returning nothing made the
+        // promise a lie and the model grepped each name in a later round.
+        let multi = identifier_symbol_block(root, "resolve_slot_chain|TracePanel", hits);
+        assert!(multi.contains("find_symbol resolve_slot_chain"), "{multi}");
+        assert!(multi.contains("find_symbol TracePanel"), "{multi}");
         // A regex/word pattern is grep-only.
         assert!(identifier_symbol_block(root, r"fn\s+x", hits).is_empty());
+        // One non-identifier alternative disqualifies the whole pattern.
+        assert!(identifier_symbol_block(root, "TracePanel|fn\\s+x", hits).is_empty());
         // A symbol the workspace does not contain adds nothing.
         assert!(identifier_symbol_block(root, "no_such_symbol_xyz", hits).is_empty());
         let _ = fs::remove_dir_all(&tmp);
@@ -1652,6 +1658,69 @@ token mid 3
         assert!(err.contains("add a scope"), "{err}");
         assert!(err.contains("SEPARATE grep calls in ONE step"), "{err}");
         assert!(err.contains("Do NOT retry"), "{err}");
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn grep_takes_query_as_the_search_term_and_glob_defaults_to_the_root() {
+        // Two refusals that each cost a whole re-sent conversation, measured on
+        // trace `mws9uea6-sko1xhtj`: 44 of 44 grep ops spelled the term `query`
+        // (never `pattern`) and were refused as "empty pattern"; 57 of 59 glob
+        // ops omitted `path` and 51 were refused as "Workspace-wide glob".
+        let tmp = std::env::temp_dir().join("codifa-query-alias");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/a.rs"), "fn healer_global() {}\n").unwrap();
+        fs::write(tmp.join("root.rs"), "fn top() {}\n").unwrap();
+        let base = tmp.to_str().unwrap();
+
+        // `query` is the term, not an empty pattern.
+        let out = dispatch(base, "grep", &json!({"query": "healer_global"}), None).unwrap();
+        assert!(out.contains("healer_global"), "{out}");
+        assert!(out.contains("a.rs"), "{out}");
+        // `pattern` still wins when both are present.
+        let out = dispatch(
+            base,
+            "grep",
+            &json!({"pattern": "healer_global", "query": "top"}),
+            None,
+        )
+        .unwrap();
+        assert!(out.contains("healer_global"), "{out}");
+        assert!(!out.contains("root.rs"), "{out}");
+
+        // A glob with no `path` searches the root instead of refusing.
+        let out = dispatch(base, "glob", &json!({"pattern": "**/*.rs"}), None).unwrap();
+        assert!(out.contains("root.rs"), "{out}");
+        assert!(out.contains("src/a.rs"), "{out}");
+        assert!(out.contains("no `path` was given"), "{out}");
+
+        fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn an_invalid_regex_names_the_literal_spelling_to_send_instead() {
+        // Traced across the corpus: 10 rounds went to rg's bare parse error, each
+        // one a whole conversation re-sent to learn only "that was not a regex".
+        // The error must carry the working pattern so the retry is the LAST one.
+        let tmp = std::env::temp_dir().join("codifa-bad-regex");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("a.rs"), "fn handler() {}\n").unwrap();
+        let err = dispatch(
+            tmp.to_str().unwrap(),
+            "grep",
+            &json!({"pattern": "fn handler("}),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid regex"), "{err}");
+        // The fix, ready to paste: a `pattern=` spelling of the literal text.
+        // (Asserted on the invariant, not the escaping itself — the message is
+        // Debug-formatted, so the backslash arrives doubled.)
+        assert!(err.contains("Search the LITERAL text instead"), "{err}");
+        assert!(err.contains("pattern="), "{err}");
+        assert!(err.contains("Do not send the same pattern again"), "{err}");
         fs::remove_dir_all(&tmp).ok();
     }
 

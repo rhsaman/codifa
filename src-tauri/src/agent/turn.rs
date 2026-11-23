@@ -177,6 +177,37 @@ pub(super) fn arguments_text(tc: &Value) -> String {
     }
 }
 
+/// Why a media call's ARGUMENTS cannot succeed, else `None`.
+///
+/// Arguments are a bad request, not a permission question, so they are settled
+/// before the paid gate: a call whose `path` names no file used to pop a
+/// permission card and only fail afterwards, which burned a user interaction on
+/// a request that was already doomed (traced `mwq8tsce`). Pure, so the rule
+/// stays unit-tested without an HTTP mock.
+pub(super) fn media_arg_error(
+    name: &str,
+    args: &Value,
+    workspace_root: &str,
+    data_root: &str,
+    chat_id: &str,
+) -> Option<String> {
+    let prompt = args["prompt"].as_str().unwrap_or_default().trim();
+    if prompt.is_empty() {
+        return Some(format!("{name} needs a `prompt`"));
+    }
+    if name == "edit_image" {
+        let path = args["path"].as_str().unwrap_or_default().trim();
+        if path.is_empty() {
+            return Some("edit_image needs the `path` of the image to edit".to_string());
+        }
+        // The input must resolve NOW: a missing file is a bad request, and the
+        // resolver's own message names the folder plus one real file in it.
+        return crate::media_gen::resolve_media_input(workspace_root, data_root, chat_id, path)
+            .err();
+    }
+    None
+}
+
 pub(super) fn repeat_action_key(name: &str, raw_args: &str) -> String {
     let mut key = name.to_string();
     key.push('\u{1f}');
@@ -748,10 +779,21 @@ pub(super) enum SubMsg {
 
 /// Make ONE connector's deferred tools callable in this turn.
 ///
-/// The tool array must stay byte-identical across the rounds of a turn or the
-/// prefix cache breaks, so a call cannot add schemas to the array it was made
-/// with; appending here makes the tools callable from the NEXT round, which is
-/// what both `use_mcp` and `load_plugin` rely on. Returns how many tools became
+/// THE ONE SANCTIONED MID-TURN MUTATION of the tool array. Everything else that
+/// decides what the array holds (media slots, terminal claims, caps, the
+/// schedule contract) is settled BEFORE the loop, because the array sits in the
+/// cached prefix and a wobble there re-bills the whole conversation-so-far.
+///
+/// This exception is deliberate and bounded. A connector's full catalogue cost
+/// 59K tokens per round-trip for connectors a turn never touched, so the lazy
+/// index is the bigger win; appending re-bills ONCE per chat, because
+/// `req.mcp_active` echoes the loaded set back and every later turn starts
+/// pre-activated. Deferring the append instead is NOT the cheaper option it
+/// looks like: the tool would dispatch but the model would have no schema, so it
+/// would guess every parameter and pay for the failed rounds.
+///
+/// The tools are therefore callable from the NEXT round — what `load_plugin`
+/// promises in its result text. Returns how many tools became
 /// callable (0 when the connector was already active or has no tools).
 fn activate_connector(
     server: &str,
@@ -895,7 +937,8 @@ pub async fn run_turn(
     } else {
         req.chat_id.as_str()
     };
-    let _steer_guard = SteerGuard::new(steer_chat);
+    let steer_guard = SteerGuard::new(steer_chat);
+    let steer_interrupt = steer_guard.interrupt_flag();
     let root = req.root.clone();
     // Start the workspace's language servers in the background: the first LSP
     // call of a turn otherwise pays for the whole cold start (spawn + load the
@@ -1847,7 +1890,8 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     retain_allowed_tools(&mut deferred, &caps, &req.mode);
     // THE INDEX. A connector that is switched on but unused costs one prompt
     // line instead of its whole catalogue. The model reaches it through
-    // `use_mcp`, which activates the connector for the rest of the turn.
+    // `load_plugin`'s `server` argument, which activates the connector for the
+    // rest of the turn.
     if req.mode != "subagent" && (!req.chat_only || req.private_mode) {
         let index = crate::mcp_index::index_section(&connectors);
         if !index.is_empty() {
@@ -1855,7 +1899,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
         }
     }
     // A server name the turn declares it needs BEFORE the loop: the renderer
-    // echoes back whatever `use_mcp` loaded in earlier turns, so a connector is
+    // echoes back whatever `load_plugin` loaded in earlier turns, so a connector is
     // asked for ONCE per chat instead of once per turn. It is resolved here,
     // before the first model call, because the tool array must stay
     // byte-identical across the rounds of one turn or the prefix cache collapses
@@ -1871,7 +1915,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
         .collect();
     // An ATTACHED plugin is already a loaded toolbox: its connectors come with
     // its skills, so they are advertised from the FIRST request instead of
-    // waiting for `use_mcp`. The trailing ACTIVE PLUGIN note promises exactly
+    // waiting for `load_plugin`. The trailing ACTIVE PLUGIN note promises exactly
     // that, and a deferred schema would make the promise false.
     for name in crate::plugins::mcp_of(std::path::Path::new(&skill_root), &req.plugins).keys() {
         if connectors.iter().any(|c| &c.server == name) {
@@ -2128,6 +2172,10 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // and an allow covers the rest of the turn. A headless run gets exactly ONE
     // generation per run instead — see `ask_media_access`.
     let mut media_approved = false;
+    // A DENY latches for the rest of the turn for the same reason an allow does:
+    // re-asking on every call turned one refused request into a run of cards
+    // (traced `mwq8tsce`: three junk `edit_image` calls, three paid cards).
+    let mut media_denied: Option<String> = None;
     // Wall-clock budget for a SUB-AGENT attempt (see
     // `context::subagent_budget_secs`). The idle guard only catches silence;
     // this bounds a child that is busy but making no progress. `None` for a
@@ -2816,10 +2864,19 @@ answer the task."
         // stream_chat accumulates text/tool_calls itself; the single sink below
         // forwards the live signals to the SSE stream (text deltas plus the
         // thinking-state transitions the "Thinking" pill is driven by).
+        let stream_partial = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let partial_for_sink = stream_partial.clone();
+        // Reborrow, do NOT move: the closure below would otherwise take `emit`
+        // for good, and the steer delivery further down still needs the turn's
+        // emitter.
+        let emit_for_sink = &mut *emit;
         let mut sink = |sig: StreamSignal| match sig {
             StreamSignal::Text(delta) => {
+                if let Ok(mut partial) = partial_for_sink.lock() {
+                    partial.push_str(delta);
+                }
                 if !delta.is_empty() {
-                    emit(&AgentEvent::Text {
+                    emit_for_sink(&AgentEvent::Text {
                         content: delta.to_string(),
                     });
                 }
@@ -2828,7 +2885,7 @@ answer the task."
             // pill swaps "Working" for "Thinking", so a long reasoning pass no
             // longer looks like a frozen turn.
             StreamSignal::Thinking(active) => {
-                emit(&AgentEvent::Thinking { active });
+                emit_for_sink(&AgentEvent::Thinking { active });
             }
         };
         // A hint only matters for the NEXT step: every older copy rides the whole
@@ -2854,11 +2911,30 @@ answer the task."
             Some(&schemas),
             &mut sink,
             Some(cancel),
+            steer_interrupt.as_deref(),
         )
         .await
         {
             Ok(acc) => acc,
             Err((status, e)) => {
+                if e == "aborted by steer" && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Keep partial prose in the model context, but discard unfinished
+                    // tool-call fragments: they were never completed and must not run.
+                    let partial = stream_partial.lock().map(|text| text.clone()).unwrap_or_default();
+                    if !partial.trim().is_empty() {
+                        messages.push(json!({"role":"assistant", "content":partial.clone()}));
+                        prior_text.push(partial);
+                    }
+                    let delivered = deliver_steers(&mut messages, steer_chat, emit);
+                    if delivered > 0 {
+                        if let (Some(cp), Some(pre)) = (&checkpoint, pre_fold.as_deref()) {
+                            let mut snapshot = super::checkpoint::snapshot_for_retry(pre, &messages);
+                            strip_stale_hints(&mut snapshot);
+                            cp.save(&snapshot);
+                        }
+                        continue;
+                    }
+                }
                 // Stop is not a provider failure: stream_chat reports it as
                 // "aborted by user". Surfacing that as an error stacked a bogus
                 // error banner on a deliberate cancel (and, inside explore, read as
@@ -4194,6 +4270,12 @@ Valid names: {}",
             } else if !name.starts_with(crate::mcp::TOOL_PREFIX)
                 && !advertised.iter().any(|n| n == name)
                 && !withheld_lookup_is_callable(name, &advertised)
+                // A tool this turn's CAPS withhold is NOT unknown: it exists, it is
+                // simply not bound here. Reaching this branch first told the model
+                // "no such tool exists" for Ask mode's writers — a lie it cannot act
+                // on. Falling through lets the `denied_by_caps` branch below name
+                // the mode that would allow it.
+                && denied_by_caps(&caps, name).is_none()
                 // A DEFERRED connector tool is deliberately not in `advertised`:
                 // its schemas are not inlined, so the name never reaches this
                 // list. It is still a real tool of a connector that is switched
@@ -4272,11 +4354,11 @@ Valid names: {}",
                      windows in ONE call and its output is bounded, so continue it with offset= \
                      instead of dumping it with `cat`/`sed -n`.\n",
                 );
-                let mut files: Vec<String> = Vec::new();
+                let mut files: Vec<(String, usize, usize)> = Vec::new();
                 for cmd in terminal_commands(&args) {
-                    for file in workspace_file_read_targets(cmd, &root) {
-                        if !files.contains(&file) {
-                            files.push(file);
+                    for target in workspace_file_read_targets(cmd, &root) {
+                        if !files.contains(&target) {
+                            files.push(target);
                         }
                     }
                 }
@@ -4285,7 +4367,7 @@ Valid names: {}",
                 } else {
                     let ranges: Vec<Value> = files
                         .iter()
-                        .map(|p| json!({ "path": p }))
+                        .map(|(path, offset, limit)| json!({ "path": path, "offset": offset, "limit": limit }))
                         .collect();
                     let read_args = json!({ "ranges": ranges });
                     let root_sb = root.clone();
@@ -4836,7 +4918,11 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                         Err(e) => (format!("browser task failed: {e}"), false),
                     }
                 }
-            } else if name == "load_plugin" {
+            } else if name == "load_plugin"
+                && args["server"]
+                    .as_str()
+                    .is_none_or(|s| s.trim().is_empty())
+            {
                 // The plugin is ALWAYS the unit that gets loaded: `slug` alone
                 // returns every skill body and activates its connectors.
                 // `slug` + `skill` narrows to ONE body from INSIDE that plugin,
@@ -4989,15 +5075,23 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                     }
                     outcome
                 }
-            } else if name == "use_mcp" {
+            } else if name == "use_mcp" || name == "load_plugin" {
+                // The connector door. `load_plugin` is the ONLY advertised name
+                // for it: a plugin bundles its skills AND its connectors, so a
+                // second tool taught the model to reach for the wrong one first
+                // (traced `mws9uea6`: four `use_mcp` calls hunting a quarantined
+                // connector, then one `load_plugin` that did the real work).
+                // `use_mcp` still DISPATCHES so a transcript written before the
+                // merge keeps working; it is simply never advertised.
+                //
                 // Connectors are OFFERED as an index and loaded on demand: the
                 // whole catalogue of every switched-on connector was 59K tokens
                 // per round trip on a real trace, for connectors the turn never
-                // touched. Activating here cannot add to `schemas` mid-turn —
-                // the tool array must stay byte-identical across rounds or the
-                // prefix cache breaks — so the call reports what is already
-                // loaded and how to reach the rest, and the names it asks for
-                // are recorded for the next turn's array.
+                // touched. Activation appends to `schemas`, which is the ONE
+                // sanctioned exception to the byte-identical array (the cost and
+                // why deferring is worse are spelled out on
+                // `activate_connector`) — so the result must say the tools are
+                // callable from the NEXT step, not from this one.
                 let asked = args["server"].as_str().unwrap_or_default().trim();
                 if asked.is_empty() {
                     if connectors.is_empty() {
@@ -5061,8 +5155,8 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                                 "MCP connector {asked:?} failed its handshake earlier and was \
                                  quarantined; it is being retried now. Its tools appear on your \
                                  next step if the retry succeeds. If it needs a sign-in, complete \
-                                 the provider's flow in the tab that opens and call `use_mcp` once \
-                                 more."
+                                 the provider's flow in the tab that opens and call `load_plugin` \
+                                 once more with this server name."
                             ),
                             true,
                         )
@@ -5363,15 +5457,34 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // an in-loop arm like web_search; the fallback ladder is the
                 // slot's own ordered fallbacks, walked per call.
                 let prompt = args["prompt"].as_str().unwrap_or_default().trim().to_string();
+                // Resolved up front: the argument checks below need them, and a
+                // call that cannot succeed must never reach the paid gate.
+                let data_root = if req.data_root.trim().is_empty() {
+                    native_data_root()
+                } else {
+                    req.data_root.trim().to_string()
+                };
+                let chat_id = req.chat_id.trim().to_string();
                 // Malformed arguments are a bad request, not a permission question:
                 // they are caught first, so no card is popped and a scheduled run
                 // never spends its one generation on a call that cannot succeed.
-                // Approval then comes BEFORE the provider call — it is a paid API.
-                let media_denial = if prompt.is_empty()
+                let arg_error = media_arg_error(
+                    &name,
+                    &args,
+                    req.root.trim(),
+                    &data_root,
+                    &chat_id,
+                );
+                // Approval comes BEFORE the provider call — it is a paid API —
+                // but never for a call the checks above already refused, and
+                // never again after this turn's user said no.
+                let media_denial = if arg_error.is_some()
                     || req.allow_media_chat
                     || (!req.headless && media_approved)
                 {
                     None
+                } else if media_denied.is_some() {
+                    media_denied.clone()
                 } else {
                     let verb = match name.as_str() {
                         "generate_video" => "generate a video",
@@ -5402,11 +5515,14 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                             media_approved = true;
                             None
                         }
-                        Err(msg) => Some(msg),
+                        Err(msg) => {
+                            media_denied = Some(msg.clone());
+                            Some(msg)
+                        }
                     }
                 };
-                if prompt.is_empty() {
-                    (format!("{name} needs a `prompt`"), false)
+                if let Some(msg) = arg_error {
+                    (msg, false)
                 } else if let Some(msg) = media_denial {
                     (msg, false)
                 } else {
@@ -5447,16 +5563,11 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         // file always lands on the minted unique chat-media
                         // name and can never overwrite anything by name.
                         let output = if caps.write_files { args["output"].as_str() } else { None };
-                        // Generated media lives under the DATA ROOT, scoped to
-                        // THIS chat (`~/.codifa/media/<chat>/…`) — never in the
-                        // workspace. The workspace root stays available as a
-                        // SOURCE for edit inputs (the user's own pictures).
-                        let data_root = if req.data_root.trim().is_empty() {
-                            native_data_root()
-                        } else {
-                            req.data_root.trim().to_string()
-                        };
-                        let chat_id = req.chat_id.trim().to_string();
+                        // Media lives under the DATA ROOT, scoped to THIS chat
+                        // (`~/.codifa/media/<chat>/…`) — never in the workspace.
+                        // The workspace root stays available as a SOURCE for edit
+                        // inputs (the user's own pictures). Both are resolved
+                        // above, before the gate.
                         let mut rung_errors: Vec<String> = Vec::new();
                         let mut done: Option<(crate::media_gen::GeneratedMedia, String)> = None;
                         // The ladder is walked as FULL PASSES: every rung gets one
@@ -6486,6 +6597,7 @@ could not verify. Be concise and factual, and answer the task as it was given."
             None,
             &mut sink,
             Some(cancel),
+            None,
         )
         .await;
         if let Ok(acc) = forced_res {

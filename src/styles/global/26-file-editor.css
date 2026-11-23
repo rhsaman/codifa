@@ -1,0 +1,317 @@
+/* In-app file editor (CodeMirror + vim keys + language server) inside the file
+   viewer pane. Colours come from the theme variables, so every theme works. */
+
+.fv-editor-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.fv-cm-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.fv-cm-host .cm-editor {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.fv-cm-host .cm-scroller {
+  overflow: auto;
+}
+
+/* ── header: save state, language-server chip, diagnostic counts ─────────── */
+
+.fv-edit-state {
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  padding: 0 6px;
+}
+
+.fv-edit-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fv-edit-btn:hover:not(:disabled) {
+  background: var(--bg-panel);
+}
+
+.fv-edit-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.fv-edit-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.fv-lsp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+button.fv-lsp-chip {
+  cursor: pointer;
+  color: var(--text);
+}
+
+button.fv-lsp-chip:hover {
+  background: var(--bg-panel);
+}
+
+.fv-lsp-chip .dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-dim);
+}
+
+.fv-lsp-chip.ready .dot {
+  background: var(--success);
+}
+
+.fv-lsp-chip.starting .dot {
+  background: var(--thinking);
+}
+
+.fv-lsp-chip.error .dot {
+  background: var(--danger);
+}
+
+.fv-diag-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fv-diag-count .err {
+  color: var(--danger);
+}
+
+.fv-diag-count .warn {
+  color: var(--thinking);
+}
+
+/* ── banners (conflict, unsaved, errors, notices) ─────────────────────────── */
+
+.fv-edit-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  color: var(--text);
+}
+
+.fv-edit-banner > span {
+  flex: 1 1 auto;
+}
+
+.fv-edit-banner.error {
+  color: var(--danger);
+}
+
+.fv-edit-banner.notice {
+  color: var(--text-dim);
+}
+
+.fv-edit-banner button {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.fv-edit-banner button:hover {
+  background: var(--hairline);
+}
+
+/* ── references / ambiguous definition list ──────────────────────────────── */
+
+.fv-locations {
+  position: absolute;
+  z-index: 20;
+  right: 12px;
+  bottom: 12px;
+  width: min(520px, calc(100% - 24px));
+  max-height: 45%;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-panel);
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.fv-locations-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-dim);
+}
+
+.fv-locations-head button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  font: inherit;
+}
+
+.fv-locations-list {
+  overflow: auto;
+  padding: 4px;
+}
+
+.fv-locations-list button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fv-locations-list button:hover,
+.fv-locations-list button:focus-visible {
+  background: var(--hairline);
+  outline: none;
+}
+
+/* ── CodeMirror tooltips: hover, diagnostics, completion ─────────────────── */
+
+.cm-tooltip {
+  background: var(--bg-panel);
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.35);
+}
+
+.cm-lsp-hover {
+  max-width: 560px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.cm-lsp-hover pre {
+  margin: 0 0 6px;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  color: var(--text);
+}
+
+.cm-lsp-text,
+.cm-lsp-doc {
+  white-space: pre-wrap;
+  color: var(--text-dim);
+}
+
+.cm-lsp-doc {
+  max-width: 360px;
+  max-height: 240px;
+  overflow: auto;
+  padding: 4px 8px;
+}
+
+.cm-tooltip-autocomplete > ul {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.cm-tooltip-autocomplete > ul > li[aria-selected] {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--text);
+}
+
+.cm-completionDetail {
+  color: var(--text-dim);
+}
+
+.cm-diagnostic {
+  padding: 4px 8px;
+  font-size: 12px;
+  border-left-width: 3px;
+}
+
+.cm-diagnostic-error {
+  border-left-color: var(--danger);
+}
+
+.cm-diagnostic-warning {
+  border-left-color: var(--thinking);
+}
+
+.cm-lintRange-error {
+  background-image: none;
+  text-decoration: underline wavy var(--danger);
+  text-underline-offset: 3px;
+}
+
+.cm-lintRange-warning {
+  background-image: none;
+  text-decoration: underline wavy var(--thinking);
+  text-underline-offset: 3px;
+}
+
+.cm-lintRange-info,
+.cm-lintRange-hint {
+  background-image: none;
+  text-decoration: underline dotted var(--text-dim);
+  text-underline-offset: 3px;
+}
+
+.cm-gutter-lint {
+  width: 14px;
+}

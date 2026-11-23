@@ -6,13 +6,20 @@
 //! so a token left in a browser history is no longer enough to drive the app.
 //!
 //! Credentials live in `<data_root>/web-auth.json` (mode 0600): a
-//! PBKDF2-HMAC-SHA256 digest of the password plus the HMAC secret that signs
-//! sessions. Setting a new password rotates that secret, which invalidates
-//! every session issued before the change.
+//! PBKDF2-HMAC-SHA256 digest of the password, the HMAC secret that signs
+//! sessions and the list of session ids revoked by an explicit sign-out.
+//!
+//! A session does NOT expire on its own. It stays valid until the user signs
+//! out, and that sign-out is recorded server-side (see [`revoke_session`]) so the
+//! cookie stops working everywhere at once — not just in the browser that
+//! cleared it.
 
 mod routes;
 
-pub use routes::{authenticated, login, login_page, logout, password, status};
+pub use routes::{
+    login, login_page, logout, operator_token, password, regenerate_token, session_desk, status,
+    switch_desk, token_cookie,
+};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -25,8 +32,14 @@ use sha2::{Digest, Sha256};
 /// PBKDF2 rounds: slow enough that an offline dictionary attack against the
 /// stored digest is expensive, fast enough that a login feels instant.
 const PBKDF2_ROUNDS: u32 = 120_000;
-/// Session lifetime; the cookie and the signed payload share this window.
-const SESSION_TTL_SECS: u64 = 30 * 24 * 3600;
+/// How long the BROWSER is told to keep the session cookie.
+///
+/// The session itself has no server-side expiry — it lives until the user signs
+/// out. This value exists only to make the cookie persistent: without a
+/// `Max-Age` a browser drops it on close, which forced a fresh sign-in every
+/// time a laptop was shut. Ten years is "until the user or the browser clears
+/// it", not a security window.
+const SESSION_COOKIE_MAX_AGE: u64 = 10 * 365 * 24 * 3600;
 /// Wrong-password attempts allowed before the account is parked.
 const MAX_FAILURES: u32 = 8;
 /// How long a parked account stays locked.
@@ -35,6 +48,56 @@ const LOCKOUT_SECS: u64 = 15 * 60;
 pub const MIN_PASSWORD_LEN: usize = 8;
 
 const FILE: &str = "web-auth.json";
+
+/// Session payload version. `v1` carried only an expiry, `v2` carried the desk
+/// id, and `v3` carries a session id instead of an expiry so a sign-out can
+/// name exactly one browser. Every older cookie is rejected on upgrade.
+const SESSION_VERSION: &str = "v3";
+
+/// Cap on the revocation list.
+///
+/// A sign-out is written to disk so it survives a restart, which means the list
+/// can only grow. Oldest entries are dropped past this cap: with thousands of
+/// sign-outs an install would otherwise keep a file that never stops growing.
+const MAX_REVOKED_SESSIONS: usize = 4096;
+
+/// The HMAC key for session cookies.
+///
+/// It lives in the credential file and is minted on first use, so a fresh
+/// install can sign sessions before any password exists. Rotation is explicit:
+/// [`rotate_secret`] invalidates every session at once.
+fn session_secret(root: &Path) -> Result<[u8; 32], String> {
+    let _guard = lock()
+        .lock()
+        .map_err(|_| "credential store is poisoned".to_string())?;
+    let mut doc = load(root);
+    if let Some(secret) = doc
+        .get("secret")
+        .and_then(Value::as_str)
+        .and_then(unhex)
+        .filter(|s| s.len() == 32)
+    {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&secret);
+        return Ok(out);
+    }
+    let secret: [u8; 32] = rand::thread_rng().gen();
+    doc["secret"] = json!(hex(&secret));
+    save(root, &doc)?;
+    Ok(secret)
+}
+
+/// Invalidate every issued session by replacing the signing key.
+#[allow(dead_code)]
+pub fn rotate_secret(root: &Path) -> Result<(), String> {
+    let _guard = lock()
+        .lock()
+        .map_err(|_| "credential store is poisoned".to_string())?;
+    let mut doc = load(root);
+    let secret: [u8; 32] = rand::thread_rng().gen();
+    doc["secret"] = json!(hex(&secret));
+    save(root, &doc)
+}
 
 /// Serializes the read-modify-write cycles on the credential file.
 fn lock() -> &'static Mutex<()> {
@@ -162,137 +225,245 @@ fn restrict(path: &Path) {
     }
 }
 
-/// Has a web password been configured yet?
-pub fn password_set(root: &Path) -> bool {
-    load(root)
-        .get("hash")
-        .and_then(Value::as_str)
-        .map(|h| !h.is_empty())
-        .unwrap_or(false)
+/// Wrong-attempt bookkeeping, keyed by login handle.
+///
+/// A lockout is per desk: one person fat-fingering their password must not park
+/// every other desk on the server. The counters live in the credential file
+/// (not the users table) because they are auth state, not desk data.
+fn attempts(doc: &Value, key: &str) -> (u64, u64) {
+    let entry = doc.get("attempts").and_then(|a| a.get(key));
+    (
+        entry.and_then(|e| e.get("count")).and_then(Value::as_u64).unwrap_or(0),
+        entry.and_then(|e| e.get("until")).and_then(Value::as_u64).unwrap_or(0),
+    )
 }
 
-/// Store a new password (first setup, a change, or an operator reset).
-/// Rotates the session secret, so every existing session stops working.
-pub fn set_password(root: &Path, password: &str) -> Result<(), String> {
+/// Seconds `key` stays locked, 0 when it is not.
+pub fn lock_seconds(root: &Path, key: &str) -> u64 {
+    attempts(&load(root), key).1.saturating_sub(now())
+}
+
+/// Record one wrong password for `key`, parking it after `MAX_FAILURES`.
+/// Returns the lock time that now applies (0 when still unlocked).
+pub fn note_failure(root: &Path, key: &str) -> u64 {
+    let _guard = match lock().lock() {
+        Ok(g) => g,
+        Err(_) => return 0,
+    };
+    let mut doc = load(root);
+    let (count, _) = attempts(&doc, key);
+    let count = count + 1;
+    let until = if count >= MAX_FAILURES as u64 {
+        now() + LOCKOUT_SECS
+    } else {
+        0
+    };
+    if !doc.get("attempts").map(Value::is_object).unwrap_or(false) {
+        doc["attempts"] = json!({});
+    }
+    doc["attempts"][key] = json!({
+        "count": if until > 0 { 0 } else { count },
+        "until": until,
+    });
+    let _ = save(root, &doc);
+    until.saturating_sub(now())
+}
+
+/// Forget the failures for `key` after a successful sign-in.
+pub fn clear_failures(root: &Path, key: &str) {
+    let Ok(_guard) = lock().lock() else { return };
+    let mut doc = load(root);
+    let Some(map) = doc.get_mut("attempts").and_then(Value::as_object_mut) else {
+        return;
+    };
+    if map.remove(key).is_some() {
+        let _ = save(root, &doc);
+    }
+}
+
+tokio::task_local! {
+    /// The desk the CURRENT serve-mode request acts as.
+    ///
+    /// Serve mode puts many browsers in one process, so the process-wide
+    /// "signed-in desk" is whichever request touched it last. Any code that
+    /// needs to know who is asking (an ownership guard, "which row is me") must
+    /// read this scope instead. It is a task-local, not a global, precisely so
+    /// two concurrent requests can never see each other's desk.
+    pub static REQUEST_DESK: String;
+}
+
+/// The desk of the request being served, when inside a serve-mode request.
+pub fn request_desk() -> Option<String> {
+    REQUEST_DESK.try_with(|d| d.clone()).ok().filter(|d| !d.is_empty())
+}
+
+/// The desk to attribute work to: the request's own desk in serve mode, and the
+/// process-wide signed-in desk in the desktop app.
+pub fn acting_desk(data_root: &Path) -> String {
+    request_desk().unwrap_or_else(|| crate::db::current_user_id(data_root))
+}
+
+/// Whether `candidate` is the desk of the request being served.
+#[allow(dead_code)]
+pub fn is_acting_desk(candidate: &str) -> bool {
+    match request_desk() {
+        Some(desk) => desk == candidate,
+        // Desktop: no request scope, so defer to the caller's own check.
+        None => false,
+    }
+}
+
+/// Derive a login digest for one desk's password.
+///
+/// The salt is random per call and hex-encoded with the digest, which is what
+/// `db::set_credentials` persists. Hashing lives here so the cost factor and
+/// the encoding stay in one module; the database only stores the result.
+pub fn derive(password: &str) -> (String, String) {
+    let mut rng = rand::thread_rng();
+    let salt: [u8; 16] = rng.gen();
+    let digest = pbkdf2(password.as_bytes(), &salt, PBKDF2_ROUNDS);
+    (hex(&digest), hex(&salt))
+}
+
+/// Check a candidate password against a stored digest/salt pair.
+///
+/// Both arguments are hex as produced by [`derive`]. A malformed pair fails
+/// closed: it can never match. The comparison is constant time so a wrong
+/// password cannot be recovered by timing the check.
+pub fn verify_digest(hash: &str, salt: &str, candidate: &str) -> bool {
+    let (Some(expected), Some(salt)) = (unhex(hash), unhex(salt)) else {
+        return false;
+    };
+    if expected.is_empty() || salt.is_empty() {
+        return false;
+    }
+    same_bytes(&pbkdf2(candidate.as_bytes(), &salt, PBKDF2_ROUNDS), &expected)
+}
+
+/// Reject a password that is too short, with a message the UI can show as-is.
+pub fn check_password_rule(password: &str) -> Result<(), String> {
     if password.chars().count() < MIN_PASSWORD_LEN {
         return Err(format!(
             "the password must be at least {MIN_PASSWORD_LEN} characters"
         ));
     }
-    let _guard = lock().lock().map_err(|_| "credential store is poisoned".to_string())?;
-    let mut rng = rand::thread_rng();
-    let salt: [u8; 16] = rng.gen();
-    let secret: [u8; 32] = rng.gen();
-    let digest = pbkdf2(password.as_bytes(), &salt, PBKDF2_ROUNDS);
-    let doc = json!({
-        "salt": hex(&salt),
-        "hash": hex(&digest),
-        "rounds": PBKDF2_ROUNDS,
-        "secret": hex(&secret),
-        "failures": 0,
-        "lock_until": 0,
-    });
-    save(root, &doc)
+    Ok(())
 }
 
-/// Seconds the account stays locked, 0 when it is not.
-pub fn lock_seconds(root: &Path) -> u64 {
-    let until = load(root)
-        .get("lock_until")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    until.saturating_sub(now())
+/// A verified session: the desk it belongs to and its own id.
+///
+/// There is no expiry: a session is valid until the user signs out, which is
+/// what [`revoke_session`] records. `sid` is what makes that sign-out precise.
+pub struct Session {
+    /// The session's own id, inside the signed payload so a sign-out names
+    /// exactly one browser and nothing else.
+    pub sid: String,
+    pub user_id: String,
 }
 
-/// Verify a candidate password, counting failures and parking the account
-/// after `MAX_FAILURES` wrong attempts.
-pub fn verify_password(root: &Path, candidate: &str) -> Result<bool, String> {
-    if lock_seconds(root) > 0 {
-        return Ok(false);
+/// Sign a session for `user_id`: `v3.<sid>.<user-id>.<hmac>`.
+///
+/// Both ids are INSIDE the signed payload, not separate cookies: a request
+/// cannot claim another desk without forging the HMAC, and a sign-out can revoke
+/// one browser without touching the others.
+pub fn issue_session(root: &Path, user_id: &str) -> Result<String, String> {
+    if user_id.is_empty() || user_id.contains('.') {
+        return Err("invalid desk id for a session".to_string());
     }
-    let _guard = lock().lock().map_err(|_| "credential store is poisoned".to_string())?;
-    let doc = load(root);
-    let salt = doc
-        .get("salt")
-        .and_then(Value::as_str)
-        .and_then(unhex)
-        .ok_or_else(|| "no web password is configured".to_string())?;
-    let expected = doc
-        .get("hash")
-        .and_then(Value::as_str)
-        .and_then(unhex)
-        .ok_or_else(|| "no web password is configured".to_string())?;
-    let rounds = doc
-        .get("rounds")
-        .and_then(Value::as_u64)
-        .unwrap_or(PBKDF2_ROUNDS as u64) as u32;
-    let actual = pbkdf2(candidate.as_bytes(), &salt, rounds);
-    if same_bytes(&actual, &expected) {
-        if doc.get("failures").and_then(Value::as_u64).unwrap_or(0) != 0 {
-            let mut next = doc.clone();
-            next["failures"] = json!(0);
-            next["lock_until"] = json!(0);
-            let _ = save(root, &next);
-        }
-        return Ok(true);
-    }
-    let failures = doc.get("failures").and_then(Value::as_u64).unwrap_or(0) + 1;
-    let mut next = doc.clone();
-    next["failures"] = json!(failures);
-    if failures >= MAX_FAILURES as u64 {
-        next["lock_until"] = json!(now() + LOCKOUT_SECS);
-        next["failures"] = json!(0);
-    }
-    let _ = save(root, &next);
-    Ok(false)
-}
-
-/// Sign a fresh session token: `v1.<expiry>.<hmac>`.
-pub fn issue_session(root: &Path) -> Result<String, String> {
-    let secret = load(root)
-        .get("secret")
-        .and_then(Value::as_str)
-        .and_then(unhex)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "no web password is configured".to_string())?;
-    let expiry = now() + SESSION_TTL_SECS;
-    let payload = format!("v1.{expiry}");
+    let secret = session_secret(root)?;
+    let sid_bytes: [u8; 16] = rand::thread_rng().gen();
+    let sid = hex(&sid_bytes);
+    let payload = format!("{SESSION_VERSION}.{sid}.{user_id}");
     let mac = hmac_sha256(&secret, payload.as_bytes());
     Ok(format!("{payload}.{}", hex(&mac)))
 }
 
-/// True when the token was issued by this install and has not expired.
-pub fn session_valid(root: &Path, token: &str) -> bool {
+/// The session a valid token names, or `None` when it is not ours or was
+/// signed out.
+///
+/// Signature first: a forged token learns nothing from the store. A revoked one
+/// is identified against the revocation list and refused, which is what makes
+/// sign-out real.
+pub fn read_session(root: &Path, token: &str) -> Option<Session> {
     let mut parts = token.split('.');
-    let (Some("v1"), Some(expiry), Some(mac)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    let Ok(expiry) = expiry.parse::<u64>() else {
-        return false;
-    };
-    if expiry <= now() {
-        return false;
-    }
-    let Some(mac) = unhex(mac) else {
-        return false;
-    };
-    let Some(secret) = load(root)
-        .get("secret")
-        .and_then(Value::as_str)
-        .and_then(unhex)
+    let (Some(version), Some(sid), Some(user_id), Some(mac)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return false;
+        return None;
     };
-    let expected = hmac_sha256(&secret, format!("v1.{expiry}").as_bytes());
-    same_bytes(&mac, &expected)
+    if version != SESSION_VERSION || parts.next().is_some() {
+        return None;
+    }
+    if sid.is_empty() || user_id.is_empty() {
+        return None;
+    }
+    let mac = unhex(mac)?;
+    let secret = session_secret(root).ok()?;
+    let expected = hmac_sha256(&secret, format!("{version}.{sid}.{user_id}").as_bytes());
+    if !same_bytes(&mac, &expected) {
+        return None;
+    }
+    if session_revoked(&load(root), sid) {
+        return None;
+    }
+    Some(Session {
+        sid: sid.to_string(),
+        user_id: user_id.to_string(),
+    })
 }
 
-/// Session cookie lifetime, so the browser drops it with the signature.
-pub fn session_ttl_secs() -> u64 {
-    SESSION_TTL_SECS
+/// True when `sid` was signed out and must no longer be honoured.
+fn session_revoked(doc: &Value, sid: &str) -> bool {
+    doc.get("revoked")
+        .and_then(|list| list.get(sid))
+        .is_some()
+}
+
+/// Revoke one session id: every copy of that cookie stops verifying at once.
+///
+/// This is what a sign-out writes. Clearing the cookie alone is not enough —
+/// the value stays valid until it is revoked here, so a copy taken from a backup
+/// or another browser would keep working forever.
+pub fn revoke_session(root: &Path, sid: &str) -> Result<(), String> {
+    if sid.is_empty() {
+        return Ok(());
+    }
+    let _guard = lock()
+        .lock()
+        .map_err(|_| "credential store is poisoned".to_string())?;
+    let mut doc = load(root);
+    if !doc.get("revoked").map(Value::is_object).unwrap_or(false) {
+        doc["revoked"] = json!({});
+    }
+    let Some(map) = doc.get_mut("revoked").and_then(Value::as_object_mut) else {
+        return Err("the credential store is not writable".to_string());
+    };
+    map.insert(sid.to_string(), json!(now()));
+    if map.len() > MAX_REVOKED_SESSIONS {
+        let mut entries: Vec<(String, u64)> = map
+            .iter()
+            .map(|(key, at)| (key.clone(), at.as_u64().unwrap_or(0)))
+            .collect();
+        entries.sort_by_key(|(_, at)| *at);
+        for (key, _) in entries.into_iter().take(map.len() - MAX_REVOKED_SESSIONS) {
+            map.remove(&key);
+        }
+    }
+    save(root, &doc)
+}
+
+/// The desk a valid token belongs to (readers that do not need the session id).
+///
+/// Sign-out is the only route that must name the session itself; everything else
+/// asks this question, so it stays the common accessor.
+#[allow(dead_code)]
+pub fn session_user(root: &Path, token: &str) -> Option<String> {
+    read_session(root, token).map(|s| s.user_id)
+}
+
+/// Cookie lifetime for the browser, so a sign-in survives a browser restart.
+pub fn session_cookie_max_age() -> u64 {
+    SESSION_COOKIE_MAX_AGE
 }
 
 #[cfg(test)]

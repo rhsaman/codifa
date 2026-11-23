@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   fetchWebAuthStatus,
+  regenerateAccessToken,
   saveWebPassword,
   signOutOfWeb,
   type WebAuthStatus,
@@ -21,6 +22,9 @@ export function SecurityTab() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [done, setDone] = useState('')
+  // The freshly rotated access link. Shown ONCE, because the server keeps only
+  // the new value — the previous link is gone and cannot be recovered.
+  const [newToken, setNewToken] = useState('')
 
   const load = useCallback(() => {
     fetchWebAuthStatus()
@@ -58,16 +62,45 @@ export function SecurityTab() {
     }
   }
 
+  async function rotate() {
+    setError('')
+    setDone('')
+    // The current password is the proof of ownership here: a stolen session
+    // cookie must not be able to lock the real owner out of their own server.
+    if (!current) {
+      setError('Enter your current password above to rotate the access link.')
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await regenerateAccessToken(current)
+      setNewToken(res.token)
+      setCurrent('')
+      setDone('Access link rotated. Every previously saved link no longer works.')
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <>
       <div className="field">
         <div className="field-head">
-          <label>{status?.passwordSet ? 'Change the web password' : 'Set a web password'}</label>
+          <label>{status?.passwordSet ? 'Change your password' : 'Set a password'}</label>
         </div>
         <div className="hint">
-          {status?.passwordSet
-            ? 'Every browser session is signed out when the password changes.'
-            : 'Without a password, anyone holding the access-token link can drive this server. Setting one keeps the token as a recovery key only.'}
+          {status?.username ? (
+            <>
+              You are signed in as <strong>{status.username}</strong>. Changing the password here
+              changes it for this account only — the other users keep theirs.
+            </>
+          ) : status?.passwordSet ? (
+            'Changing the password here changes it for the signed-in account only.'
+          ) : (
+            'The access token and a password are both required.'
+          )}
         </div>
       </div>
 
@@ -120,6 +153,44 @@ export function SecurityTab() {
         <button type="button" className="btn" disabled={busy} onClick={signOutOfWeb}>
           Sign out
         </button>
+      </div>
+
+      {/* Access link: rotating it revokes every previously saved `?token=` URL,
+          which is the only way to cut off someone who kept a copy of it. */}
+      <div className="field">
+        <div className="field-head">
+          <label>Access link</label>
+        </div>
+        <div className="hint">
+          Everyone opens the app through a <code>?token=…</code> link. Rotating it signs out
+          every saved link immediately — you then hand the new one to the people who should
+          have it. Your current password is required.
+        </div>
+        <button
+          type="button"
+          className="btn"
+          disabled={busy || !status?.passwordSet || newToken !== ''}
+          onClick={rotate}
+        >
+          {busy ? 'Rotating…' : 'Regenerate access link'}
+        </button>
+        {newToken ? (
+          <>
+            <div className="hint">
+              New link — copy it now, it is not shown again:
+              <code>{`${window.location.origin}/?token=${newToken}`}</code>
+            </div>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                void navigator.clipboard?.writeText(`${window.location.origin}/?token=${newToken}`)
+              }}
+            >
+              Copy link
+            </button>
+          </>
+        ) : null}
       </div>
     </>
   )

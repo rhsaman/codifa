@@ -1158,7 +1158,7 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         },
         // A schedule is a single headless turn: nothing carries an activation
         // back to it, so a scheduled run starts with every connector on the
-        // index and loads one only if that run actually calls `use_mcp`.
+        // index and loads one only if that run actually calls `load_plugin`.
         mcp_active: Vec::new(),
         // Settings → Sub-agents, same list the interactive turn sends. This
         // run is the top-level turn of its chat; it is not a sub-agent itself.

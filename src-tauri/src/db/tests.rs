@@ -12,6 +12,105 @@ fn scratch(tag: &str) -> PathBuf {
     dir
 }
 
+/// A chat id is not a capability: a desk must not read another desk's
+/// conversation by guessing or reusing its id.
+#[test]
+fn a_chat_is_readable_only_by_its_owning_desk() {
+    let root = scratch("chat-owner");
+    let alice = default_user_id(&root).expect("first user");
+    let bob = add_user(&root, "Bob", "")
+        .expect("second user")
+        .get("id")
+        .and_then(Value::as_str)
+        .expect("id")
+        .to_string();
+    upsert_chat(&root, &body("c-shared", 1.0, msgs(&[("m1", "hi")])), &alice).expect("upsert");
+
+    assert!(chat_belongs_to(&root, "c-shared", &alice));
+    assert!(!chat_belongs_to(&root, "c-shared", &bob));
+    // Unknown or empty identifiers fail closed.
+    assert!(!chat_belongs_to(&root, "c-shared", ""));
+    assert!(!chat_belongs_to(&root, "", &alice));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A desk is reachable by its login handle only once the owner sets one, and
+/// the handle is case-insensitive so a browser's autocapitalise cannot lock
+/// someone out of their own desk.
+#[test]
+fn credentials_are_found_by_handle_and_only_when_set() {
+    let root = scratch("creds");
+    let user = default_user_id(&root).expect("first user");
+    assert!(credentials_by_username(&root, "alice").is_none());
+    assert_eq!(credential_count(&root), 0);
+
+    set_credentials(&root, &user, Some("Alice"), Some("hash"), Some("salt"))
+        .expect("set credentials");
+    assert_eq!(credential_count(&root), 1);
+
+    let found = credentials_by_username(&root, "alice").expect("case-insensitive lookup");
+    assert_eq!(found.user_id, user);
+    assert_eq!(found.hash, "hash");
+    assert_eq!(credentials_by_user(&root, &user).map(|c| c.salt), Some("salt".into()));
+    assert_eq!(username_of(&root, &user).as_deref(), Some("Alice"));
+
+    // Clearing the handle removes the desk from the web login entirely.
+    set_credentials(&root, &user, None, None, None).expect("clear");
+    assert_eq!(credential_count(&root), 0);
+    assert!(credentials_by_username(&root, "alice").is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A username without a password would be a desk that exists but cannot be
+/// opened, so the pair is rejected up front instead of stored half-written.
+#[test]
+fn a_username_needs_a_password() {
+    let root = scratch("creds-pair");
+    let user = default_user_id(&root).expect("first user");
+    assert!(set_credentials(&root, &user, Some("bob"), None, None).is_err());
+    assert_eq!(credential_count(&root), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Claiming the first credential is the one action that decides who owns the
+/// install, so it works exactly once and never overwrites a claimed server.
+#[test]
+fn the_first_credential_can_only_be_claimed_once() {
+    let root = scratch("creds-claim");
+    let owner = default_user_id(&root).expect("first user");
+    let claimed = claim_first_credential(&root, "owner", "hash-a", "salt-a").expect("claim");
+    assert_eq!(claimed, owner);
+    assert!(is_owner(&root, &claimed));
+
+    // A second claim must fail rather than silently take the install over.
+    assert!(claim_first_credential(&root, "attacker", "hash-b", "salt-b").is_err());
+    let still = credentials_by_username(&root, "owner").expect("owner kept");
+    assert_eq!(still.hash, "hash-a");
+    assert!(credentials_by_username(&root, "attacker").is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A chat id is not a capability: serve mode receives ids from the browser, so
+/// the ownership check is what stops one desk reading another's conversation.
+#[test]
+fn chat_ownership_is_checked_per_desk() {
+    let root = scratch("creds-owner");
+    let owner = default_user_id(&root).expect("first user");
+    let other = add_user(&root, "other", "").expect("second user")["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    upsert_chat(&root, &body("c1", 10.0, msgs(&[("m1", "hi")])), &owner)
+        .expect("upsert");
+
+    assert!(chat_belongs_to(&root, "c1", &owner));
+    assert!(!chat_belongs_to(&root, "c1", &other));
+    assert!(!chat_belongs_to(&root, "c1", ""));
+    assert!(!chat_belongs_to(&root, "missing", &owner));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn body(id: &str, updated: f64, msgs: Value) -> Value {
     serde_json::json!({
         "id": id, "title": id, "root": "/tmp/ws", "mode": "build",
@@ -262,6 +361,67 @@ fn pin_set_verify_clear() {
 }
 
 /// A PIN is the only lock on a desk: a guessable one is refused outright.
+#[test]
+fn the_first_desk_owns_the_install_and_new_ones_do_not() {
+    // Ownership decides who may add, delete and re-key the other desks, so it
+    // must hold both on a fresh install and after more desks exist.
+    let root = scratch("owner");
+    let first = default_user_id(&root).unwrap();
+    assert!(is_owner(&root, &first), "the seeded desk must own the install");
+
+    let second = add_user(&root, "دوم", "").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!is_owner(&root, &second), "a created desk must be a member");
+    assert_eq!(owner_id(&root).as_deref(), Some(first.as_str()));
+
+    // Exactly one owner, whatever happened in between.
+    let owners = list_users(&root)
+        .unwrap()
+        .into_iter()
+        .filter(|u| u["role"] == "owner")
+        .count();
+    assert_eq!(owners, 1);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_database_without_the_role_column_gains_one_owner() {
+    // A database created before `role` existed has no owner at all, and
+    // leaving it that way would lock the install out of user management. The
+    // schema upgrade must therefore ADD the column and promote the OLDEST
+    // desk — the person who set the install up.
+    //
+    // The file is built with a raw connection on purpose: going through
+    // `with_conn` would run `ensure_schema` and there would be nothing old
+    // left to migrate.
+    let root = scratch("owner-migrate");
+    {
+        let conn = rusqlite::Connection::open(root.join("codifa.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE users (\n               id TEXT PRIMARY KEY,\n               name TEXT NOT NULL,\n               color TEXT NOT NULL DEFAULT '',\n               pin_hash TEXT,\n               telegram_user_id INTEGER,\n               created_at REAL NOT NULL\n             );\n             INSERT INTO users (id, name, created_at) VALUES ('u-old', 'قدیمی', 1.0);\n             INSERT INTO users (id, name, created_at) VALUES ('u-new', 'جدید', 2.0);",
+        )
+        .unwrap();
+    }
+    // Opening through the store runs `ensure_schema`, which performs the repair.
+    with_conn(&root, |conn| {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'owner'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(n, 1, "exactly one owner after the upgrade");
+        Ok(())
+    })
+    .unwrap();
+    // The OLDEST desk wins, so the person who set the install up keeps control.
+    assert_eq!(owner_id(&root).as_deref(), Some("u-old"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn pin_rejects_too_short() {
     let root = scratch("pinshort");

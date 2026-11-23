@@ -4,7 +4,7 @@ Two files travel to the server:
 
 | file | what it is |
 | --- | --- |
-| `codifa-server.tar.gz` | the built image (`docker save`), linux/amd64, ~216 MB |
+| `codifa-server.tar.gz` | the built image (`docker save`), linux/amd64, ~159 MB |
 | `install.sh` | loads it, (re)starts the container and prints the dashboard URL |
 
 ## Run it

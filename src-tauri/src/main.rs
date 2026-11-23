@@ -19,6 +19,7 @@ mod retention;
 mod scheduler;
 mod telegram;
 mod lsp;
+mod editor_tools;
 mod mcp;
 mod mcp_index;
 mod migrate;
@@ -253,6 +254,15 @@ fn main() {
             commands::fs_copy,
             commands::fs_rename,
             commands::search_content,
+            // in-app editor: format-on-save + language-server calls
+            editor_tools::editor_format,
+            editor_tools::editor_lsp_status,
+            editor_tools::editor_lsp_sync,
+            editor_tools::editor_lsp_completion,
+            editor_tools::editor_lsp_hover,
+            editor_tools::editor_lsp_locations,
+            editor_tools::editor_lsp_diagnostics,
+            editor_tools::editor_lsp_close,
             commands::read_image,
             commands::read_pdf_base64,
             commands::normalize_image,
@@ -313,9 +323,11 @@ fn main() {
             commands::check_for_updates,
             // Multi-user: the hub screen's desk management.
             commands::users_list,
+            commands::users_can_manage,
             commands::users_add,
             commands::users_remove,
             commands::users_set_pin,
+            commands::users_set_password,
             commands::users_verify_pin,
             commands::current_user,
             commands::set_current_user,

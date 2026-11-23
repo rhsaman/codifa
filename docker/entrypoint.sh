@@ -16,8 +16,12 @@ set -eu
 : "${DISPLAY_NUM:=99}"
 : "${CODIFA_SERVE_PORT:=8787}"
 
-# A stale socket from a killed container makes Xvfb refuse the display.
-rm -f "/tmp/.X11-unix/X${DISPLAY_NUM}"
+# A container RESTART keeps /tmp, so both the socket AND the lock file from the
+# previous run survive. Removing only the socket is not enough: Xvfb refuses
+# with `Fatal server error: Server is already active for display 99` because it
+# checks the lock first, and the container then never comes back up (fatal with
+# `restart: unless-stopped`, where no human is watching).
+rm -f "/tmp/.X${DISPLAY_NUM}-lock" "/tmp/.X11-unix/X${DISPLAY_NUM}"
 
 Xvfb ":${DISPLAY_NUM}" -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
 XVFB_PID=$!

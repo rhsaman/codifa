@@ -311,6 +311,8 @@ pub fn router(state: AppState) -> Router {
             .route("/web/auth/login", post(crate::webauth::login))
             .route("/web/auth/logout", post(crate::webauth::logout))
             .route("/web/auth/password", post(crate::webauth::password))
+            .route("/web/auth/switch", post(crate::webauth::switch_desk))
+            .route("/web/auth/token", post(crate::webauth::regenerate_token))
             .route("/ws/terminal", get(crate::webapi::terminal_ws));
     }
 

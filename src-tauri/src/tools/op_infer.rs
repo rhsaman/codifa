@@ -39,6 +39,13 @@ pub(super) fn infer_op_tool(args: &Map<String, Value>) -> Option<&'static str> {
         // With a file it could be any of lsp_definition/references/hover.
         return (!has("filePath")).then_some("find_symbol");
     }
+    if has_any(&["query", "q", "regex", "term"]) && !has("filePath") {
+        // `query` is the spelling the model actually emits for a content search
+        // (traced `mws9uea6-sko1xhtj`: 44 of 44 grep ops), so it identifies grep
+        // the same way `pattern` plus a grep-only key does. `lsp_symbols` is the
+        // one tool that really pairs `query` with a file, hence the guard.
+        return Some("grep");
+    }
     if has_any(&["pattern", "patterns"]) {
         // A bare pattern is a grep or a glob — never guessed.
         return has_any(GREP_ONLY_KEYS).then_some("grep");

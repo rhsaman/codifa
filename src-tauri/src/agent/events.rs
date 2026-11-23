@@ -5,7 +5,7 @@ pub enum AgentEvent {
     Status { stage: String, content: String },
     Text { content: String },
     Thinking { active: bool },
-    /// Emitted when `use_mcp` loads a connector, so the renderer can persist the
+    /// Emitted when `load_plugin` loads a connector, so the renderer can persist the
     /// activated set and echo it back on the next turn. Without it the model
     /// would have to ask again every turn — and the schemas would be re-inlined
     /// per turn, which is the cost this whole mechanism exists to avoid.

@@ -495,6 +495,9 @@ fn bench_codifa(task: &Task, model: &str) -> Result<RunMetrics, String> {
         providers: Default::default(),
         data_root: data_root.to_string_lossy().to_string(),
         allow_computer: false,
+        // A bench turn is a plain build-mode agent run, not a support desk:
+        // private mode (customer-thread isolation) stays off.
+        private_mode: false,
         allow_create: false,
         allow_browser: false,
         allow_outside: false,

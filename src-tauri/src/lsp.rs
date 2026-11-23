@@ -387,7 +387,7 @@ fn write_message(stdin: &mut ChildStdin, msg: &Value) -> Result<(), String> {
 /// (no Homebrew, ~/.cargo/bin or nvm node), so `rust-analyzer` — or a node-based
 /// `typescript-language-server`, which needs `node` on PATH — was never found
 /// and every lsp_* call failed; the sub-agent then gave up on LSP entirely.
-fn augmented_path() -> std::ffi::OsString {
+pub(crate) fn augmented_path() -> std::ffi::OsString {
     let mut dirs_vec: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
@@ -414,7 +414,7 @@ fn augmented_path() -> std::ffi::OsString {
 }
 
 /// Resolve a bare server command against `path_env` (explicit paths pass through).
-fn resolve_binary(cmd0: &str, path_env: &std::ffi::OsStr) -> PathBuf {
+pub(crate) fn resolve_binary(cmd0: &str, path_env: &std::ffi::OsStr) -> PathBuf {
     if cmd0.contains('/') {
         return PathBuf::from(cmd0);
     }
@@ -468,6 +468,13 @@ struct Server {
     /// configured differently) and by callers that must know whether they are
     /// talking to a heavyweight index before waiting on it.
     language: String,
+    /// Latest `publishDiagnostics` per document uri: (generation, items). The
+    /// generation counts reports, so the editor can tell a FRESH report from
+    /// the one it already showed. Filled by `note` from every message read.
+    diags: Mutex<HashMap<String, (u64, Vec<Value>)>>,
+    /// The diagnostics generation each document had when the editor last synced
+    /// its text: a report newer than this answers the CURRENT text.
+    sync_gen: HashMap<String, u64>,
 }
 
 impl Server {
@@ -565,6 +572,8 @@ impl Server {
             open_docs: HashMap::new(),
             last_used: Instant::now(),
             language: language.to_string(),
+            diags: Mutex::new(HashMap::new()),
+            sync_gen: HashMap::new(),
         })
     }
 
@@ -585,7 +594,10 @@ impl Server {
             }
             touch();
             match self.rx.recv_timeout(remaining.min(LSP_PULSE_SLICE)) {
-                Ok(msg) => return Ok(msg),
+                Ok(msg) => {
+                    self.note(&msg);
+                    return Ok(msg);
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err("server closed the stream".into())
@@ -664,6 +676,7 @@ impl Server {
     /// seen here are answered like anywhere else, so nothing is lost by draining.
     fn drain_pending(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
+            self.note(&msg);
             if msg.get("method").is_some() && msg.get("id").is_some() {
                 self.answer_server_request(&msg);
             }
@@ -1923,6 +1936,11 @@ warnings.",
 }
 
 // --- tests ---------------------------------------------------------------------
+
+/// Editor-facing surface (completion / hover / definition / live diagnostics
+/// for the in-app code editor). Lives beside the agent's tools so both share
+/// ONE server per (root, language).
+pub mod editor;
 
 #[cfg(test)]
 mod tests;

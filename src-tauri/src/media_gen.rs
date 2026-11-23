@@ -96,10 +96,73 @@ pub fn resolve_media_virtual(data_root: &str, rel: &str) -> Result<PathBuf, Stri
     Ok(clean)
 }
 
+/// Lexically join `rel` under the chat's media folder, refusing any escape:
+/// the result must stay strictly INSIDE that folder. `None` means the path
+/// climbed out, which the caller reports as a containment error. This is the
+/// one place the containment rule lives, so every spelling of an input path
+/// gets exactly the same check.
+fn chat_media_join(data_root: &str, chat_id: &str, rel: &str) -> Option<PathBuf> {
+    let base = chat_media_dir(data_root, chat_id);
+    let mut clean = base.clone();
+    for comp in Path::new(rel.trim().trim_start_matches('/')).components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                if !clean.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::CurDir => {}
+            c => clean.push(c.as_os_str()),
+        }
+    }
+    if !clean.starts_with(&base) || clean == base {
+        return None;
+    }
+    Some(clean)
+}
+
+/// The first FILE name inside `dir`, sorted so the hint is stable across runs
+/// (a bare `read_dir` order is filesystem-dependent and would make the same
+/// failure report a different example every time).
+fn first_media_name(dir: &Path) -> Option<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names.into_iter().next()
+}
+
+/// The failure text for an input that resolved nowhere. A bare
+/// `no such file: <path>` left the caller guessing WHICH root was searched and
+/// what a correct path looks like, so the retry repeated the same wrong
+/// spelling. Naming the folder and ONE real file in it makes the next attempt
+/// copyable instead of guessable.
+fn media_missing_hint(data_root: &str, chat_id: &str, rel: &str) -> String {
+    let dir = chat_media_dir(data_root, chat_id);
+    match first_media_name(&dir) {
+        Some(sample) => format!(
+            "no such file: {rel} (searched {} — an existing file there is `{}`, which is the \
+             `path` shape to pass)",
+            dir.display(),
+            media_virtual(chat_id, &sample)
+        ),
+        None => format!(
+            "no such file: {rel} ({} holds no files yet — create one with generate_image first)",
+            dir.display()
+        ),
+    }
+}
+
 /// Resolve an INPUT file that may be (a) a virtual media path under the data
 /// root or (b) a workspace file the user already had. Media paths win; the
 /// workspace sandbox (with its data-root allowance) is the fallback, and a
 /// bare filename gets one try inside the chat's media folder before failing.
+///
+/// Both spellings a tool result can carry resolve to the same file:
+/// `media/<chat-slug>/<file>` and the shortened `media/<file>`.
 pub fn resolve_media_input(
     workspace_root: &str,
     data_root: &str,
@@ -110,8 +173,19 @@ pub fn resolve_media_input(
     if trimmed.is_empty() {
         return Err("empty media path".to_string());
     }
-    if trimmed.starts_with(&format!("{MEDIA_DIR}/")) {
+    if let Some(rest) = trimmed.strip_prefix(&format!("{MEDIA_DIR}/")) {
         if let Ok(p) = resolve_media_virtual(data_root, trimmed) {
+            if p.exists() {
+                return Ok(p);
+            }
+        }
+        // `media/<file>` — the SAME file with the chat component left out,
+        // which is what a caller writes when it copies the name out of a
+        // `codifa-media://media/<chat>/<file>` line. Without this leg the
+        // string fell through to the bare-name join below, where the whole
+        // `media/<file>` was appended to the chat folder
+        // (`<chat>/media/<file>`) and could never match a real file.
+        if let Some(p) = chat_media_join(data_root, chat_id, rest) {
             if p.exists() {
                 return Ok(p);
             }
@@ -132,26 +206,12 @@ pub fn resolve_media_input(
     // lexical containment resolve_media_virtual enforces. This leg is also the
     // /media/file route's fallback with an EMPTY chat id, so an unchecked join
     // would let `../..` read any file the process can.
-    let base = chat_media_dir(data_root, chat_id);
-    let mut clean = base.clone();
-    for comp in Path::new(trimmed.trim_start_matches('/')).components() {
-        match comp {
-            std::path::Component::ParentDir => {
-                if !clean.pop() {
-                    return Err(format!("media path escapes the chat media folder: {rel}"));
-                }
-            }
-            std::path::Component::CurDir => {}
-            c => clean.push(c.as_os_str()),
-        }
+    match chat_media_join(data_root, chat_id, trimmed) {
+        Some(clean) if clean.exists() => return Ok(clean),
+        Some(_) => {}
+        None => return Err(format!("media path escapes the chat media folder: {rel}")),
     }
-    if !clean.starts_with(&base) || clean == base {
-        return Err(format!("media path escapes the chat media folder: {rel}"));
-    }
-    if clean.exists() {
-        return Ok(clean);
-    }
-    Err(format!("no such file: {rel}"))
+    Err(media_missing_hint(data_root, chat_id, rel))
 }
 
 /// One resolved rung of a media slot's fallback ladder: where to call, with

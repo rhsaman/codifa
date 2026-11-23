@@ -243,12 +243,13 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "load_plugin",
-            "Load a PLUGIN — the toolbox the user installed. `slug` alone loads EVERYTHING inside it: every skill body, every MCP connector tool (callable from your next step) and the script/command inventory. `slug` + `skill` reads just ONE skill body FROM that plugin — still pass the slug; never load a bare skill name. `query` searches every installed plugin and skill by name and description and returns the owning plugin. `file` reads one extra file of that skill.",
+            "Load a PLUGIN — the toolbox the user installed. `slug` alone loads EVERYTHING inside it: every skill body, every MCP connector tool (callable from your next step) and the script/command inventory. `slug` + `skill` reads just ONE skill body FROM that plugin — still pass the slug; never load a bare skill name. `query` searches every installed plugin and skill by name and description and returns the owning plugin. `file` reads one extra file of that skill. `server` loads ONE standalone MCP connector that belongs to no plugin (see the MCP CONNECTORS index).",
             json!({
                 "slug": {"type": "string", "description": "Plugin slug (or display name). Always required to load; alone it loads the whole toolbox"},
                 "query": {"type": "string", "description": "Words when the plugin is unknown: searches every installed plugin and skill"},
                 "skill": {"type": "string", "description": "With `slug`: read ONE skill body from that plugin"},
-                "file": {"type": "string", "description": "With `slug`+`skill`: read one extra file of that skill"}
+                "file": {"type": "string", "description": "With `slug`+`skill`: read one extra file of that skill"},
+                "server": {"type": "string", "description": "A standalone MCP connector's server name, exactly as the MCP CONNECTORS index spells it"}
             }),
         ),
         // Plugins bundle skills + MCP connectors into ONE switchable unit. The
@@ -445,13 +446,6 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                 "offset": {"type": "integer", "description": "Character offset to start from, when paging through a long page (single-url form only)"}
             }),
         ),
-        (
-            "use_mcp",
-            "Load an MCP connector's tools for this turn (see the MCP CONNECTORS index). Call it with the server name when the task needs that connector — its tools become available from your next call on; call it with no argument to list what is available.",
-            json!({
-                "server": {"type": "string", "description": "The connector's server name, exactly as the MCP CONNECTORS index spells it"}
-            }),
-        ),
     ];
     // Native browser tools (`browser_driver`): the app's own CDP driver ships
     // these under the SAME `browser_*` names the prompts and skills already
@@ -567,12 +561,19 @@ An unattended run cannot create, edit, toggle or delete one.",
 /// one a whole round re-sending the conversation. A generator that cannot run is
 /// not an option, so it is not advertised.
 ///
-/// `edit_image`/`edit_video` stay: they are local ffmpeg work, need no provider,
-/// and refusing them would take away a tool that does work here.
+/// `edit_image` follows the SAME slot flag as `generate_image`: it is not local
+/// work — the picture is sent to the image provider and the call spends credit
+/// exactly like a generation. Advertising it without a provider is what let a
+/// weak model reach for it in an unrelated turn (traced `mwq8tsce`: a Telegram
+/// deploy debugging session called `edit_image` with junk arguments and popped
+/// a paid permission card three times).
+///
+/// `edit_video` alone stays: that one is local ffmpeg work with no provider and
+/// no credit, and refusing it would take away a tool that does work here.
 pub(super) fn retain_ready_media(schemas: &mut Vec<Value>, image_ready: bool, video_ready: bool) {
     schemas.retain(|s| {
         match s["function"]["name"].as_str().unwrap_or_default() {
-            "generate_image" => image_ready,
+            "generate_image" | "edit_image" => image_ready,
             "generate_video" => video_ready,
             _ => true,
         }
@@ -605,7 +606,7 @@ pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Ve
                 "parameters": {"type": "object", "properties": json!({
                     "prompt": {"type": "string", "description": "What the image shows — be concrete (subject, style, lighting)"},
                     "size": {"type": "string", "description": "Optional WxH like 1024x1024; omit to let the provider default"},
-                    "output": {"type": "string", "description": "Optional workspace-relative save path; default media/<stamp>.png"}
+                    "output": {"type": "string", "description": "Optional save path; default is a minted name in this chat's media folder (generated media never lands in the workspace)"}
                 }), "required": ["prompt"]},
             },
         }),
@@ -614,20 +615,24 @@ pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Ve
             "function": {
                 "name": "edit_image",
                 "description": format!(
-                    "Edit an EXISTING image in the workspace with the configured image provider (default model: {img}): \
-                     restyle, add/remove elements, or re-generate a rectangular region. `path` is a workspace-relative \
-                     image; `mask_region` (x/y/w/h in source pixels) limits the change to that rectangle and keeps the \
-                     rest identical where the provider supports masking. The EDITED copy is saved as a NEW file — the \
-                     original is never overwritten — and the result's `codifa-media://` line goes into your reply VERBATIM. \
-                     For a brand-new picture use generate_image."
+                    "Edit an EXISTING image with the configured image provider (default model: {img}): \
+                     restyle, add/remove elements, or re-generate a rectangular region. `path` is the image to \
+                     edit, spelled the way a previous tool result carried it: a `codifa-media://media/<chat>/<file>` \
+                     reference is passed as `media/<chat>/<file>` (the shortened `media/<file>` also resolves), and a \
+                     picture the user already had is passed relative to the workspace root. `mask_region` \
+                     (x/y/w/h in source pixels) limits the change to that rectangle and keeps the rest identical where \
+                     the provider supports masking. The EDITED copy is saved as a NEW file — the original is never \
+                     overwritten — and the result's `codifa-media://` line goes into your reply VERBATIM. \
+                     For a brand-new picture use generate_image. This edits PICTURES only — to change a SOURCE \
+                     file use edit_file, never this tool."
                 ),
                 "parameters": {"type": "object", "properties": json!({
-                    "path": {"type": "string", "description": "Workspace-relative image to edit (e.g. media/image-20261031-120000-ab12.png)"},
+                    "path": {"type": "string", "description": "Image to edit: `media/<chat>/<file>` from a codifa-media reference, a bare `media/<file>`, or a workspace-relative path — copy it from the tool result that produced the image"},
                     "prompt": {"type": "string", "description": "What to change"},
                     "mask_region": {"type": "object", "description": "Optional {x,y,w,h} rectangle in source pixels to restrict the edit"},
                     "size": {"type": "string", "description": "Optional WxH output size"},
-                    "output": {"type": "string", "description": "Optional save path; default media/image-edit-<stamp>.png"}
-                })},
+                    "output": {"type": "string", "description": "Optional save path; default is a minted name in this chat's media folder"}
+                }), "required": ["prompt", "path"]},
             },
         }),
         json!({
@@ -1375,15 +1380,16 @@ pub(super) fn lsp_position_schemas() -> Vec<(&'static str, &'static str, Value)>
 /// the discovery tools the main agent deliberately delegates (`glob`,
 /// `lsp_diagnostics`), MINUS everything that belongs to the turn the USER
 /// started: delegation (`explore`), the plan (`update_plan`), user interaction
-/// (`ask_user`, `confirm_action`), artifacts, schedules, plugin authoring and
-/// the parent's `use_mcp` door. `load_plugin` is deliberately INCLUDED: a
-/// sub-agent discovers and loads any installed toolbox on its own.
+/// (`ask_user`, `confirm_action`), artifacts, schedules and plugin authoring.
+/// `load_plugin` is deliberately INCLUDED: a sub-agent discovers and loads any
+/// installed toolbox on its own, and that same door carries a standalone
+/// connector too (see `load_plugin`'s `server` parameter).
 ///
 /// A profile's declared `tools` narrows this table. Parent capabilities
 /// (`retain_allowed_tools`) still gate the result afterwards, so an Ask/Plan
 /// turn cannot become writable just because a profile names `Write`.
 pub(super) fn subagent_schemas() -> Vec<Value> {
-    const PARENT_ONLY: [&str; 8] = [
+    const PARENT_ONLY: [&str; 7] = [
         "explore",
         "update_plan",
         "ask_user",
@@ -1391,7 +1397,6 @@ pub(super) fn subagent_schemas() -> Vec<Value> {
         "artifact",
         "schedule",
         "plugin",
-        "use_mcp",
     ];
     let mut out = tool_schemas(false, false);
     // `tool_schemas` omits DISCOVERY so the main agent delegates it. A profile
@@ -1435,7 +1440,7 @@ pub(super) fn research_schemas() -> Vec<Value> {
             "grep",
             "Regex content search. ALWAYS pass path (dir or single file) and include (glob filter); keep patterns narrow (max 3 alternatives) and max_results small. Over budget: definition lines (struct/fn/impl/…) come FIRST, the rest spreads fairly across files, and every unseen matching file is listed with its hit count — read a named file instead of re-grepping. A miss auto-tries spelling variants (snake/camel/Pascal), labeled. Context: 1 line per hit (pass `context` 0-5 only when surroundings matter); matching is case-SENSITIVE unless ignore_case=true.",
             json!({
-                "pattern": {"type": "string"},
+                "pattern": {"type": "string", "description": "Regex term to search for (also accepted as `query`)"},
                 "patterns": {"type": "array", "items": {"type": "string"}},
                 "path": {"type": "string"},
                 "include": {"type": "string"},
@@ -1446,7 +1451,7 @@ pub(super) fn research_schemas() -> Vec<Value> {
         ),
         (
             "glob",
-            "Find FILES (never directories) by glob. The pattern is matched against the path relative to `path`; `**/` matches zero or more directories and `*` never crosses `/`. ALWAYS pass path scoped to a real directory from the project layout — absolute paths outside the workspace work too (one permission prompt, then granted). This is THE file-discovery tool: 'which files match X' is ONE glob, never terminal ls/find and never grep-for-names. A 'no matches' answer is final — do not retry variations; use grep for CONTENT, or read a directory path to list it.",
+            "Find FILES (never directories) by glob. The pattern is matched against the path relative to `path`; `**/` matches zero or more directories and `*` never crosses `/`. `path` defaults to the workspace ROOT when omitted, so scope it to a real directory whenever the project layout names one — absolute paths outside the workspace work too (one permission prompt, then granted). This is THE file-discovery tool: 'which files match X' is ONE glob, never terminal ls/find and never grep-for-names. A 'no matches' answer is final — do not retry variations; use grep for CONTENT, or read a directory path to list it.",
             json!({
                 "pattern": {"type": "string"},
                 "patterns": {"type": "array", "items": {"type": "string"}},

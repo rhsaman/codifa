@@ -48,10 +48,11 @@ pub(crate) const MAX_AGENTS: usize = 16;
 pub(crate) const MAX_PROMPT_CHARS: usize = 8000;
 
 /// Ids Codifa itself owns: `browser`/`computer` are driven by the browser and
-/// desktop sub-agents, `explore` is the builtin research agent. A user row may
-/// never take one — the delegation table would carry two tools of the same name
-/// and providers reject the request.
-const RESERVED_AGENT_IDS: [&str; 3] = ["browser", "computer", "explore"];
+/// desktop sub-agents, `explore` is the builtin research agent and
+/// `test-runner` the builtin test executor. A user row may never take one — the
+/// delegation table would carry two tools of the same name and providers reject
+/// the request.
+const RESERVED_AGENT_IDS: [&str; 4] = ["browser", "computer", "explore", "test-runner"];
 
 /// The personal settings key the user's own rows live under.
 const CUSTOM_AGENTS_KEY: &str = "customSubagents";
@@ -59,8 +60,12 @@ const CUSTOM_AGENTS_KEY: &str = "customSubagents";
 /// The rows of the user's own list — the ones the Settings form and
 /// `manage_subagent` both edit. A fresh read from disk on every call, because
 /// the list is shared with an open Settings panel.
-pub fn custom_rows(data_root: &Path) -> Vec<Value> {
-    crate::store::merged_settings(data_root, None)
+///
+/// `desk` is the desk the rows belong to. `None` keeps the desktop fallback
+/// (the signed-in desk); serve mode MUST pass the session's desk, or one
+/// browser would read another person's sub-agents.
+pub fn custom_rows(data_root: &Path, desk: Option<&str>) -> Vec<Value> {
+    crate::store::merged_settings(data_root, desk)
         .get(CUSTOM_AGENTS_KEY)
         .and_then(Value::as_array)
         .cloned()
@@ -280,8 +285,13 @@ pub fn describe_rows(rows: &[Value]) -> String {
     )
 }
 
-fn persist_rows(data_root: &Path, rows: &[Value]) -> Result<(), String> {
-    let user = crate::db::default_user_id(data_root)?;
+fn persist_rows(data_root: &Path, desk: Option<&str>, rows: &[Value]) -> Result<(), String> {
+    // The writer must be the SAME desk the read selected. `default_user_id`
+    // silently wrote every `manage_subagent` call into the install owner.
+    let user = match desk.map(str::trim).filter(|d| !d.is_empty()) {
+        Some(d) => d.to_string(),
+        None => crate::db::default_user_id(data_root)?,
+    };
     let mut incoming = serde_json::Map::new();
     incoming.insert(CUSTOM_AGENTS_KEY.to_string(), Value::Array(rows.to_vec()));
     crate::db::merge_user_doc(data_root, &user, &incoming)
@@ -289,9 +299,14 @@ fn persist_rows(data_root: &Path, rows: &[Value]) -> Result<(), String> {
 
 /// One `manage_subagent` call: read, validate, persist, and hand back the rows
 /// so the renderer can replace its list without a reload.
-pub fn manage(data_root: &Path, action: &str, args: &Value) -> Result<(Value, String), String> {
+pub fn manage(
+    data_root: &Path,
+    desk: Option<&str>,
+    action: &str,
+    args: &Value,
+) -> Result<(Value, String), String> {
     let action = action.trim().to_ascii_lowercase();
-    let current = custom_rows(data_root);
+    let current = custom_rows(data_root, desk);
     if action.is_empty() || action == "list" {
         return Ok((
             Value::Array(current.clone()),
@@ -302,7 +317,7 @@ pub fn manage(data_root: &Path, action: &str, args: &Value) -> Result<(Value, St
     let name_text = row_text(args, "name");
     let target = agent_slug(if id_text.is_empty() { &name_text } else { &id_text });
     let next = apply_admin(&action, args, current)?;
-    persist_rows(data_root, &next)?;
+    persist_rows(data_root, desk, &next)?;
     let done = match action.as_str() {
         "create" | "add" => {
             let row = next.last().cloned().unwrap_or(Value::Null);

@@ -482,14 +482,22 @@ pub struct Discovered {
 /// never waits on a connector.
 const DISCOVERY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// The last successful discovery, keyed by the CANONICAL connector map. One
-/// wedged connector holds a spawned session for up to [`REQUEST_TIMEOUT`] (60s)
-/// before its tools/list gives up — measured 54-68s inside `discover` on EVERY
-/// turn while a connector's `npx …` was cold, i.e. every user message paid the
-/// full wait before its prompt was even built. Caching turns that wait into a
-/// once-per-config-change cost, with a background refresh past the TTL.
-static DISCOVERY_CACHE: std::sync::Mutex<Option<(String, std::time::Instant, Discovered)>> =
-    std::sync::Mutex::new(None);
+/// Successful discoveries, keyed by the CANONICAL connector map.
+///
+/// One entry PER configuration, not one slot overall: with per-desk stores two
+/// desks can switch between different connector sets on alternate turns, and a
+/// single slot made every switch a cold miss — the turn ran without tools and
+/// the background walk was discarded because another key had landed first.
+/// A config change still produces a new key, so a stale result can never be
+/// served for it; the old entry ages out with the process.
+///
+/// One wedged connector holds a spawned session for up to [`REQUEST_TIMEOUT`]
+/// (60s) before its tools/list gives up — measured 54-68s inside `discover` on
+/// EVERY turn while a connector's `npx …` was cold, i.e. every user message paid
+/// the full wait before its prompt was even built. Caching turns that wait into
+/// a once-per-config-change cost, with a background refresh past the TTL.
+static DISCOVERY_CACHE: std::sync::Mutex<Vec<(String, std::time::Instant, Discovered)>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Connector configurations whose handshake failed, with the reason and when.
 ///
@@ -632,10 +640,10 @@ pub(crate) fn retry_quarantined(server: &str) -> bool {
     if !release_quarantine(server) {
         return false;
     }
-    // The cached walk still carries this connector's failure, so drop it: the
+    // The cached walks still carry this connector's failure, so drop them: the
     // next walk starts cold and spawns ONLY the connector that was released.
     if let Ok(mut cache) = DISCOVERY_CACHE.lock() {
-        *cache = None;
+        cache.clear();
     }
     let servers = LAST_SERVERS
         .lock()
@@ -715,19 +723,17 @@ pub fn discover(servers: &Value) -> Discovered {
         };
     }
     if let Ok(guard) = DISCOVERY_CACHE.lock() {
-        if let Some((cached_key, at, cached)) = guard.as_ref() {
-            if *cached_key == key {
-                // Fresh: serve as-is. Stale past the TTL: serve the cached
-                // result NOW and refresh in a background thread — the walk may
-                // take up to REQUEST_TIMEOUT per connector, and no turn ever
-                // waits for a connector again.
-                if at.elapsed() >= DISCOVERY_TTL {
-                    let key = key.clone();
-                    let servers = servers.clone();
-                    std::thread::spawn(move || refresh_discovery(key, servers, false));
-                }
-                return cached.clone();
+        if let Some((_, at, cached)) = guard.iter().find(|(k, _, _)| k == &key) {
+            // Fresh: serve as-is. Stale past the TTL: serve the cached
+            // result NOW and refresh in a background thread — the walk may
+            // take up to REQUEST_TIMEOUT per connector, and no turn ever
+            // waits for a connector again.
+            if at.elapsed() >= DISCOVERY_TTL {
+                let key = key.clone();
+                let servers = servers.clone();
+                std::thread::spawn(move || refresh_discovery(key, servers, false));
             }
+            return cached.clone();
         }
     }
     // COLD cache — the first turn of a process. Spawning every connector here
@@ -759,15 +765,10 @@ fn refresh_discovery(key: String, servers: Value, allow_browser: bool) {
         failures,
     };
     if let Ok(mut g) = DISCOVERY_CACHE.lock() {
-        // Only install under THIS key: a config change that raced the walk
-        // must not be overwritten by a result for the old configuration.
-        let same_key = g
-            .as_ref()
-            .map(|(k, _, _)| k == &key)
-            .unwrap_or(false);
-        if same_key || g.is_none() {
-            *g = Some((key, std::time::Instant::now(), result));
-        }
+        // Every configuration keeps its own entry: a slow walk for one desk's
+        // connector set must never discard another desk's already-known tools.
+        g.retain(|(k, _, _)| k != &key);
+        g.push((key, std::time::Instant::now(), result));
     }
 }
 

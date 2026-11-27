@@ -110,6 +110,16 @@ pub fn secrets_get_key(app: AppHandle) -> String {
     crate::secrets::get_secrets_key(&app)
 }
 
+#[tauri::command]
+pub fn secrets_encrypt(app: AppHandle, plain: String) -> Result<String, String> {
+    crate::secrets::seal_at_rest(&app, &plain)
+}
+
+#[tauri::command]
+pub fn secrets_decrypt(app: AppHandle, value: String) -> String {
+    crate::secrets::open_at_rest(&app, &value)
+}
+
 // --- restart (Settings → Storage → Restore) ----------------------------------
 
 /// Restart the whole app: the only way every reader (renderer store, skills

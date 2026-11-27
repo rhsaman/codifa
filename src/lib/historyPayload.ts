@@ -27,10 +27,17 @@ const ARG_STRING_CAP = 400
 const RESULT_ROWS = 2
 /** ...and at most RECAP_RESULT_ROW_CHARS (1000) of each row's `content`. */
 const RESULT_CONTENT_CAP = 1_000
-/** `history_recap` caps resultText at RECAP_EXPLORE_CHARS (8000) for
- *  explore/task and RECAP_RESULT_CHARS (4000) for every other tool; 8000 keeps
- *  both cases exact. */
-const RESULT_TEXT_CAP = 8_000
+/** The maximum `resultText` the backend can ever store: `RESULT_CAP_CEILING`
+ *  (48000) for an ordinary result, `EXPLORE_REPORT_CAP` (40000) for a report.
+ *  Cutting below that is a SECOND, independent shrink: the backend recap can
+ *  only re-emit what this projection forwarded, so a message that already paid
+ *  for 40 KB of tool output reached the next turn as 8 KB and the work was
+ *  re-read. Cutting at the ceiling can never lose anything, because the backend
+ *  never stores more. */
+const RESULT_TEXT_CAP = 48_000
+/** `history_recap` caps `preservedToolSummary` at RECAP_PRESERVED_CHARS (4000)
+ *  on its own: that field sits outside the per-card budgets. */
+const PRESERVED_SUMMARY_CAP = 4_000
 
 export interface HistoryToolEntry {
   tool: string
@@ -117,7 +124,7 @@ export function projectHistoryMessage(m: ChatMessage): HistoryEntry {
     typeof m.preservedToolSummary === 'string' &&
     m.preservedToolSummary.length > 0
   ) {
-    out.preservedToolSummary = m.preservedToolSummary
+    out.preservedToolSummary = cut(m.preservedToolSummary, PRESERVED_SUMMARY_CAP)
   }
   // Image ATTACHMENTS travel as paths only: the payload stays small and the
   // backend resolves the bytes itself (data URLs were dropped from history

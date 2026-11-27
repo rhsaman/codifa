@@ -108,73 +108,13 @@ pub fn save_photo(data_root: &Path, desk: &str, bytes: &[u8]) -> Result<String, 
     save_upload(data_root, desk, &format!("telegram-photo-{stamp}.jpg"), bytes)
 }
 
-/// A media slot counts as unset when it names neither a primary provider nor a
-/// single fallback — then no ladder can be built from it.
-fn slot_unset(map: &serde_json::Map<String, Value>, id_key: &str, fallbacks_key: &str) -> bool {
-    let no_primary = map
-        .get(id_key)
-        .and_then(Value::as_str)
-        .map(|s| s.trim().is_empty())
-        .unwrap_or(true);
-    let no_fallbacks = map
-        .get(fallbacks_key)
-        .and_then(Value::as_array)
-        .map(|a| a.is_empty())
-        .unwrap_or(true);
-    no_primary && no_fallbacks
-}
-
-/// Fill a desk's EMPTY STT / TTS slot from `owner` (the signed-in desk).
-///
-/// STT and TTS rows are personal settings, stored in the desk's own blob. A
-/// Telegram account is often bound to a desk that was created for it and never
-/// opened in the app, so its blob holds no media slots at all: the ladder came
-/// out empty and a voice note answered "STT not configured" while the app's own
-/// composer transcribed fine. The providers themselves are machine-wide, so
-/// inheriting WHICH one to use leaks nothing; a desk that configured its own
-/// slot keeps it untouched. Each slot is copied whole, never key by key, so a
-/// primary from one desk is never paired with another desk's model or voice.
-fn inherit_media_slots(
-    map: &mut serde_json::Map<String, Value>,
-    owner: &serde_json::Map<String, Value>,
-) {
-    const SLOTS: [(&str, &str, &[&str]); 2] = [
-        (
-            "sttProviderId",
-            "sttFallbacks",
-            &["sttProviderId", "sttModel", "sttFallbacks", "sttLanguage"],
-        ),
-        (
-            "ttsProviderId",
-            "ttsFallbacks",
-            &["ttsProviderId", "ttsModel", "ttsVoice", "ttsFallbacks"],
-        ),
-    ];
-    for (id_key, fb_key, keys) in SLOTS {
-        if !slot_unset(map, id_key, fb_key) || slot_unset(owner, id_key, fb_key) {
-            continue;
-        }
-        for key in keys {
-            if let Some(v) = owner.get(*key) {
-                map.insert((*key).to_string(), v.clone());
-            }
-        }
-    }
-}
-
 fn settings_of(data_root: &Path, desk: &str) -> Value {
     // Merged view (machine keys + the desk's personal STT/TTS provider rows),
     // so a Telegram voice note transcribes with the SAME ladder the composer
-    // of that desk uses.
-    let mut map = crate::store::merged_settings(data_root, Some(desk));
-    // `None` is the signed-in desk — the one whose composer the user actually
-    // configured. Only read when this desk has a slot to fill.
-    if slot_unset(&map, "sttProviderId", "sttFallbacks")
-        || slot_unset(&map, "ttsProviderId", "ttsFallbacks")
-    {
-        let owner = crate::store::merged_settings(data_root, None);
-        inherit_media_slots(&mut map, &owner);
-    }
+    // of that desk uses. Only THIS desk's rows: inheriting the signed-in
+    // desk's slots made one person's voice provider answer another person's
+    // message, and billed the wrong account.
+    let map = crate::store::merged_settings(data_root, Some(desk));
     let mut doc: Value = Value::Object(map);
     crate::secrets::decrypt_provider_secrets(&mut doc);
     doc
@@ -406,6 +346,7 @@ pub fn mime_of(path: &Path) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_bare_file_name_resolves_from_the_workspace_media() {
@@ -543,45 +484,45 @@ mod tests {
         v.as_object().cloned().expect("object")
     }
 
-    /// A Telegram desk with no STT/TTS slots of its own must inherit the
-    /// signed-in desk's, otherwise a voice note says "STT not configured" while
-    /// the app's composer transcribes with the very same providers.
+    /// A Telegram voice note uses ONLY the asking desk's media slots. It used
+    /// to inherit the desktop's when its own were empty, so one person's
+    /// provider (and credit) answered another person's message.
     #[test]
-    fn an_empty_desk_inherits_the_signed_in_desks_media_slots() {
-        let owner = map_of(serde_json::json!({
-            "sttProviderId": "a",
-            "sttModel": "whisper-1",
-            "sttLanguage": "fa",
-            "ttsProviderId": "b",
-            "ttsModel": "tts-1",
-            "ttsVoice": "alloy"
-        }));
-        let mut desk = map_of(serde_json::json!({ "providers": [] }));
-        inherit_media_slots(&mut desk, &owner);
-        assert_eq!(desk["sttProviderId"], "a");
-        assert_eq!(desk["sttModel"], "whisper-1");
-        assert_eq!(desk["sttLanguage"], "fa");
-        assert_eq!(desk["ttsVoice"], "alloy");
-    }
-
-    /// A desk that configured its own slot keeps it whole: its primary is never
-    /// paired with the owner's model, and only the EMPTY slot is filled.
-    #[test]
-    fn a_desk_keeps_a_slot_it_configured_itself() {
-        let owner = map_of(serde_json::json!({
-            "sttProviderId": "a",
-            "sttModel": "owner-model",
-            "ttsProviderId": "b",
-            "ttsVoice": "alloy"
-        }));
-        let mut desk = map_of(serde_json::json!({
-            "sttProviderId": "mine",
-            "sttModel": ""
-        }));
-        inherit_media_slots(&mut desk, &owner);
-        assert_eq!(desk["sttProviderId"], "mine");
-        assert_eq!(desk["sttModel"], "", "the owner's model must not leak into its slot");
-        assert_eq!(desk["ttsProviderId"], "b", "the empty TTS slot is still filled");
+    fn media_settings_are_scoped_to_the_asking_desk() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-tg-media-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = crate::db::default_user_id(&dir).unwrap();
+        let b = crate::db::add_user(&dir, "b", "")
+            .unwrap()
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+        crate::db::merge_user_doc(&dir, &a, &map_of(json!({ "sttProviderId": "owner-stt" })))
+            .unwrap();
+        crate::db::merge_user_doc(&dir, &b, &map_of(json!({ "ttsProviderId": "mine-tts" })))
+            .unwrap();
+        let a_doc = settings_of(&dir, &a);
+        let b_doc = settings_of(&dir, &b);
+        assert_eq!(a_doc["sttProviderId"], "owner-stt");
+        assert!(
+            a_doc.get("ttsProviderId").is_none(),
+            "another desk's TTS slot must not leak"
+        );
+        assert_eq!(b_doc["ttsProviderId"], "mine-tts");
+        assert!(
+            b_doc.get("sttProviderId").is_none(),
+            "another desk's STT slot must not leak"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The request must carry the SNIFFED mime, never a hard-coded `audio/ogg`:

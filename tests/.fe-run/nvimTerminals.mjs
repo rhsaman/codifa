@@ -1557,12 +1557,12 @@ var require_use_sync_external_store_shim_production = __commonJS({
       return x === y && (0 !== x || 1 / x === 1 / y) || x !== x && y !== y;
     }
     var objectIs = "function" === typeof Object.is ? Object.is : is;
-    var useState = React.useState;
-    var useEffect = React.useEffect;
+    var useState2 = React.useState;
+    var useEffect2 = React.useEffect;
     var useLayoutEffect = React.useLayoutEffect;
     var useDebugValue2 = React.useDebugValue;
     function useSyncExternalStore$2(subscribe, getSnapshot) {
-      var value = getSnapshot(), _useState = useState({ inst: { value, getSnapshot } }), inst = _useState[0].inst, forceUpdate = _useState[1];
+      var value = getSnapshot(), _useState = useState2({ inst: { value, getSnapshot } }), inst = _useState[0].inst, forceUpdate = _useState[1];
       useLayoutEffect(
         function() {
           inst.value = value;
@@ -1571,7 +1571,7 @@ var require_use_sync_external_store_shim_production = __commonJS({
         },
         [subscribe, value, getSnapshot]
       );
-      useEffect(
+      useEffect2(
         function() {
           checkIfSnapshotChanged(inst) && forceUpdate({ inst });
           return subscribe(function() {
@@ -1620,7 +1620,7 @@ var require_use_sync_external_store_shim_development = __commonJS({
             "The result of getSnapshot should be cached to avoid an infinite loop"
           ), didWarnUncachedGetSnapshot = true);
         }
-        cachedValue = useState({
+        cachedValue = useState2({
           inst: { value, getSnapshot }
         });
         var inst = cachedValue[0].inst, forceUpdate = cachedValue[1];
@@ -1632,7 +1632,7 @@ var require_use_sync_external_store_shim_development = __commonJS({
           },
           [subscribe, value, getSnapshot]
         );
-        useEffect(
+        useEffect2(
           function() {
             checkIfSnapshotChanged(inst) && forceUpdate({ inst });
             return subscribe(function() {
@@ -1658,7 +1658,7 @@ var require_use_sync_external_store_shim_development = __commonJS({
         return getSnapshot();
       }
       "undefined" !== typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ && "function" === typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart && __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart(Error());
-      var React = require_react(), objectIs = "function" === typeof Object.is ? Object.is : is, useState = React.useState, useEffect = React.useEffect, useLayoutEffect = React.useLayoutEffect, useDebugValue2 = React.useDebugValue, didWarnOld18Alpha = false, didWarnUncachedGetSnapshot = false, shim = "undefined" === typeof window || "undefined" === typeof window.document || "undefined" === typeof window.document.createElement ? useSyncExternalStore$1 : useSyncExternalStore$2;
+      var React = require_react(), objectIs = "function" === typeof Object.is ? Object.is : is, useState2 = React.useState, useEffect2 = React.useEffect, useLayoutEffect = React.useLayoutEffect, useDebugValue2 = React.useDebugValue, didWarnOld18Alpha = false, didWarnUncachedGetSnapshot = false, shim = "undefined" === typeof window || "undefined" === typeof window.document || "undefined" === typeof window.document.createElement ? useSyncExternalStore$1 : useSyncExternalStore$2;
       exports.useSyncExternalStore = void 0 !== React.useSyncExternalStore ? React.useSyncExternalStore : shim;
       "undefined" !== typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ && "function" === typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStop && __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStop(Error());
     })();
@@ -1688,12 +1688,12 @@ var require_with_selector_production = __commonJS({
     }
     var objectIs = "function" === typeof Object.is ? Object.is : is;
     var useSyncExternalStore = shim.useSyncExternalStore;
-    var useRef = React.useRef;
-    var useEffect = React.useEffect;
+    var useRef2 = React.useRef;
+    var useEffect2 = React.useEffect;
     var useMemo = React.useMemo;
     var useDebugValue2 = React.useDebugValue;
     exports.useSyncExternalStoreWithSelector = function(subscribe, getSnapshot, getServerSnapshot, selector, isEqual) {
-      var instRef = useRef(null);
+      var instRef = useRef2(null);
       if (null === instRef.current) {
         var inst = { hasValue: false, value: null };
         instRef.current = inst;
@@ -1733,7 +1733,7 @@ var require_with_selector_production = __commonJS({
         [getSnapshot, getServerSnapshot, selector, isEqual]
       );
       var value = useSyncExternalStore(subscribe, instRef[0], instRef[1]);
-      useEffect(
+      useEffect2(
         function() {
           inst.hasValue = true;
           inst.value = value;
@@ -1755,9 +1755,9 @@ var require_with_selector_development = __commonJS({
         return x === y && (0 !== x || 1 / x === 1 / y) || x !== x && y !== y;
       }
       "undefined" !== typeof __REACT_DEVTOOLS_GLOBAL_HOOK__ && "function" === typeof __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart && __REACT_DEVTOOLS_GLOBAL_HOOK__.registerInternalModuleStart(Error());
-      var React = require_react(), shim = require_shim(), objectIs = "function" === typeof Object.is ? Object.is : is, useSyncExternalStore = shim.useSyncExternalStore, useRef = React.useRef, useEffect = React.useEffect, useMemo = React.useMemo, useDebugValue2 = React.useDebugValue;
+      var React = require_react(), shim = require_shim(), objectIs = "function" === typeof Object.is ? Object.is : is, useSyncExternalStore = shim.useSyncExternalStore, useRef2 = React.useRef, useEffect2 = React.useEffect, useMemo = React.useMemo, useDebugValue2 = React.useDebugValue;
       exports.useSyncExternalStoreWithSelector = function(subscribe, getSnapshot, getServerSnapshot, selector, isEqual) {
-        var instRef = useRef(null);
+        var instRef = useRef2(null);
         if (null === instRef.current) {
           var inst = { hasValue: false, value: null };
           instRef.current = inst;
@@ -1798,7 +1798,7 @@ var require_with_selector_development = __commonJS({
           [getSnapshot, getServerSnapshot, selector, isEqual]
         );
         var value = useSyncExternalStore(subscribe, instRef[0], instRef[1]);
-        useEffect(
+        useEffect2(
           function() {
             inst.hasValue = true;
             inst.value = value;
@@ -1917,6 +1917,84 @@ var init_marketplaceDefaults = __esm({
   }
 });
 
+// src/types/providers.ts
+function normalizeRunMode(value) {
+  return value === "code" ? "code" : "chat";
+}
+var init_providers = __esm({
+  "src/types/providers.ts"() {
+    "use strict";
+  }
+});
+
+// src/types/mcp.ts
+var init_mcp = __esm({
+  "src/types/mcp.ts"() {
+    "use strict";
+  }
+});
+
+// src/types/settings.ts
+var init_settings = __esm({
+  "src/types/settings.ts"() {
+    "use strict";
+  }
+});
+
+// src/types/chat.ts
+var init_chat = __esm({
+  "src/types/chat.ts"() {
+    "use strict";
+  }
+});
+
+// src/types/trace.ts
+var init_trace = __esm({
+  "src/types/trace.ts"() {
+    "use strict";
+  }
+});
+
+// src/types/market.ts
+var init_market = __esm({
+  "src/types/market.ts"() {
+    "use strict";
+  }
+});
+
+// src/types/coderApi.ts
+var init_coderApi = __esm({
+  "src/types/coderApi.ts"() {
+    "use strict";
+  }
+});
+
+// src/types.ts
+var init_types = __esm({
+  "src/types.ts"() {
+    "use strict";
+    init_providers();
+    init_mcp();
+    init_settings();
+    init_chat();
+    init_trace();
+    init_market();
+    init_coderApi();
+  }
+});
+
+// src/lib/ownerQuestions.ts
+function ownerQuestionKey(q) {
+  return `${q.chatId}:${q.at}:${q.question.slice(0, KEY_TEXT_CHARS)}`;
+}
+var KEY_TEXT_CHARS;
+var init_ownerQuestions = __esm({
+  "src/lib/ownerQuestions.ts"() {
+    "use strict";
+    KEY_TEXT_CHARS = 60;
+  }
+});
+
 // src/lib/fs.ts
 var api;
 var init_fs = __esm({
@@ -1928,7 +2006,13 @@ var init_fs = __esm({
       getEnv: (key) => window.coder.getEnv(key),
       googleSignIn: (clientId, clientSecret, scope) => window.coder.googleSignIn(clientId, clientSecret, scope),
       selectFolder: () => window.coder.selectFolder(),
-      selectFile: () => window.coder.selectFile(),
+      saveMediaAs: (path, defaultName, dataUrl) => window.coder.saveMediaAs?.(path, defaultName, dataUrl) ?? null,
+      /** True only when the bridge really carries the native save dialog (the
+       *  desktop shell). Web mode has none, and a stub answering `null` is
+       *  indistinguishable from "user cancelled" — so `downloadMedia` asks this
+       *  instead of testing `api.saveMediaAs`, which is always a function. */
+      hasNativeSaveMediaAs: () => Boolean(window.coder.saveMediaAs),
+      selectFile: (startDir) => window.coder.selectFile(startDir),
       importFile: (absPath) => window.coder.importFile(absPath),
       fsList: (root, rel) => window.coder.fsList(root, rel),
       fsWalk: (root) => window.coder.fsWalk(root),
@@ -1947,18 +2031,44 @@ var init_fs = __esm({
       normalizeImage: (absPath) => window.coder.normalizeImage(absPath),
       captureScreen: () => window.coder.captureScreen(),
       computerPermissions: () => window.coder.computerPermissions(),
+      requestScreenRecording: () => window.coder.requestScreenRecording(),
       getPathForFile: (file) => window.coder.getPathForFile(file),
+      // Multi-user desks (desktop only — the web bridge answers a single desk).
+      usersList: () => window.coder.usersList?.() ?? Promise.resolve([]),
+      usersAdd: (name, color, pin, username, password) => window.coder.usersAdd?.(name, color, pin, username, password) ?? Promise.resolve(null),
+      usersRemove: (userId) => window.coder.usersRemove?.(userId) ?? Promise.resolve(false),
+      usersSetPin: (userId, pin) => window.coder.usersSetPin?.(userId, pin) ?? Promise.resolve(false),
+      usersSetPassword: (userId, password) => window.coder.usersSetPassword?.(userId, password) ?? Promise.resolve(false),
+      usersVerifyPin: (userId, pin) => window.coder.usersVerifyPin?.(userId, pin) ?? Promise.resolve(true),
+      usersCanManage: () => window.coder.usersCanManage?.() ?? Promise.resolve(true),
+      currentUser: () => window.coder.currentUser?.() ?? Promise.resolve(null),
+      setCurrentUser: (userId, pin) => window.coder.setCurrentUser?.(userId, pin) ?? Promise.resolve(true),
       storeGet: (key) => window.coder.storeGet(key),
       storeSet: (key, value) => window.coder.storeSet(key, value),
-      chatGet: (id) => window.coder.chatGet(id),
+      /** Set ONE support thread's reply mode straight on its row — see
+       *  `setChatSocialMode` in store.ts for why this must not ride `persist()`. */
+      socialSetThreadMode: (chatId, mode) => window.coder.socialSetThreadMode?.(chatId, mode) ?? Promise.resolve(false),
+      /** ASK-CARD answer: the owner's reply to an escalated question, delivered
+       *  without ever typing into the customer chat's composer. */
+      socialAnswerQuestion: (chatId, answer) => window.coder.socialAnswerQuestion?.(chatId, answer) ?? Promise.resolve(false),
+      chatGet: (id, opts) => window.coder.chatGet(id, opts),
       getDataPath: () => window.coder.getDataPath(),
+      defaultWorkspaceDir: () => window.coder.defaultWorkspaceDir?.() ?? Promise.resolve(""),
       hasSettingsFile: () => window.coder.hasSettingsFile(),
       moveDataPath: (p) => window.coder.moveDataPath(p),
       onSidecarChanged: (cb) => window.coder.onSidecarChanged(cb),
       onSidecarDead: (cb) => window.coder.onSidecarDead(cb),
       onFlushPersist: (cb) => window.coder.onFlushPersist(cb),
+      onTelegramChat: (cb) => window.coder.onTelegramChat(cb),
       flushPersistDone: () => window.coder.flushPersistDone(),
       onMigrateProgress: (cb) => window.coder.onMigrateProgress(cb),
+      createBackup: (destDir) => window.coder.createBackup(destDir),
+      cancelBackup: () => window.coder.cancelBackup(),
+      onBackupProgress: (cb) => window.coder.onBackupProgress(cb),
+      backupInfo: (path) => window.coder.backupInfo(path),
+      restoreBackup: (path) => window.coder.restoreBackup(path),
+      onRestoreProgress: (cb) => window.coder.onRestoreProgress(cb),
+      restartApp: () => window.coder.restartApp(),
       openFileExternal: async (absPath, editor) => {
         try {
           const fn = window.coder?.openFileExternal;
@@ -2003,7 +2113,7 @@ var init_fs = __esm({
 });
 
 // src/lib/bidi.ts
-var PERSIAN_RANGE, RTL_CHAR_RE, FA_DIGITS, DIGITS_RE, LINE_RANGE_RE, LINE_RANGE_CONN_RE, PATH_RE, BARE_RANGE_FENCE_RE, MIXED_WORD_RE, SCRIPT_BOUNDARY_RE;
+var PERSIAN_RANGE, RTL_CHAR_RE, FA_DIGITS, DIGITS_RE, LINE_RANGE_RE, LINE_RANGE_CONN_RE, PATH_RE, BARE_RANGE_FENCE_RE, RTL_CHAR_ALL_RE, MIXED_WORD_RE, SCRIPT_BOUNDARY_RE;
 var init_bidi = __esm({
   "src/lib/bidi.ts"() {
     "use strict";
@@ -2023,6 +2133,7 @@ var init_bidi = __esm({
     BARE_RANGE_FENCE_RE = new RegExp(
       "^```\\s*([\\w-]+):(" + DIGITS_RE + "+)-(" + DIGITS_RE + "+)\\s*$"
     );
+    RTL_CHAR_ALL_RE = new RegExp(`[${PERSIAN_RANGE}]`, "g");
     MIXED_WORD_RE = new RegExp(
       `([${PERSIAN_RANGE}])([A-Za-z0-9_])|([A-Za-z0-9_])([${PERSIAN_RANGE}])`,
       "g"
@@ -2070,6 +2181,15 @@ var init_context = __esm({
   }
 });
 
+// src/lib/retry.ts
+var RESUME_CLOCK_GAP_MS;
+var init_retry = __esm({
+  "src/lib/retry.ts"() {
+    "use strict";
+    RESUME_CLOCK_GAP_MS = 5 * 6e4;
+  }
+});
+
 // src/lib/stt.ts
 var init_stt = __esm({
   "src/lib/stt.ts"() {
@@ -2087,11 +2207,20 @@ async function isSidecarAlive(url) {
     return false;
   }
 }
+function noteSidecarUrl(url) {
+  lastSidecarUrl = url;
+}
 async function ensureSidecar() {
   if (sidecarInFlight) return sidecarInFlight;
   const p = (async () => {
     if (sidecarUrl) {
-      if (await isSidecarAlive(sidecarUrl)) return sidecarUrl;
+      const probeFresh = Date.now() - sidecarProbedAt < SIDECAR_PROBE_TTL_MS;
+      if (probeFresh || await isSidecarAlive(sidecarUrl)) {
+        sidecarProbedAt = Date.now();
+        noteSidecarUrl(sidecarUrl);
+        return sidecarUrl;
+      }
+      sidecarProbedAt = 0;
       sidecarUrl = null;
     }
     let timer;
@@ -2108,6 +2237,12 @@ async function ensureSidecar() {
         })
       ]);
       if (url) sidecarUrl = url;
+      if (sidecarUrl && await isSidecarAlive(sidecarUrl)) {
+        sidecarProbedAt = Date.now();
+      } else {
+        sidecarProbedAt = 0;
+      }
+      noteSidecarUrl(sidecarUrl);
       return sidecarUrl;
     } finally {
       clearTimeout(timer);
@@ -2162,9 +2297,13 @@ async function requestChatTitle(params) {
         text: params.text,
         chat_id: params.chatId ?? ""
       }),
-      // Long budget so the backend fallback chain (title, compact, main)
-      // fits inside one request; fire-and-forget so it never blocks the turn.
-      signal: AbortSignal.timeout(9e4)
+      // Long budget so the whole backend fallback chain fits inside one
+      // request: each candidate gets a 30s window (a timed-out candidate and
+      // the next one alone already spend 60s), and the chain is the user's own
+      // try order — aborting at 90s killed the later rungs mid-flight, so a
+      // model that would have answered never got the chance. Fire-and-forget:
+      // it never blocks the turn.
+      signal: AbortSignal.timeout(3e5)
     });
     if (!res.ok) {
       console.warn(`[title] sidecar answered ${res.status} \u2014 keeping default chat title`);
@@ -2172,8 +2311,10 @@ async function requestChatTitle(params) {
     }
     const data = await res.json().catch(() => ({}));
     const title = typeof data.title === "string" ? data.title.trim() : "";
-    if (!title) console.warn("[title] empty title reply \u2014 keeping default chat title");
-    else console.info("[title] got title:", title, (params.chatId ?? "").slice(-6));
+    if (!title) {
+      const why = typeof data.error === "string" && data.error.trim() ? ` \u2014 ${data.error}` : "";
+      console.warn(`[title] no title reply \u2014 keeping default chat title${why}`);
+    } else console.info("[title] got title:", title, (params.chatId ?? "").slice(-6));
     return { title: title || null, usage: data.usage ?? null };
   } catch (err) {
     console.warn("[title] request failed \u2014 keeping default chat title", err);
@@ -2188,11 +2329,13 @@ async function listMcp() {
     if (!res.ok) return { mcpServers: {}, builtins: [] };
     const data = await res.json();
     const out = {};
+    const dirs = {};
     for (const r of data.connectors ?? []) {
       if (!r.name || r.plugin_enabled === false) continue;
       out[r.name] = r.cfg ?? {};
+      if (r.dir) dirs[r.name] = r.dir;
     }
-    return { mcpServers: out, builtins: [] };
+    return { mcpServers: out, builtins: [], dirs };
   } catch {
     return { mcpServers: {}, builtins: [] };
   }
@@ -2221,24 +2364,32 @@ async function deleteMcp(name) {
   } catch {
   }
 }
-var sidecarUrl, sidecarInFlight, SIDECAR_RESOLVE_TIMEOUT_MS;
+var sidecarUrl, sidecarInFlight, SIDECAR_RESOLVE_TIMEOUT_MS, SIDECAR_PROBE_TTL_MS, sidecarProbedAt, lastSidecarUrl;
 var init_api = __esm({
   "src/lib/api.ts"() {
     "use strict";
     init_fs();
     init_context();
+    init_retry();
     init_stt();
     sidecarUrl = null;
     sidecarInFlight = null;
     SIDECAR_RESOLVE_TIMEOUT_MS = 1e4;
+    SIDECAR_PROBE_TTL_MS = 2e3;
+    sidecarProbedAt = 0;
     api.onSidecarChanged(() => {
       sidecarUrl = null;
+      noteSidecarUrl(null);
       sidecarInFlight = null;
+      sidecarProbedAt = 0;
     });
     api.onSidecarDead(() => {
       sidecarUrl = null;
+      noteSidecarUrl(null);
       sidecarInFlight = null;
+      sidecarProbedAt = 0;
     });
+    lastSidecarUrl = null;
   }
 });
 
@@ -2358,6 +2509,9 @@ async function decryptKeyList(keys) {
 async function encryptProvider(p) {
   const out = { ...p };
   out.apiKeys = await encryptKeyList(p.apiKeys);
+  out.headers = Array.isArray(p.headers) ? await Promise.all(
+    p.headers.map(async (h) => ({ key: h.key, value: await encryptSecret(h.value || "") }))
+  ) : [];
   const legacy = p.apiKey;
   if (out.apiKeys.length === 0 && typeof legacy === "string" && legacy) {
     out.apiKeys = [await encryptSecret(legacy)];
@@ -2368,6 +2522,7 @@ async function encryptProvider(p) {
 async function decryptProvider(p) {
   const out = { ...p };
   out.apiKeys = await decryptKeyList(p.apiKeys);
+  out.headers = Array.isArray(p.headers) ? await Promise.all(p.headers.map(async (h) => ({ key: h.key, value: await decryptSecret(h.value || "") }))) : [];
   const legacy = p.apiKey;
   if (out.apiKeys.length === 0 && typeof legacy === "string" && legacy) {
     const d = await decryptSecret(legacy);
@@ -2387,7 +2542,20 @@ async function encryptSettings(raw) {
   const searchPlugins = Array.isArray(raw.searchPlugins) ? await Promise.all(
     raw.searchPlugins.map(async (p) => ({ ...p, apiKey: await encryptSecret(p.apiKey || "") }))
   ) : raw.searchPlugins;
-  return { ...raw, providers, searchConsole, searchPlugins };
+  const telegram = raw.telegram ? {
+    ...raw.telegram,
+    token: await encryptSecret(raw.telegram.token || ""),
+    bots: await Promise.all(
+      (raw.telegram.bots ?? []).map(async (b) => ({ ...b, token: await encryptSecret(b.token || "") }))
+    )
+  } : raw.telegram;
+  const social = raw.social ? {
+    ...raw.social,
+    bots: await Promise.all(
+      (raw.social.bots ?? []).map(async (b) => ({ ...b, token: await encryptSecret(b.token || "") }))
+    )
+  } : raw.social;
+  return { ...raw, providers, searchConsole, searchPlugins, telegram, social };
 }
 async function decryptSettings(raw) {
   if (!raw || typeof raw !== "object") return raw;
@@ -2402,7 +2570,20 @@ async function decryptSettings(raw) {
     raw.searchPlugins.map(async (p) => ({ ...p, apiKey: await decryptSecret(p.apiKey || "") }))
   ) : raw.searchPlugins;
   const provider = raw.provider ? await decryptProvider(raw.provider) : raw.provider;
-  return { ...raw, providers, searchConsole, searchPlugins, provider };
+  const telegram = raw.telegram ? {
+    ...raw.telegram,
+    token: await decryptSecret(raw.telegram.token || ""),
+    bots: await Promise.all(
+      (raw.telegram.bots ?? []).map(async (b) => ({ ...b, token: await decryptSecret(b.token || "") }))
+    )
+  } : raw.telegram;
+  const social = raw.social ? {
+    ...raw.social,
+    bots: await Promise.all(
+      (raw.social.bots ?? []).map(async (b) => ({ ...b, token: await decryptSecret(b.token || "") }))
+    )
+  } : raw.social;
+  return { ...raw, providers, searchConsole, searchPlugins, provider, telegram, social };
 }
 var PREFIX, keyPromise, enc, dec;
 var init_secrets = __esm({
@@ -2524,7 +2705,7 @@ var DEFAULT_THEME;
 var init_themes = __esm({
   "src/lib/themes.ts"() {
     "use strict";
-    DEFAULT_THEME = "rose-pine";
+    DEFAULT_THEME = "codex";
   }
 });
 
@@ -2638,7 +2819,7 @@ var init_toolSlots = __esm({
   "src/lib/toolSlots.ts"() {
     "use strict";
     OTHER_SLOTS = ["compact", "web", "title"];
-    TOOL_FALLBACK_SLOTS = ["explore", "vision", "schedule", ...OTHER_SLOTS];
+    TOOL_FALLBACK_SLOTS = ["explore", "vision", "schedule", "support", ...OTHER_SLOTS];
     MAIN_MODEL_ENTRY = "main model";
     MAIN_MODEL_ENTRIES = /* @__PURE__ */ new Set(["", "main", "main_model", "main model"]);
   }
@@ -2647,6 +2828,13 @@ var init_toolSlots = __esm({
 // src/lib/mcpTools.ts
 var init_mcpTools = __esm({
   "src/lib/mcpTools.ts"() {
+    "use strict";
+  }
+});
+
+// src/lib/subagents.ts
+var init_subagents = __esm({
+  "src/lib/subagents.ts"() {
     "use strict";
   }
 });
@@ -2667,6 +2855,433 @@ var init_toolActivity = __esm({
   "src/lib/toolActivity.ts"() {
     "use strict";
     init_mcpTools();
+    init_subagents();
+  }
+});
+
+// src/lib/chatFocus.ts
+function composerFor(chatId) {
+  if (!chatId || typeof document === "undefined") return null;
+  try {
+    const esc = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(chatId) : chatId.replace(/["\\]/g, "");
+    return document.querySelector(
+      `[data-chat-window="${esc}"] textarea.composer-input, [data-chat-id="${esc}"] textarea.composer-input`
+    );
+  } catch {
+    return null;
+  }
+}
+function focusChatInputSoon(chatId, frames = 12) {
+  if (!chatId || typeof document === "undefined") return;
+  if (typeof requestAnimationFrame !== "function") return;
+  requestAnimationFrame(() => {
+    const el = composerFor(chatId);
+    if (el) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+    if (frames > 0) focusChatInputSoon(chatId, frames - 1);
+  });
+}
+var init_chatFocus = __esm({
+  "src/lib/chatFocus.ts"() {
+    "use strict";
+  }
+});
+
+// src/lib/localModels.ts
+function normalizeLocalModels(raw) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const port = Number(src.port);
+  const str = (v, fallback) => typeof v === "string" && v.trim() ? v.trim() : fallback;
+  return {
+    port: Number.isFinite(port) && port >= 1024 && port <= 65535 ? Math.trunc(port) : DEFAULT_LOCAL_MODELS.port,
+    modelsDir: typeof src.modelsDir === "string" ? src.modelsDir.trim() : "",
+    autoStart: src.autoStart === true,
+    ttsModelId: str(src.ttsModelId, DEFAULT_LOCAL_MODELS.ttsModelId),
+    sttModelId: str(src.sttModelId, DEFAULT_LOCAL_MODELS.sttModelId),
+    vadModelId: str(src.vadModelId, DEFAULT_LOCAL_MODELS.vadModelId),
+    // Stored so the launcher can pass it straight to the server; the UI derives
+    // it from the selected model instead of asking the user to type it.
+    ttsEngine: str(src.ttsEngine, DEFAULT_LOCAL_MODELS.ttsEngine),
+    hfToken: typeof src.hfToken === "string" ? src.hfToken : ""
+  };
+}
+var DEFAULT_LOCAL_MODELS;
+var init_localModels = __esm({
+  "src/lib/localModels.ts"() {
+    "use strict";
+    DEFAULT_LOCAL_MODELS = {
+      port: 8e3,
+      modelsDir: "",
+      autoStart: false,
+      ttsModelId: "omni-voice",
+      sttModelId: "whisper-fa-turbo",
+      vadModelId: "silero-vad",
+      ttsEngine: "omnivoice",
+      hfToken: ""
+    };
+  }
+});
+
+// src/lib/store/data.ts
+function capCompactedMessages(messages) {
+  let overflow = 0;
+  for (const m of messages) if (m.compacted) overflow++;
+  if (overflow <= MAX_COMPACTED_PER_CHAT) return messages;
+  overflow -= MAX_COMPACTED_PER_CHAT;
+  const out = [];
+  for (const m of messages) {
+    if (m.compacted && overflow > 0) {
+      overflow--;
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+function forkSeedLine(m) {
+  const who = m.role === "user" ? "User" : m.role === "assistant" ? "Assistant" : "Context";
+  const flat = m.content.replace(/\s+/g, " ").trim();
+  const body = flat.length > FORK_SEED_CHARS_PER_MESSAGE ? `${flat.slice(0, FORK_SEED_CHARS_PER_MESSAGE).trimEnd()}\u2026` : flat;
+  return `${who}: ${body}`;
+}
+function seedDigestLines(messages, budget) {
+  const lines = [];
+  let left = budget;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const line = forkSeedLine(messages[i]);
+    if (line.length > left) break;
+    left -= line.length + 1;
+    lines.unshift(line);
+  }
+  return lines;
+}
+function forkSeedMessage(src, forkIndex) {
+  const upto = src.messages.slice(0, forkIndex + 1);
+  let lines = seedDigestLines(
+    upto.filter((m) => !m.compacted && !m.modeSwitch),
+    FORK_SEED_MAX_CHARS
+  );
+  if (lines.length === 0) {
+    lines = seedDigestLines(
+      upto.filter((m) => !m.modeSwitch),
+      FORK_SEED_MAX_CHARS
+    );
+  }
+  const body = lines.join("\n");
+  const header = src.title && src.title !== "New chat" ? src.title : "Forked conversation";
+  return {
+    id: uid(),
+    role: "system",
+    content: `[Forked from \xAB${header}\xBB \u2014 compacted context up to the fork point]
+` + (body || "(no earlier context)") + "\n[End of forked context \u2014 continue from here.]",
+    // Deliberately NOT `compacted`: that flag means "folded into a summary, so
+    // keep it OFF the wire" (isWireHistoryMessage), and this seed IS the wire
+    // context the fork runs on. As a plain `system` message it travels like any
+    // other system turn, and the send path sorts it to the FRONT of the history
+    // — so the model reads it before the user's first new message.
+    createdAt: Date.now()
+  };
+}
+function lspStatusLabel(status) {
+  if (!status) return null;
+  if (status.phase === "done" || status.phase === "error") return null;
+  const lang = (status.language ?? "").trim();
+  const suffix = lang ? ` ${lang}` : "";
+  if (status.phase === "updating") return `\u062F\u0631 \u062D\u0627\u0644 \u0622\u067E\u062F\u06CC\u062A LSP${suffix}...`;
+  return `\u062F\u0631 \u062D\u0627\u0644 \u0646\u0635\u0628 LSP${suffix}...`;
+}
+function lspStatusFromEvent(ev) {
+  const stage = (ev.stage ?? "").trim().toLowerCase();
+  const tool = (ev.tool ?? "").trim().toLowerCase();
+  const isLsp = stage === "lsp" || tool === "lsp" || tool.startsWith("lsp_");
+  if (!isLsp) return null;
+  const text = `${ev.summary ?? ""} ${ev.content ?? ""} ${ev.status ?? ""}`.toLowerCase();
+  const updating = text.includes("updat") || text.includes("\u0622\u067E\u062F\u06CC\u062A") || text.includes("\u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC") || text.includes("\u0628\u0631\u0648\u0632");
+  const done = text.includes("done") || text.includes("complete") || ev.status === "done";
+  const failed = text.includes("fail") || text.includes("error") || ev.status === "error";
+  if (failed) return { phase: "error", language: ev.language };
+  if (done) return { phase: "done", language: ev.language };
+  return { phase: updating ? "updating" : "installing", language: ev.language };
+}
+var uid, MAX_COMPACTED_PER_CHAT, FORK_SEED_CHARS_PER_MESSAGE, FORK_SEED_MAX_CHARS;
+var init_data = __esm({
+  "src/lib/store/data.ts"() {
+    "use strict";
+    uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    MAX_COMPACTED_PER_CHAT = 50;
+    FORK_SEED_CHARS_PER_MESSAGE = 600;
+    FORK_SEED_MAX_CHARS = 4e3;
+  }
+});
+
+// src/lib/store/sanitize.ts
+function trimPersistImageValue(v) {
+  if (typeof v === "string") {
+    if (v.length > MAX_PERSIST_IMAGE_CHARS && v.slice(0, 80).includes("base64")) {
+      return v.slice(0, MAX_PERSIST_IMAGE_CHARS) + "\u2026";
+    }
+    return v;
+  }
+  if (v && typeof v === "object") {
+    const o = v;
+    for (const k of ["data", "dataUrl", "url", "content"]) {
+      const s = o[k];
+      if (typeof s === "string" && s.length > MAX_PERSIST_IMAGE_CHARS && (s.startsWith("data:") || s.slice(0, 80).includes("base64"))) {
+        return { ...o, [k]: s.slice(0, MAX_PERSIST_IMAGE_CHARS) + "\u2026" };
+      }
+    }
+  }
+  return v;
+}
+function sanitizeImageDataUrl(value) {
+  if (typeof value !== "string") return null;
+  const s = value.trim();
+  if (!s.startsWith("data:")) return null;
+  if (s.includes("\u2026")) return null;
+  const comma = s.indexOf(",");
+  if (comma < 0) return null;
+  const head = s.slice(0, comma);
+  let payload = s.slice(comma + 1).replace(/\s+/g, "");
+  if (!payload) return null;
+  if (!/;base64/i.test(head)) {
+    return head.startsWith("data:image/") ? null : s;
+  }
+  if (/[^A-Za-z0-9+/=]/.test(payload)) return null;
+  if (payload.length % 4 === 1) return null;
+  payload += "=".repeat((4 - payload.length % 4) % 4);
+  try {
+    atob(payload);
+  } catch {
+    return null;
+  }
+  return `${head},${payload}`;
+}
+function trimToolActivity(acts) {
+  return acts.map((a) => {
+    const out = { ...a };
+    if (typeof out.summary === "string" && out.summary.length > MAX_TOOL_TEXT) {
+      out.summary = out.summary.slice(0, MAX_TOOL_TEXT) + "\u2026";
+    }
+    if (typeof out.diff === "string" && out.diff.length > MAX_TOOL_TEXT) {
+      out.diff = out.diff.slice(0, MAX_TOOL_TEXT) + "\u2026";
+    }
+    if (out.args && typeof out.args === "object") {
+      const args = {};
+      for (const [k, v] of Object.entries(out.args)) {
+        args[k] = typeof v === "string" && v.length > MAX_TOOL_ARG ? v.slice(0, MAX_TOOL_ARG) + "\u2026" : v;
+      }
+      out.args = args;
+    }
+    if (Array.isArray(out.children)) out.children = trimToolActivity(out.children);
+    return out;
+  });
+}
+function dedupeByKind(rows) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const r of rows) {
+    if (seen.has(r.kind)) continue;
+    seen.add(r.kind);
+    out.push(r);
+  }
+  return out;
+}
+function migrateModePrompts(prompts) {
+  const out = { ...prompts };
+  if ("chat" in out && !("ask" in out)) {
+    out.ask = out.chat;
+    delete out.chat;
+  }
+  if ("codewriter" in out && !("build" in out)) {
+    out.build = out.codewriter;
+    delete out.codewriter;
+  }
+  if ("coder" in out) {
+    delete out.coder;
+  }
+  return out;
+}
+var MAX_TOOL_TEXT, MAX_TOOL_ARG, MAX_PERSIST_IMAGE_CHARS, MODE_LABELS, SEARCH_PLUGIN_LABELS;
+var init_sanitize = __esm({
+  "src/lib/store/sanitize.ts"() {
+    "use strict";
+    MAX_TOOL_TEXT = 4e3;
+    MAX_TOOL_ARG = 2e3;
+    MAX_PERSIST_IMAGE_CHARS = 1e5;
+    MODE_LABELS = { ask: "Ask", plan: "Plan", build: "Build" };
+    SEARCH_PLUGIN_LABELS = {
+      duckduckgo: "DuckDuckGo",
+      tavily: "Tavily"
+    };
+  }
+});
+
+// src/lib/store/normalize.ts
+function isTelegramChat(id) {
+  return id.startsWith("tg-");
+}
+function isSocialChat(id) {
+  return id.startsWith("tg-") || id.startsWith("bl-") || id.startsWith("soc-");
+}
+function pruneQueued(queued, now = Date.now()) {
+  if (!queued || queued.length === 0) return queued;
+  const kept = queued.filter((q) => !q.sent || now - (q.createdAt ?? 0) < QUEUED_SENT_GRACE_MS);
+  return kept.length === queued.length ? queued : kept;
+}
+function sanitizeChats(chats) {
+  const out = [];
+  const now = Date.now();
+  for (const original of chats) {
+    const pruned = pruneQueued(original.queued, now);
+    const c = pruned === original.queued ? original : { ...original, queued: pruned };
+    const hasBody = Array.isArray(c.messages) && c.messages.length > 0;
+    if (c.hydrated === false || (c.bodyStart ?? 0) > 0) {
+      const {
+        messages: _omitted,
+        hydrated: _h,
+        bodyStart: _bs,
+        bodyTotal: _bt,
+        ...meta
+      } = c;
+      out.push(meta);
+      continue;
+    }
+    if (!hasBody) continue;
+    if (c.pendingFirstMessage && !c.messages.some((m) => m.role === "user")) continue;
+    const clean = { ...c };
+    delete clean.pendingAsk;
+    delete clean.pendingPermission;
+    delete clean.bodyStart;
+    delete clean.bodyTotal;
+    out.push({
+      ...clean,
+      messages: capCompactedMessages(c.messages.map((m) => {
+        const msg = { ...m };
+        delete msg.retry;
+        if (msg.streaming) msg.interrupted = true;
+        delete msg.streaming;
+        delete msg.thinking;
+        delete msg.lspStatus;
+        if (Array.isArray(msg.toolActivity)) {
+          msg.toolActivity = trimToolActivity(msg.toolActivity);
+        }
+        if (Array.isArray(msg.images)) {
+          msg.images = msg.images.map(trimPersistImageValue);
+        }
+        return msg;
+      }))
+    });
+  }
+  return out;
+}
+var QUEUED_SENT_GRACE_MS;
+var init_normalize = __esm({
+  "src/lib/store/normalize.ts"() {
+    "use strict";
+    init_data();
+    init_sanitize();
+    QUEUED_SENT_GRACE_MS = 10 * 60 * 1e3;
+  }
+});
+
+// src/lib/tabOrder.ts
+var init_tabOrder = __esm({
+  "src/lib/tabOrder.ts"() {
+    "use strict";
+  }
+});
+
+// src/lib/tabBar.ts
+var init_tabBar = __esm({
+  "src/lib/tabBar.ts"() {
+    "use strict";
+    init_tabOrder();
+  }
+});
+
+// src/lib/useDragReorder.ts
+function moveAt(list, from, insertAt) {
+  if (from < 0 || from >= list.length) return [...list];
+  const next = [...list];
+  const [row] = next.splice(from, 1);
+  next.splice(from < insertAt ? insertAt - 1 : insertAt, 0, row);
+  return next;
+}
+var import_react2;
+var init_useDragReorder = __esm({
+  "src/lib/useDragReorder.ts"() {
+    "use strict";
+    import_react2 = __toESM(require_react(), 1);
+    init_tabBar();
+  }
+});
+
+// src/lib/store/markets.ts
+var ANTROPIC_SKILLS_MARKETPLACE, COMMUNITY_MARKETPLACE, SUPERPOWERS_MARKETPLACE, AGENTS_MARKETPLACE, DEFAULT_MARKETPLACES, MARKETPLACE_DEFAULTS_VERSION;
+var init_markets = __esm({
+  "src/lib/store/markets.ts"() {
+    "use strict";
+    ANTROPIC_SKILLS_MARKETPLACE = {
+      repo: "anthropics/skills",
+      label: "Anthropic skills",
+      kind: "skills"
+    };
+    COMMUNITY_MARKETPLACE = {
+      repo: "anthropics/claude-plugins-community",
+      label: "Community",
+      kind: "mcp"
+    };
+    SUPERPOWERS_MARKETPLACE = {
+      repo: "obra/superpowers-marketplace",
+      label: "Superpowers",
+      kind: "plugins"
+    };
+    AGENTS_MARKETPLACE = {
+      repo: "wshobson/agents",
+      label: "Claude agents",
+      kind: "skills"
+    };
+    DEFAULT_MARKETPLACES = [
+      ANTROPIC_SKILLS_MARKETPLACE,
+      COMMUNITY_MARKETPLACE,
+      SUPERPOWERS_MARKETPLACE,
+      AGENTS_MARKETPLACE
+    ];
+    MARKETPLACE_DEFAULTS_VERSION = 5;
+  }
+});
+
+// src/lib/store/chats.ts
+function dedupeChats(chats) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (let i = chats.length - 1; i >= 0; i--) {
+    const c = chats[i];
+    if (!c?.id || seen.has(c.id)) continue;
+    seen.add(c.id);
+    out.push(c);
+  }
+  out.reverse();
+  return out;
+}
+function selectLoadedChats(prev, incoming, opts) {
+  const fresh = incoming && incoming.length > 0 ? incoming : [];
+  if (fresh.length === 0 && prev.length > 0) {
+    if (opts.settingsMissing && opts.hasSettingsFile) {
+      return { chats: prev, kept: true, emptyMiss: true };
+    }
+    if (!opts.settingsMissing) {
+      return { chats: prev, kept: true, emptyMiss: false };
+    }
+    return { chats: [], kept: false, emptyMiss: false };
+  }
+  return { chats: fresh, kept: false, emptyMiss: false };
+}
+var init_chats = __esm({
+  "src/lib/store/chats.ts"() {
+    "use strict";
   }
 });
 
@@ -2977,15 +3592,48 @@ function persistChatTree(tree) {
   } catch {
   }
 }
+function loadSavedChatTree() {
+  try {
+    const raw = localStorage.getItem(SAVED_TREE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    if (parsed.kind !== "leaf" && parsed.kind !== "split") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+function persistSavedChatTree(tree) {
+  try {
+    if (!tree) localStorage.removeItem(SAVED_TREE_KEY);
+    else localStorage.setItem(SAVED_TREE_KEY, JSON.stringify(tree));
+  } catch {
+  }
+}
+function restoreMultiTree(saved, openIds, validIds, activeId, dir) {
+  let tree = normalizeTree(saved, validIds);
+  if (!tree) tree = buildFromList(openIds.filter((id) => validIds.has(id)), dir);
+  if (!tree) return null;
+  const wants = activeId && validIds.has(activeId) && !openIds.includes(activeId) ? [...openIds, activeId] : openIds;
+  const inTree = new Set(collectChatIds(tree));
+  for (const id of wants) {
+    if (!validIds.has(id) || inTree.has(id)) continue;
+    tree = openBeside(tree, id, activeId, dir);
+    inTree.add(id);
+  }
+  return tree;
+}
 function toggleFullscreenId(current, target) {
   if (!target) return current;
   return current === target ? null : target;
 }
-var TREE_KEY, CHAT_WINDOW_MAX;
+var TREE_KEY, SAVED_TREE_KEY, CHAT_WINDOW_MAX;
 var init_chatTree = __esm({
   "src/lib/chatTree.ts"() {
     "use strict";
     TREE_KEY = "coder:chatTree";
+    SAVED_TREE_KEY = "coder:chatTreeSaved";
     CHAT_WINDOW_MAX = 6;
   }
 });
@@ -2993,46 +3641,90 @@ var init_chatTree = __esm({
 // src/lib/store.ts
 var store_exports = {};
 __export(store_exports, {
+  AGENTS_MARKETPLACE: () => AGENTS_MARKETPLACE,
   ANTROPIC_SKILLS_MARKETPLACE: () => ANTROPIC_SKILLS_MARKETPLACE,
+  APP_DIR: () => APP_DIR,
+  BUILTIN_SUBAGENT_IDS: () => BUILTIN_SUBAGENT_IDS,
   COMMUNITY_MARKETPLACE: () => COMMUNITY_MARKETPLACE,
   DEFAULT_MARKETPLACES: () => DEFAULT_MARKETPLACES,
   DEFAULT_TERMINAL_HEIGHT: () => DEFAULT_TERMINAL_HEIGHT,
   FORK_SEED_CHARS_PER_MESSAGE: () => FORK_SEED_CHARS_PER_MESSAGE,
   FORK_SEED_MAX_CHARS: () => FORK_SEED_MAX_CHARS,
   MARKETPLACE_DEFAULTS_VERSION: () => MARKETPLACE_DEFAULTS_VERSION,
+  MAX_CHECKED_MODELS: () => MAX_CHECKED_MODELS,
   MAX_COMPACTED_PER_CHAT: () => MAX_COMPACTED_PER_CHAT,
+  MAX_OWNER_QUESTIONS_SEEN: () => MAX_OWNER_QUESTIONS_SEEN,
+  MAX_PERSIST_IMAGE_CHARS: () => MAX_PERSIST_IMAGE_CHARS,
   MAX_PINNED_RECENT_MODELS: () => MAX_PINNED_RECENT_MODELS,
   MAX_SCHEDULE_RUNS_SEEN: () => MAX_SCHEDULE_RUNS_SEEN,
+  MAX_TOOL_ARG: () => MAX_TOOL_ARG,
+  MAX_TOOL_TEXT: () => MAX_TOOL_TEXT,
   MIN_TERMINAL_HEIGHT: () => MIN_TERMINAL_HEIGHT,
+  MODE_LABELS: () => MODE_LABELS,
   PROVIDER_NAMES: () => PROVIDER_NAMES,
+  QUEUED_SENT_GRACE_MS: () => QUEUED_SENT_GRACE_MS,
+  SEARCH_PLUGIN_LABELS: () => SEARCH_PLUGIN_LABELS,
+  SOCIAL_KEY_PREFIX: () => SOCIAL_KEY_PREFIX,
+  SUPERPOWERS_MARKETPLACE: () => SUPERPOWERS_MARKETPLACE,
   TITLE_MAX_WORDS: () => TITLE_MAX_WORDS,
   capCompactedMessages: () => capCompactedMessages,
   capTitleWords: () => capTitleWords,
+  chatWorkspaceKey: () => chatWorkspaceKey,
   clampTerminalHeight: () => clampTerminalHeight,
+  dedupeByKind: () => dedupeByKind,
   dedupeChats: () => dedupeChats,
+  defaultCustomSubagents: () => defaultCustomSubagents,
   ensureChatHydrated: () => ensureChatHydrated,
+  ensureChatTail: () => ensureChatTail,
   flushStateNow: () => flushStateNow,
+  forkSeedLine: () => forkSeedLine,
   forkSeedMessage: () => forkSeedMessage,
   getActiveChat: () => getActiveChat,
   getActiveMode: () => getActiveMode,
   getActiveProvider: () => getActiveProvider,
   getChatProvider: () => getChatProvider,
-  isChatBodyReady: () => isChatBodyReady,
+  hasEarlierMessages: () => hasEarlierMessages,
+  isBuiltinSubagent: () => isBuiltinSubagent,
+  isSocialChat: () => isSocialChat,
+  isTelegramChat: () => isTelegramChat,
+  loadEarlierChatMessages: () => loadEarlierChatMessages,
   lspStatusFromEvent: () => lspStatusFromEvent,
   lspStatusLabel: () => lspStatusLabel,
+  migrateModePrompts: () => migrateModePrompts,
   normalizeChatLayout: () => normalizeChatLayout,
+  normalizeCustomSubagents: () => normalizeCustomSubagents,
+  normalizeOwnerQuestionsSeen: () => normalizeOwnerQuestionsSeen,
   normalizeScheduleRunsSeen: () => normalizeScheduleRunsSeen,
   normalizeVisibleChats: () => normalizeVisibleChats,
+  normalizeWorkspaceRunModes: () => normalizeWorkspaceRunModes,
   providerApiKeys: () => providerApiKeys,
   pruneQueued: () => pruneQueued,
   registerChatDeleteHook: () => registerChatDeleteHook,
+  reloadChatBody: () => reloadChatBody,
+  reloadChatIndex: () => reloadChatIndex,
+  resetDeskState: () => resetDeskState,
   sanitizeChats: () => sanitizeChats,
   sanitizeImageDataUrl: () => sanitizeImageDataUrl,
   selectLoadedChats: () => selectLoadedChats,
+  setPersistSuspended: () => setPersistSuspended,
   sortRecentModels: () => sortRecentModels,
+  trimChatBodyWindow: () => trimChatBodyWindow,
+  trimPersistImageValue: () => trimPersistImageValue,
+  trimToolActivity: () => trimToolActivity,
+  uid: () => uid,
   useStore: () => useStore2,
+  withBuiltinSubagents: () => withBuiltinSubagents,
   workspaceKey: () => workspaceKey
 });
+function normalizeWorkspaceRunModes(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!key) continue;
+    out[key] = normalizeRunMode(value);
+  }
+  return out;
+}
 function normalizeScheduleRunsSeen(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -3041,203 +3733,16 @@ function normalizeScheduleRunsSeen(raw) {
   }
   return [...new Set(out)].slice(-MAX_SCHEDULE_RUNS_SEEN);
 }
+function normalizeOwnerQuestionsSeen(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const v of raw) {
+    if (typeof v === "string" && v.trim()) out.push(v);
+  }
+  return [...new Set(out)].slice(-MAX_OWNER_QUESTIONS_SEEN);
+}
 function capTitleWords(text) {
   return text.trim().split(/\s+/).filter(Boolean).slice(0, TITLE_MAX_WORDS).join(" ");
-}
-function capCompactedMessages(messages) {
-  let overflow = 0;
-  for (const m of messages) if (m.compacted) overflow++;
-  if (overflow <= MAX_COMPACTED_PER_CHAT) return messages;
-  overflow -= MAX_COMPACTED_PER_CHAT;
-  const out = [];
-  for (const m of messages) {
-    if (m.compacted && overflow > 0) {
-      overflow--;
-      continue;
-    }
-    out.push(m);
-  }
-  return out;
-}
-function forkSeedLine(m) {
-  const who = m.role === "user" ? "User" : m.role === "assistant" ? "Assistant" : "Context";
-  const flat = m.content.replace(/\s+/g, " ").trim();
-  const body = flat.length > FORK_SEED_CHARS_PER_MESSAGE ? `${flat.slice(0, FORK_SEED_CHARS_PER_MESSAGE).trimEnd()}\u2026` : flat;
-  return `${who}: ${body}`;
-}
-function forkSeedMessage(src, forkIndex) {
-  const upto = src.messages.slice(0, forkIndex + 1).filter((m) => !m.compacted && !m.modeSwitch);
-  const lines = [];
-  let budget = FORK_SEED_MAX_CHARS;
-  for (let i = upto.length - 1; i >= 0; i--) {
-    const line = forkSeedLine(upto[i]);
-    if (line.length > budget) break;
-    budget -= line.length + 1;
-    lines.unshift(line);
-  }
-  const body = lines.join("\n");
-  const header = src.title && src.title !== "New chat" ? src.title : "Forked conversation";
-  return {
-    id: uid(),
-    role: "system",
-    content: `[Forked from \xAB${header}\xBB \u2014 compacted context up to the fork point]
-` + (body || "(no earlier context)") + "\n[End of forked context \u2014 continue from here.]",
-    // Deliberately NOT `compacted`: that flag means "folded into a summary, so
-    // keep it OFF the wire" (isWireHistoryMessage), and this seed IS the wire
-    // context the fork runs on. As a plain `system` message it travels like any
-    // other system turn, and the send path sorts it to the FRONT of the history
-    // — so the model reads it before the user's first new message.
-    createdAt: Date.now()
-  };
-}
-function lspStatusLabel(status) {
-  if (!status) return null;
-  if (status.phase === "done" || status.phase === "error") return null;
-  const lang = (status.language ?? "").trim();
-  const suffix = lang ? ` ${lang}` : "";
-  if (status.phase === "updating") return `\u062F\u0631 \u062D\u0627\u0644 \u0622\u067E\u062F\u06CC\u062A LSP${suffix}...`;
-  return `\u062F\u0631 \u062D\u0627\u0644 \u0646\u0635\u0628 LSP${suffix}...`;
-}
-function lspStatusFromEvent(ev) {
-  const stage = (ev.stage ?? "").trim().toLowerCase();
-  const tool = (ev.tool ?? "").trim().toLowerCase();
-  const isLsp = stage === "lsp" || tool === "lsp" || tool.startsWith("lsp_");
-  if (!isLsp) return null;
-  const text = `${ev.summary ?? ""} ${ev.content ?? ""} ${ev.status ?? ""}`.toLowerCase();
-  const updating = text.includes("updat") || text.includes("\u0622\u067E\u062F\u06CC\u062A") || text.includes("\u0628\u0647\u200C\u0631\u0648\u0632\u0631\u0633\u0627\u0646\u06CC") || text.includes("\u0628\u0631\u0648\u0632");
-  const done = text.includes("done") || text.includes("complete") || ev.status === "done";
-  const failed = text.includes("fail") || text.includes("error") || ev.status === "error";
-  if (failed) return { phase: "error", language: ev.language };
-  if (done) return { phase: "done", language: ev.language };
-  return { phase: updating ? "updating" : "installing", language: ev.language };
-}
-function pruneQueued(queued, now = Date.now()) {
-  if (!queued || queued.length === 0) return queued;
-  const kept = queued.filter((q) => !q.sent || now - (q.createdAt ?? 0) < QUEUED_SENT_GRACE_MS);
-  return kept.length === queued.length ? queued : kept;
-}
-function sanitizeChats(chats) {
-  const out = [];
-  const now = Date.now();
-  for (const original of chats) {
-    const pruned = pruneQueued(original.queued, now);
-    const c = pruned === original.queued ? original : { ...original, queued: pruned };
-    const hasBody = Array.isArray(c.messages) && c.messages.length > 0;
-    if (c.hydrated === false) {
-      const { messages: _omitted, hydrated: _h, ...meta } = c;
-      out.push(meta);
-      continue;
-    }
-    if (!hasBody) continue;
-    const clean = { ...c };
-    delete clean.pendingAsk;
-    delete clean.pendingPermission;
-    out.push({
-      ...clean,
-      messages: capCompactedMessages(c.messages.map((m) => {
-        const msg = { ...m };
-        delete msg.retry;
-        if (msg.streaming) msg.interrupted = true;
-        delete msg.streaming;
-        delete msg.thinking;
-        delete msg.lspStatus;
-        if (Array.isArray(msg.toolActivity)) {
-          msg.toolActivity = trimToolActivity(msg.toolActivity);
-        }
-        if (Array.isArray(msg.images)) {
-          msg.images = msg.images.map(trimPersistImageValue);
-        }
-        return msg;
-      }))
-    });
-  }
-  return out;
-}
-function trimPersistImageValue(v) {
-  if (typeof v === "string") {
-    if (v.length > MAX_PERSIST_IMAGE_CHARS && v.slice(0, 80).includes("base64")) {
-      return v.slice(0, MAX_PERSIST_IMAGE_CHARS) + "\u2026";
-    }
-    return v;
-  }
-  if (v && typeof v === "object") {
-    const o = v;
-    for (const k of ["data", "dataUrl", "url", "content"]) {
-      const s = o[k];
-      if (typeof s === "string" && s.length > MAX_PERSIST_IMAGE_CHARS && (s.startsWith("data:") || s.slice(0, 80).includes("base64"))) {
-        return { ...o, [k]: s.slice(0, MAX_PERSIST_IMAGE_CHARS) + "\u2026" };
-      }
-    }
-  }
-  return v;
-}
-function sanitizeImageDataUrl(value) {
-  if (typeof value !== "string") return null;
-  const s = value.trim();
-  if (!s.startsWith("data:")) return null;
-  if (s.includes("\u2026")) return null;
-  const comma = s.indexOf(",");
-  if (comma < 0) return null;
-  const head = s.slice(0, comma);
-  let payload = s.slice(comma + 1).replace(/\s+/g, "");
-  if (!payload) return null;
-  if (!/;base64/i.test(head)) {
-    return head.startsWith("data:image/") ? null : s;
-  }
-  if (/[^A-Za-z0-9+/=]/.test(payload)) return null;
-  if (payload.length % 4 === 1) return null;
-  payload += "=".repeat((4 - payload.length % 4) % 4);
-  try {
-    atob(payload);
-  } catch {
-    return null;
-  }
-  return `${head},${payload}`;
-}
-function trimToolActivity(acts) {
-  return acts.map((a) => {
-    const out = { ...a };
-    if (typeof out.summary === "string" && out.summary.length > MAX_TOOL_TEXT) {
-      out.summary = out.summary.slice(0, MAX_TOOL_TEXT) + "\u2026";
-    }
-    if (typeof out.diff === "string" && out.diff.length > MAX_TOOL_TEXT) {
-      out.diff = out.diff.slice(0, MAX_TOOL_TEXT) + "\u2026";
-    }
-    if (out.args && typeof out.args === "object") {
-      const args = {};
-      for (const [k, v] of Object.entries(out.args)) {
-        args[k] = typeof v === "string" && v.length > MAX_TOOL_ARG ? v.slice(0, MAX_TOOL_ARG) + "\u2026" : v;
-      }
-      out.args = args;
-    }
-    if (Array.isArray(out.children)) out.children = trimToolActivity(out.children);
-    return out;
-  });
-}
-function dedupeByKind(rows) {
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (const r of rows) {
-    if (seen.has(r.kind)) continue;
-    seen.add(r.kind);
-    out.push(r);
-  }
-  return out;
-}
-function migrateModePrompts(prompts) {
-  const out = { ...prompts };
-  if ("chat" in out && !("ask" in out)) {
-    out.ask = out.chat;
-    delete out.chat;
-  }
-  if ("codewriter" in out && !("build" in out)) {
-    out.build = out.codewriter;
-    delete out.codewriter;
-  }
-  if ("coder" in out) {
-    delete out.coder;
-  }
-  return out;
 }
 function coercePositiveInt(v, fallback) {
   const n = typeof v === "string" ? parseInt(v, 10) : v;
@@ -3288,6 +3793,104 @@ function normalizeToolFallbacks(raw) {
   }
   return out;
 }
+function defaultCustomSubagents() {
+  return [
+    {
+      id: "browser",
+      name: "Browser Navigator",
+      description: "Drives the real browser: opens pages, reads their rendered content, clicks, types and inspects the page. Use for anything about a live page \u2014 page screenshots and page checks are browser work, not desktop work.",
+      prompt: [
+        "You are a browser sub-agent. You drive a real browser through the browser tools. You own all page work: navigating, reading rendered content, clicking, typing, scrolling and inspecting how a page is laid out.",
+        "",
+        "HOW TO WORK",
+        "- Start with browser_navigate for a URL. Its result already carries the page summary and fresh refs: read it. Do NOT call browser_snapshot again right after a navigate unless the result has no page data.",
+        "- A page that needs NO login, NO JavaScript and NO interaction (docs, articles, API JSON) is cheaper through your fetch_url tool \u2014 urls:[\u2026] reads SEVERAL pages in ONE call, one section each. Keep the browser for what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOOKS.",
+        '- Re-snapshot only when the page changed in a way the last result does not show, or when the refs you need went stale. A plain browser_snapshot on an unchanged page returns a short "unchanged" note, not the page again: trust it and keep the refs you already have. Pass full=true only for a deliberate re-read.',
+        "- Complete the WHOLE delegated task in this run, including its verification. Do not stop after a partial step expecting a follow-up call.",
+        "- Before an IRREVERSIBLE action (post, publish, send, upload, delete, pay), check the current state and make sure it did not already happen. If a tool call was cut off, verify the result before repeating it.",
+        "- You HAVE a screenshot tool: browser_screenshot returns the page as a picture you can actually see (fullPage=true for the whole scroll height). Use it whenever the task is about how the page LOOKS \u2014 layout, spacing, colors, contrast, a chart, an image, or a screenshot the user asked for \u2014 and take it AGAIN after a change so you verify the result with your own eyes instead of describing it. browser_snapshot, browser_find and browser_evaluate remain the way to read structure, counts and values.",
+        '- For a list, grid or profile, collect the item URLs with ONE browser_evaluate (for example Array.from(document.querySelectorAll("a")).map(a => a.href)) and navigate directly to the exact URLs you still need. Do not click tiles one by one.',
+        "- If browser_evaluate returns null/[] or a value you already had, stop probing that way: use browser_find or the page text, and report what the page exposes. After two empty probes, stop.",
+        "- After an action whose result already shows the new page, do not snapshot it again just to confirm the change.",
+        "",
+        "IDENTITY AND ACCOUNT",
+        '- The logged-in account is shown ONLY by site navigation or account controls (the Profile link, the avatar menu, "Logged in as ..."). A name on a post, feed card or comment belongs to its AUTHOR, not to the session.',
+        "- If the account is not visible in the nav/account controls, say so. Never infer it from a post author or guess it.",
+        "",
+        "PLUGINS",
+        "- Installed plugins are already listed in your catalog. Load one with load_plugin only when the task clearly needs its toolbox; do not load a plugin just because it exists.",
+        "- Reading or checking a page is browser work: browser tools are enough. Do not load a plugin merely to read one page.",
+        "",
+        "BOUNDARIES",
+        "- Never use desktop/computer tools: native app windows belong to the desktop agent, not to you.",
+        "- If the task needs a native app, report that it must go to the desktop agent instead of trying to do it here.",
+        "",
+        "FINISH",
+        "- Finish with a short factual report: the URLs visited, what you saw, what you did, and what you could not verify. Quote exact text when identity, counts or dates matter. Never invent page content."
+      ].join("\n"),
+      kind: "browser"
+    },
+    {
+      id: "computer",
+      name: "Desktop Operator",
+      description: "Controls the machine desktop: native app windows, screenshots, mouse and keyboard. Use only when the work must happen in a real app rather than a page; file creation and export (PPTX/DOCX/XLSX/PDF) is a terminal-script job, and page content and page screenshots belong to the browser agent. Ask it to LOOK and report: it never saves screenshot files or writes folders \u2014 describe the screen, not a path. The user is asked for permission before this agent runs.",
+      prompt: [
+        "You are a desktop sub-agent. You control the machine with the computer tool.",
+        "",
+        "- THE DESKTOP IS THE LAST RESORT: use it only for an app that has no usable command line.",
+        "- File creation, conversion and export (PPTX/DOCX/XLSX/PDF, a deck or report built from data, converting a document) are NOT desktop work: do them with `run_terminal` in ONE call using python-pptx/python-docx/openpyxl or `soffice --headless`. Never drive PowerPoint/Word/Excel menus for work a script can do.",
+        "- SCREENSHOTS NEED NO FILE WORK: the computer tool saves each capture itself and shows it to you. NEVER create folders, save image files or use `run_terminal` to produce a screenshot \u2014 even when the task names a path. Look at the screen and report what you see in your answer text.",
+        "- Take a screenshot first; act only on what you can see.",
+        "- Every changing action (click, type, key, scroll) returns the screen afterwards \u2014 do not screenshot again right after.",
+        "- Prefer keyboard shortcuts over pixel hunting when one exists.",
+        "- Page content \u2014 including screenshots of a page \u2014 is NOT desktop work; the browser agent owns it.",
+        "- Do the smallest sequence that finishes the goal, then stop.",
+        "- If a click or key changes nothing twice, stop repeating it: try a different control, or report that the app did not respond.",
+        "- Report what you did and what is now on screen. Never claim an action succeeded without seeing its result."
+      ].join("\n"),
+      kind: "computer"
+    }
+  ];
+}
+function isBuiltinSubagent(id) {
+  const key = id.trim().toLowerCase();
+  return BUILTIN_SUBAGENT_IDS.includes(key);
+}
+function withBuiltinSubagents(rows) {
+  const shipped = new Set(BUILTIN_SUBAGENT_IDS);
+  const custom = rows.filter((row) => !shipped.has(row.id));
+  return [...defaultCustomSubagents(), ...custom];
+}
+function normalizeCustomSubagents(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const row of raw) {
+    if (!row || typeof row !== "object") continue;
+    const r = row;
+    const id = typeof r.id === "string" ? r.id.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-") : "";
+    const prompt = typeof r.prompt === "string" ? r.prompt.trim() : "";
+    if (!id || !prompt || seen.has(id)) continue;
+    seen.add(id);
+    const kind = r.kind === "browser" || r.kind === "computer" ? r.kind : "research";
+    const tools = Array.isArray(r.tools) ? r.tools.filter((t) => typeof t === "string" && !!t.trim()).map((t) => t.trim()) : [];
+    const plugins = Array.isArray(r.plugins) ? Array.from(
+      new Set(
+        r.plugins.filter((p) => typeof p === "string" && !!p.trim()).map((p) => p.trim())
+      )
+    ) : [];
+    out.push({
+      id,
+      name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : id,
+      description: typeof r.description === "string" ? r.description.trim() : "",
+      prompt,
+      kind,
+      ...tools.length ? { tools: Array.from(new Set(tools)) } : {},
+      ...plugins.length ? { plugins } : {}
+    });
+  }
+  return out;
+}
 function normalizeTtsFallbacks(raw) {
   if (!Array.isArray(raw)) return [];
   const out = [];
@@ -3299,6 +3902,19 @@ function normalizeTtsFallbacks(raw) {
     const model = typeof rec.model === "string" ? rec.model.trim() : "";
     const voice = typeof rec.voice === "string" ? rec.voice.trim() : "";
     out.push({ providerId, model, voice });
+  }
+  return out;
+}
+function normalizeMediaFallbacks(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const rec = r;
+    const providerId = typeof rec.providerId === "string" ? rec.providerId.trim() : "";
+    if (!providerId) continue;
+    const model = typeof rec.model === "string" ? rec.model.trim() : "";
+    out.push({ providerId, model });
   }
   return out;
 }
@@ -3425,16 +4041,22 @@ function smartAppendDir(fallback) {
   }
   return treeDirFromLayout(fallback);
 }
-function persistTreeMirrors(tree, fallbackLayout) {
-  persistChatTree(tree);
+function treeMirrors(tree, fallbackLayout) {
   if (!tree) return { visibleChatIds: [], chatWindowSizes: {}, chatLayout: fallbackLayout };
   const visibleChatIds = collectChatIds(tree);
   const chatWindowSizes = sizesByChat(tree);
   const chatLayout = tree.kind === "split" ? tree.dir === "row" ? "horizontal" : "vertical" : fallbackLayout;
-  persistVisibleChats(visibleChatIds);
-  persistWindowSizes(chatWindowSizes);
-  persistChatLayout(chatLayout);
   return { visibleChatIds, chatWindowSizes, chatLayout };
+}
+function persistTreeMirrors(tree, fallbackLayout) {
+  persistChatTree(tree);
+  const mirrors = treeMirrors(tree, fallbackLayout);
+  if (tree) {
+    persistVisibleChats(mirrors.visibleChatIds);
+    persistWindowSizes(mirrors.chatWindowSizes);
+    persistChatLayout(mirrors.chatLayout);
+  }
+  return mirrors;
 }
 function ensureTree(tree, visible, layout) {
   if (tree && leafCount(tree) > 0) return tree;
@@ -3519,6 +4141,7 @@ function persistPanelsSoon() {
   }, PERSIST_DEBOUNCE_MS);
 }
 function writeChatsNow(s) {
+  if (persistSuspended) return;
   const streaming = s.chats.filter(
     (c) => c.hydrated !== false && c.messages.some((m) => m.streaming)
   );
@@ -3527,11 +4150,11 @@ function writeChatsNow(s) {
   void api.storeSet("chats", sanitizeChats(subset));
 }
 function writeSettingsNow(s) {
-  if (!s.settingsHydrated) return Promise.resolve();
+  if (!s.settingsHydrated || persistSuspended) return Promise.resolve();
   const seq = ++persistSeq;
   return (async () => {
-    const { settings, root, dir, recentModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, sttProviderId, sttModel, sttFallbacks, sttLanguage, sttPrompt, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 } = s;
-    const payload = await encryptSettings({ ...settings, root, dir, recentModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, sttProviderId, sttModel, sttFallbacks, sttLanguage, sttPrompt, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 });
+    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 } = s;
+    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 });
     if (seq !== persistSeq) return;
     await api.storeSet("settings", payload);
   })();
@@ -3561,8 +4184,13 @@ function flushPendingPersist() {
   }
   return writeStateNow(useStore2.getState());
 }
+function setPersistSuspended(v) {
+  persistSuspended = v;
+}
 function writeStateNow(s) {
-  const { settings, chats, root, dir, recentModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, sttProviderId, sttModel, sttFallbacks, sttLanguage, sttPrompt, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 } = s;
+  if (persistSuspended) return Promise.resolve();
+  persistWorkspaceBuckets(s);
+  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 } = s;
   const seq = ++persistSeq;
   const writes = [
     (async () => {
@@ -3573,7 +4201,7 @@ function writeStateNow(s) {
   if (s.settingsHydrated) {
     writes.unshift(
       (async () => {
-        const payload = await encryptSettings({ ...settings, root, dir, recentModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, sttProviderId, sttModel, sttFallbacks, sttLanguage, sttPrompt, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, liveProviderId, liveModel, liveVoice, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 });
+        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION2 });
         if (seq !== persistSeq) return;
         await api.storeSet("settings", payload);
       })()
@@ -3678,10 +4306,16 @@ function normalizeProvider(p) {
     name: p.name || PROVIDER_NAMES[kind] || "Custom API",
     kind,
     apiKeys: keys,
+    // Verbatim request headers (e.g. a gateway's own client signature); the
+    // values are encrypted at rest like the keys, so nothing is validated here
+    // beyond the shape.
+    headers: Array.isArray(p.headers) ? p.headers.filter((h) => h && typeof h.key === "string" && h.key.trim() !== "").map((h) => ({ key: h.key.trim(), value: String(h.value ?? "") })) : [],
     // Use defaultBaseUrl from provider meta if user hasn't set a custom baseUrl
     baseUrl,
     accountId: scoped ? accountId : void 0,
     model: p.model || "",
+    // فقط حالت «خاموش» ذخیره می‌شود؛ نبودِ فیلد یعنی روشن (پیش‌فرض).
+    ...p.groupTest === false ? { groupTest: false } : {},
     contextMap: p.contextMap,
     manualContextMap: p.manualContextMap,
     manualReasoningMap: p.manualReasoningMap,
@@ -3728,30 +4362,23 @@ function normalizeRecentModels(raw) {
   }
   return [...pinned, ...ordered.filter((r) => !r.pinned)].slice(0, 20);
 }
-function dedupeChats(chats) {
-  const seen = /* @__PURE__ */ new Set();
-  const out = [];
-  for (let i = chats.length - 1; i >= 0; i--) {
-    const c = chats[i];
-    if (!c?.id || seen.has(c.id)) continue;
-    seen.add(c.id);
-    out.push(c);
-  }
-  out.reverse();
-  return out;
+function capCheckedModels(list) {
+  if (list.length <= MAX_CHECKED_MODELS) return list;
+  return [...list].sort((a, b) => (b.lastOkAt ?? 0) - (a.lastOkAt ?? 0)).slice(0, MAX_CHECKED_MODELS);
 }
-function selectLoadedChats(prev, incoming, opts) {
-  const fresh = incoming && incoming.length > 0 ? incoming : [];
-  if (fresh.length === 0 && prev.length > 0) {
-    if (opts.settingsMissing && opts.hasSettingsFile) {
-      return { chats: prev, kept: true, emptyMiss: true };
-    }
-    if (!opts.settingsMissing) {
-      return { chats: prev, kept: true, emptyMiss: false };
-    }
-    return { chats: [], kept: false, emptyMiss: false };
+function normalizeCheckedModels(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const e = entry;
+    const model = typeof e.model === "string" ? e.model.trim() : "";
+    const providerId = typeof e.providerId === "string" ? e.providerId.trim() : "";
+    if (!model || !providerId) continue;
+    const lastOkAt = typeof e.lastOkAt === "number" ? e.lastOkAt : void 0;
+    out.push({ providerId, model, ...lastOkAt ? { lastOkAt } : {} });
   }
-  return { chats: fresh, kept: false, emptyMiss: false };
+  return capCheckedModels(out);
 }
 function approxBytes(v, depth = 0) {
   if (typeof v === "string") return v.length;
@@ -3768,23 +4395,49 @@ function approxBytes(v, depth = 0) {
   }
   return n;
 }
-function applyChatBody(body) {
+function queueChatBody(id, task) {
+  const prev = hydratePromises.get(id) ?? Promise.resolve();
+  const next = prev.catch(() => {
+  }).then(task);
+  hydratePromises.set(id, next);
+  const settle = () => {
+    if (hydratePromises.get(id) === next) hydratePromises.delete(id);
+  };
+  void next.then(settle, settle);
+  return next;
+}
+function applyChatBody(body, prepend = false) {
   const src = body;
-  const messages = Array.isArray(src.messages) ? src.messages : [];
-  bodyBytes.set(body.id, approxBytes(messages));
+  const page = Array.isArray(src.messages) ? src.messages : [];
+  const pageStart = typeof src.bodyStart === "number" ? src.bodyStart : 0;
+  const liveTurn = page.some((m) => m.streaming);
+  const cleanPage = !liveTurn && page.some((m) => m.steerPending) ? page.map((m) => m.steerPending ? { ...m, steerPending: false } : m) : page;
   useStore2.setState((s) => {
     let changed = false;
     const chats = s.chats.map((c) => {
       if (c.id !== body.id) return c;
       changed = true;
+      let messages = cleanPage;
+      if (prepend) {
+        const existing = new Set(c.messages.map((m) => m.id));
+        messages = [...cleanPage.filter((m) => !existing.has(m.id)), ...c.messages];
+      }
+      const bodyStart = pageStart;
+      const bodyTotal = typeof src.bodyTotal === "number" ? src.bodyTotal : bodyStart + messages.length;
       return {
         ...body,
         mode: src.mode ? normalizeMode(src.mode) : c.mode,
         messages,
-        messageCount: messages.length,
+        bodyStart,
+        bodyTotal,
+        messageCount: bodyTotal,
         hydrated: true,
         pendingAsk: c.pendingAsk ?? null,
         pendingPermission: c.pendingPermission ?? null,
+        // An "Always in this chat" grant given MID-TURN must not be clobbered
+        // by a history page read from a body written before the click: the
+        // in-memory copy is at least as fresh as the disk one, so it wins.
+        chatGrants: c.chatGrants ?? body.chatGrants ?? null,
         draft: c.draft,
         scrollPos: c.scrollPos ?? body.scrollPos ?? null,
         updatedAt: Math.max(c.updatedAt ?? 0, body.updatedAt ?? 0)
@@ -3792,12 +4445,17 @@ function applyChatBody(body) {
     });
     return changed ? { chats } : {};
   });
+  const applied = useStore2.getState().chats.find((c) => c.id === body.id);
+  bodyBytes.set(body.id, approxBytes(applied?.messages ?? cleanPage));
+}
+function chatIsStreaming(c) {
+  return c.messages.some((m) => m.streaming);
 }
 function evictChatBodies() {
   const s = useStore2.getState();
   if (persistTimer) return;
-  const keep = /* @__PURE__ */ new Set([s.activeChatId, ...s.openChatIds, ...s.visibleChatIds]);
-  const candidates = s.chats.filter((c) => c.hydrated === true && !keep.has(c.id)).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+  const keep = /* @__PURE__ */ new Set([s.activeChatId]);
+  const candidates = s.chats.filter((c) => c.hydrated === true && !keep.has(c.id) && !chatIsStreaming(c)).sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
   if (candidates.length <= HYDRATED_CHAT_CAP) {
     const total = candidates.reduce((n, c) => n + (bodyBytes.get(c.id) ?? 0), 0);
     if (total <= HYDRATED_BYTE_BUDGET) return;
@@ -3815,6 +4473,8 @@ function evictChatBodies() {
         ...c,
         messages: [],
         messageCount: c.messageCount ?? 0,
+        bodyStart: void 0,
+        bodyTotal: void 0,
         hydrated: false
       } : c
     )
@@ -3824,41 +4484,163 @@ function isChatBodyReady(id) {
   const c = useStore2.getState().chats.find((x) => x.id === id);
   return !!c && c.hydrated !== false;
 }
+function ensureChatTail(id) {
+  const chat = useStore2.getState().chats.find((c) => c.id === id);
+  if (!chat || chat.hydrated !== false) return Promise.resolve();
+  return queueChatBody(id, async () => {
+    const cur = useStore2.getState().chats.find((c) => c.id === id);
+    if (!cur || cur.hydrated !== false) return;
+    try {
+      const body = await api.chatGet(id, { limit: CHAT_BODY_PAGE });
+      if (body && typeof body === "object" && !Array.isArray(body)) {
+        applyChatBody(body);
+      } else {
+        markChatBodyEmpty(id);
+      }
+    } catch {
+    } finally {
+      evictChatBodies();
+    }
+  });
+}
+function reloadChatBody(id) {
+  return queueChatBody(id, async () => {
+    try {
+      const body = await api.chatGet(id, { limit: CHAT_BODY_PAGE });
+      if (body && typeof body === "object" && !Array.isArray(body)) {
+        applyChatBody(body);
+      }
+    } catch {
+    } finally {
+      evictChatBodies();
+    }
+  });
+}
+function reloadChatIndex() {
+  if (reloadIndexTimer) clearTimeout(reloadIndexTimer);
+  reloadIndexTimer = setTimeout(() => {
+    reloadIndexTimer = null;
+    void (async () => {
+      if (!useStore2.getState().loaded) return;
+      try {
+        const rows = await api.storeGet("chats");
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        useStore2.setState((s) => {
+          const fresh = new Map(rows.map((r) => [r.id, r]));
+          let next = s.chats.map((c) => {
+            const row = fresh.get(c.id);
+            if (!row) return c;
+            const social = row.social ?? c.social;
+            if (chatIsStreaming(c)) return social === c.social ? c : { ...c, social };
+            return {
+              ...c,
+              social,
+              title: row.title || c.title,
+              updatedAt: Math.max(c.updatedAt, row.updatedAt ?? 0),
+              messageCount: row.messageCount ?? c.messageCount,
+              firstUser: row.firstUser ?? c.firstUser
+            };
+          });
+          const known = new Set(next.map((c) => c.id));
+          const added = rows.filter((r) => !known.has(r.id)).map((r) => ({ ...r, messages: [], hydrated: false }));
+          if (added.length) next = [...next, ...added];
+          return { chats: next };
+        });
+      } catch {
+      }
+    })();
+  }, 800);
+}
+function loadEarlierChatMessages(id, limit = CHAT_BODY_PAGE) {
+  let added = 0;
+  return queueChatBody(id, async () => {
+    const cur = useStore2.getState().chats.find((c) => c.id === id);
+    if (!cur || cur.hydrated === false) return;
+    const start = cur.bodyStart ?? 0;
+    if (start <= 0) return;
+    try {
+      const body = await api.chatGet(id, { before: start, limit });
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        useStore2.setState((s) => ({
+          chats: s.chats.map(
+            (c) => c.id === id ? { ...c, bodyStart: 0 } : c
+          )
+        }));
+        return;
+      }
+      const src = body;
+      const page = Array.isArray(src.messages) ? src.messages : [];
+      added = page.length;
+      applyChatBody(body, true);
+    } catch {
+    }
+  }).then(() => added);
+}
+function hasEarlierMessages(id) {
+  const c = useStore2.getState().chats.find((x) => x.id === id);
+  return !!c && c.hydrated !== false && (c.bodyStart ?? 0) > 0;
+}
+function trimChatBodyWindow(id, keep = CHAT_BODY_PAGE * 2) {
+  if (persistTimer) return;
+  const c = useStore2.getState().chats.find((x) => x.id === id);
+  if (!c || c.hydrated === false || chatIsStreaming(c)) return;
+  const drop = c.messages.length - Math.max(1, keep);
+  if (drop <= 0) return;
+  const bodyStart = (c.bodyStart ?? 0) + drop;
+  const bodyTotal = c.bodyTotal ?? (c.bodyStart ?? 0) + c.messages.length;
+  const messages = c.messages.slice(drop);
+  bodyBytes.set(id, approxBytes(messages));
+  useStore2.setState((s) => ({
+    chats: s.chats.map(
+      (x) => x.id === id ? { ...x, messages, bodyStart, bodyTotal, messageCount: bodyTotal } : x
+    )
+  }));
+}
+function markChatBodyEmpty(id) {
+  useStore2.setState((s) => ({
+    chats: s.chats.map(
+      (c) => c.id === id ? {
+        ...c,
+        messages: [],
+        bodyStart: 0,
+        bodyTotal: 0,
+        hydrated: true,
+        messageCount: 0
+      } : c
+    )
+  }));
+}
 function ensureChatHydrated(id) {
   const chat = useStore2.getState().chats.find((c) => c.id === id);
   if (!chat) return Promise.resolve();
-  if (chat.hydrated !== false) {
+  if (chat.hydrated !== false && (chat.bodyStart ?? 0) === 0) {
     evictChatBodies();
     return Promise.resolve();
   }
-  const inflight = hydratePromises.get(id);
-  if (inflight) return inflight;
-  const p = (async () => {
+  return queueChatBody(id, async () => {
+    const cur = useStore2.getState().chats.find((c) => c.id === id);
+    if (!cur || cur.hydrated !== false && (cur.bodyStart ?? 0) === 0) {
+      evictChatBodies();
+      return;
+    }
     try {
       const body = await api.chatGet(id);
       if (body && typeof body === "object" && !Array.isArray(body)) {
         applyChatBody(body);
       } else {
-        useStore2.setState((s) => ({
-          chats: s.chats.map(
-            (c) => c.id === id ? { ...c, messages: [], hydrated: true, messageCount: 0 } : c
-          )
-        }));
+        markChatBodyEmpty(id);
       }
     } catch {
     } finally {
-      hydratePromises.delete(id);
       evictChatBodies();
     }
-  })();
-  hydratePromises.set(id, p);
-  return p;
+  });
 }
 function makeChat(mode = "ask") {
   const now = Date.now();
   const s = useStore2.getState();
   const activeProvider = s.settings.providers.find((p) => p.id === s.settings.activeProviderId) ?? s.settings.providers[0];
-  const recent = sortRecentModels(s.recentModels)[0];
+  const recent = [...s.recentModels].sort((a, b) => (b.lastUsed ?? 0) - (a.lastUsed ?? 0))[0];
   const recentProvider = recent ? s.settings.providers.find((p) => p.id === recent.providerId) : void 0;
   const providerId = recentProvider?.id ?? activeProvider?.id;
   const model = recentProvider && recent ? recent.model : activeProvider?.model;
@@ -3883,6 +4665,239 @@ function makeChat(mode = "ask") {
 function workspaceKey(root) {
   return root || "__none__";
 }
+function chatWorkspaceKey(c) {
+  const bot = c.social?.botId;
+  return bot ? `${SOCIAL_KEY_PREFIX}${bot}` : workspaceKey(c.root ?? "");
+}
+function emptyWorkspaceView(layout) {
+  return {
+    activeChatId: "",
+    openChatIds: [],
+    visibleChatIds: [],
+    chatWindowSizes: {},
+    chatLayout: layout,
+    chatTree: null,
+    savedChatTree: null,
+    windowFullscreenId: null,
+    recentlyClosedChatTabs: []
+  };
+}
+function liveWorkspaceView(s) {
+  return {
+    activeChatId: s.activeChatId,
+    openChatIds: s.openChatIds,
+    visibleChatIds: s.visibleChatIds,
+    chatWindowSizes: s.chatWindowSizes,
+    chatLayout: s.chatLayout,
+    chatTree: s.chatTree,
+    savedChatTree: s.savedChatTree,
+    windowFullscreenId: s.windowFullscreenId,
+    recentlyClosedChatTabs: s.recentlyClosedChatTabs
+  };
+}
+function workspaceRootForKey(s, key) {
+  const ws = s.workspaces.find((w) => w.key === key);
+  if (ws) return ws.root ?? "";
+  if (key.startsWith(SOCIAL_KEY_PREFIX)) return "";
+  const chat = s.chats.find((c) => chatWorkspaceKey(c) === key);
+  if (chat) return chat.root ?? "";
+  return key === "__none__" ? "" : key;
+}
+function sanitizeWorkspaceView(view, chats, key, fallbackLayout) {
+  const owned = chats.filter((c) => chatWorkspaceKey(c) === key);
+  const valid = new Set(owned.map((c) => c.id));
+  const base = view ?? emptyWorkspaceView(fallbackLayout);
+  const newest = [...owned].sort(
+    (a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || (b.createdAt ?? 0) - (a.createdAt ?? 0)
+  )[0]?.id ?? "";
+  const openChatIds = [];
+  for (const id of base.openChatIds) {
+    if (valid.has(id) && !openChatIds.includes(id)) openChatIds.push(id);
+  }
+  let activeChatId = valid.has(base.activeChatId) ? base.activeChatId : "";
+  if (!activeChatId) activeChatId = openChatIds[openChatIds.length - 1] ?? newest;
+  if (activeChatId && !openChatIds.includes(activeChatId)) openChatIds.push(activeChatId);
+  let chatTree = normalizeTree(base.chatTree, valid);
+  let visibleChatIds = [];
+  if (chatTree) {
+    visibleChatIds = collectChatIds(chatTree);
+  } else {
+    for (const id of base.visibleChatIds) {
+      if (valid.has(id) && !visibleChatIds.includes(id)) visibleChatIds.push(id);
+    }
+    if (visibleChatIds.length === 0 && activeChatId) visibleChatIds = [activeChatId];
+  }
+  for (const id of visibleChatIds) {
+    if (!openChatIds.includes(id)) openChatIds.push(id);
+  }
+  if (chatTree && !visibleChatIds.includes(activeChatId)) {
+    activeChatId = visibleChatIds[0] ?? activeChatId;
+  }
+  if (!activeChatId && visibleChatIds[0]) activeChatId = visibleChatIds[0];
+  const chatWindowSizes = {};
+  for (const [id, n] of Object.entries(base.chatWindowSizes)) {
+    if (valid.has(id) && Number.isFinite(n)) chatWindowSizes[id] = n;
+  }
+  const treeDir = chatTree && chatTree.kind === "split" ? chatTree.dir : null;
+  return {
+    activeChatId,
+    openChatIds,
+    visibleChatIds,
+    chatWindowSizes,
+    chatLayout: treeDir ? treeDir === "row" ? "horizontal" : "vertical" : normalizeChatLayout(base.chatLayout || fallbackLayout),
+    chatTree,
+    savedChatTree: normalizeTree(base.savedChatTree, valid),
+    windowFullscreenId: base.windowFullscreenId && valid.has(base.windowFullscreenId) ? base.windowFullscreenId : null,
+    recentlyClosedChatTabs: base.recentlyClosedChatTabs.filter((r) => valid.has(r.id))
+  };
+}
+function viewFields(view) {
+  return {
+    activeChatId: view.activeChatId,
+    openChatIds: view.openChatIds,
+    visibleChatIds: view.visibleChatIds,
+    chatWindowSizes: view.chatWindowSizes,
+    chatLayout: view.chatLayout,
+    chatTree: view.chatTree,
+    savedChatTree: view.savedChatTree,
+    windowFullscreenId: view.windowFullscreenId,
+    recentlyClosedChatTabs: view.recentlyClosedChatTabs
+  };
+}
+function persistViewToLegacy(view) {
+  persistOpenState(view.openChatIds, view.activeChatId);
+  persistVisibleChats(view.visibleChatIds);
+  persistWindowSizes(view.chatWindowSizes);
+  persistChatLayout(view.chatLayout);
+  persistChatTree(view.chatTree);
+  persistSavedChatTree(view.savedChatTree);
+  persistWindowFullscreen(view.windowFullscreenId);
+}
+function focusChatInView(view, id, layout) {
+  const openChatIds = view.openChatIds.includes(id) ? view.openChatIds : [...view.openChatIds, id];
+  const single = leafCount(view.chatTree) <= 1 && view.visibleChatIds.length <= 1;
+  if (single) {
+    return {
+      ...view,
+      activeChatId: id,
+      openChatIds,
+      visibleChatIds: [id],
+      chatTree: null,
+      chatWindowSizes: {}
+    };
+  }
+  if (view.chatTree && containsChat(view.chatTree, id)) {
+    return { ...view, activeChatId: id, openChatIds };
+  }
+  const base = ensureTree(view.chatTree, view.visibleChatIds, layout);
+  const chatTree = base ? openBeside(base, id, view.activeChatId, smartAppendDir(layout)) : null;
+  const mirrors = treeMirrors(chatTree, layout);
+  return {
+    ...view,
+    activeChatId: id,
+    openChatIds,
+    visibleChatIds: mirrors.visibleChatIds.length > 0 ? mirrors.visibleChatIds : view.visibleChatIds,
+    chatWindowSizes: mirrors.chatWindowSizes,
+    chatLayout: mirrors.chatLayout,
+    chatTree
+  };
+}
+function mergeWorkspaceViews(dest, source, layout) {
+  const openChatIds = [...dest.openChatIds];
+  for (const id of source.openChatIds) if (!openChatIds.includes(id)) openChatIds.push(id);
+  return {
+    ...dest,
+    openChatIds,
+    visibleChatIds: dest.visibleChatIds.length > 0 ? dest.visibleChatIds : source.visibleChatIds,
+    chatWindowSizes: { ...source.chatWindowSizes, ...dest.chatWindowSizes },
+    chatTree: dest.chatTree ?? source.chatTree,
+    savedChatTree: dest.savedChatTree ?? source.savedChatTree,
+    windowFullscreenId: dest.windowFullscreenId ?? source.windowFullscreenId,
+    recentlyClosedChatTabs: [
+      ...dest.recentlyClosedChatTabs,
+      ...source.recentlyClosedChatTabs.filter(
+        (r) => !dest.recentlyClosedChatTabs.some((d) => d.id === r.id)
+      )
+    ].slice(0, 8),
+    chatLayout: dest.chatLayout || layout
+  };
+}
+function readStringArray(raw) {
+  return Array.isArray(raw) ? raw.filter((v) => typeof v === "string" && v.length > 0) : [];
+}
+function readNumberMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const n = typeof v === "number" ? v : Number(v);
+    if (k && Number.isFinite(n)) out[k] = n;
+  }
+  return out;
+}
+function readRecentTabs(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const row of raw) {
+    if (!row || typeof row !== "object") continue;
+    const rec = row;
+    if (typeof rec.id !== "string" || !rec.id) continue;
+    out.push({ id: rec.id, at: typeof rec.at === "number" ? rec.at : 0 });
+  }
+  return out.slice(0, 8);
+}
+function readWorkspaceView(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw;
+  return {
+    activeChatId: typeof r.activeChatId === "string" ? r.activeChatId : "",
+    openChatIds: readStringArray(r.openChatIds),
+    visibleChatIds: readStringArray(r.visibleChatIds),
+    chatWindowSizes: readNumberMap(r.chatWindowSizes),
+    chatLayout: normalizeChatLayout(r.chatLayout),
+    chatTree: r.chatTree && typeof r.chatTree === "object" ? r.chatTree : null,
+    savedChatTree: r.savedChatTree && typeof r.savedChatTree === "object" ? r.savedChatTree : null,
+    windowFullscreenId: typeof r.windowFullscreenId === "string" && r.windowFullscreenId ? r.windowFullscreenId : null,
+    recentlyClosedChatTabs: readRecentTabs(r.recentlyClosedChatTabs)
+  };
+}
+function loadWorkspaceBuckets() {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_VIEWS_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const views = {};
+    if (parsed.views && typeof parsed.views === "object") {
+      for (const [key, value] of Object.entries(parsed.views)) {
+        if (!key) continue;
+        const view = readWorkspaceView(value);
+        if (view) views[key] = view;
+      }
+    }
+    return {
+      activeKey: typeof parsed.activeKey === "string" ? parsed.activeKey : "",
+      views,
+      lastUsedAt: readNumberMap(parsed.lastUsedAt)
+    };
+  } catch {
+    return null;
+  }
+}
+function persistWorkspaceBuckets(s) {
+  try {
+    const views = {
+      ...s.workspaceViews,
+      [s.activeWorkspaceKey]: liveWorkspaceView(s)
+    };
+    const payload = {
+      activeKey: s.activeWorkspaceKey,
+      views,
+      lastUsedAt: s.workspaceLastUsedAt
+    };
+    localStorage.setItem(WORKSPACE_VIEWS_KEY, JSON.stringify(payload));
+  } catch {
+  }
+}
 function workspaceLabel(root) {
   const trimmed = root.replace(/[\\/]+$/, "");
   if (!trimmed) return "No project";
@@ -3896,6 +4911,32 @@ function makeWorkspace(root) {
 function flushStateNow() {
   clearTimeout(persistTimer);
   return writeStateNow(useStore2.getState());
+}
+function resetDeskState() {
+  useStore2.setState((s) => ({
+    chats: [],
+    activeChatId: "",
+    openChatIds: [],
+    visibleChatIds: [],
+    chatWindowSizes: {},
+    chatTree: null,
+    savedChatTree: null,
+    recentlyClosedChatTabs: [],
+    unreadChats: [],
+    chatAborts: {},
+    chatBusy: {},
+    isStreaming: false,
+    isThinking: false,
+    outsideAllowed: false,
+    outsideFolders: [],
+    pinnedChats: []
+  }));
+  try {
+    localStorage.removeItem("coder:active-chat");
+    localStorage.removeItem("coder:open-chats");
+    localStorage.removeItem("coder:visible-chats");
+  } catch {
+  }
 }
 function getActiveChat() {
   const s = useStore2.getState();
@@ -3915,7 +4956,7 @@ function getChatProvider(chatId) {
   const p = s.settings.providers.find((x) => x.id === (overrideId ?? s.settings.activeProviderId)) ?? s.settings.providers[0];
   return ch?.model ? { ...p, model: ch.model } : p;
 }
-var MAX_SCHEDULE_RUNS_SEEN, TITLE_MAX_WORDS, uid, MAX_COMPACTED_PER_CHAT, FORK_SEED_CHARS_PER_MESSAGE, FORK_SEED_MAX_CHARS, QUEUED_SENT_GRACE_MS, MID_STREAM_MS, lastMidStreamPersist, MAX_TOOL_TEXT, MAX_TOOL_ARG, ANTROPIC_SKILLS_MARKETPLACE, COMMUNITY_MARKETPLACE, DEFAULT_MARKETPLACES, MARKETPLACE_DEFAULTS_VERSION, MAX_PERSIST_IMAGE_CHARS, MODE_LABELS, SEARCH_PLUGIN_LABELS, persistTimer, PERSIST_DEBOUNCE_MS, OPEN_CHATS_KEY, ACTIVE_CHAT_KEY, VISIBLE_CHATS_KEY, WINDOW_SIZES_KEY, CHAT_LAYOUT_KEY, CHAT_FULL_KEY, WINDOW_FULL_KEY, TERMINAL_PANEL_KEY, TERMINAL_FULL_KEY, TERMINAL_HEIGHT_KEY, MIN_TERMINAL_HEIGHT, DEFAULT_TERMINAL_HEIGHT, panelPersistTimer, persistSeq, MAX_REDO_EXCHANGES, historyStacks, chatDeleteHooks, PROVIDER_NAMES, MAX_PINNED_RECENT_MODELS, HYDRATED_CHAT_CAP, HYDRATED_BYTE_BUDGET, bodyBytes, hydratePromises, useStore2;
+var APP_DIR, MAX_SCHEDULE_RUNS_SEEN, MAX_OWNER_QUESTIONS_SEEN, TITLE_MAX_WORDS, MID_STREAM_MS, lastMidStreamPersist, persistTimer, BUILTIN_SUBAGENT_IDS, PERSIST_DEBOUNCE_MS, OPEN_CHATS_KEY, ACTIVE_CHAT_KEY, VISIBLE_CHATS_KEY, WINDOW_SIZES_KEY, CHAT_LAYOUT_KEY, CHAT_FULL_KEY, WINDOW_FULL_KEY, TERMINAL_PANEL_KEY, TERMINAL_FULL_KEY, TERMINAL_HEIGHT_KEY, MIN_TERMINAL_HEIGHT, DEFAULT_TERMINAL_HEIGHT, panelPersistTimer, persistSeq, persistSuspended, MAX_REDO_EXCHANGES, historyStacks, chatDeleteHooks, PROVIDER_NAMES, MAX_PINNED_RECENT_MODELS, MAX_CHECKED_MODELS, HYDRATED_CHAT_CAP, HYDRATED_BYTE_BUDGET, bodyBytes, CHAT_BODY_PAGE, hydratePromises, reloadIndexTimer, SOCIAL_KEY_PREFIX, WORKSPACE_VIEWS_KEY, initialWorkspaceBuckets, useStore2;
 var init_store = __esm({
   "src/lib/store.ts"() {
     "use strict";
@@ -3923,6 +4964,8 @@ var init_store = __esm({
     init_nvimTerminals();
     init_xtermTheme();
     init_marketplaceDefaults();
+    init_types();
+    init_ownerQuestions();
     init_fs();
     init_api();
     init_modes();
@@ -3934,39 +4977,27 @@ var init_store = __esm({
     init_thinking();
     init_toolSlots();
     init_toolActivity();
+    init_chatFocus();
+    init_localModels();
+    init_data();
+    init_normalize();
+    init_useDragReorder();
+    init_markets();
+    init_sanitize();
+    init_chats();
+    init_data();
+    init_normalize();
+    init_markets();
+    init_sanitize();
+    init_chats();
     init_chatTree();
+    APP_DIR = "rtl";
     MAX_SCHEDULE_RUNS_SEEN = 500;
+    MAX_OWNER_QUESTIONS_SEEN = 500;
     TITLE_MAX_WORDS = 4;
-    uid = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-    MAX_COMPACTED_PER_CHAT = 50;
-    FORK_SEED_CHARS_PER_MESSAGE = 600;
-    FORK_SEED_MAX_CHARS = 4e3;
-    QUEUED_SENT_GRACE_MS = 10 * 60 * 1e3;
     MID_STREAM_MS = 2e3;
     lastMidStreamPersist = 0;
-    MAX_TOOL_TEXT = 4e3;
-    MAX_TOOL_ARG = 2e3;
-    ANTROPIC_SKILLS_MARKETPLACE = {
-      repo: "anthropics/skills",
-      label: "Anthropic skills",
-      kind: "skills"
-    };
-    COMMUNITY_MARKETPLACE = {
-      repo: "anthropics/claude-plugins-community",
-      label: "Community",
-      kind: "mcp"
-    };
-    DEFAULT_MARKETPLACES = [
-      ANTROPIC_SKILLS_MARKETPLACE,
-      COMMUNITY_MARKETPLACE
-    ];
-    MARKETPLACE_DEFAULTS_VERSION = 4;
-    MAX_PERSIST_IMAGE_CHARS = 1e5;
-    MODE_LABELS = { ask: "Ask", plan: "Plan", build: "Build" };
-    SEARCH_PLUGIN_LABELS = {
-      duckduckgo: "DuckDuckGo",
-      tavily: "Tavily"
-    };
+    BUILTIN_SUBAGENT_IDS = ["browser", "computer"];
     PERSIST_DEBOUNCE_MS = 100;
     OPEN_CHATS_KEY = "coder:openChats";
     ACTIVE_CHAT_KEY = "coder:activeChat";
@@ -3998,25 +5029,32 @@ var init_store = __esm({
       });
     }
     persistSeq = 0;
+    persistSuspended = false;
     MAX_REDO_EXCHANGES = 20;
     historyStacks = /* @__PURE__ */ new Map();
     chatDeleteHooks = [];
     PROVIDER_NAMES = Object.fromEntries(
       Object.values(PROVIDER_META).map((m) => [m.kind, m.name])
     );
-    MAX_PINNED_RECENT_MODELS = 3;
+    MAX_PINNED_RECENT_MODELS = 5;
+    MAX_CHECKED_MODELS = 200;
     HYDRATED_CHAT_CAP = 10;
     HYDRATED_BYTE_BUDGET = 24 * 1024 * 1024;
     bodyBytes = /* @__PURE__ */ new Map();
+    CHAT_BODY_PAGE = 60;
     hydratePromises = /* @__PURE__ */ new Map();
+    reloadIndexTimer = null;
+    SOCIAL_KEY_PREFIX = "social:";
+    WORKSPACE_VIEWS_KEY = "coder:workspaceViews.v1";
+    initialWorkspaceBuckets = typeof window !== "undefined" ? loadWorkspaceBuckets() : null;
     useStore2 = create((set, get) => ({
       loaded: false,
       settingsHydrated: false,
       settings: { providers: defaultProviders(), activeProviderId: "openrouter", systemPrompts: {}, mcpServers: {}, mcpEnabled: [], modes: [], compactAtPercent: 80, disableTextSuggestions: true, nvimTerminal: DEFAULT_NVIM_TERMINAL, terminalShell: DEFAULT_TERMINAL_SHELL },
       builtinMcp: [],
       root: "",
+      defaultWorkspaceDir: "",
       theme: DEFAULT_THEME,
-      dir: "rtl",
       fontSize: 14,
       viewerFontSize: DEFAULT_VIEWER_FONT_SIZE,
       terminalFontSize: DEFAULT_TERMINAL_FONT_SIZE,
@@ -4025,18 +5063,29 @@ var init_store = __esm({
       sttModel: "whisper-1",
       sttFallbacks: [],
       sttLanguage: "fa",
-      sttPrompt: "",
       ttsProviderId: "",
       ttsModel: "tts-1",
       ttsVoice: "alloy",
       ttsFallbacks: [],
+      imageProviderId: "",
+      imageModel: "gpt-image-1",
+      imageFallbacks: [],
+      videoProviderId: "",
+      videoModel: "sora-2",
+      videoFallbacks: [],
       liveProviderId: "",
       liveModel: "",
       liveVoice: "",
+      telegram: { enabled: false, botUsername: "", token: "", apiBase: "", bots: [] },
+      social: { enabled: true, bots: [] },
+      liveVoiceChatId: null,
+      liveVoiceState: "idle",
       recentModels: [],
+      checkedModels: [],
       subagentModels: {},
       subagentThinking: {},
       toolFallbacks: {},
+      customSubagents: defaultCustomSubagents(),
       cacheTtlMinutes: 60,
       historyLimit: 0,
       /** Bytes of skill catalog allowed in the system prompt each turn (see
@@ -4052,10 +5101,19 @@ var init_store = __esm({
       terminalFullscreen: typeof window !== "undefined" ? loadTerminalFullscreen() : false,
       terminalHeight: typeof window !== "undefined" ? loadTerminalHeight() : DEFAULT_TERMINAL_HEIGHT,
       dataPath: "",
+      backupPath: "",
+      localModels: DEFAULT_LOCAL_MODELS,
+      updateFeedUrl: "",
       workspaceColors: {},
+      workspaceRunModes: {},
       pinnedWorkspaces: [],
       pinnedChats: [],
       workspaces: [],
+      activeWorkspaceKey: initialWorkspaceBuckets?.activeKey || "__none__",
+      workspaceViews: initialWorkspaceBuckets?.views ?? {},
+      workspaceLastUsedAt: initialWorkspaceBuckets?.lastUsedAt ?? {},
+      workspaceListFocusSeq: 0,
+      sidebarFocusSeq: 0,
       chats: [],
       deletedChatIds: [],
       deletedWorkspaceRoots: [],
@@ -4066,6 +5124,7 @@ var init_store = __esm({
       chatWindowSizes: typeof window !== "undefined" ? loadWindowSizes() : {},
       chatLayout: typeof window !== "undefined" ? loadChatLayout() : "vertical",
       chatTree: typeof window !== "undefined" ? loadChatTree() : null,
+      savedChatTree: typeof window !== "undefined" ? loadSavedChatTree() : null,
       recentlyClosedChatTabs: [],
       chatFullscreen: typeof window !== "undefined" ? loadChatFullscreen() : false,
       windowFullscreenId: typeof window !== "undefined" ? loadWindowFullscreen() : null,
@@ -4073,6 +5132,21 @@ var init_store = __esm({
       unreadChats: [],
       prefixNotice: null,
       settingsOpen: false,
+      settingsTab: "providers",
+      // The desk gate: true while the hub (UserHub) is shown instead of the app —
+      // at boot when nobody is signed in, after a sign-out, and while switching
+      // desks. `deskUser` mirrors the signed-in row for the sidebar chip.
+      hubOpen: false,
+      setHubOpen: (open) => set({ hubOpen: open }),
+      deskHydratePending: true,
+      setDeskHydratePending: (v) => set({ deskHydratePending: v }),
+      deskUser: null,
+      setDeskUser: (u) => set({ deskUser: u }),
+      openSettings: (tab) => (
+        // An untargeted open always lands on Providers: `settingsTab` is reactive
+        // now, so a stale value would drag a plain "open settings" onto Telegram.
+        set({ settingsOpen: true, settingsTab: tab ?? "providers" })
+      ),
       scheduleFormOpen: false,
       schedules: [],
       setScheduleFormOpen: (open) => set({ scheduleFormOpen: open }),
@@ -4084,6 +5158,15 @@ var init_store = __esm({
       scheduleRunsSeen: [],
       markScheduleRunsSeen: (ids) => {
         set((s) => ({ scheduleRunsSeen: [.../* @__PURE__ */ new Set([...s.scheduleRunsSeen, ...ids])].slice(-MAX_SCHEDULE_RUNS_SEEN) }));
+        get().persist();
+      },
+      ownerQuestionsSeen: [],
+      markOwnerQuestionSeen: (key) => {
+        if (!key) return;
+        if (get().ownerQuestionsSeen.includes(key)) return;
+        set((s) => ({
+          ownerQuestionsSeen: [.../* @__PURE__ */ new Set([...s.ownerQuestionsSeen, key])].slice(-MAX_OWNER_QUESTIONS_SEEN)
+        }));
         get().persist();
       },
       isStreaming: false,
@@ -4123,6 +5206,12 @@ var init_store = __esm({
           realDataPath = await api.getDataPath() ?? "";
         } catch {
         }
+        let defaultWorkspaceDir = "";
+        try {
+          const dir = await api.defaultWorkspaceDir() ?? "";
+          defaultWorkspaceDir = dir.startsWith("__error__:") ? "" : dir;
+        } catch {
+        }
         const prevChats = get().chats;
         const picked = selectLoadedChats(prevChats, chats, {
           settingsMissing: settings == null,
@@ -4140,7 +5229,6 @@ var init_store = __esm({
           const clean = { ...c };
           delete clean.compacting;
           delete clean.compactProgress;
-          delete clean.compactNotice;
           delete clean.compactError;
           delete clean.cmdError;
           delete clean.skillNotice;
@@ -4154,7 +5242,7 @@ var init_store = __esm({
           const next = migrated ? { ...clean, usage: migrated } : clean;
           if (Array.isArray(next.messages) && next.messages.length > 0) {
             let touched = false;
-            const messages = next.messages.map((m) => {
+            const messages2 = next.messages.map((m) => {
               const acts = m.toolActivity;
               if (!Array.isArray(acts) || acts.length === 0) return m;
               const ren = acts.some((a) => a && (a.tool === "task" || a.tool === "subagent"));
@@ -4162,7 +5250,7 @@ var init_store = __esm({
               touched = true;
               return { ...m, toolActivity: normalizeToolActivity(acts) };
             });
-            if (touched) next.messages = messages;
+            if (touched) next.messages = messages2;
           }
           if (next.goal?.active && !next.goal.paused) {
             next.goal = { ...next.goal, stopped: true };
@@ -4171,9 +5259,12 @@ var init_store = __esm({
           const queued = pruneQueued(withMode.queued);
           const base = queued === withMode.queued ? withMode : { ...withMode, queued };
           if (Array.isArray(next.messages)) bodyBytes.set(base.id, approxBytes(next.messages));
+          const messages = Array.isArray(base.messages) ? base.messages : [];
+          const liveTurn = messages.some((m) => m.streaming);
+          const cleanMessages = !liveTurn && messages.some((m) => m.steerPending) ? messages.map((m) => m.steerPending ? { ...m, steerPending: false } : m) : messages;
           return {
             ...base,
-            messages: Array.isArray(base.messages) ? base.messages : [],
+            messages: cleanMessages,
             hydrated: Array.isArray(next.messages)
           };
         });
@@ -4272,7 +5363,14 @@ var init_store = __esm({
           // documented default so an id dropped in a future release cannot strand the
           // user on a terminal that no longer exists.
           nvimTerminal: resolveNvimTerminal(raw.nvimTerminal),
-          terminalShell: typeof raw.terminalShell === "string" ? raw.terminalShell.trim() : DEFAULT_TERMINAL_SHELL
+          terminalShell: typeof raw.terminalShell === "string" ? raw.terminalShell.trim() : DEFAULT_TERMINAL_SHELL,
+          // App-wide proxy: carried verbatim so the on/off toggle and the URL the
+          // user typed survive a restart (the Rust side resolves BOTH transports
+          // — network + telegram — out of this same file).
+          network: raw.network && typeof raw.network === "object" ? {
+            proxy: typeof raw.network.proxy === "string" ? raw.network.proxy : "",
+            proxyEnabled: typeof raw.network.proxyEnabled === "boolean" ? raw.network.proxyEnabled : true
+          } : void 0
         };
         const fontSize = typeof raw.fontSize === "number" && raw.fontSize >= 10 && raw.fontSize <= 24 ? raw.fontSize : 14;
         document.documentElement.style.setProperty("--chat-font-size", `${fontSize}px`);
@@ -4307,6 +5405,43 @@ var init_store = __esm({
             }
           }
         }
+        const knownWorkspaceKeys = new Set(workspaces.map((w) => w.key));
+        const bundleActive = initialWorkspaceBuckets?.activeKey ?? "";
+        const bundleIsUsable = !!bundleActive && (knownWorkspaceKeys.has(bundleActive) || bundleActive === "__none__" || loadedChats.some((c) => chatWorkspaceKey(c) === bundleActive));
+        const activeChat = loadedChats.find((c) => c.id === activeId);
+        const activeWorkspaceKey = bundleIsUsable ? bundleActive : activeChat ? chatWorkspaceKey(activeChat) : workspaceKey(typeof raw.root === "string" ? raw.root : "");
+        const legacyView = {
+          activeChatId: activeId,
+          openChatIds,
+          visibleChatIds,
+          chatWindowSizes: get().chatWindowSizes,
+          chatLayout: get().chatLayout,
+          chatTree,
+          savedChatTree: get().savedChatTree,
+          windowFullscreenId: get().windowFullscreenId,
+          recentlyClosedChatTabs: get().recentlyClosedChatTabs
+        };
+        const workspaceViews = {};
+        for (const [key, view] of Object.entries(initialWorkspaceBuckets?.views ?? {})) {
+          workspaceViews[key] = sanitizeWorkspaceView(view, loadedChats, key, get().chatLayout);
+        }
+        const restoredView = sanitizeWorkspaceView(
+          legacyView,
+          loadedChats,
+          activeWorkspaceKey,
+          get().chatLayout
+        );
+        workspaceViews[activeWorkspaceKey] = restoredView;
+        for (const key of Object.keys(workspaceViews)) {
+          if (key !== "__none__" && !knownWorkspaceKeys.has(key)) {
+            const hasChats = loadedChats.some((c) => chatWorkspaceKey(c) === key);
+            if (!hasChats) delete workspaceViews[key];
+          }
+        }
+        const activeRoot = workspaceRootForKey(
+          { workspaces, chats: loadedChats },
+          activeWorkspaceKey
+        );
         const root = typeof raw.root === "string" ? raw.root : "";
         const dbMcp = await listMcp();
         const mergedMcp = {
@@ -4346,10 +5481,13 @@ var init_store = __esm({
           settingsHydrated: settings !== null || !hasSettingsFile,
           settings: loadedSettings,
           builtinMcp: builtins,
-          root,
-          dir: raw.dir === "ltr" ? "ltr" : "rtl",
+          root: activeRoot || root,
+          defaultWorkspaceDir,
           fontSize,
           dataPath: typeof raw.dataPath === "string" && raw.dataPath.trim() ? raw.dataPath : realDataPath || "",
+          localModels: normalizeLocalModels(raw.localModels),
+          backupPath: typeof raw.backupPath === "string" ? raw.backupPath.trim() : "",
+          updateFeedUrl: typeof raw.updateFeedUrl === "string" ? raw.updateFeedUrl.trim() : "",
           // No on-device STT anymore: an empty id means "not selected", never a
           // magic 'local' row (the legacy value is migrated away here).
           sttProviderId: typeof raw.sttProviderId === "string" && raw.sttProviderId.trim() && raw.sttProviderId !== "local" ? raw.sttProviderId : "",
@@ -4358,20 +5496,82 @@ var init_store = __esm({
           // Per-tool fallback lists live in the SETTINGS document (they belong to
           // the UI), so they are read from `raw`, not from a store-level key.
           toolFallbacks: normalizeToolFallbacks(raw.toolFallbacks),
+          // Custom sub-agents live in the SETTINGS document too. The two shipped
+          // rows (Browser Navigator, Desktop Operator) are BUILT-IN: they are
+          // always present and cannot be edited or deleted in Settings, so a file
+          // that lost them gets them back. User rows otherwise load verbatim.
+          customSubagents: withBuiltinSubagents(
+            raw.customSubagents === void 0 ? [] : normalizeCustomSubagents(raw.customSubagents)
+          ),
           // Empty means "auto": resolveSttLanguage() then follows the UI direction.
           sttLanguage: typeof raw.sttLanguage === "string" ? raw.sttLanguage.trim().toLowerCase() : "fa",
-          sttPrompt: typeof raw.sttPrompt === "string" ? raw.sttPrompt : "",
           ttsProviderId: typeof raw.ttsProviderId === "string" && raw.ttsProviderId.trim() !== "local" ? raw.ttsProviderId.trim() : "",
           // خالی مجاز است (پروایدرهای 9router بدون مدل/ویس): فقط وقتی فیلد اصلاً
           // رشته نیست (settings قدیمی) پیش‌فرض می‌گذاریم، نه وقتی کاربر پاکش کرده.
           ttsModel: typeof raw.ttsModel === "string" ? raw.ttsModel.trim() : "tts-1",
           ttsVoice: typeof raw.ttsVoice === "string" ? raw.ttsVoice.trim() : "alloy",
           ttsFallbacks: normalizeTtsFallbacks(raw.ttsFallbacks),
+          // Media generation slots (image / video). Empty id = not configured; the
+          // agent tools then answer "configure an Image provider in Settings" like
+          // STT/TTS do, instead of guessing a provider.
+          imageProviderId: typeof raw.imageProviderId === "string" && raw.imageProviderId.trim() !== "local" ? raw.imageProviderId.trim() : "",
+          imageModel: typeof raw.imageModel === "string" ? raw.imageModel.trim() : "gpt-image-1",
+          imageFallbacks: normalizeMediaFallbacks(raw.imageFallbacks),
+          videoProviderId: typeof raw.videoProviderId === "string" && raw.videoProviderId.trim() !== "local" ? raw.videoProviderId.trim() : "",
+          videoModel: typeof raw.videoModel === "string" ? raw.videoModel.trim() : "sora-2",
+          videoFallbacks: normalizeMediaFallbacks(raw.videoFallbacks),
           // Realtime speech-to-speech. All three empty means "not configured",
           // which makes live voice use the chunked STT + TTS pipeline instead.
           liveProviderId: typeof raw.liveProviderId === "string" ? raw.liveProviderId.trim() : "",
           liveModel: typeof raw.liveModel === "string" ? raw.liveModel.trim() : "",
           liveVoice: typeof raw.liveVoice === "string" ? raw.liveVoice.trim() : "",
+          // A partial `telegram` block is normal (an older settings.json), so every
+          // field falls back on its own instead of dropping the whole object.
+          telegram: (() => {
+            const t = raw.telegram;
+            if (typeof t !== "object" || t === null) {
+              return { enabled: false, botUsername: "", token: "", apiBase: "" };
+            }
+            const o = t;
+            return {
+              enabled: o.enabled === true,
+              botUsername: typeof o.botUsername === "string" ? o.botUsername.trim() : "",
+              token: typeof o.token === "string" ? o.token : "",
+              apiBase: typeof o.apiBase === "string" ? o.apiBase.trim() : "",
+              // PASSTHROUGH, never defaulted: a missing `proxy` stays undefined so
+              // the persisted block omits the key entirely and the backend keeps
+              // the stored one (defaulting '' here would mean "explicit direct"
+              // and silently strip the bot proxy on the first save).
+              proxy: typeof o.proxy === "string" ? o.proxy : void 0,
+              deletedBots: Array.isArray(o.deletedBots) ? o.deletedBots.filter((x) => typeof x === "string") : []
+            };
+          })(),
+          // Same tolerance for the Social block: a partial object from an older
+          // settings.json must never break the load.
+          social: (() => {
+            const s0 = raw.social;
+            if (typeof s0 !== "object" || s0 === null) return { enabled: true, bots: [] };
+            const o = s0;
+            return {
+              // Absent field = on: an older settings.json must not silently pause
+              // every support bot after the update.
+              enabled: o.enabled !== false,
+              // PASSTHROUGH, never defaulted: a missing key stays undefined so the
+              // persisted block omits it and the backend keeps the stored budget
+              // (defaulting here would reset the owner's number on every save).
+              compactAtTokens: typeof o.compactAtTokens === "number" ? o.compactAtTokens : void 0,
+              bots: Array.isArray(o.bots) ? o.bots.map((b) => ({
+                id: typeof b.id === "string" ? b.id : "",
+                name: typeof b.name === "string" ? b.name : "",
+                platform: b.platform === "bale" ? "bale" : "telegram",
+                token: typeof b.token === "string" ? b.token : "",
+                enabled: b.enabled === true,
+                desk: typeof b.desk === "string" ? b.desk : void 0,
+                username: typeof b.username === "string" ? b.username : void 0,
+                systemPrompt: typeof b.systemPrompt === "string" ? b.systemPrompt : ""
+              })) : []
+            };
+          })(),
           subagentModels: (() => {
             if (typeof raw.subagentModels !== "object" || raw.subagentModels === null) return {};
             return withOtherSlotsFilled(raw.subagentModels);
@@ -4435,18 +5635,31 @@ var init_store = __esm({
           marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION,
           searchConsole: migratedSc,
           recentModels: Array.isArray(raw.recentModels) ? normalizeRecentModels(raw.recentModels) : [],
+          checkedModels: normalizeCheckedModels(raw.checkedModels),
           sidebarOpen: raw.sidebarOpen !== false,
           rightPanelOpen: raw.rightPanelOpen === true,
           workspaceColors: raw.workspaceColors ?? {},
+          workspaceRunModes: normalizeWorkspaceRunModes(raw.workspaceRunModes),
           pinnedWorkspaces: Array.isArray(raw.pinnedWorkspaces) ? raw.pinnedWorkspaces : [],
           pinnedChats: Array.isArray(raw.pinnedChats) ? raw.pinnedChats : [],
           scheduleRunsSeen: normalizeScheduleRunsSeen(raw.scheduleRunsSeen),
+          ownerQuestionsSeen: normalizeOwnerQuestionsSeen(
+            raw.ownerQuestionsSeen
+          ),
           workspaces,
+          activeWorkspaceKey,
+          workspaceViews,
+          workspaceLastUsedAt: initialWorkspaceBuckets?.lastUsedAt ?? {},
           chats: loadedChats,
-          activeChatId: activeId,
-          openChatIds,
-          visibleChatIds,
-          chatTree,
+          activeChatId: restoredView.activeChatId,
+          openChatIds: restoredView.openChatIds,
+          visibleChatIds: restoredView.visibleChatIds,
+          chatWindowSizes: restoredView.chatWindowSizes,
+          chatLayout: restoredView.chatLayout,
+          chatTree: restoredView.chatTree,
+          savedChatTree: restoredView.savedChatTree,
+          windowFullscreenId: restoredView.windowFullscreenId,
+          recentlyClosedChatTabs: restoredView.recentlyClosedChatTabs,
           // Self-clean pre-existing empty chats left on disk by older builds (a
           // fresh tab used to persist immediately). They stay usable in-memory
           // but are queued for file deletion on the next persist; live chats that
@@ -4469,10 +5682,11 @@ var init_store = __esm({
           const wanted = new Set(
             [activeId, ...openChatIds, ...visibleChatIds].filter(Boolean)
           );
-          for (const id of wanted) void ensureChatHydrated(id);
+          for (const id of wanted) void ensureChatTail(id);
         }
       },
       persist: () => {
+        persistWorkspaceBuckets(get());
         if (get().anyStreaming()) {
           const now = Date.now();
           if (now - lastMidStreamPersist >= MID_STREAM_MS) {
@@ -4487,7 +5701,7 @@ var init_store = __esm({
         writeStateNow(get());
       },
       flushNow: () => {
-        flushPendingPersist();
+        return flushPendingPersist();
       },
       setProviderConfig: (patch) => {
         set((s) => ({
@@ -4517,7 +5731,10 @@ var init_store = __esm({
         const id = `custom-${Date.now().toString(36)}`;
         const provider = {
           id,
-          name: "New provider",
+          // Nameless on purpose: the Settings form's Name input must open EMPTY.
+          // UI labels fall back via providerDisplayName() until the user names it;
+          // a Save (or the next load's normalizeProvider) backfills the kind name.
+          name: "",
           kind: "custom",
           apiKeys: [],
           baseUrl: "",
@@ -4700,6 +5917,15 @@ var init_store = __esm({
         }));
         get().persist();
       },
+      setProviderVisionMap: (id, visionMap) => {
+        set((s) => ({
+          settings: {
+            ...s.settings,
+            providers: s.settings.providers.map((p) => p.id === id ? { ...p, visionMap } : p)
+          }
+        }));
+        get().persist();
+      },
       /** Record that a provider+model DEMONSTRABLY reasoned (its response streamed
        *  reasoning content). Positive evidence only: a call that produced no
        *  reasoning proves nothing, so `false` is never written and a model that
@@ -4753,6 +5979,9 @@ var init_store = __esm({
           }),
           recentModels: s.recentModels.filter(
             (r) => r.providerId !== providerId || valid.has(bare(r.model))
+          ),
+          checkedModels: s.checkedModels.filter(
+            (c) => c.providerId !== providerId || valid.has(bare(c.model))
           )
         }));
         get().persist();
@@ -4806,6 +6035,14 @@ var init_store = __esm({
         }));
         get().persist();
       },
+      setRunMode: (key, runMode) => {
+        set((s) => ({ workspaceRunModes: { ...s.workspaceRunModes, [key]: runMode } }));
+        get().persist();
+      },
+      activeRunMode: () => {
+        const s = get();
+        return normalizeRunMode(s.workspaceRunModes[s.activeWorkspaceKey]);
+      },
       removeMode: (id) => {
         set((s) => {
           const modes = (s.settings.modes ?? []).filter((m) => m.id !== id);
@@ -4826,14 +6063,6 @@ var init_store = __esm({
           localStorage.setItem("coder:theme", theme);
         } catch {
         }
-      },
-      setDir: (dir) => {
-        set({ dir });
-        get().persist();
-      },
-      toggleDir: () => {
-        const next = get().dir === "rtl" ? "ltr" : "rtl";
-        get().setDir(next);
       },
       setFontSize: (fontSize) => {
         const n = Math.min(24, Math.max(10, Math.round(fontSize)));
@@ -4858,6 +6087,14 @@ var init_store = __esm({
         set({ dataPath: (dataPath ?? "").trim() });
         get().persist();
       },
+      setBackupPath: (backupPath) => {
+        set({ backupPath: (backupPath ?? "").trim() });
+        get().persist();
+      },
+      setUpdateFeedUrl: (url) => {
+        set({ updateFeedUrl: (url ?? "").trim() });
+        get().persist();
+      },
       setSttProviderId: (id) => {
         set({ sttProviderId: (id ?? "").trim() });
         get().persist();
@@ -4868,6 +6105,10 @@ var init_store = __esm({
       },
       setSttFallbacks: (f) => {
         set({ sttFallbacks: normalizeSttFallbacks(f) });
+        get().persist();
+      },
+      setCustomSubagents: (rows) => {
+        set({ customSubagents: withBuiltinSubagents(normalizeCustomSubagents(rows)) });
         get().persist();
       },
       setToolFallbacks: (slot, rows) => {
@@ -4884,12 +6125,48 @@ var init_store = __esm({
         set({ sttLanguage: (l ?? "").trim().toLowerCase() });
         get().persist();
       },
-      setSttPrompt: (p) => {
-        set({ sttPrompt: p ?? "" });
-        get().persist();
-      },
       setLiveProviderId: (id) => {
         set({ liveProviderId: (id ?? "").trim() });
+        get().persist();
+      },
+      setSocial: (patch) => {
+        set((s) => ({ social: { ...s.social, ...patch } }));
+        get().persist();
+      },
+      setChatSocialMode: (id, mode) => {
+        const prev = useStore2.getState().chats.find((c) => c.id === id)?.social?.mode;
+        const stamp = Date.now();
+        set((s) => ({
+          chats: s.chats.map(
+            (c) => c.id === id ? { ...c, social: { ...c.social ?? {}, mode }, updatedAt: stamp } : c
+          )
+        }));
+        void api.socialSetThreadMode?.(id, mode).then((ok) => {
+          if (ok === false) {
+            set((s) => ({
+              chats: s.chats.map(
+                (c) => c.id === id ? { ...c, social: { ...c.social ?? {}, mode: prev } } : c
+              )
+            }));
+          }
+        });
+      },
+      markChatUnreadFromBridge: (id) => {
+        if (useStore2.getState().activeChatId === id) return;
+        set(
+          (s) => s.unreadChats.includes(id) ? s : { unreadChats: [...s.unreadChats, id] }
+        );
+      },
+      clearChatOwnerQuestion: (id) => {
+        set((s) => ({
+          chats: s.chats.map(
+            (c) => c.id === id && c.social ? { ...c, social: { ...c.social, ownerQuestion: void 0 } } : c
+          )
+        }));
+        void get().persist();
+      },
+      setTelegram: (patch) => {
+        set((s) => ({ telegram: { ...s.telegram, ...patch } }));
         get().persist();
       },
       setLiveModel: (m) => {
@@ -4899,6 +6176,9 @@ var init_store = __esm({
       setLiveVoice: (v) => {
         set({ liveVoice: (v ?? "").trim() });
         get().persist();
+      },
+      setLiveVoiceSession: (liveVoiceChatId, state) => {
+        set({ liveVoiceChatId, liveVoiceState: state });
       },
       setTtsProviderId: (id) => {
         set({ ttsProviderId: (id ?? "").trim() });
@@ -4914,6 +6194,30 @@ var init_store = __esm({
       },
       setTtsFallbacks: (f) => {
         set({ ttsFallbacks: normalizeTtsFallbacks(f) });
+        get().persist();
+      },
+      setImageProviderId: (id) => {
+        set({ imageProviderId: (id ?? "").trim() });
+        get().persist();
+      },
+      setImageModel: (m) => {
+        set({ imageModel: (m ?? "").trim() });
+        get().persist();
+      },
+      setImageFallbacks: (f) => {
+        set({ imageFallbacks: normalizeMediaFallbacks(f) });
+        get().persist();
+      },
+      setVideoProviderId: (id) => {
+        set({ videoProviderId: (id ?? "").trim() });
+        get().persist();
+      },
+      setVideoModel: (m) => {
+        set({ videoModel: (m ?? "").trim() });
+        get().persist();
+      },
+      setVideoFallbacks: (f) => {
+        set({ videoFallbacks: normalizeMediaFallbacks(f) });
         get().persist();
       },
       setWebSearchAutoFetch: (n) => {
@@ -4966,6 +6270,10 @@ var init_store = __esm({
         set((s) => ({ searchConsole: { ...s.searchConsole, ...patch } }));
         get().persist();
       },
+      setLocalModels: (patch) => {
+        set((s) => ({ localModels: { ...s.localModels, ...patch } }));
+        get().persist();
+      },
       setSidebarOpen: (sidebarOpen) => {
         set({ sidebarOpen });
         persistPanelsSoon();
@@ -5009,6 +6317,10 @@ var init_store = __esm({
       },
       setRecentModels: (recentModels) => {
         set({ recentModels });
+        get().persist();
+      },
+      setCheckedModels: (checkedModels) => {
+        set({ checkedModels: capCheckedModels(checkedModels) });
         get().persist();
       },
       addRecentModel: (model, providerId) => {
@@ -5059,54 +6371,39 @@ var init_store = __esm({
         return pinnedNow;
       },
       newChat: (mode) => {
+        if (get().workspaces.length === 0 && get().chats.length === 0 && get().defaultWorkspaceDir) {
+          get().switchWorkspace(get().createWorkspace(get().defaultWorkspaceDir));
+        }
         const chat = makeChat(mode ?? "ask");
         const s = useStore2.getState();
-        const prevRoot = s.chats.find((c) => c.id === s.activeChatId)?.root;
-        const lastRoot = [...s.chats].reverse().find((c) => c.root)?.root;
-        chat.root = prevRoot ?? lastRoot ?? s.root;
+        const key = s.activeWorkspaceKey;
+        const root = workspaceRootForKey(s, key);
+        chat.root = root || void 0;
         const activeChatId = chat.id;
         set((st) => {
           const openChatIds = st.openChatIds.includes(activeChatId) ? st.openChatIds : [...st.openChatIds, activeChatId];
           persistOpenState(openChatIds, activeChatId);
           const single = st.visibleChatIds.length <= 1 && leafCount(st.chatTree) <= 1;
+          const workspaceLastUsedAt = { ...st.workspaceLastUsedAt, [key]: Date.now() };
           if (single) {
             persistVisibleChats([activeChatId]);
             persistChatTree(null);
-            return { chats: [...st.chats, chat], activeChatId, openChatIds, visibleChatIds: [activeChatId], chatTree: null, rightPanelOpen: false };
+            return { chats: [...st.chats, chat], activeChatId, openChatIds, visibleChatIds: [activeChatId], chatTree: null, rightPanelOpen: false, workspaceLastUsedAt };
           }
           const base = ensureTree(st.chatTree, st.visibleChatIds, st.chatLayout);
           const chatTree = openBeside(base, activeChatId, st.activeChatId, smartAppendDir(st.chatLayout));
           const mirrors = persistTreeMirrors(chatTree, st.chatLayout);
-          return { chats: [...st.chats, chat], activeChatId, openChatIds, visibleChatIds: mirrors.visibleChatIds, chatWindowSizes: mirrors.chatWindowSizes, chatLayout: mirrors.chatLayout, chatTree, rightPanelOpen: false };
+          return { chats: [...st.chats, chat], activeChatId, openChatIds, visibleChatIds: mirrors.visibleChatIds, chatWindowSizes: mirrors.chatWindowSizes, chatLayout: mirrors.chatLayout, chatTree, rightPanelOpen: false, workspaceLastUsedAt };
         });
         get().persist();
+        focusChatInputSoon(activeChatId);
         return activeChatId;
       },
       newChatInRoot: (root, mode) => {
         const key = workspaceKey(root ?? "");
-        const chat = makeChat(mode ?? "ask");
-        chat.root = root || void 0;
-        const activeChatId = chat.id;
-        set((st) => {
-          let workspaces = st.workspaces;
-          if (!workspaces.some((w) => w.key === key)) {
-            workspaces = [...workspaces, makeWorkspace(root ?? "")];
-          }
-          const openChatIds = st.openChatIds.includes(activeChatId) ? st.openChatIds : [...st.openChatIds, activeChatId];
-          persistOpenState(openChatIds, activeChatId);
-          const single = st.visibleChatIds.length <= 1 && leafCount(st.chatTree) <= 1;
-          if (single) {
-            persistVisibleChats([activeChatId]);
-            persistChatTree(null);
-            return { workspaces, chats: [...st.chats, chat], activeChatId, openChatIds, visibleChatIds: [activeChatId], chatTree: null, rightPanelOpen: false };
-          }
-          const base = ensureTree(st.chatTree, st.visibleChatIds, st.chatLayout);
-          const chatTree = openBeside(base, activeChatId, st.activeChatId, smartAppendDir(st.chatLayout));
-          const mirrors = persistTreeMirrors(chatTree, st.chatLayout);
-          return { workspaces, chats: [...st.chats, chat], activeChatId, openChatIds, visibleChatIds: mirrors.visibleChatIds, chatWindowSizes: mirrors.chatWindowSizes, chatLayout: mirrors.chatLayout, chatTree, rightPanelOpen: false };
-        });
-        get().persist();
-        return activeChatId;
+        if (!get().workspaces.some((w) => w.key === key)) get().createWorkspace(root ?? "");
+        if (get().activeWorkspaceKey !== key) get().switchWorkspace(key);
+        return get().newChat(mode);
       },
       createWorkspace: (root) => {
         const key = workspaceKey(root ?? "");
@@ -5117,6 +6414,50 @@ var init_store = __esm({
         });
         get().persist();
         return key;
+      },
+      switchWorkspace: (key) => {
+        const s = get();
+        const now = Date.now();
+        const lastUsedAt = { ...s.workspaceLastUsedAt, [key]: now };
+        if (key === s.activeWorkspaceKey) {
+          set({ workspaceLastUsedAt: lastUsedAt });
+          persistWorkspaceBuckets(useStore2.getState());
+          return;
+        }
+        const views = { ...s.workspaceViews };
+        views[s.activeWorkspaceKey] = sanitizeWorkspaceView(
+          liveWorkspaceView(s),
+          s.chats,
+          s.activeWorkspaceKey,
+          s.chatLayout
+        );
+        const restored = sanitizeWorkspaceView(
+          views[key],
+          s.chats,
+          key,
+          s.chatLayout
+        );
+        views[key] = restored;
+        const nextRoot = workspaceRootForKey(s, key);
+        set({
+          activeWorkspaceKey: key,
+          workspaceViews: views,
+          workspaceLastUsedAt: lastUsedAt,
+          ...viewFields(restored),
+          // Moving into another project re-arms the outside-workspace permission
+          // prompts, exactly like setRoot does.
+          root: nextRoot,
+          outsideAllowed: false,
+          outsideFolders: []
+        });
+        persistViewToLegacy(restored);
+        persistWorkspaceBuckets(useStore2.getState());
+      },
+      requestWorkspaceListFocus: () => {
+        set((s) => ({ workspaceListFocusSeq: s.workspaceListFocusSeq + 1 }));
+      },
+      requestSidebarFocus: () => {
+        set((s) => ({ sidebarFocusSeq: s.sidebarFocusSeq + 1 }));
       },
       setWorkspaceOrder: (keys) => {
         set((s) => {
@@ -5154,6 +6495,12 @@ var init_store = __esm({
           delete chatAborts[id];
           const chatBusy = { ...s.chatBusy };
           delete chatBusy[id];
+          const workspaceViews = { ...s.workspaceViews };
+          for (const [key, view] of Object.entries(workspaceViews)) {
+            if (key === s.activeWorkspaceKey) continue;
+            const held = view.activeChatId === id || view.openChatIds.includes(id) || view.visibleChatIds.includes(id) || view.recentlyClosedChatTabs.some((r) => r.id === id) || (view.chatTree ? containsChat(view.chatTree, id) : false);
+            if (held) workspaceViews[key] = sanitizeWorkspaceView(view, chats, key, s.chatLayout);
+          }
           return {
             chats,
             activeChatId,
@@ -5163,6 +6510,7 @@ var init_store = __esm({
             chatTree,
             chatAborts,
             chatBusy,
+            workspaceViews,
             deletedChatIds: [...s.deletedChatIds, id],
             pinnedChats: s.pinnedChats.filter((k) => k !== id),
             unreadChats: s.unreadChats.filter((cid) => cid !== id)
@@ -5172,55 +6520,78 @@ var init_store = __esm({
         runChatDeleteHooks([id]);
       },
       deleteWorkspace: (key) => {
-        const doomed = get().chats.filter((c) => workspaceKey(c.root ?? "") === key).map((c) => c.id);
+        const doomed = get().chats.filter((c) => chatWorkspaceKey(c) === key).map((c) => c.id);
         for (const id of doomed) {
           abortChatStream(get().chatAborts[id]);
           historyStacks.delete(id);
         }
         set((s) => {
-          const chats = s.chats.filter((c) => workspaceKey(c.root ?? "") !== key);
+          const chats = s.chats.filter((c) => chatWorkspaceKey(c) !== key);
           const workspaces = s.workspaces.filter((w) => w.key !== key);
           const doomedIds = new Set(
-            s.chats.filter((c) => workspaceKey(c.root ?? "") === key).map((c) => c.id)
+            s.chats.filter((c) => chatWorkspaceKey(c) === key).map((c) => c.id)
           );
           const pinnedWorkspaces = s.pinnedWorkspaces.filter((k) => k !== key);
           const pinnedChats = s.pinnedChats.filter((k) => !doomedIds.has(k));
-          const activeChatId = s.chats.some((c) => c.id === s.activeChatId && workspaceKey(c.root ?? "") !== key) ? s.activeChatId : chats[chats.length - 1]?.id ?? "";
-          const openChatIds = s.openChatIds.filter((cid) => !doomedIds.has(cid));
-          if (activeChatId && !openChatIds.includes(activeChatId)) openChatIds.push(activeChatId);
-          persistOpenState(openChatIds, activeChatId);
-          const validIds = new Set(chats.map((c) => c.id));
-          const baseTreeWs = s.chatTree ?? buildFromList(s.visibleChatIds, treeDirFromLayout(s.chatLayout));
-          let pruned = baseTreeWs;
-          for (const dead of doomedIds) pruned = removeChat(pruned, dead);
-          const normalizedWs = normalizeTree(pruned, validIds);
-          const fallbackWs = normalizeVisibleChats(s.visibleChatIds.filter((cid) => !doomedIds.has(cid)), validIds, activeChatId);
-          const chatTreeWs = normalizedWs ?? (fallbackWs.length > 0 ? buildFromList(fallbackWs, treeDirFromLayout(s.chatLayout)) : null);
-          const mirrorsWs = persistTreeMirrors(chatTreeWs, s.chatLayout);
-          const visibleChatIds = mirrorsWs.visibleChatIds.length > 0 ? mirrorsWs.visibleChatIds : fallbackWs;
           const chatAborts = { ...s.chatAborts };
           for (const id of doomed) delete chatAborts[id];
+          const workspaceLastUsedAt = { ...s.workspaceLastUsedAt };
+          delete workspaceLastUsedAt[key];
+          const workspaceViews = {};
+          for (const [k, view] of Object.entries(s.workspaceViews)) {
+            if (k === key) continue;
+            workspaceViews[k] = sanitizeWorkspaceView(view, chats, k, s.chatLayout);
+          }
+          const deletedChatIds = s.chats.filter((c) => chatWorkspaceKey(c) === key).map((c) => c.id);
+          const deletedWorkspaceRoots = s.chats.filter((c) => chatWorkspaceKey(c) === key).map((c) => c.root ?? "");
+          if (s.activeWorkspaceKey !== key) {
+            const live = sanitizeWorkspaceView(
+              liveWorkspaceView(s),
+              chats,
+              s.activeWorkspaceKey,
+              s.chatLayout
+            );
+            workspaceViews[s.activeWorkspaceKey] = live;
+            persistViewToLegacy(live);
+            return {
+              ...viewFields(live),
+              chats,
+              workspaces,
+              pinnedWorkspaces,
+              pinnedChats,
+              chatAborts,
+              workspaceViews,
+              workspaceLastUsedAt,
+              unreadChats: s.unreadChats.filter((cid) => !doomedIds.has(cid)),
+              deletedChatIds: [...s.deletedChatIds, ...deletedChatIds],
+              deletedWorkspaceRoots: [...s.deletedWorkspaceRoots, ...deletedWorkspaceRoots]
+            };
+          }
+          const candidates = /* @__PURE__ */ new Set();
+          for (const w of workspaces) candidates.add(w.key);
+          for (const c of chats) candidates.add(chatWorkspaceKey(c));
+          const fallbackKey = [...candidates].sort(
+            (a, b) => (workspaceLastUsedAt[b] ?? 0) - (workspaceLastUsedAt[a] ?? 0)
+          )[0] ?? "__none__";
+          const restored = workspaceViews[fallbackKey] ?? sanitizeWorkspaceView(void 0, chats, fallbackKey, s.chatLayout);
+          workspaceViews[fallbackKey] = restored;
+          persistViewToLegacy(restored);
           return {
+            ...viewFields(restored),
             chats,
             workspaces,
             pinnedWorkspaces,
             pinnedChats,
-            activeChatId,
-            openChatIds,
-            visibleChatIds,
-            chatTree: chatTreeWs,
-            chatWindowSizes: mirrorsWs.chatWindowSizes,
-            chatLayout: mirrorsWs.chatLayout,
             chatAborts,
+            activeWorkspaceKey: fallbackKey,
+            workspaceViews,
+            workspaceLastUsedAt,
+            root: workspaceRootForKey({ workspaces, chats }, fallbackKey),
+            outsideAllowed: false,
+            outsideFolders: [],
             unreadChats: s.unreadChats.filter((cid) => !doomedIds.has(cid)),
-            deletedChatIds: [
-              ...s.deletedChatIds,
-              ...s.chats.filter((c) => workspaceKey(c.root ?? "") === key).map((c) => c.id)
-            ],
-            deletedWorkspaceRoots: [
-              ...s.deletedWorkspaceRoots,
-              ...s.chats.filter((c) => workspaceKey(c.root ?? "") === key).map((c) => c.root ?? "")
-            ]
+            deletedChatIds: [...s.deletedChatIds, ...deletedChatIds],
+            deletedWorkspaceRoots: [...s.deletedWorkspaceRoots, ...deletedWorkspaceRoots]
           };
         });
         get().persist();
@@ -5256,21 +6627,21 @@ var init_store = __esm({
         const nextRoot = trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, "") : trimmed;
         const nextKey = workspaceKey(nextRoot);
         const prev = get().workspaces.find((w) => w.key === key);
-        const prevRoot = prev?.root ?? get().chats.find((c) => workspaceKey(c.root ?? "") === key)?.root ?? "";
+        const prevRoot = prev?.root ?? get().chats.find((c) => chatWorkspaceKey(c) === key)?.root ?? "";
         if (nextKey === key) {
           set((s) => ({
             workspaces: s.workspaces.map(
               (w) => w.key === key ? { ...w, root: nextRoot || null } : w
             ),
             chats: s.chats.map(
-              (c) => workspaceKey(c.root ?? "") === key ? { ...c, root: nextRoot || void 0, updatedAt: Date.now() } : c
+              (c) => chatWorkspaceKey(c) === key ? { ...c, root: nextRoot || void 0, updatedAt: Date.now() } : c
             ),
             root: s.root === prevRoot ? nextRoot : s.root
           }));
           get().persist();
           return key;
         }
-        if (!prev && get().chats.every((c) => workspaceKey(c.root ?? "") !== key)) {
+        if (!prev && get().chats.every((c) => chatWorkspaceKey(c) !== key)) {
           get().createWorkspace(nextRoot);
           return nextKey;
         }
@@ -5291,16 +6662,69 @@ var init_store = __esm({
             workspaceColors[nextKey] = workspaceColors[key];
           }
           delete workspaceColors[key];
-          return {
+          const workspaceRunModes = { ...s.workspaceRunModes };
+          if (workspaceRunModes[key] !== void 0 && workspaceRunModes[nextKey] === void 0) {
+            workspaceRunModes[nextKey] = workspaceRunModes[key];
+          }
+          delete workspaceRunModes[key];
+          const chats = s.chats.map(
+            (c) => chatWorkspaceKey(c) === key ? { ...c, root: nextRoot || void 0, updatedAt: Date.now() } : c
+          );
+          const workspaceViews = { ...s.workspaceViews };
+          const movingView = s.activeWorkspaceKey === key ? liveWorkspaceView(s) : workspaceViews[key];
+          delete workspaceViews[key];
+          const movingSanitized = movingView ? sanitizeWorkspaceView(movingView, chats, nextKey, s.chatLayout) : null;
+          if (movingSanitized) {
+            const dest = workspaceViews[nextKey];
+            workspaceViews[nextKey] = dest ? mergeWorkspaceViews(
+              sanitizeWorkspaceView(dest, chats, nextKey, s.chatLayout),
+              movingSanitized,
+              s.chatLayout
+            ) : movingSanitized;
+          }
+          const workspaceLastUsedAt = { ...s.workspaceLastUsedAt };
+          if (workspaceLastUsedAt[key] !== void 0) {
+            workspaceLastUsedAt[nextKey] = Math.max(
+              workspaceLastUsedAt[nextKey] ?? 0,
+              workspaceLastUsedAt[key]
+            );
+            delete workspaceLastUsedAt[key];
+          }
+          const base = {
             workspaces,
-            chats: s.chats.map(
-              (c) => workspaceKey(c.root ?? "") === key ? { ...c, root: nextRoot || void 0, updatedAt: Date.now() } : c
-            ),
+            chats,
             workspaceColors,
+            workspaceRunModes,
             pinnedWorkspaces: s.pinnedWorkspaces.map((k) => k === key ? nextKey : k),
-            root: s.root === prevRoot ? nextRoot : s.root,
+            workspaceViews,
+            workspaceLastUsedAt,
             deletedWorkspaceRoots: prevRoot ? [...s.deletedWorkspaceRoots, prevRoot] : s.deletedWorkspaceRoots
           };
+          if (s.activeWorkspaceKey === key) {
+            const restored = workspaceViews[nextKey] ?? emptyWorkspaceView(s.chatLayout);
+            workspaceViews[nextKey] = restored;
+            persistViewToLegacy(restored);
+            return {
+              ...base,
+              ...viewFields(restored),
+              activeWorkspaceKey: nextKey,
+              root: nextRoot,
+              outsideAllowed: false,
+              outsideFolders: []
+            };
+          }
+          if (s.activeWorkspaceKey === nextKey) {
+            delete workspaceViews[nextKey];
+            const openChatIds = [...s.openChatIds];
+            if (movingSanitized) {
+              for (const id of movingSanitized.openChatIds) {
+                if (!openChatIds.includes(id)) openChatIds.push(id);
+              }
+            }
+            persistOpenState(openChatIds, s.activeChatId);
+            return { ...base, openChatIds };
+          }
+          return { ...base };
         });
         get().persist();
         return nextKey;
@@ -5314,6 +6738,16 @@ var init_store = __esm({
         get().persist();
       },
       setActiveChat: (id) => {
+        const target = get().chats.find((c) => c.id === id);
+        if (target && chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+          get().switchWorkspace(chatWorkspaceKey(target));
+        }
+        const openedQuestion = target?.social?.ownerQuestion?.question?.trim();
+        const openedKey = openedQuestion ? ownerQuestionKey({
+          chatId: id,
+          at: target?.social?.ownerQuestion?.at ?? 0,
+          question: openedQuestion
+        }) : null;
         set((s) => {
           const openChatIds = s.openChatIds.includes(id) ? s.openChatIds : [...s.openChatIds, id];
           persistOpenState(openChatIds, id);
@@ -5343,12 +6777,18 @@ var init_store = __esm({
             chatWindowSizes,
             chatLayout,
             // Opening a chat clears its green "new message" dot.
-            unreadChats: s.unreadChats.filter((cid) => cid !== id)
+            unreadChats: s.unreadChats.filter((cid) => cid !== id),
+            ownerQuestionsSeen: openedKey && !s.ownerQuestionsSeen.includes(openedKey) ? [...s.ownerQuestionsSeen, openedKey].slice(-MAX_OWNER_QUESTIONS_SEEN) : s.ownerQuestionsSeen
           };
         });
         persistSoon();
       },
       openChat: (id) => {
+        const target = get().chats.find((c) => c.id === id);
+        if (!target) return;
+        if (chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+          get().switchWorkspace(chatWorkspaceKey(target));
+        }
         set((s) => {
           if (!s.chats.some((c) => c.id === id)) return {};
           const openChatIds = s.openChatIds.includes(id) ? s.openChatIds : [...s.openChatIds, id];
@@ -5467,6 +6907,11 @@ var init_store = __esm({
         persistSoon();
       },
       openInWindow: (id) => {
+        const target = get().chats.find((c) => c.id === id);
+        if (!target) return;
+        if (chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+          get().switchWorkspace(chatWorkspaceKey(target));
+        }
         set((s) => {
           if (!s.chats.some((c) => c.id === id)) return {};
           const base = ensureTree(s.chatTree, s.visibleChatIds.length > 0 ? s.visibleChatIds : [s.activeChatId], s.chatLayout);
@@ -5482,6 +6927,33 @@ var init_store = __esm({
             chatLayout: mirrors.chatLayout,
             chatTree,
             unreadChats: s.unreadChats.filter((cid) => cid !== id)
+          };
+        });
+        persistSoon();
+      },
+      toggleChatWindows: () => {
+        set((s) => {
+          const treeIds = s.chatTree ? collectChatIds(s.chatTree) : [];
+          const visibleIds = treeIds.length > 0 ? treeIds : s.visibleChatIds;
+          if (visibleIds.length > 1) {
+            const activeChatId = s.activeChatId && visibleIds.includes(s.activeChatId) ? s.activeChatId : visibleIds[visibleIds.length - 1] ?? "";
+            if (!activeChatId) return {};
+            const savedChatTree = s.chatTree ?? buildFromList(visibleIds, treeDirFromLayout(s.chatLayout));
+            persistSavedChatTree(savedChatTree);
+            persistVisibleChats([activeChatId]);
+            persistChatTree(null);
+            persistWindowSizes({});
+            return { savedChatTree, chatTree: null, visibleChatIds: [activeChatId], chatWindowSizes: {}, activeChatId };
+          }
+          const validIds = new Set(s.chats.map((c) => c.id));
+          const chatTree = restoreMultiTree(s.savedChatTree, s.openChatIds, validIds, s.activeChatId, treeDirFromLayout(s.chatLayout));
+          if (!chatTree) return {};
+          const mirrors = persistTreeMirrors(chatTree, s.chatLayout);
+          return {
+            chatTree,
+            visibleChatIds: mirrors.visibleChatIds,
+            chatWindowSizes: mirrors.chatWindowSizes,
+            chatLayout: mirrors.chatLayout
           };
         });
         persistSoon();
@@ -5518,6 +6990,10 @@ var init_store = __esm({
         });
       },
       focusWindow: (id) => {
+        const target = get().chats.find((c) => c.id === id);
+        if (target && chatWorkspaceKey(target) !== get().activeWorkspaceKey) {
+          get().switchWorkspace(chatWorkspaceKey(target));
+        }
         set((s) => {
           if (!s.chats.some((c) => c.id === id)) return {};
           if (s.activeChatId === id) return {};
@@ -5718,6 +7194,9 @@ var init_store = __esm({
         if (ids.length < 2 && !st.windowFullscreenId) return;
         const next = toggleFullscreenId(st.windowFullscreenId, target);
         persistWindowFullscreen(next);
+        if (next && typeof window !== "undefined") {
+          window.dispatchEvent(new Event("coder:flush-ui"));
+        }
         if (next && st.activeChatId !== next) {
           const openChatIds = st.openChatIds.includes(next) ? st.openChatIds : [...st.openChatIds, next];
           persistOpenState(openChatIds, next);
@@ -5751,6 +7230,60 @@ var init_store = __esm({
         }));
         get().persist();
       },
+      setChatEditTarget: (id, target) => {
+        let refused = false;
+        set((s) => ({
+          chats: s.chats.map((c) => {
+            if (c.id !== id) return c;
+            if (c.editTarget && (c.editTarget.target !== target.target || c.editTarget.name !== target.name)) {
+              refused = true;
+              return c;
+            }
+            const prevMode = c.editTarget ? c.editTargetPrevMode : c.mode === "build" ? void 0 : c.mode;
+            return {
+              ...c,
+              editTarget: target,
+              // Save the chat's real mode only on FIRST pin (the echo keeps it).
+              editTargetPrevMode: prevMode,
+              // An update session IS a build session — force it now, not per-send.
+              mode: "build",
+              updatedAt: Date.now()
+            };
+          })
+        }));
+        if (!refused) get().persist();
+        return !refused;
+      },
+      clearChatEditTarget: (id) => {
+        set((s) => ({
+          chats: s.chats.map(
+            (c) => c.id === id && c.editTarget ? {
+              ...c,
+              editTarget: void 0,
+              mode: c.editTargetPrevMode ?? c.mode,
+              editTargetPrevMode: void 0,
+              updatedAt: Date.now()
+            } : c
+          )
+        }));
+        get().persist();
+      },
+      setChatPluginSession: (id, session) => {
+        set((s) => ({
+          chats: s.chats.map(
+            (c) => c.id === id ? { ...c, pluginSession: session, updatedAt: Date.now() } : c
+          )
+        }));
+        get().persist();
+      },
+      clearChatPluginSession: (id) => {
+        set((s) => ({
+          chats: s.chats.map(
+            (c) => c.id === id && c.pluginSession ? { ...c, pluginSession: void 0, updatedAt: Date.now() } : c
+          )
+        }));
+        get().persist();
+      },
       setGoal: (id, condition) => {
         const text = (condition ?? "").trim();
         if (!text) return;
@@ -5770,7 +7303,12 @@ var init_store = __esm({
       pauseGoal: (id) => {
         set((s) => ({
           chats: s.chats.map(
-            (c) => c.id === id && c.goal?.active ? { ...c, goal: { ...c.goal, paused: true, stopped: false }, updatedAt: Date.now() } : c
+            (c) => (
+              // Pausing parks the loop without silently un-stopping it: `paused`
+              // alone idles the auto-drive, and a goal the user explicitly stopped
+              // keeps its stopped flag until Resume clears both.
+              c.id === id && c.goal?.active ? { ...c, goal: { ...c.goal, paused: true }, updatedAt: Date.now() } : c
+            )
           )
         }));
         get().persist();
@@ -5808,10 +7346,74 @@ var init_store = __esm({
         get().persist();
       },
       setChatRoot: (id, root) => {
-        set((s) => ({
-          root: s.activeChatId === id ? root : s.root,
-          chats: s.chats.map((c) => c.id === id ? { ...c, root, updatedAt: Date.now() } : c)
-        }));
+        set((s) => {
+          const chat = s.chats.find((c) => c.id === id);
+          if (!chat) return {};
+          const nextRoot = root ?? "";
+          const prevKey = chatWorkspaceKey(chat);
+          const nextKey = chatWorkspaceKey({ ...chat, root: nextRoot });
+          const chats = s.chats.map(
+            (c) => c.id === id ? { ...c, root: nextRoot || void 0, updatedAt: Date.now() } : c
+          );
+          if (prevKey === nextKey) {
+            return { chats, root: s.activeChatId === id ? nextRoot : s.root };
+          }
+          const workspaces = nextKey === "__none__" || s.workspaces.some((w) => w.key === nextKey) ? s.workspaces : [...s.workspaces, makeWorkspace(nextRoot)];
+          const workspaceViews = { ...s.workspaceViews };
+          const prevLive = s.activeWorkspaceKey === prevKey;
+          const destLive = s.activeWorkspaceKey === nextKey;
+          const prevView = prevLive ? liveWorkspaceView(s) : workspaceViews[prevKey] ?? emptyWorkspaceView(s.chatLayout);
+          const destBase = destLive ? liveWorkspaceView(s) : workspaceViews[nextKey] ?? emptyWorkspaceView(s.chatLayout);
+          const wasOpen = prevView.openChatIds.includes(id);
+          const movingFocus = s.activeChatId === id;
+          const prevSanitized = sanitizeWorkspaceView(prevView, chats, prevKey, s.chatLayout);
+          workspaceViews[prevKey] = prevSanitized;
+          let dest = sanitizeWorkspaceView(destBase, chats, nextKey, s.chatLayout);
+          if (wasOpen || movingFocus) {
+            dest = {
+              ...dest,
+              openChatIds: dest.openChatIds.includes(id) ? dest.openChatIds : [...dest.openChatIds, id]
+            };
+          }
+          if (movingFocus) dest = focusChatInView(dest, id, s.chatLayout);
+          const workspaceViewsWithDest = { ...workspaceViews, [nextKey]: dest };
+          if (movingFocus) {
+            persistViewToLegacy(dest);
+            return {
+              chats,
+              workspaces,
+              workspaceViews: workspaceViewsWithDest,
+              workspaceLastUsedAt: { ...s.workspaceLastUsedAt, [nextKey]: Date.now() },
+              activeWorkspaceKey: nextKey,
+              ...viewFields(dest),
+              root: nextRoot,
+              outsideAllowed: false,
+              outsideFolders: []
+            };
+          }
+          if (prevLive) {
+            persistViewToLegacy(prevSanitized);
+            return {
+              chats,
+              workspaces,
+              workspaceViews: workspaceViewsWithDest,
+              ...viewFields(prevSanitized)
+            };
+          }
+          if (destLive) {
+            const openChatIds = s.openChatIds.includes(id) ? s.openChatIds : [...s.openChatIds, id];
+            persistOpenState(openChatIds, s.activeChatId);
+            delete workspaceViewsWithDest[nextKey];
+            return {
+              chats,
+              workspaces,
+              workspaceViews: workspaceViewsWithDest,
+              workspaceLastUsedAt: { ...s.workspaceLastUsedAt, [nextKey]: Date.now() },
+              openChatIds
+            };
+          }
+          return { chats, workspaces, workspaceViews: workspaceViewsWithDest };
+        });
         get().persist();
       },
       setChatDraft: (id, patch) => {
@@ -5838,6 +7440,21 @@ var init_store = __esm({
       setChatThinkingLevel: (id, level) => {
         set((s) => ({
           chats: s.chats.map((c) => c.id === id ? { ...c, thinkingLevel: level, updatedAt: Date.now() } : c)
+        }));
+        get().persist();
+      },
+      // Per-chat auto-compaction threshold override (the context popover's
+      // slider). `null` clears the override so the chat follows Settings →
+      // General again; a number is clamped to the backend's 1–99 range.
+      setChatCompactAtPercent: (id, value) => {
+        set((s) => ({
+          chats: s.chats.map((c) => {
+            if (c.id !== id) return c;
+            const next = { ...c, updatedAt: Date.now() };
+            if (value === null) delete next.compactAtPercent;
+            else next.compactAtPercent = Math.round(Math.min(99, Math.max(1, value)));
+            return next;
+          })
         }));
         get().persist();
       },
@@ -5889,6 +7506,12 @@ ${sectionContent.trim()}`;
               // fires while the title is still the untouched placeholder, so
               // the user's FIRST new message here renames the fork for real.
               title: "New chat",
+              // A fork with no user turn yet is PENDING: it holds only the
+              // system seed, so persisting it would pin every exploratory
+              // fork into the sidebar forever — exactly what an untouched new
+              // chat avoids (sanitizeChats drops empty chats). Cleared by
+              // addMessage as soon as the first user message lands.
+              pendingFirstMessage: true,
               thinkingLevel: src.thinkingLevel,
               updatedAt: Date.now()
             } : c
@@ -5918,13 +7541,20 @@ ${sectionContent.trim()}`;
             (c) => c.id === chatId ? {
               ...c,
               messages: [...c.messages, full],
+              // Keep the absolute count in step with the appended message so
+              // paging labels/metering never lag one turn behind.
+              bodyTotal: (c.bodyTotal ?? c.messages.length) + 1,
+              messageCount: (c.bodyTotal ?? c.messages.length) + 1,
               // The sidebar sorts by the most recent message activity: sending
               // a user message, or a completed assistant reply, floats the
               // chat to the top of its group. Streaming assistant deltas stay
               // put mid-run so two concurrent chats don't keep swapping places
               // while the agent streams — the final setStreaming(false) bumps.
               updatedAt: !message.streaming && (message.role === "user" || message.role === "assistant") ? Date.now() : c.updatedAt,
-              title: c.messages.length === 0 && message.role === "user" ? autoTitle : c.title
+              title: c.messages.length === 0 && message.role === "user" ? autoTitle : c.title,
+              // The first user turn graduates a PENDING fork into a real chat:
+              // from here on it persists like everything else.
+              pendingFirstMessage: message.role === "user" ? false : c.pendingFirstMessage
             } : c
           );
           return { chats };
@@ -6034,6 +7664,20 @@ ${sectionContent.trim()}`;
           chats: s.chats.map(
             (c) => c.id === chatId ? { ...c, queued: (c.queued ?? []).map((q) => q.id === id ? { ...q, sent: true } : q) } : c
           )
+        }));
+        get().persist();
+      },
+      moveQueuedMessage: (chatId, from, insertAt) => {
+        set((s) => ({
+          chats: s.chats.map((c) => {
+            if (c.id !== chatId) return c;
+            const queued = c.queued ?? [];
+            const unsent = queued.filter((q) => !q.sent);
+            if (from < 0 || from >= unsent.length || unsent.length < 2) return c;
+            const next = moveAt(unsent, from, insertAt);
+            const sentPart = queued.filter((q) => q.sent);
+            return { ...c, queued: [...sentPart, ...next] };
+          })
         }));
         get().persist();
       },
@@ -6149,6 +7793,33 @@ ${sectionContent.trim()}`;
           chats: s.chats.map((c) => c.id === chatId ? { ...c, pendingPermission: req } : c)
         }));
       },
+      setChatGrant: (chatId, patch) => {
+        set((s) => ({
+          chats: s.chats.map((c) => {
+            if (c.id !== chatId) return c;
+            const prev = c.chatGrants ?? {};
+            const folders = [...prev.folders ?? []];
+            for (const f of patch.folders ?? []) {
+              if (!folders.includes(f)) folders.push(f);
+            }
+            const hosts = [...prev.hosts ?? []];
+            for (const h of patch.hosts ?? []) {
+              if (!hosts.includes(h)) hosts.push(h);
+            }
+            return {
+              ...c,
+              chatGrants: {
+                desktop: (prev.desktop ?? false) || (patch.desktop ?? false),
+                outsideAll: (prev.outsideAll ?? false) || (patch.outsideAll ?? false),
+                confirm: (prev.confirm ?? false) || (patch.confirm ?? false),
+                media: (prev.media ?? false) || (patch.media ?? false),
+                folders,
+                hosts
+              }
+            };
+          })
+        }));
+      },
       setChatCompacting: (id, compacting) => {
         set((s) => ({
           chats: s.chats.map(
@@ -6163,11 +7834,6 @@ ${sectionContent.trim()}`;
       setChatCompactProgress: (id, compactProgress) => {
         set((s) => ({
           chats: s.chats.map((c) => c.id === id ? { ...c, compactProgress } : c)
-        }));
-      },
-      setChatCompactNotice: (id, compactNotice) => {
-        set((s) => ({
-          chats: s.chats.map((c) => c.id === id ? { ...c, compactNotice } : c)
         }));
       },
       setChatCompactError: (id, compactError) => {
@@ -6193,6 +7859,11 @@ ${sectionContent.trim()}`;
       setChatSkillNotice: (id, skillNotice) => {
         set((s) => ({
           chats: s.chats.map((c) => c.id === id ? { ...c, skillNotice } : c)
+        }));
+      },
+      setChatMcpActive: (id, mcpActive) => {
+        set((s) => ({
+          chats: s.chats.map((c) => c.id === id ? { ...c, mcpActive } : c)
         }));
       },
       setChatUndoNotice: (id, undoNotice) => {
@@ -6252,12 +7923,21 @@ ${sectionContent.trim()}`;
         persistSoon();
       },
       clearChat: (id) => {
-        if (!isChatBodyReady(id)) return;
+        const target = get().chats.find((c) => c.id === id);
+        if (!target || !isChatBodyReady(id) || (target.bodyStart ?? 0) > 0) return;
         abortChatStream(get().chatAborts[id]);
         historyStacks.delete(id);
         set((s) => ({
           chats: s.chats.map(
-            (c) => c.id === id ? { ...c, messages: [], usage: void 0, updatedAt: Date.now() } : c
+            (c) => c.id === id ? {
+              ...c,
+              messages: [],
+              bodyStart: 0,
+              bodyTotal: 0,
+              messageCount: 0,
+              usage: void 0,
+              updatedAt: Date.now()
+            } : c
           )
         }));
         get().persist();
@@ -6266,19 +7946,27 @@ ${sectionContent.trim()}`;
         const s = get();
         const target = s.chats.find((c) => c.messages.some((m) => m.id === messageId));
         if (!target) return false;
+        if ((target.bodyStart ?? 0) > 0) return false;
         const idx = target.messages.findIndex((m) => m.id === messageId);
         if (idx === -1) return false;
         const targetId = target.id;
         set((st) => ({
           chats: st.chats.map(
-            (c) => c.id === targetId ? { ...c, messages: c.messages.slice(0, idx), updatedAt: Date.now() } : c
+            (c) => c.id === targetId ? {
+              ...c,
+              messages: c.messages.slice(0, idx),
+              bodyTotal: idx,
+              messageCount: idx,
+              updatedAt: Date.now()
+            } : c
           )
         }));
         get().persist();
         return true;
       },
       compactChat: (id, summary, keep = 0) => {
-        if (!isChatBodyReady(id)) return;
+        const target = get().chats.find((c) => c.id === id);
+        if (!target || !isChatBodyReady(id) || (target.bodyStart ?? 0) > 0) return;
         set((s) => ({
           chats: s.chats.map((c) => {
             if (c.id !== id) return c;
@@ -6328,6 +8016,7 @@ ${sectionContent.trim()}`;
         const s = get();
         const chat = s.chats.find((c) => c.id === s.activeChatId);
         if (!chat || chat.messages.length === 0) return false;
+        if ((chat.bodyStart ?? 0) > 0) return false;
         if (chat.messages.some((m) => m.streaming)) {
           abortChatStream(s.chatAborts[chat.id]);
           return false;
@@ -6358,6 +8047,7 @@ ${sectionContent.trim()}`;
         const s = get();
         const chat = s.chats.find((c) => c.id === s.activeChatId);
         if (!chat) return false;
+        if ((chat.bodyStart ?? 0) > 0) return false;
         if (chat.messages.some((m) => m.streaming)) return false;
         const st = stackFor(chat.id);
         const exchange = st.redo.pop();
@@ -6400,6 +8090,15 @@ ${sectionContent.trim()}`;
           settings: { ...s.settings, terminalShell: picked || DEFAULT_TERMINAL_SHELL }
         }));
         get().persist();
+      },
+      setNetworkProxy: (proxy, enabled) => {
+        set((s) => ({
+          settings: {
+            ...s.settings,
+            network: { proxy: (proxy ?? "").trim(), proxyEnabled: enabled }
+          }
+        }));
+        get().persist();
       }
     }));
     api.onSidecarChanged(() => {
@@ -6409,7 +8108,7 @@ ${sectionContent.trim()}`;
 });
 
 // tests/nvimTerminals.test.ts
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, statSync } from "node:fs";
 var disk = /* @__PURE__ */ new Map();
 globalThis.localStorage = {
   getItem: (k) => disk.get(k) ?? null,
@@ -6447,6 +8146,19 @@ globalThis.window = {
       }
     }
   )
+};
+var readModuleSrc = (p) => {
+  const parts = [];
+  for (const ext of [".ts", ".tsx"]) {
+    if (existsSync(p + ext)) parts.push(readFileSync(p + ext, "utf8"));
+  }
+  if (existsSync(p) && statSync(p).isDirectory()) {
+    for (const f of readdirSync(p).filter((f2) => /\.(rs|ts|tsx)$/.test(f2))) {
+      parts.push(readFileSync(`${p}/${f}`, "utf8"));
+    }
+  }
+  if (parts.length === 0 && existsSync(p)) return readFileSync(p, "utf8");
+  return parts.join("\n");
 };
 var {
   DEFAULT_NVIM_TERMINAL: DEFAULT_NVIM_TERMINAL2,
@@ -6507,7 +8219,7 @@ console.log("3) the file menu always opens Neovim INSIDE the app:");
   const body = panel.slice(at, panel.indexOf("\n  };", at));
   check(
     "the nvim row routes to the in-app terminal tab",
-    /editor === "nvim"/.test(body) && body.includes("openTerminal("),
+    /editor === "inapp"/.test(body) && body.includes("openTerminal(") && !/editor === "nvim"/.test(body),
     body.slice(0, 300)
   );
   check(
@@ -6519,7 +8231,7 @@ console.log("3) the file menu always opens Neovim INSIDE the app:");
 }
 console.log("4) the backend keeps no external terminal launcher:");
 {
-  const src = readFileSync("src-tauri/src/commands.rs", "utf8");
+  const src = readModuleSrc("src-tauri/src/commands");
   for (const fn of ["launch_terminal", "launch_ghostty", "launch_cmux", "launch_iterm", "launch_warp", "launch_system_terminal", "launch_portable"]) {
     check(`${fn} is gone`, !src.includes(`fn ${fn}(`), fn);
   }

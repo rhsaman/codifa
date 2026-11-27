@@ -34,6 +34,133 @@ fn bot(platform: &str, username: &str, token: &str, enabled: bool) -> serde_json
     })
 }
 
+/// A bot entry with an owner, the shape the Settings save writes.
+fn owned_bot(
+    platform: &str,
+    username: &str,
+    token: &str,
+    enabled: bool,
+    owner: &str,
+) -> serde_json::Value {
+    json!({
+        "id": format!("bot-{platform}-{username}"),
+        "platform": platform,
+        "username": username,
+        "token": token,
+        "enabled": enabled,
+        "owner": owner,
+    })
+}
+
+/// A pairing code must never be delivered through ANOTHER desk's bot: that
+/// would route this Telegram account into that desk's private store.
+#[test]
+fn a_pairing_code_never_borrows_another_desks_bot() {
+    let dir = scratch("owned", json!([]));
+    let a = crate::db::default_user_id(&dir).unwrap();
+    let b = crate::db::add_user(&dir, "Desk B", "#abc").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({ "telegram": { "enabled": true, "bots": [
+            owned_bot("telegram", "b_bot", "1:b", true, &b)
+        ] } })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Desk A has no bot of its own; B's bot must not be borrowed.
+    let err = crate::webauth::REQUEST_DESK
+        .sync_scope(a, || create_link_code(&dir, None, Platform::Telegram, None))
+        .expect_err("desk A cannot pair through desk B's bot");
+    assert!(err.contains("No telegram bot"), "{err}");
+
+    // Desk B's own scope pairs through it AND binds the code to B, even when
+    // a stale panel sends another target.
+    let code = crate::webauth::REQUEST_DESK
+        .sync_scope(b.clone(), || {
+            create_link_code(&dir, Some("u-somebody-else"), Platform::Telegram, None)
+        })
+        .unwrap();
+    assert_eq!(code["username"], "b_bot");
+    let stored = crate::telegram::links::links_path(&dir);
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(stored).unwrap()).unwrap();
+    let entry = doc["codes"].get(code["code"].as_str().unwrap()).unwrap();
+    assert_eq!(entry["user"], b, "the bot's owner wins over the target");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Settings must show the caller's own bots and linked phones only.
+#[test]
+fn status_is_scoped_to_the_calling_desk() {
+    let dir = scratch("status-scope", json!([]));
+    let a = crate::db::default_user_id(&dir).unwrap();
+    let b = crate::db::add_user(&dir, "Desk B", "#abc").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({ "telegram": { "enabled": true, "bots": [
+            owned_bot("telegram", "a_bot", "1:a", true, &a),
+            owned_bot("telegram", "b_bot", "2:b", true, &b),
+        ] } })
+        .to_string(),
+    )
+    .unwrap();
+    for (tg, desk, name) in [(111_i64, &a, "phone_a"), (222_i64, &b, "phone_b")] {
+        let code = crate::telegram::links::create_code(&dir, Some(desk.as_str())).unwrap();
+        assert!(crate::telegram::links::consume_code(
+        &dir, &code, tg, tg, name, "telegram"
+    ));
+    }
+
+    let view = crate::webauth::REQUEST_DESK
+        .sync_scope(a.clone(), || status(&dir));
+    let bots = view["bots"].as_array().unwrap();
+    assert_eq!(bots.len(), 1, "{view}");
+    assert_eq!(bots[0]["owner"], a, "another desk's bot must be hidden");
+    let links = view["links"].as_array().unwrap();
+    assert_eq!(links.len(), 1, "only this desk's phone: {view}");
+    assert_eq!(links[0]["telegram_user_id"], 111);
+
+    let view_b = crate::webauth::REQUEST_DESK
+        .sync_scope(b.clone(), || status(&dir));
+    assert_eq!(view_b["bots"].as_array().unwrap().len(), 1);
+    assert_eq!(view_b["bots"][0]["owner"], b);
+    assert_eq!(view_b["links"].as_array().unwrap()[0]["telegram_user_id"], 222);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Unlinking may only revoke the caller's own accounts.
+#[test]
+fn unlink_is_scoped_to_the_calling_desk() {
+    let dir = scratch("unlink-scope", json!([]));
+    let a = crate::db::default_user_id(&dir).unwrap();
+    let b = crate::db::add_user(&dir, "Desk B", "#abc").unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (tg, desk, name) in [(111_i64, &a, "phone_a"), (222_i64, &b, "phone_b")] {
+        let code = crate::telegram::links::create_code(&dir, Some(desk.as_str())).unwrap();
+        assert!(crate::telegram::links::consume_code(
+        &dir, &code, tg, tg, name, "telegram"
+    ));
+    }
+    // B cannot revoke A's phone.
+    let err = crate::telegram::unlink_for_desk(&dir, "111", &b).unwrap_err();
+    assert!(err.contains("not linked to this desk"), "{err}");
+    assert!(crate::telegram::links::get(&dir, 111).is_some());
+    // "Unlink all" from B takes B's phone only.
+    crate::telegram::unlink_for_desk(&dir, "", &b).unwrap();
+    assert!(crate::telegram::links::get(&dir, 111).is_some());
+    assert!(crate::telegram::links::get(&dir, 222).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The reported case: only a Bale bot is saved and the caller asks for a
 /// Telegram link. The link must NOT be built from the Bale bot (and the legacy
 /// `botUsername`, which still names a Bale bot here, must not be consulted).

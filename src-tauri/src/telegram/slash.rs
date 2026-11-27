@@ -62,7 +62,7 @@ impl Reply {
 /// The built-ins come first, then every slash command the ENABLED plugin
 /// bundles ship. A plugin command used to be reachable only from the desktop
 /// palette, so `/deck` worked in the app and was "unknown" in Telegram.
-pub fn commands(data_root: &Path) -> Vec<(String, String)> {
+pub fn commands(store: &Path) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = [
         ("workspaces", "انتخاب ورک‌اسپیس"),
         ("chats", "چت‌های ورک‌اسپیس فعلی"),
@@ -92,7 +92,7 @@ pub fn commands(data_root: &Path) -> Vec<(String, String)> {
     let builtin_count = out.len();
     let mut taken: std::collections::HashSet<String> =
         out.iter().map(|(n, _)| n.clone()).collect();
-    for row in crate::plugins::enabled_plugin_commands(data_root) {
+    for row in crate::plugins::enabled_plugin_commands(store) {
         let Some(name) = row.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -141,7 +141,7 @@ pub fn commands(data_root: &Path) -> Vec<(String, String)> {
     // to type on the phone. The name is the slug, dashes swapped for the
     // underscores the Bot API demands; a bundle whose command already took the
     // name needs no second row (dispatch checks commands first anyway).
-    let skill_rows = crate::plugins::enabled_plugin_skills(data_root);
+    let skill_rows = crate::plugins::enabled_plugin_skills(store);
     let skill_counts: std::collections::HashMap<&str, usize> = skill_rows
         .iter()
         .fold(std::collections::HashMap::new(), |mut m, row| {
@@ -152,7 +152,7 @@ pub fn commands(data_root: &Path) -> Vec<(String, String)> {
             *m.entry(slug).or_insert(0usize) += 1;
             m
         });
-    for (slug, manifest) in crate::plugins::all_plugins(data_root) {
+    for (slug, manifest) in crate::plugins::all_plugins(store) {
         if !manifest["enabled"].as_bool().unwrap_or(true) {
             continue;
         }
@@ -235,12 +235,12 @@ fn truncate_chars(text: &str, max: usize) -> String {
 /// Returns `None` when no ENABLED bundle owns that name, so the caller can fall
 /// through to "unknown command". The body (frontmatter stripped) is what the
 /// desktop palette sends, and `$ARGUMENTS` is substituted the same way.
-fn plugin_command_prompt(data_root: &Path, name: &str, args: &str) -> Option<String> {
+fn plugin_command_prompt(store: &Path, name: &str, args: &str) -> Option<String> {
     // The menu lists `alpha_decay` (the Bot API forbids a dash) while the bundle
     // ships `alpha-decay`, so both spellings must resolve to the same command.
     let wanted = name.trim().to_lowercase();
     let wanted_underscored = wanted.replace(['-', '.'], "_");
-    for row in crate::plugins::enabled_plugin_commands(data_root) {
+    for row in crate::plugins::enabled_plugin_commands(store) {
         let Some(own) = row.get("name").and_then(Value::as_str) else {
             continue;
         };
@@ -274,10 +274,10 @@ fn plugin_command_prompt(data_root: &Path, name: &str, args: &str) -> Option<Str
 /// `plugin_command_prompt`. The turn carries the bundle the way the desktop
 /// send does: `AgentRequest.plugins` expands into the bundle's skills and
 /// connectors, and an empty invocation gets the same default sentence.
-fn plugin_entry(data_root: &Path, name: &str, args: &str) -> Option<Reply> {
+fn plugin_entry(store: &Path, name: &str, args: &str) -> Option<Reply> {
     let wanted = name.trim().to_lowercase();
     let wanted_underscored = wanted.replace(['-', '.'], "_");
-    for (slug, manifest) in crate::plugins::all_plugins(data_root) {
+    for (slug, manifest) in crate::plugins::all_plugins(store) {
         if !manifest["enabled"].as_bool().unwrap_or(true) {
             continue;
         }
@@ -286,7 +286,7 @@ fn plugin_entry(data_root: &Path, name: &str, args: &str) -> Option<Reply> {
             continue;
         }
         let label = manifest["name"].as_str().unwrap_or(&slug).trim().to_string();
-        let skills: Vec<String> = crate::plugins::enabled_plugin_skills(data_root)
+        let skills: Vec<String> = crate::plugins::enabled_plugin_skills(store)
             .iter()
             .filter(|row| row.get("plugin_slug").and_then(Value::as_str) == Some(slug.as_str()))
             .filter_map(|row| row.get("name").and_then(Value::as_str).map(str::to_string))
@@ -329,6 +329,9 @@ pub async fn handle(
     // The desk this link talks as — stamped on the link by `links::user_of`
     // before the dispatcher runs, so every listing below is desk-scoped.
     let desk = link.get("user").and_then(Value::as_str).unwrap_or_default().to_string();
+    // This desk's private plugin/skills/store: Telegram commands read the SAME
+    // library the desktop shows for that account, never another desk's.
+    let store = crate::deskstore::ensure(data_root, &desk);
 
     match name.as_str() {
         "help" | "start" => Reply::text(HELP),
@@ -442,7 +445,7 @@ pub async fn handle(
                 let (text, kb) = model_home_view(data_root, &desk, &current);
                 return Reply::with_keyboard(text, Some(kb));
             }
-            if let Err(e) = set_model(data_root, &root, &chat_id, &rest) {
+            if let Err(e) = set_model(data_root, &desk, &root, &chat_id, &rest) {
                 return Reply::text(format!("نشد: {e}"));
             }
             let _ = links::update(data_root, user_id, json!({ "model": rest }));
@@ -509,13 +512,13 @@ pub async fn handle(
             "ساخت و ویرایش ساب‌ایجنت از دسکتاپ است: باکس ورودی → /subagent list | create | update | delete، یا Settings → Sub-agents.",
         ),
 
-        "plugin" => plugin_command(data_root, &rest),
+        "plugin" => plugin_command(&store, &rest),
 
         "artifact" => artifact_command(data_root, &chat_id, &rest),
 
         "schedule" => schedule_command(data_root, &desk, &rest),
 
-        other => match plugin_command_prompt(data_root, other, &rest) {
+        other => match plugin_command_prompt(&store, other, &rest) {
             Some(prompt) => Reply {
                 text: format!("🧩 <b>/{}</b>", esc(other)),
                 keyboard: None,
@@ -523,7 +526,7 @@ pub async fn handle(
                 skills: Vec::new(),
                 plugins: Vec::new(),
             },
-            None => match plugin_entry(data_root, other, &rest) {
+            None => match plugin_entry(&store, other, &rest) {
                 Some(reply) => reply,
                 None => Reply::text(format!(
                     "دستور ناشناخته: <code>/{}</code>\nبرای فهرست: /help",
@@ -654,7 +657,7 @@ fn sub_menu(name: &str, subs: &[(&str, &str)], example: &str) -> Reply {
 }
 
 /// `/plugin` — real backend calls, the same functions the app's palette uses.
-fn plugin_command(data_root: &Path, rest: &str) -> Reply {
+fn plugin_command(store: &Path, rest: &str) -> Reply {
     // Plugin bundles are MACHINE state (one process, one registry). With
     // several desks on one machine, installing/removing/toggling from a phone
     // would mutate another desk's runtime — those moves happen in the desktop
@@ -673,7 +676,7 @@ fn plugin_command(data_root: &Path, rest: &str) -> Reply {
         return sub_menu("plugin", PLUGIN_SUBS, "/plugin list");
     }
     match sub.as_str() {
-        "list" => match crate::plugins::list_plugins(data_root) {
+        "list" => match crate::plugins::list_plugins(&store) {
             list => {
                 let rows = list
                     .get("plugins")
@@ -703,7 +706,7 @@ fn plugin_command(data_root: &Path, rest: &str) -> Reply {
                 return Reply::text(format!("نام باندل را بدهید: /plugin {sub} <slug>"));
             }
             let body = json!({ "slug": arg, "enabled": sub == "on" });
-            match crate::plugins::toggle_plugin(data_root, &body) {
+            match crate::plugins::toggle_plugin(&store, &body) {
                 Ok(_) => Reply::text(format!(
                     "✅ باندل <code>{}</code> {} شد.",
                     esc(&arg),
@@ -716,7 +719,7 @@ fn plugin_command(data_root: &Path, rest: &str) -> Reply {
             if arg.is_empty() {
                 return Reply::text("نام باندل را بدهید: /plugin detail <slug>");
             }
-            match crate::plugins::plugin_detail(data_root, &arg) {
+            match crate::plugins::plugin_detail(&store, &arg) {
                 Ok(d) => {
                     let name = d.get("name").and_then(Value::as_str).unwrap_or(&arg);
                     let desc = d.get("description").and_then(Value::as_str).unwrap_or_default();
@@ -734,7 +737,7 @@ fn plugin_command(data_root: &Path, rest: &str) -> Reply {
                 return Reply::text("ریپو را بدهید: /plugin install <owner/repo>");
             }
             let body = json!({ "repo": arg });
-            match crate::plugins::install_plugin(data_root, &body) {
+            match crate::plugins::install_plugin(&store, &body) {
                 Ok(v) => {
                     let name = v.get("name").and_then(Value::as_str).unwrap_or(&arg);
                     Reply::text(format!("✅ نصب شد: <b>{}</b>", esc(name)))
@@ -747,13 +750,13 @@ fn plugin_command(data_root: &Path, rest: &str) -> Reply {
                 return Reply::text("نام باندل را بدهید: /plugin remove <slug>");
             }
             let body = json!({ "slug": arg });
-            match crate::plugins::delete_plugin(data_root, &body) {
+            match crate::plugins::delete_plugin(&store, &body) {
                 Ok(_) => Reply::text(format!("🗑 باندل <code>{}</code> حذف شد.", esc(&arg))),
                 Err(e) => Reply::text(format!("نشد: {}", esc(&e))),
             }
         }
         "commands" => {
-            let rows = crate::plugins::enabled_plugin_commands(data_root);
+            let rows = crate::plugins::enabled_plugin_commands(&store);
             if rows.is_empty() {
                 return Reply::text("هیچ باندل روشنی دستور / ندارد.");
             }
@@ -905,7 +908,13 @@ fn schedule_command(data_root: &Path, desk: &str, rest: &str) -> Reply {
 /// as a provider pin only when it names a REAL configured provider — bare
 /// model ids carry slashes too (`ag/claude-opus-4-6-thinking`), and guessing
 /// would corrupt both fields.
-pub(crate) fn set_model(data_root: &Path, root: &str, chat_id: &str, value: &str) -> Result<(), String> {
+pub(crate) fn set_model(
+    data_root: &Path,
+    desk: &str,
+    root: &str,
+    chat_id: &str,
+    value: &str,
+) -> Result<(), String> {
     let value = value.trim();
     let mut patch = serde_json::Map::new();
     let known_provider = value
@@ -913,7 +922,9 @@ pub(crate) fn set_model(data_root: &Path, root: &str, chat_id: &str, value: &str
         .map(|(pid, _)| pid.trim())
         .filter(|pid| !pid.is_empty())
         .and_then(|pid| {
-            crate::store::merged_settings(data_root, None)
+            // The desk's OWN provider list: another desk's provider id must
+            // not be mistaken for a pin here.
+            crate::store::merged_settings(data_root, Some(desk))
                 .get("providers")
                 .and_then(Value::as_array)
                 .and_then(|ps| {
@@ -1861,7 +1872,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let uid = crate::db::default_user_id(&dir).unwrap();
         let code = links::create_code(&dir, Some(&uid)).unwrap();
-        assert!(links::consume_code(&dir, &code, 1, 555, "tester"));
+        assert!(links::consume_code(&dir, &code, 1, 555, "tester", "telegram"));
         let doc = chat::create(&dir, "/tmp/ws", &uid, "t", "", "", "build");
         let chat_id = doc
             .get("id")
@@ -1875,7 +1886,7 @@ mod tests {
 
     #[test]
     fn set_model_stores_the_bare_model_and_pins_the_provider() {
-        let (dir, _uid, chat_id) = linked_root("setmodel");
+        let (dir, uid, chat_id) = linked_root("setmodel");
         std::fs::write(
             dir.join("settings.json"),
             json!({
@@ -1888,7 +1899,7 @@ mod tests {
         .unwrap();
         // The exact pair the 404 report carried: the provider column pins,
         // the model column gets the BARE id the upstream actually serves.
-        set_model(&dir, "/tmp/ws", &chat_id, "custom-mw7nkh35/qwen3.8-27b-uncensored")
+        set_model(&dir, &uid, "/tmp/ws", &chat_id, "custom-mw7nkh35/qwen3.8-27b-uncensored")
             .unwrap();
         let doc = chat::load(&dir, "/tmp/ws", &chat_id).unwrap();
         assert_eq!(
@@ -1903,7 +1914,7 @@ mod tests {
 
         // A bare id WITH slashes stays whole when its first segment names no
         // configured provider ("ag" is a model namespace here, not a pin).
-        set_model(&dir, "/tmp/ws", &chat_id, "ag/claude-opus-4-6-thinking").unwrap();
+        set_model(&dir, &uid, "/tmp/ws", &chat_id, "ag/claude-opus-4-6-thinking").unwrap();
         let doc = chat::load(&dir, "/tmp/ws", &chat_id).unwrap();
         assert_eq!(
             doc.get("model").and_then(Value::as_str),

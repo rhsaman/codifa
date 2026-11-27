@@ -23,12 +23,126 @@ import { isEditableTarget } from "../lib/panePointer";
 import { isWebMode } from "../lib/webBridge";
 import { downloadServerFile } from "../lib/webDownload";
 import type { CodeEditorHandle } from "./CodeEditor";
+import type { LspUiState } from "../lib/editorLsp";
+import { formatText, type LocationKind, type LspLocation } from "../lib/editorTools";
+import { OPEN_LOCATION_EVENT, openRefDock, useRefDock } from "../lib/refDock";
 
-// CodeMirror and its grammars are only fetched when the user presses Edit, so a
-// session that never edits pays nothing for them (bundle size or memory).
+// CodeMirror and its grammars are fetched when the first editable file opens
+// (not at app start), and only ONE editor exists at a time.
 const CodeEditor = lazy(() => import("./CodeEditor"));
 /** Larger files stay read-only: an editable buffer costs several times the text. */
 const MAX_EDIT_CHARS = 2_000_000;
+
+/** Unsaved text of files whose pane went away (tab switch / close), so leaving a
+ *  file never silently throws typing away. Bounded: the oldest draft goes first. */
+const editDrafts = new Map<string, { text: string; base: string }>();
+function rememberDraft(path: string, text: string, base: string): void {
+  editDrafts.delete(path);
+  editDrafts.set(path, { text, base });
+  while (editDrafts.size > 20) {
+    const oldest = editDrafts.keys().next().value;
+    if (oldest === undefined) break;
+    editDrafts.delete(oldest);
+  }
+}
+
+/** Where `gd` / `gr` jumps started and where they went: `Ctrl+O` walks back,
+ *  `Ctrl+I` walks forward again (vim's jumplist semantics, across files). */
+interface JumpSpot {
+  path: string;
+  line: number;
+  character: number;
+}
+const jumpBackStack: JumpSpot[] = [];
+const jumpForwardStack: JumpSpot[] = [];
+function pushJumpBack(j: JumpSpot): void {
+  jumpBackStack.push(j);
+  if (jumpBackStack.length > 50) jumpBackStack.shift();
+  // A NEW jump invalidates the forward branch, exactly like a browser/vim.
+  jumpForwardStack.length = 0;
+}
+
+const FORMAT_KEY = "codifa:format-on-save";
+function readFormatOnSave(): boolean {
+  try {
+    return localStorage.getItem(FORMAT_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+function writeFormatOnSave(on: boolean): void {
+  try {
+    localStorage.setItem(FORMAT_KEY, on ? "1" : "0");
+  } catch {
+    /* a preference only: the toggle still works for this session */
+  }
+}
+
+/** Header chip for the editor's language server. Heavy servers (rust-analyzer,
+ *  clangd, jdtls, …) show a button: they start only when asked. */
+function LspChip({ state, onStart }: { state: LspUiState; onStart: () => void }) {
+  switch (state.kind) {
+    case "off":
+      return null;
+    case "ready":
+      return (
+        <span className="fv-lsp-chip ready" title={`${state.server} is running for ${state.language}`}>
+          <span className="dot" />
+          {state.language}
+        </span>
+      );
+    case "starting":
+      return (
+        <span className="fv-lsp-chip starting">
+          <span className="dot" />
+          starting…
+        </span>
+      );
+    case "installing":
+      return (
+        <span
+          className="fv-lsp-chip starting"
+          title={`Installing ${state.server} for ${state.language} (first time only)`}
+        >
+          <span className="dot" />
+          installing {state.server}…
+        </span>
+      );
+    case "needs-start":
+      return (
+        <button
+          type="button"
+          className="fv-lsp-chip"
+          onClick={onStart}
+          title={`${state.server} keeps a whole-project index in memory (often GBs), so it starts only when you ask.`}
+        >
+          <span className="dot" />
+          Start {state.server}
+        </button>
+      );
+    case "unavailable":
+      return (
+        <span
+          className="fv-lsp-chip"
+          title={
+            state.error
+              ? `Automatic install of ${state.server} failed: ${state.error}`
+              : `Install ${state.server} to get completion, diagnostics and go-to-definition for ${state.language}.`
+          }
+        >
+          <span className="dot" />
+          {state.error ? `${state.server}: install failed` : `${state.server}: not installed`}
+        </span>
+      );
+    case "error":
+      return (
+        <button type="button" className="fv-lsp-chip error" onClick={onStart} title={state.message}>
+          <span className="dot" />
+          LSP error — retry
+        </button>
+      );
+  }
+}
 
 /** Native PDF pane: WKWebView renders PDFs itself, so the viewer shows the
  *  file through a Blob object URL instead of backend-rasterized page images.
@@ -103,14 +217,14 @@ const OPEN_TARGETS: Array<{
  *  legacy/text docs (doc/csv/md) as plain text — so binary Excel never hits
  *  the "Binary file" fallback. Results are mtime-cached backend-side and
  *  the panel re-fetches only when docRev bumps (no polling). */
-const DOC_EXTS = new Set(["pdf", "docx", "doc", "pptx", "xlsx", "xlsm", "xls", "csv", "md"]);
+const DOC_EXTS = new Set(["pdf", "docx", "doc", "pptx", "xlsx", "xlsm", "xls", "csv"]);
 /** Excel extensions that render as an HTML grid and accept a sheet name. */
 const SHEET_EXTS = new Set(["xlsx", "xlsm", "xls"]);
 /** Grid extensions rendered as an Excel-like table (Excel + CSV). CSV has no sheets. */
 const GRID_EXTS = new Set(["xlsx", "xlsm", "xls", "csv"]);
-/** Extensions read as plain text via /doc/read (no styled HTML available).
- *  PPTX has no HTML renderer either — its slides come back as plain text. */
-const DOC_TEXT_EXTS = new Set(["doc", "pptx", "md"]);
+/** Plain-text documents handled by the backend document reader. Markdown is
+ *  read through the normal file path so it stays editable in CodeMirror. */
+const DOC_TEXT_EXTS = new Set(["doc", "pptx"]);
 /** Strip HTML tags for search matching (row HTML -> plain text). */
 function stripSheetTags(html: string): string {
   return html.replace(/<[^>]+>/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"');
@@ -242,11 +356,14 @@ function parseCommentRange(loc: string): [number, number] | null {
  *  binary files show a notice. Relative paths are read against the
  *  workspace root captured at open time (survives chat switches). */
 export function FileViewerPanel({
+  tabId,
   filePath,
   fileLine,
   fileRoot,
   chatId,
 }: {
+  /** The viewer tab showing this file: vim `:q` closes it. */
+  tabId?: string;
   filePath: string;
   fileLine?: number;
   fileRoot?: string;
@@ -285,6 +402,9 @@ export function FileViewerPanel({
   // Markdown files render by default (same rendering as the chat text viewer);
   // the header toggle switches to the line-numbered raw view. A file opened at
   // a specific line (jump, search hit) starts raw so the target row is visible.
+  // Markdown is plain text, not a document the backend has to render: it is
+  // read with fs:read like code, so the raw view is the real editable editor
+  // and the rendered view is built from that same buffer.
   const isMarkdownFile = ext === "md" || ext === "markdown" || ext === "mdx";
   // Office documents (Word/Excel/PDF) open in the system default app
   // (Word/Excel/PDF viewer) — code editors are hidden for these types.
@@ -337,10 +457,9 @@ export function FileViewerPanel({
      *  that may be written back (rendered Word/Excel/CSV text must not be). */
     editable?: boolean;
   }>({ loading: true });
-  const [editing, setEditing] = useState(false);
-  // Read by the selection/comment handlers, which outlive a single render.
+  // Read by the selection/comment handlers, which outlive a single render:
+  // true while the CodeMirror editor is what the pane shows.
   const editingRef = useRef(false);
-  editingRef.current = editing;
   // The (root, rel) pair that was actually read: saving writes back to exactly it.
   const readTargetRef = useRef<{ root: string; rel: string } | null>(null);
   const [copied, setCopied] = useState(false);
@@ -360,9 +479,11 @@ export function FileViewerPanel({
   // In-viewer search (Ctrl+F + search box): query, open state, match index.
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState("");
-  // Markdown vs raw for .md files. Search and line comments live on the raw
-  // line rows, so both routes force the raw view (the toggle flips back).
-  const [mdView, setMdView] = useState<"md" | "raw">(() => (fileLine ? "raw" : "md"));
+  // Markdown vs raw for .md files. Raw is the DEFAULT: a .md file is a text
+  // file the user opens to edit, and the rendered view has no editor at all —
+  // opening on "md" made every markdown file look read-only. The MD button is
+  // still there for the rendered preview.
+  const [mdView, setMdView] = useState<"md" | "raw">("raw");
   const [matchIdx, setMatchIdx] = useState(0);
   const [gridActiveRow, setGridActiveRow] = useState<number | undefined>(undefined);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -382,7 +503,7 @@ export function FileViewerPanel({
     setCommentOpen(false);
     setAnchorPos(null);
     setSelBar(null);
-    setMdView(fileLine ? "raw" : "md");
+    setMdView("raw");
     savedRangeRef.current = null;
   }, [absPath, fileLine]);
   // Highlighted text for the "Add comment" action (-> owning chat's queue).
@@ -399,6 +520,12 @@ export function FileViewerPanel({
   // after Reply, so selecting text never yanks focus into a textarea.
   const [selBar, setSelBar] = useState<{ x: number; y: number } | null>(null);
   const [commentOpen, setCommentOpen] = useState(false);
+  // Read by the document selection listeners, which can fire once more from a
+  // closure created BEFORE this render (two deferred frames after mouseup).
+  // A stale `commentOpen === false` must never let that callback clear the
+  // frozen quote and close a box the user just opened.
+  const commentOpenRef = useRef(false);
+  commentOpenRef.current = commentOpen;
   const [commentQuote, setCommentQuote] = useState("");
   const [commentLoc, setCommentLoc] = useState("");
   // Line locator for the highlight: text rows carry data-line, grid rows
@@ -466,40 +593,75 @@ export function FileViewerPanel({
   // focus/typing; closes only via Enter (send), Esc (cancel), outside press
   // with empty draft, or file change.
   const refreshSelection = (target?: EventTarget | null) => {
-    // The editor owns selection while editing: a drag there is not a comment.
-    if (editingRef.current) return;
+    // In the editor the selection comes from CodeMirror (vim visual mode
+    // included), not from the DOM; elsewhere the rendered rows carry it.
+    const inEditor = editingRef.current;
     // Rendered markdown has no line rows: selection comments (which quote
     // line ranges) only make sense in the raw view.
-    if (isMarkdownFile && mdView === "md") return;
+    if (!inEditor && isMarkdownFile && mdView === "md") return;
     const el = target as HTMLElement | null | undefined;
-    if (el && typeof el.closest === "function" && el.closest("input, textarea, .fv-comment-float, .fv-comment-input, .fv-search-bar, .fv-sheet-form, .fv-open-menu")) return;
+    if (el && typeof el.closest === "function" && el.closest("input, textarea, .fv-comment-float, .fv-comment-input, .fv-sel-bar, .fv-search-bar, .fv-sheet-form, .fv-open-menu")) return;
     // Freeze while the popup is open: opening the box (and focusing its
     // textarea) must not clear or rewrite the frozen quote. A new highlight
     // requires closing first (outside click / Esc / send).
-    if (commentOpen) return;
-    const sel = typeof window !== "undefined" ? window.getSelection() : null;
-    if (!sel || sel.rangeCount === 0) return;
-    const anchorInside = !!rootRef.current?.contains(sel.anchorNode);
-    const focusInside = !!rootRef.current?.contains(sel.focusNode);
-    if (!anchorInside && !focusInside) {
-      return;
-    }
-    const text = (sel.toString().trim() ?? "");
-    if (text.length === 0 || text.length > 2000) return;
-    if (text === selection) return;
-    // Save a clone before any state change/focus: the open must not clear it.
+    if (commentOpenRef.current) return;
+    const clearHint = () => {
+      setSelection("");
+      setCommentQuote("");
+      setCommentLoc("");
+      setSelBar(null);
+    };
+    let text = "";
+    let loc = "";
     let savedRect: DOMRect | undefined;
-    try {
-      const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
-      if (range) {
-        savedRangeRef.current = range.cloneRange();
-        savedRect = range.getBoundingClientRect();
+    if (inEditor) {
+      const info = editorRef.current?.getSelection();
+      if (!info) {
+        // Vim left visual mode (yank / Esc / motion): the toolbar must not
+        // linger over text that is no longer selected.
+        clearHint();
+        return;
       }
-    } catch {
+      text = info.text.trim();
+      if (text.length === 0 || text.length > 2000) {
+        clearHint();
+        return;
+      }
+      if (text === selection) return;
       savedRangeRef.current = null;
+      savedRect = info.rect ?? undefined;
+      loc = info.fromLine === info.toLine ? `line ${info.fromLine}` : `lines ${info.fromLine}-${info.toLine}`;
+    } else {
+      const sel = typeof window !== "undefined" ? window.getSelection() : null;
+      if (!sel || sel.rangeCount === 0 || sel.toString().trim().length === 0) {
+        clearHint();
+        return;
+      }
+      const anchorInside = !!rootRef.current?.contains(sel.anchorNode);
+      const focusInside = !!rootRef.current?.contains(sel.focusNode);
+      if (!anchorInside && !focusInside) {
+        clearHint();
+        return;
+      }
+      text = (sel.toString().trim() ?? "");
+      if (text.length === 0 || text.length > 2000) {
+        clearHint();
+        return;
+      }
+      if (text === selection) return;
+      // Save a clone before any state change/focus: the open must not clear it.
+      try {
+        const range = sel.rangeCount > 0 ? sel.getRangeAt(0) : null;
+        if (range) {
+          savedRangeRef.current = range.cloneRange();
+          savedRect = range.getBoundingClientRect();
+        }
+      } catch {
+        savedRangeRef.current = null;
+      }
+      loc = locateSelection(sel);
     }
     setSelection(text);
-    const loc = locateSelection(sel);
     setCommentLoc(loc);
     // Frozen quote: set once on open, never rewritten while open (see guard).
     setCommentQuote(text);
@@ -547,7 +709,7 @@ export function FileViewerPanel({
       live = "";
     }
     void copyToClipboard(live || commentQuote || selection);
-    cancelComment();
+    cancelComment(true);
   };
   // A highlight may end outside the panel, so listen on document. Reads are
   // deferred two frames so single-word/double-click selections commit first.
@@ -568,6 +730,14 @@ export function FileViewerPanel({
       document.removeEventListener("keyup", onKey);
     };
   }, [commentOpen, selection, commentText]);
+  /** Focus the editor back after an explicit close (send/Esc): moving the
+   *  caret into the textarea must not leave vim normal mode dead until the
+   *  user clicks the code again. Outside-click dismissal is exempt — that
+   *  click has its own focus target. */
+  const refocusEditor = () => {
+    if (!editingRef.current) return;
+    requestAnimationFrame(() => editorRef.current?.focus());
+  };
   const sendComment = (queued?: boolean) => {
     const base = commentQuote || selection;
     if (!base || !ownerChatId) return;
@@ -620,8 +790,9 @@ export function FileViewerPanel({
     setCommentText("");
     setCommentOpen(false);
     setAnchorPos(null);
+    refocusEditor();
   };
-  const cancelComment = () => {
+  const cancelComment = (refocus = false) => {
     savedRangeRef.current = null;
     setSelection("");
     setCommentQuote("");
@@ -631,6 +802,7 @@ export function FileViewerPanel({
     setAnchorPos(null);
     setSelBar(null);
     if (typeof window !== "undefined") window.getSelection()?.removeAllRanges();
+    if (refocus) refocusEditor();
   };
   // Clicking anywhere outside the comment box dismisses it like Esc (no send).
   // No in-panel exemption: a click on code/gutter/head while the box is open
@@ -997,100 +1169,305 @@ export function FileViewerPanel({
     };
   }, [openMenu]);
 
-  useVimScroll(rootRef);
+  // The editor has its own vim: the bare-key scroll hook stands down while it is on.
+  useVimScroll(rootRef, undefined, editingRef);
 
   // ── In-app editing ─────────────────────────────────────────────────────────
-  // CodeMirror (lazy) edits a COPY of the text; the file on disk is only touched
-  // by an explicit save. The editor reads its initial text once, so the live
-  // refresh above (agent edits bump docRev) can never overwrite what is typed —
-  // a disk change while editing raises the conflict banner instead.
+  // Every plain-text file is edited right here: CodeMirror (lazy) holds a COPY of
+  // the text and the file on disk is only touched by an explicit save. The editor
+  // reads its initial text once, so the live refresh above (agent edits bump
+  // docRev) can never overwrite what is typed — a disk change while editing
+  // raises the conflict banner instead. Unsaved text survives switching tabs
+  // (`editDrafts`). Markdown opens in "raw" — the editable CodeMirror view.
+  // The MD toggle shows the rendered preview; it is not the entry point.
   const editorRef = useRef<CodeEditorHandle | null>(null);
-  const [editBase, setEditBase] = useState("");
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  const draftInfoRef = useRef<{ path: string; base: string; handle: CodeEditorHandle } | null>(null);
   const [saving, setSaving] = useState(false);
-  const [editNotice, setEditNotice] = useState<string | null>(null);
+  const [editNotice, setEditNotice] = useState<{ text: string; tone: "error" | "notice" } | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const diskChanged = editing && state.content != null && state.content !== editBase;
+  const [editorKey, setEditorKey] = useState(0);
+  const [, setSavedTick] = useState(0);
+  const [lspState, setLspState] = useState<LspUiState>({ kind: "off" });
+  const [diagCounts, setDiagCounts] = useState({ errors: 0, warnings: 0 });
+  /** The pane keeps ONE reference list (see `lib/refDock`): it outlives this
+   *  tab, and it owns the keyboard while it is up. */
+  const dock = useRefDock();
+  const dockLocked = dock?.focus === "dock";
+  /** The conflict popup: shown while the file on disk differs from the buffer. */
+  const [confirmDisk, setConfirmDisk] = useState(false);
+  const [formatOnSave, setFormatOnSave] = useState(readFormatOnSave);
+
   const canEdit =
     state.editable === true &&
     state.content != null &&
     !binary &&
     state.content.length <= MAX_EDIT_CHARS;
+  const editorOn = canEdit && !(isMarkdownFile && mdView === "md");
+  editingRef.current = editorOn;
+  /** Workspace root for the formatter and the language server; null for a file
+   *  outside the workspace (the backend refuses those anyway). */
+  const toolRoot = root && absPath.startsWith(`${root.replace(/\/+$/, "")}/`) ? root : null;
 
-  // A different file takes over this panel: leave edit mode.
+  // One edit session per file: what the editor starts with (`init`: a restored
+  // draft, else the file) and what counts as saved (`base`: the file on disk).
+  const sessionRef = useRef<{ path: string; init: string; base: string; restored: boolean } | null>(
+    null,
+  );
+  if (canEdit && state.content != null && sessionRef.current?.path !== absPath) {
+    const draft = editDrafts.get(absPath);
+    sessionRef.current = draft
+      ? { path: absPath, init: draft.text, base: draft.base, restored: true }
+      : { path: absPath, init: state.content, base: state.content, restored: false };
+  }
+  const session = sessionRef.current?.path === absPath ? sessionRef.current : null;
+  const diskChanged =
+    editorOn && session != null && state.content != null && state.content !== session.base;
+
+  // A different file takes over this pane (or it closes): keep unsaved text as a
+  // draft and forget the old file's transient UI. Dirty state is reset HERE (the
+  // cleanup) because the new editor reports its own right after mounting.
   useEffect(() => {
-    setEditing(false);
-    setDirty(false);
-    setEditNotice(null);
-    setConfirmDiscard(false);
+    return () => {
+      const info = draftInfoRef.current;
+      if (info && info.path === absPath) rememberDraft(absPath, info.handle.getText(), info.base);
+      draftInfoRef.current = null;
+      dirtyRef.current = false;
+      setDirty(false);
+      setLspState({ kind: "off" });
+      setDiagCounts({ errors: 0, warnings: 0 });
+      // The reference dock deliberately SURVIVES a file switch: it is one dock
+      // for the whole viewer pane, retired by ✕ / Esc / `:q` only.
+      setEditNotice(null);
+      setConfirmDiscard(false);
+      setConfirmDisk(false);
+    };
   }, [absPath]);
 
-  const startEditing = () => {
-    if (!canEdit || state.content == null) return;
-    setEditBase(state.content);
-    setDirty(false);
-    setEditNotice(null);
-    setConfirmDiscard(false);
-    setSearchOpen(false);
-    setQuery("");
-    setEditing(true);
+  // Ctrl+L sent the keyboard back to the code (\`:focus\`): the caret has to
+  // follow, or the next vim key would go nowhere.
+  useEffect(() => {
+    if (!dock || dock.focus !== "code") return;
+    editorRef.current?.focus();
+  }, [dock]);
+
+  // A file that changed under the buffer is a decision, not a banner.
+  useEffect(() => {
+    if (!diskChanged) setConfirmDisk(false);
+    else setConfirmDisk(true);
+  }, [diskChanged]);
+
+  // A quick notice fades by itself; an error waits to be dismissed.
+  useEffect(() => {
+    if (!editNotice || editNotice.tone !== "notice") return;
+    const id = setTimeout(() => setEditNotice(null), 4500);
+    return () => clearTimeout(id);
+  }, [editNotice]);
+
+  // A link to another line of the file that is already open (chat chip, search
+  // hit) must move the cursor: the editor reads its start line only once.
+  useEffect(() => {
+    if (editorOn && fileLine && fileLine > 0) editorRef.current?.goToLine(fileLine);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileLine]);
+
+  const notice = (text: string, tone: "error" | "notice" = "notice") => setEditNotice({ text, tone });
+  const onDirty = (d: boolean) => {
+    dirtyRef.current = d;
+    setDirty(d);
+    const s = sessionRef.current;
+    draftInfoRef.current =
+      d && s && editorRef.current ? { path: s.path, base: s.base, handle: editorRef.current } : null;
   };
-  const leaveEditing = () => {
-    setEditing(false);
-    setDirty(false);
-    setEditNotice(null);
-    setConfirmDiscard(false);
+  const leaveToPane = () => {
+    editorRef.current?.blur();
     // Hand the keyboard back to the pane so the vim scroll keys work at once.
     requestAnimationFrame(() => rootRef.current?.focus({ preventScroll: true }));
   };
-  /** Write the buffer to the file it was read from. `force` overrides a change
-   *  made on disk meanwhile. Resolves false when nothing was written. */
+  /** Drop what was typed and show the file as it is on disk now. */
+  const reloadFromDisk = () => {
+    editDrafts.delete(absPath);
+    draftInfoRef.current = null;
+    sessionRef.current = null;
+    dirtyRef.current = false;
+    setDirty(false);
+    setConfirmDiscard(false);
+    setEditNotice(null);
+    setEditorKey((k) => k + 1);
+    useStore.getState().bumpDocRev(absPath);
+  };
+  /** Format the buffer with the project's formatter (`:fmt`, `<Space>f`). */
+  const formatNow = async () => {
+    const handle = editorRef.current;
+    if (!handle || !toolRoot) return;
+    const before = handle.getText();
+    try {
+      const res = await formatText(toolRoot, absPath, before);
+      if (res.status === "formatted") {
+        if (handle.getText() === before) handle.replaceAll(res.text);
+        else notice("The buffer changed while formatting — run it again");
+      } else if (res.status === "unchanged") {
+        notice(`Already formatted (${res.tool})`);
+      } else if (res.status === "unavailable") {
+        notice(res.reason ?? "No formatter available for this file");
+      } else {
+        notice(`${res.tool ?? "Formatter"}: ${res.error.split("\n")[0]}`, "error");
+      }
+    } catch {
+      notice("Formatting is not available here");
+    }
+  };
+  /** Write the buffer to the file it was read from, formatting first when that
+   *  is on. `force` overrides a change made on disk meanwhile. Resolves false
+   *  when nothing was written. */
   const saveEdit = async (force = false): Promise<boolean> => {
     const handle = editorRef.current;
     const target = readTargetRef.current;
-    if (!handle || !target || saving) return false;
+    if (!handle || !target || !sessionRef.current || saving) return false;
     // The conflict banner is already on screen; never write over a newer file
     // without the user choosing Overwrite.
     if (diskChanged && !force) return false;
-    const text = handle.getText();
     setSaving(true);
     setEditNotice(null);
     try {
+      if (formatOnSave && toolRoot) {
+        const before = handle.getText();
+        try {
+          const res = await formatText(toolRoot, absPath, before);
+          // Typing during the formatter run wins: its answer is for older text.
+          if (res.status === "formatted" && handle.getText() === before) {
+            handle.replaceAll(res.text);
+          } else if (res.status === "error" && res.tool) {
+            notice(`${res.tool}: ${res.error.split("\n")[0]} — saved without formatting`);
+          }
+        } catch {
+          /* no formatter here: save as typed */
+        }
+      }
+      const text = handle.getText();
       const ok = await api.fsWrite(target.root, target.rel, text);
       if (!ok) {
-        setEditNotice("Could not write the file.");
+        notice("Could not write the file.", "error");
         return false;
       }
-      handle.markSaved();
-      setEditBase(text);
+      // `text` is what reached the disk: typing during the write stays unsaved.
+      handle.markSaved(text);
+      const s = sessionRef.current;
+      if (s) {
+        s.base = text;
+        s.restored = false;
+      }
+      editDrafts.delete(absPath);
+      setSavedTick((n) => n + 1);
       useStore.getState().bumpDocRev(absPath);
       return true;
     } catch (err) {
-      setEditNotice(err instanceof Error ? err.message : String(err));
+      notice(err instanceof Error ? err.message : String(err), "error");
       return false;
     } finally {
       setSaving(false);
     }
   };
-  /** Leave the editor; unsaved work asks first unless `force` (vim `:q!`). */
+  /** A vim leave command means it in full: `:q` closes the tab, like Ctrl+W —
+   *  keeping a pane that can no longer take keys is what made the next `:q`
+   *  look like it was typed into the file. */
+  const closeAfterLeave = () => {
+    leaveToPane();
+    if (tabId) useViewerTabs.getState().closeViewer(tabId);
+  };
+  /** Vim `:q` / `:q!` (and the end of `:wq`). Unsaved work asks first. */
   const requestExit = (force: boolean) => {
-    if (dirty && !force) {
+    if (force) {
+      reloadFromDisk();
+      closeAfterLeave();
+      return;
+    }
+    if (dirtyRef.current) {
       setConfirmDiscard(true);
       return;
     }
-    leaveEditing();
+    closeAfterLeave();
   };
-  const reloadFromDisk = () => {
-    leaveEditing();
-    useStore.getState().bumpDocRev(absPath);
+
+  // Language-server navigation: remember where the jump started (`Ctrl-t` goes
+  // back), then stay in this editor or open the other file at that line.
+  // Opening a row leaves the dock exactly as it was: the list belongs to the
+  // gesture that asked for it, and only the ✕ retires it.
+  const goToLocation = (loc: LspLocation) => {
+    if (loc.path === absPath) {
+      editorRef.current?.goTo(loc.line, loc.character);
+      return;
+    }
+    useViewerTabs
+      .getState()
+      .openFile(toWorkspacePath(root, loc.path) || loc.path, loc.line + 1, root || undefined, ownerChatId);
   };
+  const openLocation = (loc: LspLocation) => {
+    const here = editorRef.current?.getCursor();
+    if (here) pushJumpBack({ path: absPath, ...here });
+    goToLocation(loc);
+  };
+  // A dock row was activated (Enter, click, Ctrl+J…): only the panel that is
+  // showing knows whether that means "move this editor's cursor" or "open
+  // another tab", so the dock asks instead of reaching into a specific tab.
+  const openLocRef = useRef<(loc: LspLocation) => void>(() => {});
+  openLocRef.current = openLocation;
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const loc = (e as CustomEvent<LspLocation>).detail;
+      if (loc) openLocRef.current(loc);
+    };
+    window.addEventListener(OPEN_LOCATION_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_LOCATION_EVENT, onOpen);
+  }, []);
+  const jumpBack = (): boolean => {
+    const prev = jumpBackStack.pop();
+    if (!prev) return false; // no app jump: vim's own jump list may still have one
+    const here = editorRef.current?.getCursor();
+    if (here) {
+      jumpForwardStack.push({ path: absPath, ...here });
+      if (jumpForwardStack.length > 50) jumpForwardStack.shift();
+    }
+    goToLocation(prev);
+    return true;
+  };
+  const jumpForward = (): boolean => {
+    const next = jumpForwardStack.pop();
+    if (!next) return false;
+    const here = editorRef.current?.getCursor();
+    if (here) {
+      jumpBackStack.push({ path: absPath, ...here });
+      if (jumpBackStack.length > 50) jumpBackStack.shift();
+    }
+    goToLocation(next);
+    return true;
+  };
+  const lspBinding = toolRoot
+    ? {
+        root: toolRoot,
+        path: absPath,
+        onState: setLspState,
+        onCounts: setDiagCounts,
+        onLocations: (kind: LocationKind, items: LspLocation[]) => {
+          openRefDock({ kind, items, root: toolRoot ?? "", chatId });
+        },
+        onOpen: openLocation,
+        onNotice: (text: string) => notice(text),
+      }
+    : null;
 
   // A file opened from Ctrl+P, a chat chip or the explorer must land FOCUSED.
   // The pane mounts fresh while the caret is still wherever it was (the
   // quick-open box, the composer), and WebKit does not move focus on a click
   // into non-editable text — so without this the vim scroll keys stay dead
   // until the user clicks the pane (and clicks through its chrome twice).
+  // An EDITABLE file is the exception: CodeEditor focuses its own view (vim
+  // normal mode) and this effect used to run AFTER the child, steal the caret
+  // to the pane root and leave the editor looking focused while every key
+  // went nowhere. Never focus the root over a live editor.
   useEffect(() => {
+    if (editingRef.current) return;
     rootRef.current?.focus({ preventScroll: true });
   }, []);
 
@@ -1101,6 +1478,14 @@ export function FileViewerPanel({
   // keep their own focus (a button or the find box takes it after us).
   const focusRootOnPointerDown = (e: React.MouseEvent) => {
     const t = e.target as HTMLElement | null;
+    // ANY press inside the editor surface (code, line numbers, scrollbar)
+    // belongs to the editor. The old check only recognised the contenteditable
+    // host, so a click on the gutter — the natural place to click a code
+    // editor — focused the pane root instead and the keyboard went dead.
+    if (t?.closest?.(".fv-cm-host")) {
+      if (!isEditableTarget(t)) editorRef.current?.focus();
+      return;
+    }
     if (t && (isEditableTarget(t) || t.closest("button, a, select"))) return;
     rootRef.current?.focus({ preventScroll: true });
   };
@@ -1245,7 +1630,7 @@ export function FileViewerPanel({
             )}
           </form>
         )}
-        {isMarkdownFile && state.content != null && !binary && !editing && (
+        {isMarkdownFile && state.content != null && !binary && (
           <div className="tv-view-toggle" role="group" aria-label="Render mode">
             <button
               type="button"
@@ -1271,11 +1656,33 @@ export function FileViewerPanel({
             </button>
           </div>
         )}
-        {editing ? (
+        {editorOn && (
           <>
+            <LspChip state={lspState} onStart={() => editorRef.current?.startLsp()} />
+            {lspState.kind === "ready" && (diagCounts.errors > 0 || diagCounts.warnings > 0) && (
+              <span className="fv-diag-count" title="Errors and warnings from the language server">
+                {diagCounts.errors > 0 && <span className="err">✕ {diagCounts.errors}</span>}{" "}
+                {diagCounts.warnings > 0 && <span className="warn">⚠ {diagCounts.warnings}</span>}
+              </span>
+            )}
             <span className="fv-edit-state" aria-live="polite">
               {saving ? "Saving…" : dirty ? "● Unsaved" : ""}
             </span>
+            {toolRoot && !isWebMode() && (
+              <button
+                type="button"
+                className="fv-edit-btn"
+                aria-pressed={formatOnSave}
+                title="Format on save (prettier, gofmt, rustfmt, ruff, …). Also :fmt or <Space>f in vim."
+                onClick={() => {
+                  const next = !formatOnSave;
+                  setFormatOnSave(next);
+                  writeFormatOnSave(next);
+                }}
+              >
+                {formatOnSave ? "Fmt ✓" : "Fmt"}
+              </button>
+            )}
             <button
               type="button"
               className="fv-edit-btn primary"
@@ -1285,34 +1692,19 @@ export function FileViewerPanel({
             >
               Save
             </button>
-            <button
-              type="button"
-              className="fv-edit-btn"
-              title="Close the editor (:q)"
-              onClick={() => requestExit(false)}
-            >
-              Done
-            </button>
           </>
-        ) : canEdit ? (
-          <button
-            type="button"
-            className="fv-icon-btn"
-            title="Edit here (vim keys)"
-            aria-label="Edit file"
-            onClick={startEditing}
-          >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" /></svg>
-          </button>
-        ) : null}
+        )}
         <button
           type="button"
           className="fv-icon-btn"
-          title={editing ? "Use / or Ctrl+F inside the editor" : "Search in this file (Ctrl+F)"}
+          title="Search in this file (Ctrl+F)"
           aria-label="Search in this file"
-          disabled={editing}
           aria-expanded={searchOpen}
           onClick={() => {
+            if (editorOn) {
+              editorRef.current?.openSearch();
+              return;
+            }
             if (!searchOpen && isMarkdownFile) setMdView("raw");
             setSearchOpen((o) => !o);
           }}
@@ -1322,35 +1714,168 @@ export function FileViewerPanel({
         {/* highlight opens the simple comment box directly; no header trigger */}
         </div>
       </div>
-      {editing && diskChanged && (
-        <div className="fv-edit-banner warn" role="alert" dir="ltr">
-          <span>This file changed on disk while you were editing.</span>
-          <button type="button" onClick={() => void saveEdit(true)}>Overwrite</button>
-          <button type="button" onClick={reloadFromDisk}>Discard mine &amp; reload</button>
+      {editorOn && diskChanged && confirmDisk && !confirmDiscard && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="modal-overlay"
+              role="presentation"
+              onMouseDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                setConfirmDisk(false);
+                editorRef.current?.focus();
+              }}
+            >
+              <div
+                className="modal fv-exit-modal"
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="fv-disk-title"
+                dir="ltr"
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  e.stopPropagation();
+                  setConfirmDisk(false);
+                  editorRef.current?.focus();
+                }}
+              >
+                <h3 id="fv-disk-title" className="fv-exit-title">
+                  File changed on disk
+                </h3>
+                <p className="fv-exit-text">
+                  {fileBasename(cleanFilePath)} was modified outside the editor while you
+                  were editing. Overwrite it with your version, or discard yours and load
+                  the file from disk.
+                </p>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => {
+                      setConfirmDisk(false);
+                      editorRef.current?.focus();
+                    }}
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => {
+                      setConfirmDisk(false);
+                      reloadFromDisk();
+                    }}
+                  >
+                    Discard mine &amp; reload
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    autoFocus
+                    disabled={saving}
+                    onClick={async () => {
+                      if (!(await saveEdit(true))) return;
+                      setConfirmDisk(false);
+                      editorRef.current?.focus();
+                    }}
+                  >
+                    Overwrite
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {editorOn && confirmDiscard && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              className="modal-overlay"
+              role="presentation"
+              onMouseDown={(e) => {
+                if (e.target !== e.currentTarget) return;
+                setConfirmDiscard(false);
+                editorRef.current?.focus();
+              }}
+            >
+              <div
+                className="modal fv-exit-modal"
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="fv-exit-title"
+                dir="ltr"
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  e.stopPropagation();
+                  setConfirmDiscard(false);
+                  editorRef.current?.focus();
+                }}
+              >
+                <h3 id="fv-exit-title" className="fv-exit-title">
+                  Save changes?
+                </h3>
+                <p className="fv-exit-text">
+                  {fileBasename(cleanFilePath)} has unsaved changes. Save them before
+                  closing, or discard them and close the file.
+                </p>
+                <div className="modal-actions">
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => {
+                      setConfirmDiscard(false);
+                      editorRef.current?.focus();
+                    }}
+                  >
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    onClick={() => {
+                      reloadFromDisk();
+                      closeAfterLeave();
+                    }}
+                  >
+                    Discard
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    autoFocus
+                    disabled={saving}
+                    onClick={async () => {
+                      if (!(await saveEdit())) return;
+                      setConfirmDiscard(false);
+                      closeAfterLeave();
+                    }}
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {editorOn && session?.restored && dirty && !diskChanged && (
+        <div className="fv-edit-banner notice" dir="ltr">
+          <span>Restored your unsaved changes from earlier.</span>
+          <button type="button" onClick={reloadFromDisk}>Discard them</button>
         </div>
       )}
-      {editing && confirmDiscard && (
-        <div className="fv-edit-banner warn" role="alert" dir="ltr">
-          <span>You have unsaved changes.</span>
-          <button
-            type="button"
-            onClick={async () => {
-              if (await saveEdit()) leaveEditing();
-            }}
-          >
-            Save &amp; close
-          </button>
-          <button type="button" onClick={leaveEditing}>Discard</button>
-          <button type="button" onClick={() => setConfirmDiscard(false)}>Keep editing</button>
+      {editorOn && editNotice && (
+        <div
+          className={`fv-edit-banner ${editNotice.tone}`}
+          role={editNotice.tone === "error" ? "alert" : "status"}
+          dir="ltr"
+        >
+          <span>{editNotice.text}</span>
+          {editNotice.tone === "error" && (
+            <button type="button" onClick={() => setEditNotice(null)}>Dismiss</button>
+          )}
         </div>
       )}
-      {editing && editNotice && (
-        <div className="fv-edit-banner error" role="alert" dir="ltr">
-          <span>{editNotice}</span>
-          <button type="button" onClick={() => setEditNotice(null)}>Dismiss</button>
-        </div>
-      )}
-      {searchOpen && (
+      {searchOpen && !editorOn && (
         <form
           className="fv-search-bar"
           dir="ltr"
@@ -1380,6 +1905,13 @@ export function FileViewerPanel({
             <div
               className="fv-sel-bar"
               style={{ position: "fixed", top: selBar.y, left: selBar.x, zIndex: 9999 }}
+              // Pressing the toolbar must not blur the editor or collapse the
+              // native selection before onClick opens the comment box: on
+              // WebKit a button press moves focus, and losing the editor's
+              // focus also loses the frozen range/highlight the Reply action
+              // was armed from. preventDefault keeps the caret where it was;
+              // the click itself still fires.
+              onMouseDown={(e) => e.preventDefault()}
               onMouseUp={(e) => e.stopPropagation()}
               onKeyUp={(e) => e.stopPropagation()}
             >
@@ -1423,7 +1955,7 @@ export function FileViewerPanel({
                   e.stopPropagation();
                   if (e.key === "Escape") {
                     e.preventDefault();
-                    cancelComment();
+                    cancelComment(true);
                   } else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     sendComment(true);
@@ -1493,22 +2025,31 @@ export function FileViewerPanel({
       // grid from the same text content, so the raw text body must stay hidden
       // or every CSV shows twice (table on top, raw lines below). */}
       {state.content != null && !binary && !isImage && !(isGridDoc && sheetTables.length > 0) && (
-        editing ? (
+        editorOn && session ? (
           <div className="file-viewer-body fv-editor-body">
+            <div className="fv-editor-split">
             <Suspense fallback={<div className="file-viewer-note">Loading editor…</div>}>
               <CodeEditor
-                key={absPath}
-                value={editBase}
+                key={`${absPath}:${editorKey}`}
+                value={session.init}
+                baseline={session.base}
                 fileName={fileBasename(cleanFilePath.replace(/:\d+(?:-\d+)?$/, ""))}
                 line={fileLine}
-                onDirtyChange={setDirty}
+                lsp={lspBinding}
+                onDirtyChange={onDirty}
+                focusEditorOnMount={!dockLocked}
+                keysLocked={dockLocked}
                 onSave={() => saveEdit()}
                 onExit={requestExit}
+                onFormat={() => void formatNow()}
+                onBack={jumpBack}
+                onForward={jumpForward}
                 onReady={(h) => {
                   editorRef.current = h;
                 }}
               />
             </Suspense>
+            </div>
           </div>
         ) : isMarkdownFile && mdView === "md" ? (
           <div

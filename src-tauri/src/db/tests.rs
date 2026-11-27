@@ -515,6 +515,34 @@ fn telegram_binding_moves() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The bound account remembers WHICH messenger issued the id.
+///
+/// The reported bug: `2080981253` was stored as a Telegram binding, every send
+/// went to `api.telegram.org` and came back "chat not found", so the owner
+/// never saw a single customer question — while the same number answered fine
+/// on Bale. A bare id is not dialable; the platform has to travel with it.
+#[test]
+fn the_bound_account_remembers_which_messenger_issued_it() {
+    let root = scratch("chat-platform");
+    let uid = default_user_id(&root).unwrap();
+    assert!(set_user_telegram(&root, &uid, Some(2080981253)).unwrap());
+    // A binding written before the column existed is AMBIGUOUS, not Telegram.
+    assert_eq!(chat_of_user(&root, &uid).unwrap().1, "");
+
+    assert!(set_user_chat_platform(&root, &uid, "bale").unwrap());
+    assert_eq!(
+        chat_of_user(&root, &uid),
+        Some((2080981253, "bale".to_string()))
+    );
+    // An empty platform is refused rather than wiping a real one.
+    assert!(!set_user_chat_platform(&root, &uid, "  ").unwrap());
+    assert_eq!(chat_of_user(&root, &uid).unwrap().1, "bale");
+    // Clearing the binding clears the pair with it.
+    assert!(set_user_telegram(&root, &uid, None).unwrap());
+    assert!(chat_of_user(&root, &uid).is_none());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Settings blob: merge keeps unlisted keys, replace overwrites everything.
 #[test]
 fn user_doc_merge_and_replace() {

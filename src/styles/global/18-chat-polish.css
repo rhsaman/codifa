@@ -798,12 +798,9 @@
   border-color: color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
-/* Escalated customer question (Social support): an INLINE card at the end of
-   the transcript, next to the ask/permission cards. It carries the question,
-   the thread's reply mode and the "reply to this customer" action — the old
-   amber strip above the composer hid the real semantics (its ✓ only vanished). */
 /* Escalated customer question (Social support) — a card PINNED above the
-   composer, not an inline bubble.
+   composer, not an inline bubble. Scoped to this card only: the generic
+   ask/permission cards (.ask-card, AskUserCard) are untouched.
 
    It used to render at the end of `.chat-messages`, inside the scrolling
    transcript: the moment the customer sent anything else the question was

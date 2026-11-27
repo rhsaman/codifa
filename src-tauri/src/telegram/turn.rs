@@ -216,6 +216,122 @@ pub(crate) fn settings_fallbacks(
         .unwrap_or_default()
 }
 
+/// One rung of a resolved model chain: everything needed to talk to it.
+pub(crate) struct ModelRung {
+    pub kind: String,
+    pub provider_id: String,
+    pub model: String,
+    pub base_url: String,
+    pub keys: Vec<String>,
+}
+
+/// The chain a CUSTOMER-facing turn runs on, resolved from the desk's own
+/// settings: the Support slot when one is picked, else the model the desk is
+/// actually running (`liveProviderId`/`liveModel`), else its active provider —
+/// then that slot's fallbacks.
+///
+/// The in-app `soc-` turn used to trust the renderer's `activeProviderId`, which
+/// is not a fact about the customer's thread: on the web build a thread the
+/// renderer had not created carried no pin, so a desk whose active provider was
+/// out of credits answered every customer «الان نمی‌توانم پاسخ بدهم» while the
+/// desktop — whose chat carried a pin — worked. This is the same chain the bot
+/// worker walks, so the app and the phone now agree on what answers a customer.
+pub(crate) fn support_chain(data_root: &std::path::Path, desk: &str) -> Vec<ModelRung> {
+    let settings = crate::store::merged_desk_settings(data_root, desk);
+    let providers = providers_map(&settings);
+    let live_pid = str_of(&settings, "liveProviderId");
+    let live_model = str_of(&settings, "liveModel");
+    // A live pick that no longer exists must not silence the chain: fall back to
+    // the desk's active provider by passing no preference at all.
+    let doc = if providers.contains_key(&live_pid) && !live_model.trim().is_empty() {
+        json!({ "providerId": live_pid, "model": live_model })
+    } else {
+        json!({})
+    };
+    let Ok(base) = base_target(&settings, &doc) else {
+        return Vec::new();
+    };
+    let slot = settings_str_map(&settings, "subagentModels")
+        .get("support")
+        .cloned()
+        .unwrap_or_default();
+    let entry = if slot.trim().is_empty() {
+        format!("{}/{}", base.provider_id, base.model)
+    } else {
+        slot
+    };
+    let fallbacks = settings_fallbacks(&settings)
+        .get("support")
+        .cloned()
+        .unwrap_or_default();
+    let mut chain: Vec<ModelRung> = crate::backend_light::resolve_slot_chain(
+        &entry,
+        &fallbacks,
+        &base.model,
+        &base.base_url,
+        &base.keys,
+        &base.provider_id,
+        &base.kind,
+        &providers,
+    )
+    .into_iter()
+    .map(|(model, base_url, keys, provider_id, kind)| ModelRung {
+        kind,
+        provider_id,
+        model,
+        base_url,
+        keys,
+    })
+    .collect();
+    // Nobody configured a Support fallback list: a customer-facing turn would
+    // then ride ONE key, and a 402 on it left the customer with the busy note
+    // while the same desk held dozens of healthy providers. The desk's own
+    // keyed providers are the honest tail of the chain — the renderer offers
+    // no way to make a customer's answer depend on one credential.
+    if fallbacks.iter().all(|f| f.trim().is_empty()) {
+        for rung in keyed_provider_rungs(&settings, &providers) {
+            if chain
+                .iter()
+                .any(|c| c.provider_id == rung.provider_id && c.model == rung.model)
+            {
+                continue;
+            }
+            chain.push(rung);
+        }
+    }
+    chain
+}
+
+/// Every provider on this desk that HAS a key and a model, as rungs — the tail
+/// of a chain that has no configured fallbacks to walk.
+fn keyed_provider_rungs(
+    settings: &Value,
+    providers: &std::collections::HashMap<String, Value>,
+) -> Vec<ModelRung> {
+    let active = str_of(settings, "activeProviderId");
+    let mut ids: Vec<String> = providers.keys().cloned().collect();
+    // The active provider is the one most likely to be exhausted — it is the
+    // default pick, so it dies first. Try the rest before it.
+    ids.sort_by_key(|id| *id == active);
+    let mut out = Vec::new();
+    for id in ids {
+        let Ok(base) = base_target(settings, &json!({ "providerId": id })) else {
+            continue;
+        };
+        if base.keys.is_empty() || base.model.trim().is_empty() {
+            continue;
+        }
+        out.push(ModelRung {
+            kind: base.kind,
+            provider_id: base.provider_id,
+            model: base.model,
+            base_url: base.base_url,
+            keys: base.keys,
+        });
+    }
+    out
+}
+
 /// Assemble the fallback chain of fully-formed requests for one bot turn: the
 /// primary rung (chat pin → profile slot → desk's active provider) plus the
 /// slot's cross-provider fallbacks, each one cheap to walk on failure.
@@ -367,6 +483,8 @@ pub(crate) fn assemble_candidates(
             subagent_models: settings_str_map(&settings, "subagentModels"),
             providers: providers_map.clone(),
             data_root: data_root.to_string_lossy().to_string(),
+            // The bot's linked desk owns its plugins/skills/connectors.
+            desk: desk.clone(),
             allow_computer,
             allow_computer_chat: false,
             // Never pre-approved: personal gates must reach the Telegram card,
@@ -489,6 +607,9 @@ pub(crate) fn assemble_candidates(
             // A Telegram customer turn is addressed TO the customer: the answer
             // is always relayed, so a bot or WhatsApp turn is never private.
             private_mode: false,
+        // A bot or WhatsApp turn's speaker IS the customer, so nobody above
+        // them is typing and `ask_owner` may escalate.
+        owner_is_typing: false,
         }
     };
 

@@ -91,7 +91,7 @@ export function FallbackRows({
   // order, so dropping a rung above/below another one rewrites the chain,
   // and row 1 (the tool's OWN model) is just wherever the drop lands.
   // Tab-bar drag feel: rows slide into their previewed slots while dragging.
-  const { dragIndex, shiftStyle, handleProps, rowProps } = useDragReorder(
+  const { dragIndex, shiftStyle, handleProps } = useDragReorder(
     `tools-${label}`,
     chain.length,
     (from, insertAt) => commit(moveAt(chain, from, insertAt)),
@@ -108,7 +108,6 @@ export function FallbackRows({
           <div
             key={isOwn ? 'own' : i}
             data-drag-row
-            {...rowProps(i)}
             style={shiftStyle(i)}
             className={rowClass(i, isOwn)}
           >
@@ -316,7 +315,7 @@ export function MediaFallbackList<R extends { providerId: string; model: string;
   // card's start rewrites it — no arrows needed, and row 1 (the primary) is
   // just wherever the drop lands. Tab-bar drag feel: rows slide into their
   // previewed slots while dragging.
-  const { dragIndex, shiftStyle, handleProps, rowProps } = useDragReorder(
+  const { dragIndex, shiftStyle, handleProps } = useDragReorder(
     `media-${label}`,
     chain.length,
     (from, insertAt) => commit(moveAt(chain, from, insertAt)),
@@ -343,7 +342,6 @@ export function MediaFallbackList<R extends { providerId: string; model: string;
               dragIndex !== null ? ' dnd-shifting' : ''
             }${dragIndex === i ? ' dnd-dragging' : ''}`}
             data-drag-row
-            {...rowProps(i)}
             style={shiftStyle(i)}
           >
             <span className="dnd-grip voice-col-drag" title="Drag to reorder" {...handleProps(i)}>

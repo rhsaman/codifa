@@ -185,6 +185,24 @@ export function focusAppPane(pane: AppPane, opts?: { ring?: boolean }): void {
           active: document.activeElement?.tagName,
         })
       }
+      // An in-app file EDITOR is a CodeMirror contenteditable: its caret must
+      // stay in the view. Focusing the page body (below) silently took the
+      // keyboard away from it — the editor kept its block cursor but every
+      // key went nowhere. Focus the editor's own input instead.
+      const cm = root.querySelector<HTMLElement>('.fv-cm-host .cm-content')
+      if (cm) {
+        cm.focus({ preventScroll: true })
+        if (document.activeElement === cm) {
+          if (ring) flashPaneFocus(document.querySelector<HTMLElement>('.viewer-group') || root)
+          return
+        }
+        // Not focusable yet (the lazy editor chunk is still mounting): retry
+        // briefly; the editor itself also focuses on mount.
+        if (tries++ < 20) {
+          requestAnimationFrame(land)
+          return
+        }
+      }
       // Every other page: the pane CONTENT body. Single pane = `.viewer-content`
       // (the host App.tsx also focuses on click); a split tree = the focused
       // leaf's body. Falling back to the pane root keeps the keys working even

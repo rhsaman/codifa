@@ -104,23 +104,22 @@ export function dedupeByKind(rows: SearchPluginConfig[]): SearchPluginConfig[] {
   return out
 }
 
-/** Map legacy prompt keys from before the modes registry onto current ids.
- *  Composite `runMode:mode` keys pass through untouched — they are per-persona
- *  overrides, not a legacy spelling of a bare mode id. */
+/** Move pre-persona prompt keys to one explicit persona so prompts never leak
+ *  between the general and coding agents. Composite keys already belong to one
+ *  pair and pass through unchanged. */
 export function migrateModePrompts(prompts: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = { ...prompts }
-  if ('chat' in out && !('ask' in out)) {
-    out.ask = out.chat
-    delete out.chat
+  const move = (from: string, to: string) => {
+    const value = out[from]
+    delete out[from]
+    if (value !== undefined && out[to] === undefined) out[to] = value
   }
-  if ('codewriter' in out && !('build' in out)) {
-    out.build = out.codewriter
-    delete out.codewriter
-  }
-  // Legacy "coder" key is dropped outright (not mapped to build).
-  if ('coder' in out) {
-    delete out.coder
-  }
+
+  move('chat', 'chat:ask')
+  move('codewriter', 'code:build')
+  for (const mode of ['ask', 'plan', 'build']) move(mode, `chat:${mode}`)
+  delete out.coder
+
   return out
 }
 

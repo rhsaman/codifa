@@ -478,6 +478,9 @@ pub async fn current_user(app: AppHandle) -> Option<Value> {
 #[tauri::command]
 pub async fn set_current_user(app: AppHandle, user_id: Option<String>, pin: Option<String>) -> bool {
     let data_root = root(&app);
+    // Resolved BEFORE the blocking hop: the packaged resource dir is only
+    // reachable through the handle, and the new desk's store is seeded here.
+    let shipped = crate::skills::shipped_skills_dir(&app);
     tauri::async_runtime::spawn_blocking(move || {
         match &user_id {
             Some(id) => {
@@ -491,6 +494,9 @@ pub async fn set_current_user(app: AppHandle, user_id: Option<String>, pin: Opti
                     return false;
                 }
                 crate::db::set_current_user(Some(id.clone()));
+                // This desk's private plugin/skill store is born on its first
+                // sign-in, with the shipped library seeded. Idempotent.
+                crate::deskstore::provision(&data_root, id, shipped.as_deref());
             }
             None => crate::db::set_current_user(None),
         }

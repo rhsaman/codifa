@@ -75,9 +75,10 @@ pub(super) static HTTP_CLIENT: OnceLock<Client> = OnceLock::new();
 
 /// The app-wide proxy (`settings.network.proxy` + its on/off toggle): when ON,
 /// every shared-client call — model streams, STT/TTS, web search, the bot
-/// fallback — dials through it. Deliberately SEPARATE from the bots' own
-/// `telegram.proxy`: the bot transport may detour while model traffic stays
-/// direct, or the reverse. Empty/None = direct.
+/// fallback — dials through it. Empty/None = direct.
+///
+/// This is the ONLY transport switch the app has: the bots ride the same
+/// client, so `telegram.proxy` (and every per-bot override) is gone.
 static APP_PROXY: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
 /// One cached client per proxy URL: rebuilding a reqwest client per call would
 /// drop the pooled sockets the same way the old per-call client did.
@@ -103,37 +104,31 @@ fn app_proxy() -> Option<String> {
     APP_PROXY.read().ok().and_then(|g| g.clone())
 }
 
-/// Resolve the proxy settings into BOTH transports at once: the app-wide
-/// proxy (`network.proxy` gated by `network.proxyEnabled`) and the bot proxy
-/// (`telegram.proxy`, falling back to the app-wide one when unset — the
-/// platform that strangles api.telegram.org usually leaves the model
-/// gateways alone, but one switch covers both). Either block may be absent
-/// (a partial payload): that block keeps its current transport. One hook
-/// covers boot AND live settings writes.
-pub fn apply_proxy_settings(network: Option<&Value>, telegram: Option<&Value>) {
-    let url = network
-        .and_then(|n| n.get("proxy"))
+#[cfg(test)]
+pub(crate) fn app_proxy_for_test() -> Option<String> {
+    app_proxy()
+}
+
+/// Resolve the ONE transport switch the app has: `network.proxy`, gated by
+/// `network.proxyEnabled` and OFF by default.
+///
+/// An ABSENT `network` block is a PARTIAL payload (the Bot panel saves only
+/// `telegram`), not "direct": it must keep the current transport. Re-reading it
+/// as direct made the proxy oscillate on every save, which is what stranded the
+/// bot pollers.
+pub fn apply_proxy_settings(network: Option<&Value>) {
+    let Some(n) = network else { return };
+    let url = n
+        .get("proxy")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
-    let enabled = network
-        .and_then(|n| n.get("proxyEnabled"))
+    let enabled = n
+        .get("proxyEnabled")
         .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let app_proxy = url.filter(|_| enabled);
-    set_app_proxy(app_proxy.clone());
-    // An EXPLICIT empty bot proxy means direct (a domestic platform that must
-    // not detour through a foreign exit); an ABSENT one falls back to the
-    // app-wide proxy. The distinction is the whole per-bot override.
-    let bot_proxy = match telegram.and_then(|t| t.get("proxy")) {
-        Some(Value::String(p)) => {
-            let p = p.trim();
-            (!p.is_empty()).then(|| p.to_string())
-        }
-        _ => app_proxy.clone(),
-    };
-    crate::telegram::api::set_proxy(bot_proxy);
+        .unwrap_or(false);
+    set_app_proxy(url.filter(|_| enabled));
 }
 
 /// The shared reqwest client knobs, optionally through a proxy. reqwest bakes

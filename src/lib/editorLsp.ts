@@ -31,6 +31,7 @@ import {
   lspDiagnostics,
   lspHover,
   lspLocations,
+  lspInstall,
   lspStatus,
   lspSync,
   type LocationKind,
@@ -44,7 +45,8 @@ export type LspUiState =
   /** No language server exists for this file type (or the file is too large). */
   | { kind: "off" }
   /** The file type has a server, but it is not installed. */
-  | { kind: "unavailable"; server: string; language: string }
+  | { kind: "unavailable"; server: string; language: string; error?: string }
+  | { kind: "installing"; server: string; language: string }
   /** A memory-heavy server: starts only on request. */
   | { kind: "needs-start"; server: string; language: string }
   | { kind: "starting" }
@@ -74,6 +76,11 @@ const KIND_LABEL: Record<LocationKind, string> = {
   references: "references",
 };
 
+/** LSP severity number → CodeMirror diagnostic severity. */
+function severityOf(n: number | undefined): Diagnostic["severity"] {
+  return n === 1 ? "error" : n === 2 ? "warning" : n === 3 ? "info" : "hint";
+}
+
 /** Characters after which a server is asked for completions on its own. */
 const TRIGGER_CHARS = new Set([".", ":", ">", "/", "@", "<"]);
 
@@ -89,10 +96,48 @@ const KIND_TYPE: Record<number, string> = {
 const MAX_HOVER_CHARS = 6000;
 /** Re-checks while a server is still indexing and has not reported yet. */
 const MAX_DIAGNOSTIC_POLLS = 8;
+/** The status probe answers from a blocking backend call; a bridge that never
+ *  answers must not leave the UI guessing forever. */
+const STATUS_DEADLINE_MS = 15_000;
+/** A warm server answers `didOpen` in well under this; anything longer is a
+ *  server that is indexing (or wedged) and the user must be told which. */
+const START_DEADLINE_MS = 90_000;
+/** The same budget for a HEAVY server (one whose project index is measured in GB).
+ *
+ * `rust-analyzer` answers `initialize` in under a second and only then starts
+ * building the crate graph: MEASURED on this repo it took ~4 minutes before the
+ * first `hover` returned anything. The 90s budget above expires in the middle of
+ * that, so a working cold start was reported as a failure for every heavy
+ * language. 240s covers the measured load with headroom; the server keeps
+ * loading regardless of this deadline. */
+const HEAVY_START_DEADLINE_MS = 240_000;
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
+
+/** Reject once `ms` passes without `p` settling; `p` itself keeps running so a
+ *  late answer can still be used. */
+function deadline<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(
+      () => reject(new Error(`timed out after ${Math.round(ms / 1000)}s (${what})`)),
+      ms,
+    );
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
+const isTimeout = (e: unknown): boolean => errMsg(e).startsWith("timed out after");
 
 /** CodeMirror offset → LSP position (both count UTF-16 units). */
 function toPos(state: EditorState, offset: number): { line: number; character: number } {
@@ -147,21 +192,56 @@ export function renderHover(text: string): HTMLElement {
   return dom;
 }
 
-const setPinned = StateEffect.define<{ pos: number; text: string } | null>();
+/** Diagnostic tooltip body (Ctrl+K / gutter hover): one row per problem, with
+ *  the severity, source/code and the server's message. */
+export function renderDiagnostics(
+  items: Array<{ severity: Diagnostic["severity"]; message: string; source?: string }>,
+): HTMLElement {
+  const dom = document.createElement("div");
+  dom.className = "cm-lsp-diags";
+  for (const d of items) {
+    const row = document.createElement("div");
+    row.className = `cm-lsp-diag ${d.severity}`;
+    const head = document.createElement("div");
+    head.className = "cm-lsp-diag-head";
+    const sev = document.createElement("span");
+    sev.className = "cm-lsp-diag-sev";
+    sev.textContent = d.severity;
+    head.appendChild(sev);
+    if (d.source) {
+      const src = document.createElement("span");
+      src.className = "cm-lsp-diag-src";
+      src.textContent = d.source;
+      head.appendChild(src);
+    }
+    row.appendChild(head);
+    const msg = document.createElement("div");
+    msg.className = "cm-lsp-diag-msg";
+    msg.textContent = d.message || "No message";
+    row.appendChild(msg);
+    dom.appendChild(row);
+  }
+  return dom;
+}
 
-/** The `K` tooltip: stays until the cursor moves or the text changes. */
+const setPinned = StateEffect.define<{ pos: number; dom: HTMLElement } | null>();
+
+/** The `K` / `Ctrl+K` tooltip: stays until the cursor moves or the text changes. */
 const pinnedField = StateField.define<Tooltip | null>({
   create: () => null,
   update(value, tr) {
     for (const e of tr.effects) {
       if (e.is(setPinned)) {
         const v = e.value;
-        return v
-          ? { pos: v.pos, above: true, create: () => ({ dom: renderHover(v.text) }) }
-          : null;
+        return v ? { pos: v.pos, above: true, create: () => ({ dom: v.dom }) } : null;
       }
     }
-    return value && (tr.docChanged || tr.selection) ? null : value;
+    if (!value) return null;
+    if (tr.docChanged) return null;
+    // Vim re-dispatches the selection after an action: only a cursor that
+    // really MOVED away dismisses the tooltip, or `K` would vanish at once.
+    if (tr.selection && tr.newSelection.main.head !== value.pos) return null;
+    return value;
   },
   provide: (f) => showTooltip.from(f),
 });
@@ -182,6 +262,10 @@ export class LspSession {
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
   private openedOnServer = false;
+  private startPromise: Promise<void> | null = null;
+  /** Why the session is `off`: the UI must say the real reason instead of a
+   *  generic "no language server", which reads as "LSP is broken". */
+  private offReason = "No language server serves this file";
 
   constructor(
     private readonly b: LspBinding,
@@ -208,52 +292,183 @@ export class LspSession {
   async start(allowCold: boolean): Promise<void> {
     const view = this.view;
     if (!view || this.disposed) return;
+    if (this.startPromise) return this.startPromise;
+    const attempt = this.startServer(allowCold);
+    this.startPromise = attempt;
+    // A cold heavy server legitimately outlives the default budget; the status
+    // probe in `startServer` fills `info` before the wait, so the heavy flag is
+    // known here.
+    const budget = this.info?.heavy ? HEAVY_START_DEADLINE_MS : START_DEADLINE_MS;
+    try {
+      // A start that never settles must not stay memoised in `startPromise`:
+      // every later key press would await it and report "still starting"
+      // forever, for every language.
+      await deadline(attempt, budget + 5_000, "language server start");
+    } catch (e) {
+      if (this.disposed) return;
+      if (isTimeout(e) && this.state.kind === "starting") {
+        this.set({
+          kind: "error",
+          message: `${errMsg(e)} — restart the server from the editor header`,
+        });
+      }
+    } finally {
+      if (this.startPromise === attempt) this.startPromise = null;
+    }
+  }
+
+  private async startServer(allowCold: boolean): Promise<void> {
+    const view = this.view;
+    if (!view || this.disposed) return;
     if (!this.info?.language) {
-      await this.init();
-      return;
+      // A key press can beat `init()`. Probe the status directly instead of
+      // calling it again: `init()` ends in `start()`, and `start()` is the call
+      // we are already inside — re-entering it awaited itself forever, which is
+      // what left EVERY language stuck on "still starting".
+      try {
+        this.info = await deadline(
+          lspStatus(this.b.root, this.b.path),
+          STATUS_DEADLINE_MS,
+          "status probe",
+        );
+        this.statusResolved = true;
+      } catch (e) {
+        this.statusResolved = true;
+        this.offReason = `Language server status failed: ${errMsg(e)}`;
+        this.set({ kind: "off" });
+        return;
+      }
+      if (!this.info?.language) {
+        this.offReason = `No language server exists for this file type (${this.info?.reason ?? "unrecognised extension"})`;
+        this.set({ kind: "off" });
+        return;
+      }
     }
     this.set({ kind: "starting" });
     const mark = this.changes;
+    const text = view.state.sliceDoc(0);
+    const sync = lspSync(this.b.root, this.b.path, text, allowCold);
+    // Nobody else awaits `sync`, so its rejection must not go unhandled when the
+    // deadline below wins the race.
+    sync.catch(() => undefined);
+    const syncBudget = this.info?.heavy ? HEAVY_START_DEADLINE_MS : START_DEADLINE_MS;
     try {
-      await lspSync(this.b.root, this.b.path, view.state.sliceDoc(0), allowCold);
-      if (this.disposed) return;
-      this.openedOnServer = true;
-      this.synced = mark;
-      this.set({
-        kind: "ready",
-        server: this.info.server ?? "language server",
-        language: this.info.language,
-      });
-      this.polls = 0;
-      forceLinting(view);
+      await deadline(sync, syncBudget, "language server start");
     } catch (e) {
-      this.fail(e);
+      if (this.disposed) return;
+      if (!isTimeout(e)) {
+        this.fail(e);
+        return;
+      }
+      // Still worth waiting for: a cold index finishes on its own, so report it
+      // now and flip to `ready` when the real answer arrives.
+      this.set({ kind: "error", message: `${errMsg(e)} — the server may still be indexing` });
+      void sync
+        .then(() => {
+          if (this.disposed || this.state.kind !== "error" || !this.view) return;
+          this.openedOnServer = true;
+          this.synced = mark;
+          this.set({
+            kind: "ready",
+            server: this.info?.server ?? "language server",
+            language: this.info?.language ?? "",
+          });
+          this.polls = 0;
+          forceLinting(this.view);
+        })
+        .catch(() => undefined);
+      return;
     }
+    if (this.disposed) return;
+    this.openedOnServer = true;
+    this.synced = mark;
+    this.set({
+      kind: "ready",
+      server: this.info?.server ?? "language server",
+      language: this.info?.language ?? "",
+    });
+    this.polls = 0;
+    forceLinting(view);
   }
+
+  /** Whether the status probe answered. An `off` before that means "unknown". */
+  private statusResolved = false;
+  /** One probe in flight at a time: a key press while it runs must not stack. */
+  private initPending = false;
 
   private async init(): Promise<void> {
     const view = this.view;
     if (!view || this.disposed) return;
     if (view.state.doc.length > this.maxChars) {
+      // Resolved, or every later key press re-runs `init()` and reports the
+      // placeholder "still starting" instead of this reason.
+      this.statusResolved = true;
+      this.offReason = "This file is too large for the language server";
       this.set({ kind: "off" });
       return;
     }
     let status: LspStatus;
     try {
-      status = await lspStatus(this.b.root, this.b.path);
-    } catch {
+      status = await deadline(lspStatus(this.b.root, this.b.path), STATUS_DEADLINE_MS, "status probe");
+    } catch (e) {
+      this.statusResolved = true;
+      this.offReason =
+        errMsg(e) === "unavailable"
+          ? "Language servers need the desktop app — this is the browser build"
+          : `Language server status failed: ${errMsg(e)}`;
       this.set({ kind: "off" });
       return;
     }
     if (this.disposed) return;
+    this.statusResolved = true;
     this.info = status;
     const server = status.server ?? "language server";
-    if (!status.language) {
+    const language = status.language;
+    if (!language) {
+      this.offReason = `No language server exists for this file type (${status.reason ?? "unrecognised extension"})`;
       this.set({ kind: "off" });
-    } else if (!status.available) {
-      this.set({ kind: "unavailable", server, language: status.language });
+      return;
+    }
+    if (status.installable) {
+      if (status.available) {
+        // Installed: never reinstall. The backend only refreshes it (at most
+        // once a day, in the background), so nothing here waits for it.
+        void lspInstall(this.b.root, this.b.path).catch(() => undefined);
+      } else {
+        this.set({ kind: "installing", server, language });
+        let error: string | undefined;
+        try {
+          const r = await lspInstall(this.b.root, this.b.path);
+          if (r.status === "error") error = r.error ?? "install failed";
+        } catch (e) {
+          error = errMsg(e);
+        }
+        if (this.disposed) return;
+        if (!error) {
+          try {
+            status = await deadline(
+              lspStatus(this.b.root, this.b.path),
+              STATUS_DEADLINE_MS,
+              "status probe",
+            );
+          } catch (e) {
+            this.offReason = `Language server status failed: ${errMsg(e)}`;
+            this.set({ kind: "off" });
+            return;
+          }
+          if (this.disposed) return;
+          this.info = status;
+        }
+        if (error || !status.available) {
+          this.set({ kind: "unavailable", server, language, error });
+          return;
+        }
+      }
+    }
+    if (!status.available) {
+      this.set({ kind: "unavailable", server, language });
     } else if (status.heavy && !status.warm) {
-      this.set({ kind: "needs-start", server, language: status.language });
+      this.set({ kind: "needs-start", server, language });
     } else {
       await this.start(false);
     }
@@ -273,6 +488,7 @@ export class LspSession {
         language: m.slice("heavy:".length),
       });
     } else if (m === "unavailable") {
+      this.offReason = "Language servers need the desktop app — this is the browser build";
       this.set({ kind: "off" });
     } else {
       this.set({ kind: "error", message: m });
@@ -401,21 +617,55 @@ export class LspSession {
   async showHover(): Promise<void> {
     const view = this.view;
     if (!view) return;
-    if (!this.requireReady()) return;
+    if (!(await this.ensureReady())) return;
     const pos = view.state.selection.main.head;
     const text = await this.hoverAt(view.state, pos);
     if (!text) {
       this.b.onNotice?.("No hover information here");
       return;
     }
-    view.dispatch({ effects: setPinned.of({ pos, text }) });
+    view.dispatch({ effects: setPinned.of({ pos, dom: renderHover(text) }) });
+  }
+
+  /** `Ctrl+K`: show every diagnostic under the cursor without a mouse hover. */
+  async showDiagnostics(): Promise<void> {
+    const view = this.view;
+    if (!view) return;
+    if (!(await this.ensureReady())) return;
+    const st = view.state;
+    const pos = st.selection.main.head;
+    const hits = this.lastDiags.filter((d) => {
+      const from = fromPos(st, d.line, d.character);
+      let to = fromPos(st, d.endLine, d.endCharacter);
+      if (to <= from) to = Math.min(from + 1, st.doc.length);
+      return pos >= from && pos <= to;
+    });
+    if (hits.length === 0) {
+      // The linter may not have run yet on a freshly opened/searched line:
+      // ask for one pass so the next press (or a hover) has something to show.
+      forceLinting(view);
+      this.b.onNotice?.("No diagnostics on this line");
+      return;
+    }
+    view.dispatch({
+      effects: setPinned.of({
+        pos,
+        dom: renderDiagnostics(
+          hits.map((d) => ({
+            severity: severityOf(d.severity),
+            message: d.message,
+            source: [d.source, d.code].filter(Boolean).join(" ") || undefined,
+          })),
+        ),
+      }),
+    });
   }
 
   /** `gd` / `gr` / `gy` / `gI`. */
   async locate(kind: LocationKind): Promise<void> {
     const view = this.view;
     if (!view) return;
-    if (!this.requireReady()) return;
+    if (!(await this.ensureReady())) return;
     const lp = toPos(view.state, view.state.selection.main.head);
     const locations = await this.rpc(() =>
       lspLocations(this.b.root, this.b.path, kind, lp.line, lp.character),
@@ -435,6 +685,29 @@ export class LspSession {
     this.b.onLocations?.(kind, locations);
   }
 
+  /** Ask for the server, starting a HEAVY one on demand.
+   *
+   * `gr` on a Rust file must not need a click in the header first: a heavy server
+   * (rust-analyzer, clangd, …) starts only when the user asks, and pressing `gr`
+   * IS asking. */
+  private async ensureReady(): Promise<boolean> {
+    const kind = this.state.kind;
+    // `error` is retryable: a cold heavy index can blow one budget and finish
+    // later, and a key press is the user asking again. Without this branch a
+    // single failed start disabled gd/gr/K until the file was reopened.
+    if (kind === "needs-start" || kind === "starting" || kind === "error") {
+      await this.start(true);
+      // A method call, not `this.state.kind`: TypeScript keeps the narrowing
+      // from the branch above across the await.
+      if (this.kindNow() === "ready") return true;
+    }
+    return this.requireReady();
+  }
+
+  private kindNow(): LspUiState["kind"] {
+    return this.state.kind;
+  }
+
   private requireReady(): boolean {
     switch (this.state.kind) {
       case "ready":
@@ -445,32 +718,55 @@ export class LspSession {
       case "starting":
         this.b.onNotice?.("The language server is still starting");
         return false;
+      case "installing":
+        this.b.onNotice?.(`Installing ${this.state.server}…`);
+        return false;
       case "unavailable":
         this.b.onNotice?.(`${this.state.server} is not installed`);
         return false;
-      default:
-        this.b.onNotice?.("No language server for this file");
+      case "error":
+        this.b.onNotice?.(this.state.message);
+        return false;
+      case "off":
+        // A key press can land while `init()` is still awaiting the backend: an
+        // "off" with no status yet means "not known yet", not "no server".
+        // Once the probe HAS answered, repeating that guess is a lie that hides
+        // the real reason forever, so report `offReason` from then on.
+        if (!this.statusResolved) {
+          this.b.onNotice?.("The language server is still starting");
+          if (!this.initPending) {
+            this.initPending = true;
+            void this.init().finally(() => {
+              this.initPending = false;
+            });
+          }
+          return false;
+        }
+        this.b.onNotice?.(this.offReason);
         return false;
     }
   }
 
+  private toDiagnostic(view: EditorView, d: LspDiagnostic): Diagnostic {
+    const st = view.state;
+    const from = fromPos(st, d.line, d.character);
+    let to = fromPos(st, d.endLine, d.endCharacter);
+    if (to <= from) to = Math.min(from + 1, st.doc.length);
+    return {
+      from,
+      to,
+      severity: severityOf(d.severity),
+      message: d.message,
+      source: [d.source, d.code].filter(Boolean).join(" ") || undefined,
+    };
+  }
+
+  private convertDiagnostics(view: EditorView, items: LspDiagnostic[]): Diagnostic[] {
+    return items.map((d) => this.toDiagnostic(view, d));
+  }
+
   private async diagnostics(view: EditorView): Promise<Diagnostic[]> {
-    const doc = view.state.doc;
-    const convert = (items: LspDiagnostic[]): Diagnostic[] =>
-      items.map((d) => {
-        const st = view.state;
-        const from = fromPos(st, d.line, d.character);
-        let to = fromPos(st, d.endLine, d.endCharacter);
-        if (to <= from) to = Math.min(from + 1, doc.length);
-        return {
-          from,
-          to,
-          severity:
-            d.severity === 1 ? "error" : d.severity === 2 ? "warning" : d.severity === 3 ? "info" : "hint",
-          message: d.message,
-          source: [d.source, d.code].filter(Boolean).join(" ") || undefined,
-        } satisfies Diagnostic;
-      });
+    const convert = (items: LspDiagnostic[]): Diagnostic[] => this.convertDiagnostics(view, items);
     if (this.state.kind !== "ready" || !(await this.flush())) return convert(this.lastDiags);
     try {
       const res = await lspDiagnostics(this.b.root, this.b.path, 1500);
@@ -532,6 +828,24 @@ export class LspSession {
         { key: "Tab", run: acceptCompletion },
         { key: "F12", run: () => (void this.locate("definition"), true) },
         { key: "Shift-F12", run: () => (void this.locate("references"), true) },
+        // The keyboard counterpart of hovering a squiggle: show the diagnostic
+        // under the cursor in the same pinned tooltip (vim's `K` is hover).
+        {
+          key: "Ctrl-k",
+          preventDefault: true,
+          run: () => {
+            this.showDiagnostics();
+            return true;
+          },
+        },
+        {
+          key: "Mod-k",
+          preventDefault: true,
+          run: () => {
+            this.showDiagnostics();
+            return true;
+          },
+        },
       ]),
     ];
   }

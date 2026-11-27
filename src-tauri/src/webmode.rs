@@ -116,6 +116,49 @@ pub fn init(config: ServeConfig) -> bool {
     SERVE.set(config).is_ok()
 }
 
+/// The address an operator should actually open, for the startup log.
+///
+/// A wildcard bind (`0.0.0.0`) means "every interface", which tells a reader
+/// nothing they can click. `CODIFA_PUBLIC_HOST` wins when set — the only way to
+/// print the right address inside a container, where the detected one is the
+/// private bridge IP rather than the host's.
+pub fn public_host(bound: &str) -> String {
+    if let Ok(v) = std::env::var("CODIFA_PUBLIC_HOST") {
+        let v = v.trim();
+        if !v.is_empty() {
+            return v.to_string();
+        }
+    }
+    if bound != "0.0.0.0" && bound != "::" && bound != "[::]" {
+        return bound.to_string();
+    }
+    egress_ipv4().map_or_else(|| "localhost".to_string(), |ip| ip.to_string())
+}
+
+/// The IPv4 of the interface the default route leaves through.
+///
+/// `UdpSocket::connect` only records a route — no packet is sent — and
+/// `local_addr` then reports the outbound interface's address. A dependency-free
+/// answer to "which of my addresses is reachable from the network".
+fn egress_ipv4() -> Option<std::net::IpAddr> {
+    // Steer the route lookup at a public target; nothing is transmitted.
+    for target in ["1.1.1.1:80", "8.8.8.8:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(addr) = sock.local_addr() {
+            let ip = addr.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                return Some(ip);
+            }
+        }
+    }
+    None
+}
+
 pub fn active() -> Option<&'static ServeConfig> {
     SERVE.get()
 }

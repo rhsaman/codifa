@@ -1,6 +1,26 @@
     use super::*;
 
     #[test]
+    fn a_greeting_is_never_escalated_to_the_owner() {
+        use super::is_real_question;
+        // The traced incident: a customer typed «سلام» and was told «سؤال‌تان را
+        // به مدیر فروشگاه رساندم» — a question nobody asked. Small talk is the
+        // model's own job; only a real missing fact may reach the owner.
+        assert!(!is_real_question("سلام"));
+        assert!(!is_real_question("  سلام  "));
+        assert!(!is_real_question("ممنون 🙏"));
+        assert!(!is_real_question("مرسی، خداحافظ"));
+        assert!(!is_real_question("hi"));
+        assert!(!is_real_question("Thanks!"));
+        assert!(!is_real_question("?"), "punctuation is not a subject");
+        assert!(!is_real_question(""));
+        // A real question about a fact the business owns still escalates.
+        assert!(is_real_question("قیمت موز چنده؟"));
+        assert!(is_real_question("سلام، قیمت موز چنده؟"));
+        assert!(is_real_question("do you deliver to Karaj?"));
+    }
+
+    #[test]
     fn plugin_list_answers_one_line_per_bundle_and_slug_drills_in() {
         // "what plugins exist" used to pay every bundle's whole manifest
         // (manifest + keywords + commands + agents + hooks + dir) as JSON. The
@@ -613,6 +633,138 @@
 
     /// delete_memory must remove exactly one note by the id search_memory hands
     /// out, answer a plain miss for an unknown id, and refuse an empty id.
+    /// An agent turn hands dispatch its `store_root()` (`<data>/desks/<desk>/`),
+    /// but customer chats live in the APP DB (`<data>/`). Resolved against the
+    /// store root, `ask_owner` answered "chat not found" for a chat that exists
+    /// — and the model then told the customer their question was forwarded to
+    /// management, though nothing had been sent anywhere.
+    #[test]
+    fn ask_owner_finds_the_chat_through_a_desk_store_root() {
+        let _guard = crate::memory::tests::DATA_DIR_LOCK.lock();
+        let app = std::env::temp_dir().join(format!("codifa-askowner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&app);
+        fs::create_dir_all(&app).unwrap();
+        let store = crate::deskstore::ensure(&app, "u-a");
+        let store_s = store.to_str().unwrap();
+
+        // A customer thread in the APP DB, exactly as the social worker writes it.
+        crate::db::upsert_chat(
+            &app,
+            &json!({
+                "id": "soc-1",
+                "title": "customer",
+                "updated": 1,
+                "social": { "botId": "sb-1", "customerName": "reza", "customerPhone": "0912" }
+            }),
+            "u-a",
+        )
+        .unwrap();
+
+        // No messaging account accepts the question, but the desktop banner is
+        // a LOCAL channel: it must still be raised instead of the question
+        // vanishing, and — the correction that matters to the customer — the
+        // model must NOT be told to say the owner was unreachable. A banner sits
+        // over the owner's composer, so «به مدیر دسترسی پیدا نکردم» is a lie the
+        // owner's own screen contradicts.
+        let out = dispatch_bounded(store_s, "ask_owner", &json!({ "question": "قیمت؟" }), None, Some(store_s), Some("soc-1"))
+            .unwrap();
+        assert!(
+            !out.contains("chat not found"),
+            "the chat exists in the app DB — resolving it through the store root lost it: {out}"
+        );
+        assert!(
+            out.contains("RECORDED and VISIBLE") && out.contains("banner"),
+            "the desktop banner is a local channel and must still be raised: {out}"
+        );
+        assert!(
+            out.contains("Never say you could not reach the owner"),
+            "the customer must never be told the owner was unreachable while the banner is up: {out}"
+        );
+        let body = crate::db::chat_body(&app, "soc-1", None, None).unwrap().unwrap();
+        assert_eq!(
+            body.get("social")
+                .and_then(|s| s.get("ownerQuestion"))
+                .and_then(|q| q.get("question"))
+                .and_then(Value::as_str),
+            Some("قیمت؟"),
+            "the in-app owner question was not raised"
+        );
+
+        let _ = fs::remove_dir_all(&app);
+    }
+
+    /// An owner told the agent to CORRECT a saved fact and it could only ever
+    /// append, so the shop's base ended up with two contradicting answers.
+    /// The three management arms must edit and forget the REAL row.
+    #[test]
+    fn knowledge_management_edits_and_forgets_an_existing_row() {
+        let _guard = crate::memory::tests::DATA_DIR_LOCK.lock();
+        let app = std::env::temp_dir().join(format!("codifa-know-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&app);
+        fs::create_dir_all(&app).unwrap();
+        let app_s = app.to_str().unwrap();
+        crate::memory_store::ensure_business(&app, "codifa", "Codifa").unwrap();
+        let row = crate::memory_store::save_knowledge(&app, "codifa", "policy", "پلن پایه ۴۹۰ تومان است", "owner_command")
+            .unwrap();
+
+        let listed = dispatch_bounded(app_s, "list_knowledge", &json!({}), None, Some(app_s), Some("c1"))
+            .unwrap();
+        assert!(listed.contains(&row), "the real row id must be visible: {listed}");
+        assert!(listed.contains("۴۹۰"), "{listed}");
+
+        let edited = dispatch_bounded(
+            app_s,
+            "edit_knowledge",
+            &json!({ "id": row, "content": "پلن پایه ۶۹۰ تومان است" }),
+            None,
+            Some(app_s),
+            Some("c1"),
+        )
+        .unwrap();
+        assert!(edited.contains("Updated"), "{edited}");
+        let rows = crate::memory_store::list_knowledge(&app, "codifa").unwrap();
+        assert_eq!(rows.len(), 1, "an edit must not add a contradicting row: {rows:?}");
+        assert_eq!(rows[0]["content"], json!("پلن پایه ۶۹۰ تومان است"));
+
+        // The model must never invent an id: a wrong one is refused, not ignored.
+        let missed = dispatch_bounded(
+            app_s,
+            "edit_knowledge",
+            &json!({ "id": "nope", "content": "هرچه" }),
+            None,
+            Some(app_s),
+            Some("c1"),
+        )
+        .unwrap_err();
+        assert!(missed.contains("list_knowledge"), "{missed}");
+
+        let forgot = dispatch_bounded(
+            app_s,
+            "delete_knowledge",
+            &json!({ "id": row }),
+            None,
+            Some(app_s),
+            Some("c1"),
+        )
+        .unwrap();
+        assert!(forgot.contains("Forgot"), "{forgot}");
+        assert!(crate::memory_store::list_knowledge(&app, "codifa").unwrap().is_empty());
+
+        // A CUSTOMER thread must not reach the shop's prices at all.
+        let refused = dispatch_bounded(
+            app_s,
+            "list_knowledge",
+            &json!({}),
+            None,
+            Some(app_s),
+            Some("soc-1"),
+        )
+        .unwrap_err();
+        assert!(refused.contains("owner's own chat"), "{refused}");
+
+        let _ = fs::remove_dir_all(&app);
+    }
+
     #[test]
     fn delete_memory_dispatch_removes_one_note() {
         let _guard = crate::memory::tests::DATA_DIR_LOCK.lock();
@@ -1283,6 +1435,21 @@
         // A regex is rejected with the bare-identifier hint, not a silent miss.
         let err = dispatch(root, "find_symbol", &json!({"symbol": "a.*b"}), None).unwrap_err();
         assert!(err.contains("bare identifier"), "{err}");
+        // The model spells the symbol `name` or `query`: 27 of 40 traced calls did
+        // and every one was refused with `got ""`. Both aliases reach the symbol.
+        for alias in ["name", "query"] {
+            let out = dispatch(
+                root,
+                "find_symbol",
+                &json!({ (alias): "compact_history" }),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("`{alias}` alias must reach the symbol: {e}"));
+            assert!(out.contains("definition(s)"), "{alias}: {out}");
+        }
+        // A call naming NO symbol at all still says exactly what to send.
+        let nameless = dispatch(root, "find_symbol", &json!({}), None).unwrap_err();
+        assert!(nameless.contains("symbol"), "{nameless}");
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -2243,6 +2410,29 @@ token mid 3
     }
 
     #[test]
+    fn a_flooding_command_finishes_and_reports_its_tail_instead_of_being_killed() {
+        // Traced (`mwq8tsce`): `cargo test --lib` exceeded the buffer, was killed
+        // mid-run, and the model re-ran the 175-second suite three times because
+        // nothing told it the command had actually been healthy. A full buffer is
+        // a truncation: the child must finish, keep its exit code, and say so.
+        let tmp = std::env::temp_dir().join(format!("codifa-term-flood-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let root = tmp.to_str().unwrap().to_string();
+        let out = run_terminal(
+            &root,
+            "for i in $(seq 1 4000); do echo \"filler line $i\"; done; echo 'test result: ok. 3 passed'",
+            30,
+        )
+        .unwrap();
+        assert!(!out.contains("was killed"), "a full buffer must not kill: {out}");
+        assert!(out.contains("test result: ok"), "the tail survives: {out}");
+        assert!(out.contains("exceeded the"), "the truncation is stated: {out}");
+        assert!(!out.contains("EXIT CODE"), "a healthy run keeps exit 0: {out}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn tmp_read_missing_file_lists_siblings() {
         let dir = std::env::temp_dir().join(format!("codifa-sib-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2277,6 +2467,17 @@ fn tmp_batch_ops_error_names_the_malformed_spot() {
     }))
     .expect("valid string-encoded ops must decode");
     assert_eq!(ok[0]["tool"], json!("read"));
+}
+
+#[test]
+fn a_missing_batch_op_closer_is_repaired_before_the_next_op() {
+    let encoded = r#"[{"tool":"read","args":{"filePath":"a.rs"}, {"tool":"grep","args":{"pattern":"widget","path":"src"}}]"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": encoded}))
+        .expect("a missing op-object closer is recoverable at a sibling op boundary");
+
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[0]["tool"], json!("read"));
+    assert_eq!(ops[1]["tool"], json!("grep"));
 }
 
 #[test]
@@ -2332,6 +2533,16 @@ fn a_structurally_broken_stringified_ops_array_is_repaired_not_refused() {
         .expect("a clipped array must yield the ops that were finished");
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0]["args"]["filePath"], json!("a.rs"));
+
+    // (4) Swapped closers: `}]}]}` was written where `}]}}]` was meant — traced
+    // on the scheduled run of task `sch-8b336d18`, whose six finished ops were
+    // thrown away over the last two characters.
+    let swapped = r#"[{"tool":"read","args":{"path":"a.rs"}},{"tool":"update_plan","args":{"items":[{"content":"x","status":"pending"}]}]}"#;
+    let ops = crate::tools::dispatch::batch_ops(&json!({"ops": swapped}))
+        .expect("a swapped closer must be repaired");
+    assert_eq!(ops.len(), 2);
+    assert_eq!(ops[1]["tool"], json!("update_plan"));
+    assert_eq!(ops[1]["args"]["items"][0]["content"], json!("x"));
 
     // A repair never invents data: a half-written STRING at the cut point stays
     // a hard error with its exact spot, because closing it would guess content.

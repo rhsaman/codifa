@@ -650,6 +650,14 @@ pub(super) fn fold_prefix_len(history: &[Value]) -> usize {
 /// then the input unchanged.
 pub(super) fn split_oversized_tail(tail: &[Value], budget: usize) -> (Vec<Value>, Vec<Value>) {
     if tail.len() < 2 {
+        // A LONE message that alone overruns the budget is still foldable: it is
+        // the whole tail, so folding it leaves nothing to pair with and the
+        // summary simply replaces it. Returning it whole was the hole traced on
+        // `mwq8tsce-v3q7ogpc`, where one assistant message carried the bulk of a
+        // 327k-token prompt and four compactions rebuilt the same wire.
+        if estimate_message_tokens(&tail[0]) > budget {
+            return (tail.to_vec(), Vec::new());
+        }
         return (Vec::new(), tail.to_vec());
     }
     // Trailing user messages are the live prompt: unconditional keep.
@@ -680,6 +688,13 @@ pub(super) fn split_oversized_tail(tail: &[Value], budget: usize) -> (Vec<Value>
     }
     let folded: Vec<Value> = tail[1..keep_from].to_vec();
     if folded.is_empty() {
+        // No tool region to walk (`tools_end == 1`: every result the assistant
+        // called for already left the wire) and the assistant itself is over
+        // budget. Folding it orphans nothing — the trailing user turns are the
+        // live prompt and stay — while leaving it keeps the wire oversized.
+        if tools_end == 1 && estimate_message_tokens(&tail[0]) > budget {
+            return (vec![tail[0].clone()], tail[tools_end..].to_vec());
+        }
         return (Vec::new(), tail.to_vec());
     }
     // Prune the kept assistant's tool_calls to the results that survived, so
@@ -725,6 +740,18 @@ pub(super) fn compact_reclaim_tokens(older: &[Value], folded_from_tail: &[Value]
     estimate_wire_tokens(older)
         .saturating_add(estimate_wire_tokens(folded_from_tail))
         .saturating_sub(COMPACT_MAX_OUTPUT)
+}
+
+/// Whether a compact that measured `before` and rebuilt `after` actually paid
+/// for itself, judged by the SAME floor the pre-flight check applies.
+///
+/// A provider-declared overflow bypasses that floor on the way in (the 400 is
+/// the measurement), so this is the check that stops the turn from re-arming a
+/// pass already known to be fruitless: traced `mwq8tsce-v3q7ogpc`, three forced
+/// passes freed 15 tokens in total, billed three summarizer calls and ended on
+/// the provider's usage cap instead of an honest error.
+pub(super) fn compact_paid_off(before: usize, after: usize, floor: usize) -> bool {
+    after.saturating_add(floor) <= before
 }
 
 pub(super) fn compact_subagent_messages(messages: &mut Vec<Value>, ctx: usize) {

@@ -184,6 +184,13 @@ fn cloudflare_account(base_url: &str) -> Option<String> {
             return Some(id.to_string());
         }
     }
+    cloudflare_account_from_url(base_url)
+}
+
+/// The account segment of a Cloudflare base URL, without the env fallback.
+/// Split out so the URL parsing can be tested on machines that export a real
+/// `CLOUDFLARE_ACCOUNT_ID` (the env wins in production by design).
+fn cloudflare_account_from_url(base_url: &str) -> Option<String> {
     // `to_ascii_lowercase` keeps byte offsets, so the index stays valid.
     let at = base_url.to_ascii_lowercase().find("/accounts/")?;
     let seg = base_url[at + "/accounts/".len()..]

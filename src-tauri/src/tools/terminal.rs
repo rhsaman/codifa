@@ -97,6 +97,12 @@ pub fn run_terminal_bounded_with(
     let cap = MAX_TERMINAL_OUTPUT * 2;
     let output: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
     let drained = Arc::new(AtomicUsize::new(0));
+    // Total bytes the child has produced, INDEPENDENT of the buffer: once the
+    // buffer fills, its length stops changing while the command keeps working.
+    // The live tail keys off this counter so a long build or test run keeps
+    // heartbeating — a silent one looked like a wedge to the sub-agent's idle
+    // guard, which aborted the attempt and paid for the whole run twice.
+    let produced = Arc::new(AtomicUsize::new(0));
     let mut readers = 0usize;
 
     // Drain both pipes on their own threads. A blocking `read` on the child's
@@ -110,21 +116,24 @@ pub fn run_terminal_bounded_with(
     if let Some(mut s) = child.stdout.take() {
         let sink = output.clone();
         let done = drained.clone();
+        let seen = produced.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match s.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        seen.fetch_add(n, Ordering::Relaxed);
                         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                        // Past the cap the bytes are DISCARDED but the pipe keeps
-                        // being drained: an unbounded child (a plugin script) that
-                        // writes more than the buffer must never block on a full
-                        // pipe, because there is no deadline left to rescue it.
-                        if guard.len() < cap {
-                            let room = cap - guard.len();
-                            let take = n.min(room);
-                            guard.extend_from_slice(&buf[..take]);
+                        // Keep the most RECENT `cap` bytes. Holding the first
+                        // `cap` bytes instead dropped the tail — the one part
+                        // the model reads (`test result:`, the last failure) —
+                        // so a flooded run reported 4000 filler lines and no
+                        // verdict, exactly the round it was re-run to answer.
+                        guard.extend_from_slice(&buf[..n]);
+                        if guard.len() > cap {
+                            let excess = guard.len() - cap;
+                            guard.drain(..excess);
                         }
                     }
                 }
@@ -136,17 +145,19 @@ pub fn run_terminal_bounded_with(
     if let Some(mut s) = child.stderr.take() {
         let sink = output.clone();
         let done = drained.clone();
+        let seen = produced.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             loop {
                 match s.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        seen.fetch_add(n, Ordering::Relaxed);
                         let mut guard = sink.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.len() < cap {
-                            let room = cap - guard.len();
-                            let take = n.min(room);
-                            guard.extend_from_slice(&buf[..take]);
+                        guard.extend_from_slice(&buf[..n]);
+                        if guard.len() > cap {
+                            let excess = guard.len() - cap;
+                            guard.drain(..excess);
                         }
                     }
                 }
@@ -158,11 +169,11 @@ pub fn run_terminal_bounded_with(
 
     let mut overflowed = false;
     // Live-output ticker: every TERMINAL_TAIL_EMIT_MS the current tail of the
-    // combined output goes to `on_tail` while the child is still alive. Only a
-    // GROWN buffer emits — a command sitting quiet (a build with no new
-    // output) does not re-send the same bytes.
+    // combined output goes to `on_tail` while the child is still alive. It keys
+    // off BYTES PRODUCED, not buffer length — a command that outgrew the buffer
+    // keeps heartbeating instead of going silent for the rest of its run.
     let mut next_tail = Duration::from_millis(TERMINAL_TAIL_EMIT_MS);
-    let mut last_tail_len = 0usize;
+    let mut last_produced = 0usize;
     let timed_out = loop {
         if deadline.map(|d| start.elapsed() > d).unwrap_or(false) {
             break true;
@@ -172,25 +183,21 @@ pub fn run_terminal_bounded_with(
             // Still running (or the wait itself failed) — keep polling.
             Ok(None) | Err(_) => {}
         }
-        // Once either stream filled the cap a BOUNDED call has nothing left to
-        // gain by waiting: the child is killed below, which also closes the
-        // pipes. An UNBOUNDED one (a plugin script) is never killed for talking
-        // too much — it keeps running to completion and its output is truncated
-        // at the end, since killing it after it already paid for its work is the
-        // very bug this budget was introduced to stop.
-        if deadline.is_some() {
-            let full = output.lock().map(|o| o.len() >= cap).unwrap_or(false);
-            if full {
-                overflowed = true;
-                break false;
-            }
+        // A FULL buffer is a truncation, never a reason to kill. Killing here
+        // threw away work that was already paid for: traced (`mwq8tsce`) a
+        // 175-second `cargo test --lib` printed more than the buffer, was killed
+        // mid-run, and the model re-ran the whole suite three times. The pipe
+        // keeps being drained (see the readers above), so memory stays at `cap`
+        // and the child finishes normally; only its head is dropped.
+        if output.lock().map(|o| o.len() >= cap).unwrap_or(false) {
+            overflowed = true;
         }
         if let Some(sink) = on_tail {
             if start.elapsed() >= next_tail {
                 next_tail = start.elapsed() + Duration::from_millis(TERMINAL_TAIL_EMIT_MS);
-                let len = output.lock().map(|o| o.len()).unwrap_or(0);
-                if len != last_tail_len {
-                    last_tail_len = len;
+                let produced_now = produced.load(Ordering::Relaxed);
+                if produced_now != last_produced {
+                    last_produced = produced_now;
                     let tail = combined_tail(&output, TERMINAL_TAIL_BYTES);
                     if !tail.is_empty() {
                         sink(&tail);
@@ -201,8 +208,8 @@ pub fn run_terminal_bounded_with(
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    if timed_out || overflowed {
-        // Kill on BOTH exits. The old code broke out of the read loop without
+    if timed_out {
+        // Kill on the deadline. The old code broke out of the read loop without
         // killing, then blocked in `wait()` on a child that could never exit
         // because nobody was draining its full pipe — a permanent hang plus an
         // orphaned `sh`/`yes`.
@@ -220,6 +227,11 @@ pub fn run_terminal_bounded_with(
     }
 
     let output = output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Overflow is decided by BYTES PRODUCED, not by the 20ms poll above: a fast
+    // flood finishes between two polls, so the buffer could be trimmed with no
+    // truncation ever stated. `cap` is the whole retained window, so anything
+    // beyond it means the head was dropped — that is the definition, exactly.
+    let overflowed = overflowed || produced.load(Ordering::Relaxed) > cap;
     let mut text = String::from_utf8_lossy(&output).to_string();
     if text.len() > MAX_TERMINAL_OUTPUT {
         let mut cut = text.len() - MAX_TERMINAL_OUTPUT;
@@ -254,12 +266,14 @@ pub fn run_terminal_bounded_with(
         ));
     }
     if overflowed {
-        // The old code `break`ed out of the read loop without killing the child
-        // and then parked in `wait()` on a child whose full pipe nobody was
-        // draining — a permanent deadlock plus a leaked process.
-        return Ok(format!(
-            "ERROR: command output exceeded the {cap} byte limit and was killed\n{text}"
-        ));
+        // The child RAN TO COMPLETION; only its head did not fit. The tail is
+        // what the model needs (`test result:`, the last failure), so say plainly
+        // that nothing failed and nothing needs re-running.
+        text = format!(
+            "[terminal] output exceeded the {cap}-byte buffer: the command FINISHED normally \
+             and only its tail is shown below. Do not re-run it for the rest — pipe it through \
+             `tail`/`grep` instead if you need a different slice.\n{text}"
+        );
     }
     if !status.success() {
         return Ok(format!("EXIT CODE: {}\n{text}", status.code().unwrap_or(-1)));

@@ -276,6 +276,9 @@ fn source_server_dir(app: &AppHandle) -> PathBuf {
             return p;
         }
     }
+    if let Some(p) = beside_executable(SERVER_DIR).filter(|p| p.join("stt-server.py").is_file()) {
+        return p;
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(SERVER_DIR)
 }
 
@@ -357,7 +360,26 @@ fn registry_path(app: &AppHandle) -> PathBuf {
             return p;
         }
     }
+    if let Some(p) = beside_executable(REGISTRY) {
+        return p;
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(REGISTRY)
+}
+
+/// A shipped resource found relative to the running executable.
+///
+/// `CARGO_MANIFEST_DIR` is a COMPILE-TIME path: it names the build tree, which
+/// does not exist at runtime in a packaged app or a container. The Docker image
+/// copies the registry to `/opt/codifa/local-models/`, next to the binary, so
+/// that is where the fallback has to look — the manifest dir produced
+/// `/src/src-tauri/local-models/models.json` and the page showed "unreadable".
+fn beside_executable(relative: &str) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .skip(1)
+        .take(3)
+        .map(|base| base.join(relative))
+        .find(|candidate| candidate.exists())
 }
 
 fn load_registry(app: &AppHandle) -> Result<ModelRegistry, String> {
@@ -373,12 +395,21 @@ fn default_models_dir(app: &AppHandle) -> PathBuf {
 }
 
 fn resolve_models_dir(app: &AppHandle, configured: &str) -> PathBuf {
+    // A configured folder is the user's explicit choice and must win in EVERY
+    // mode. Serve mode used to ignore it outright, so the panel showed the
+    // configured path (with the weights already in it) while the download went
+    // to the app data dir — the same model fetched a second time, and the
+    // existing files reported as "not downloaded".
+    //
+    // The multi-user concern is only about the DEFAULT: an unset folder still
+    // resolves to one shared folder, so the common case never duplicates
+    // multi-GB weights per user. Two users who each point at their own folder
+    // asked for exactly that.
     let trimmed = configured.trim();
-    if trimmed.is_empty() {
-        default_models_dir(app)
-    } else {
-        PathBuf::from(trimmed)
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
     }
+    default_models_dir(app)
 }
 
 /// `PATH` with the Homebrew / cargo locations `uv` and `whisper-server` live in.
@@ -756,9 +787,42 @@ struct Progress {
     error: Option<String>,
 }
 
+/// Model ids with a download in flight. Two concurrent runs for the same model
+/// share one `.part` file — the second resumes into the first's bytes and both
+/// report a `total` neither is writing, so the finished file is corrupt. A
+/// second request is refused instead.
+static IN_FLIGHT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+struct InFlightGuard(String);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut ids) = IN_FLIGHT.lock() {
+            ids.retain(|id| id != &self.0);
+        }
+    }
+}
+
 /// Download every missing file of one model into `<models>/<prefix>/`.
 #[tauri::command]
 pub async fn local_models_download(
+    app: AppHandle,
+    model_id: String,
+    models_dir: String,
+    hf_token: String,
+) -> Result<Vec<ModelStatus>, String> {
+    let _flight = {
+        let mut ids = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if ids.iter().any(|id| id == &model_id) {
+            return Err(format!("{model_id} is already downloading"));
+        }
+        ids.push(model_id.clone());
+        InFlightGuard(model_id.clone())
+    };
+    download_inner(app, model_id, models_dir, hf_token).await
+}
+
+async fn download_inner(
     app: AppHandle,
     model_id: String,
     models_dir: String,
@@ -778,6 +842,11 @@ pub async fn local_models_download(
 
     let client = reqwest::Client::builder()
         .user_agent("codifa-local-models")
+        .connect_timeout(std::time::Duration::from_secs(30))
+        // A weight file streams for minutes. Without a per-read stall timeout a
+        // dead connection parks the loop forever: no chunk, no error, no
+        // progress — which is exactly what "the download is stuck" looked like.
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -794,7 +863,16 @@ pub async fn local_models_download(
             "https://huggingface.co/{}/resolve/{}/{}",
             model.repo, model.revision, file
         );
+        // Resume whatever a dropped connection left in `.part` instead of
+        // restarting a multi-GB transfer from zero. HF answers 206 for a Range
+        // request; a server that ignores it answers 200 and the whole file is
+        // fetched again, so `already` is reset in that case below.
+        let tmp = dest.with_extension("part");
+        let mut already = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         let mut req = client.get(&url);
+        if already > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={already}-"));
+        }
         if !hf_token.trim().is_empty() {
             req = req.bearer_auth(hf_token.trim());
         }
@@ -815,11 +893,21 @@ pub async fn local_models_download(
             emit_progress(&app, &model.id, file, 0, 0, true, Some(msg.clone()));
             return Err(msg);
         }
-        let total = res.content_length().unwrap_or(0);
-        let tmp = dest.with_extension("part");
-        let mut out = std::fs::File::create(&tmp)
-            .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
-        let mut received: u64 = 0;
+        let resuming = already > 0 && res.status() == reqwest::StatusCode::PARTIAL_CONTENT;
+        if !resuming {
+            already = 0;
+        }
+        let total = res.content_length().unwrap_or(0) + already;
+        let mut out = if resuming {
+            std::fs::OpenOptions::new().append(true).open(&tmp)
+        } else {
+            std::fs::File::create(&tmp)
+        }
+        .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        let mut received: u64 = already;
+        if already > 0 {
+            emit_progress(&app, &model.id, file, received, total, false, None);
+        }
         let mut stream = res.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| format!("{file}: {e}"))?;
@@ -837,6 +925,11 @@ pub async fn local_models_download(
     local_models_list(app, models_dir)
 }
 
+/// Last download tick, mirrored for the BROWSER: a Tauri event never leaves
+/// the process, so serve mode polls this over HTTP instead.
+static LAST_PROGRESS: std::sync::Mutex<Option<serde_json::Value>> =
+    std::sync::Mutex::new(None);
+
 fn emit_progress(
     app: &AppHandle,
     model_id: &str,
@@ -846,17 +939,33 @@ fn emit_progress(
     done: bool,
     error: Option<String>,
 ) {
-    let _ = app.emit(
-        PROGRESS_EVENT,
-        Progress {
-            model_id: model_id.to_string(),
-            file: file.to_string(),
-            received,
-            total,
-            done,
-            error,
-        },
-    );
+    let payload = Progress {
+        model_id: model_id.to_string(),
+        file: file.to_string(),
+        received,
+        total,
+        done,
+        error,
+    };
+    if let Ok(json) = serde_json::to_value(&payload) {
+        if let Ok(mut slot) = LAST_PROGRESS.lock() {
+            *slot = Some(json);
+        }
+    }
+    let _ = app.emit(PROGRESS_EVENT, payload);
+}
+
+/// The last download tick, or a zeroed one before anything started.
+pub fn last_progress() -> serde_json::Value {
+    LAST_PROGRESS
+        .lock()
+        .ok()
+        .and_then(|v| v.clone())
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "modelId": "", "file": "", "received": 0, "total": 0, "done": false
+            })
+        })
 }
 
 /// Remove the downloaded files of one model.

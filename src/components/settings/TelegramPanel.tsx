@@ -41,10 +41,8 @@ export function TelegramPanel() {
   const [tokenInput, setTokenInput] = useState('')
   const [showToken, setShowToken] = useState(false)
   const [tested, setTested] = useState<{ platform: Platform; username: string; name: string } | null>(null)
-  // WHICH desk the next code binds to: an existing user, or '' = a brand-new
-  // desk named after the bot account.
-  const [pairTarget, setPairTarget] = useState('')
-  // Which bot the pairing code is for (matters once both platforms are set up).
+  // WHICH desk the next code binds to: the server pins it to the bot's owner
+  // (always the signed-in desk), so the panel never chooses a target.
   const [codeBotId, setCodeBotId] = useState('')
   const [desks, setDesks] = useState<DeskRef[]>([])
 
@@ -143,11 +141,8 @@ export function TelegramPanel() {
           token,
           enabled: true,
           username: tested.username || undefined,
-          // The bot belongs to the desk selected above, so its chats always
-          // land in THAT user's sidebar. Every desk may add its own bots, on
-          // one platform or on both at the same time — they all poll in
-          // parallel and each answers its own owner.
-          owner: pairTarget || undefined,
+          // The bot is personal: the server stamps the signed-in desk as its
+          // owner, so its chats always land in THIS desk's sidebar.
         },
       ])
       setCodeBotId(newId)
@@ -169,7 +164,7 @@ export function TelegramPanel() {
       // must never read as done. The bot entry is named explicitly so the
       // deep link opens THIS bot even when the platform already had another.
       setBusy('code')
-      setCode(await window.coder.telegramCreateCode(pairTarget || null, platform, newId))
+      setCode(await window.coder.telegramCreateCode(null, platform, newId))
     } catch (e) {
       setError(String(e))
     } finally {
@@ -229,7 +224,7 @@ export function TelegramPanel() {
       // The chosen bot's id rides along: with two bots on one platform the
       // link must open the one selected above, not the first saved entry.
       setCode(
-        await window.coder.telegramCreateCode(pairTarget || null, codeBot?.platform, codeBot?.id),
+        await window.coder.telegramCreateCode(null, codeBot?.platform, codeBot?.id),
       )
       setCodeAt(Date.now())
     } catch (e) {
@@ -239,12 +234,12 @@ export function TelegramPanel() {
     }
   }
 
-  // The desk picker needs the user list; the bridge answers [] on serve mode,
-  // where pairing simply creates its own desk.
+  // The linked-accounts list shows each phone's bound desk; the bridge
+  // answers [] on serve mode.
   useEffect(() => {
     window.coder
       .usersList?.()
-      .then(async (rows) => {
+      .then((rows) => {
         setDesks(
           rows.map((u) => ({
             id: u.id,
@@ -252,20 +247,6 @@ export function TelegramPanel() {
             telegramUserId: u.telegramUserId ?? null,
           })),
         )
-        // Preselect the SIGNED-IN desk: chats pair to the desk they belong to,
-        // and the sidebar only lists the signed-in desk's chats — so a code
-        // aimed at the current desk is what puts bot conversations where the
-        // user actually sees them. The web bridge stubs a fake 'web' user that
-        // no backend users row matches, and there pairing must keep creating
-        // its own desk, so only a real row is ever preselected.
-        try {
-          const me = await window.coder.currentUser?.()
-          if (me?.id && me.id !== 'web' && rows.some((r) => r.id === me.id)) {
-            setPairTarget((t) => (t === '' ? me.id : t))
-          }
-        } catch {
-          /* keep the explicit "+ New user" default */
-        }
       })
       .catch(() => setDesks([]))
   }, [])
@@ -506,22 +487,11 @@ export function TelegramPanel() {
         {(adding || bots.length > 0) && (
         <div className={`settings-row${lock}`}>
           <div className="settings-row-label">
-            <div className="settings-row-title">Link to user</div>
+            <div className="settings-row-title">Personal bot</div>
             <div className="settings-row-desc">
-              {desks.length > 0
-                ? 'Which Codifa user this bot account will work as — its chats appear in that user\'s sidebar. Re-linking to a different user moves the existing bot chats over.'
-                : 'A new user is created for this bot account.'}
+              This bot works as the signed-in desk, so its chats appear in your
+              sidebar. Every desk adds and pairs its own bots.
             </div>
-          </div>
-          <div className="settings-row-control">
-            <select value={pairTarget} onChange={(e) => setPairTarget(e.target.value)}>
-              <option value="">+ New user</option>
-              {desks.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
           </div>
         </div>
         )}

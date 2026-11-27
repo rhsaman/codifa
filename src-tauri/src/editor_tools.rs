@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::lsp::installer;
 use crate::lsp::{augmented_path, resolve_binary};
 
 /// A formatter that has not answered after this long is killed.
@@ -169,10 +170,32 @@ pub fn format_text(root: &str, rel: &str, text: &str) -> Value {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| project_root.clone());
     let mut missing: Vec<&str> = Vec::new();
+    let mut install_error: Option<String> = None;
     for p in &plans {
-        let Some(program) = find_program(p, &project_root) else {
-            missing.push(p.programs[0]);
-            continue;
+        let name = p.programs[0];
+        let program = match find_program(p, &project_root) {
+            Some(prog) => {
+                // Installed: never reinstall. A copy we installed ourselves is
+                // refreshed (at most daily, in the background); the project's own
+                // `node_modules/.bin` and the user's tools are left alone.
+                if !prog.starts_with(&project_root) {
+                    let _ = installer::ensure(name);
+                }
+                prog
+            }
+            None => {
+                let r = installer::ensure(name);
+                match (r["status"].as_str(), find_program(p, &project_root)) {
+                    (Some("installed" | "present"), Some(prog)) => prog,
+                    _ => {
+                        if r["status"] == "error" {
+                            install_error = r["error"].as_str().map(str::to_string);
+                        }
+                        missing.push(name);
+                        continue;
+                    }
+                }
+            }
         };
         return match run(&program, &p.args, &cwd, text) {
             Ok(out) if out == text => json!({"status": "unchanged", "tool": p.tool}),
@@ -185,10 +208,11 @@ pub fn format_text(root: &str, rel: &str, text: &str) -> Value {
             Err(e) => json!({"status": "error", "tool": p.tool, "error": e}),
         };
     }
-    json!({
-        "status": "unavailable",
-        "reason": format!("{} is not installed", missing.join(" / ")),
-    })
+    let reason = match install_error {
+        Some(e) => format!("{} is not installed and could not be installed: {e}", missing.join(" / ")),
+        None => format!("{} is not installed", missing.join(" / ")),
+    };
+    json!({"status": "unavailable", "reason": reason})
 }
 
 // --- Tauri commands -------------------------------------------------------------
@@ -211,6 +235,11 @@ pub async fn editor_format(root: String, rel: String, text: String) -> Result<Va
 #[tauri::command]
 pub async fn editor_lsp_status(root: String, rel: String) -> Result<Value, String> {
     blocking(move || Ok(crate::lsp::editor::editor_status(&root, &rel))).await
+}
+
+#[tauri::command]
+pub async fn editor_lsp_install(root: String, rel: String) -> Result<Value, String> {
+    blocking(move || Ok(crate::lsp::editor::editor_install(&root, &rel))).await
 }
 
 #[tauri::command]

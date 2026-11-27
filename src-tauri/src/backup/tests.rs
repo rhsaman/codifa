@@ -261,6 +261,119 @@
         let _ = std::fs::remove_dir_all(&target);
     }
 
+    /// Providers are PER-USER inside codifa.db: a backup → restore must bring
+    /// back each desk's own list, never merge the two into one shared list.
+    #[test]
+    fn a_restore_keeps_each_desks_providers_separate() {
+        let root = temp_root("providers-src");
+        std::fs::write(root.join("settings.json"), "{\"backupPath\":\"/tmp/bk\"}").unwrap();
+        let a = crate::db::default_user_id(&root).unwrap();
+        let b = crate::db::add_user(&root, "Desk B", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut doc_a = serde_json::Map::new();
+        doc_a.insert(
+            "providers".to_string(),
+            serde_json::json!([{"id": "openrouter", "apiKeys": ["enc:v1:aaa"]}]),
+        );
+        crate::db::write_user_doc(&root, &a, &doc_a).unwrap();
+        let mut doc_b = serde_json::Map::new();
+        doc_b.insert(
+            "providers".to_string(),
+            serde_json::json!([{"id": "custom-b", "apiKeys": ["enc:v1:bbb"]}]),
+        );
+        crate::db::write_user_doc(&root, &b, &doc_b).unwrap();
+
+        let dest = temp_root("providers-zip");
+        let archive = build_backup(&root, &dest, None, || false, |_, _, _, _| {}).unwrap();
+        let target = temp_root("providers-dst");
+        restore_archive(
+            std::path::Path::new(&archive.path),
+            &target,
+            None,
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        let a2 = crate::db::get_user_doc(&target, &a).unwrap();
+        let b2 = crate::db::get_user_doc(&target, &b).unwrap();
+        assert_eq!(a2["providers"][0]["id"], "openrouter");
+        assert_eq!(a2["providers"][0]["apiKeys"][0], "enc:v1:aaa");
+        assert_eq!(b2["providers"][0]["id"], "custom-b");
+        assert_eq!(b2["providers"][0]["apiKeys"][0], "enc:v1:bbb");
+        assert_ne!(
+            a2["providers"], b2["providers"],
+            "a restore must never merge desks' provider lists"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    /// Plugin/skill/connector bundles are PER-DESK folders under `desks/`:
+    /// a backup → restore must bring each desk's library back under its own
+    /// folder, never flatten them into the shared root.
+    #[test]
+    fn a_restore_keeps_each_desks_plugin_store_separate() {
+        let root = temp_root("deskstore-src");
+        std::fs::write(root.join("settings.json"), "{\"backupPath\":\"/tmp/bk\"}").unwrap();
+        let a = crate::db::default_user_id(&root).unwrap();
+        let b = crate::db::add_user(&root, "Desk B", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let a_store = crate::deskstore::root_for(&root, &a);
+        let b_store = crate::deskstore::root_for(&root, &b);
+        std::fs::create_dir_all(a_store.join("plugins").join("only-a")).unwrap();
+        std::fs::write(
+            a_store.join("plugins").join("only-a").join("plugin.json"),
+            "{\"name\":\"Only A\"}",
+        )
+        .unwrap();
+        std::fs::create_dir_all(b_store.join("plugins").join("only-b")).unwrap();
+        std::fs::write(
+            b_store.join("plugins").join("only-b").join("plugin.json"),
+            "{\"name\":\"Only B\"}",
+        )
+        .unwrap();
+
+        let dest = temp_root("deskstore-zip");
+        let archive = build_backup(&root, &dest, None, || false, |_, _, _, _| {}).unwrap();
+        let target = temp_root("deskstore-dst");
+        restore_archive(
+            std::path::Path::new(&archive.path),
+            &target,
+            None,
+            || false,
+            |_, _, _, _| {},
+        )
+        .unwrap();
+
+        let a2 = crate::deskstore::root_for(&target, &a);
+        let b2 = crate::deskstore::root_for(&target, &b);
+        assert!(a2.join("plugins/only-a/plugin.json").is_file());
+        assert!(b2.join("plugins/only-b/plugin.json").is_file());
+        assert!(
+            !a2.join("plugins/only-b").exists(),
+            "desk A must not inherit desk B's bundle from a restore"
+        );
+        assert!(
+            !b2.join("plugins/only-a").exists(),
+            "desk B must not inherit desk A's bundle from a restore"
+        );
+        assert!(
+            !target.join("plugins/only-a").exists(),
+            "a restored desk store must stay under desks/, not the shared root"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&dest);
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
     /// Restore over EXISTING data: archive files overwrite their live paths
     /// (that is the point of a restore) while files absent from the archive
     /// survive — merge semantics, not a wipe.

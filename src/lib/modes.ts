@@ -57,14 +57,11 @@ export function promptKey(runMode: RunMode, mode: AgentMode): string {
   return `${runMode}:${mode}`
 }
 
-/** The user's custom prompt for a pair. Read order: the composite key first, then
- *  the bare mode id — a prompt saved before the run-mode split keeps working in
- *  BOTH personas instead of silently vanishing. */
+/** Read only the custom prompt for this persona and mode pair. */
 export function readModePrompt(
   prompts: Record<string, string> | undefined,
   runMode: RunMode,
   mode: AgentMode,
 ): string {
-  const store = prompts ?? {}
-  return store[promptKey(runMode, mode)] ?? store[mode] ?? ''
+  return prompts?.[promptKey(runMode, mode)] ?? ''
 }

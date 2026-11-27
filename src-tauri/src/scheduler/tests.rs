@@ -14,6 +14,31 @@
         assert_eq!(web_search_auto_fetch_of(&json!({"webSearchAutoFetch": 0})), 0);
     }
 
+/// Providers live in the desk blob, not in settings.json — resolving them from
+/// the merged view is what keeps a scheduled run from answering "no provider
+/// configured" on a machine whose settings.json has no `providers` key at all.
+#[test]
+fn resolve_provider_reads_the_owners_merged_settings() {
+    let settings = json!({
+        "providers": [
+            {"id": "first", "model": "m-first"},
+            {"id": "chosen", "model": "m-chosen"},
+        ]
+    });
+    // An explicit providerId on the task wins.
+    let picked = resolve_provider(&settings, &json!({"providerId": "chosen"})).unwrap();
+    assert_eq!(picked["id"], "chosen");
+    // No providerId (or an unknown one) falls back to the first row.
+    assert_eq!(resolve_provider(&settings, &json!({})).unwrap()["id"], "first");
+    assert_eq!(
+        resolve_provider(&settings, &json!({"providerId": "gone"})).unwrap()["id"],
+        "first"
+    );
+    // A desk with no provider rows yields None; the caller only fails when the
+    // Schedule slot is empty too.
+    assert!(resolve_provider(&json!({"theme": "dark"}), &json!({})).is_none());
+}
+
 #[test]
 fn orphan_sweep_min_age_zero_closes_fresh_running_rows() {
     let tmp = std::env::temp_dir().join(format!("sched-orphan-test-{}", std::process::id()));

@@ -4,6 +4,7 @@ import { api } from './lib/fs'
 import { autoStartLocalModels } from './lib/localModels'
 import { UserHub } from './components/UserHub'
 import { ChatWindows } from './components/ChatWindows'
+import { RefDock } from './components/RefDock'
 
 /** Tab row visible only in single-window mode. Multi-window hides the row:
  *  each stacked window carries its own header (title + hide button). */
@@ -82,7 +83,6 @@ import { cyclePane } from './lib/paneCycle'
 import { paneOwner, snapshotIntent } from './lib/panePointer'
 import { applyInputSuppression } from './lib/inputSuppress'
 import { DEFAULT_THEME, THEMES } from './lib/themes'
-import { UpdateButton } from './components/UpdateButton'
 import { UsageChip } from './components/UsageChip'
 import { invalidateSidecarCache } from './lib/api'
 import { WindowStripCluster } from './components/WindowStripCluster'
@@ -110,13 +110,6 @@ function insideTerminalHost(target: HTMLElement | null | undefined, sel: string)
   return !!(target?.closest?.(sel) || document.activeElement?.closest?.(sel))
 }
 
-/** ANY terminal host: the bottom panel AND a right-pane terminal tab. Cmd+W
- *  closes whichever one holds the caret; Ctrl+M only ever fullscreens the
- *  bottom one (in a tab the pane below takes the fullscreen — see case 'm'). */
-function isInsideTerminal(target: HTMLElement | null | undefined): boolean {
-  return insideTerminalHost(target, '.terminal-panel, .terminal-tab-panel')
-}
-
 /** True when a direct Cmd/Ctrl+H/J/K/L window move must NOT run: inside a
  *  dialog/overlay (their own keys own the Ctrl chords there), inside a text
  *  input (readline keeps Ctrl+H as backspace and Ctrl+K kills the line), or
@@ -129,6 +122,9 @@ function isInsideTerminal(target: HTMLElement | null | undefined): boolean {
  *  prefix chord. */
 function isWindowMoveBlocked(t: HTMLElement | null | undefined, dir?: WindowNavDir | null): boolean {
   if (t?.closest?.('[role="dialog"], .settings-modal, .search-overlay, .terminal-panel')) return true
+  // An open reference dock owns Ctrl+J / Ctrl+K / Ctrl+H / Ctrl+L over the
+  // viewer pane, so the window-move chords must stand down there.
+  if (t?.closest?.('.viewer-content-row') && document.querySelector('.fv-locations')) return true
   if (t?.closest?.('.terminal-tab-panel') && dir !== 'left') return true
   // A text field only blocks the chord when the key could be TYPING. Every
   // move chord is Cmd/Ctrl+H/J/K/L (checked by isWindowMoveChord before this
@@ -1074,6 +1070,11 @@ export default function App() {
           break
         }
         case 't': {
+          // The in-app editor's VIM owns Ctrl+T (`lspJumpBack`, the tag-stack
+          // pop). The global handler is a capture listener, so claiming the
+          // chord here makes the documented binding unreachable and opens a
+          // chat instead. Terminals keep their own branches below.
+          if ((e.target as HTMLElement | null)?.closest?.('.fv-cm-host')) break
           e.preventDefault()
           // A terminal holding the caret owns the chord: Ctrl+T spawns another
           // shell THERE (exactly what its own "+" does) instead of yanking the
@@ -1310,13 +1311,24 @@ export default function App() {
                       // and every keystroke went nowhere.
                       onMouseDown={(e) => {
                         const t = e.target as HTMLElement | null
+                        // Walk UP from the click target. CodeMirror's text
+                        // lives in spans inside the contenteditable host, so a
+                        // target-only probe read a code click as "non-focusable
+                        // pane content" and focused the pane host — which took
+                        // the keyboard away from the editor on EVERY click.
+                        // `.fv-cm-host` covers the editor's gutter/scrollbar
+                        // too; the FileViewerPanel focuses the CodeMirror view
+                        // for those.
                         if (t?.closest?.(
-                          'input, textarea, select, button, a, [contenteditable="true" i], [tabindex]:not([tabindex="-1"]), .xterm, .browser-stage',
+                          'input, textarea, select, button, a, [contenteditable="true" i], [contenteditable="" i], [tabindex]:not([tabindex="-1"]), .xterm, .browser-stage, .fv-cm-host',
                         )) return
                         viewerContentRef.current?.focus({ preventScroll: true })
                       }}
                     >
-                      {paneContentMounted ? <ViewerWindows /> : null}
+                      <div className="viewer-content-row">
+                        {paneContentMounted ? <ViewerWindows /> : null}
+                        {paneContentMounted ? <RefDock /> : null}
+                      </div>
                     </div>
                     {/* The dock rides the CONTENT mount (not paneOpen): it
                         stays through the close fade instead of vanishing

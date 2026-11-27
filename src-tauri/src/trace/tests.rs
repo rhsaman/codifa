@@ -153,6 +153,41 @@
     }
 
     #[test]
+    fn cached_page_recomputes_only_when_the_log_moves() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-trace-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cached.jsonl");
+        std::fs::write(
+            &path,
+            "{\"id\":\"t0\",\"kind\":\"tool\"}\n{\"id\":\"t1\",\"kind\":\"tool\"}\n",
+        )
+        .unwrap();
+
+        let (first, counts) = cached_page(&path, 10, 0, "", true);
+        assert_eq!(first.len(), 2);
+        assert_eq!(counts[0], 2);
+
+        // Same stamp: the answer is served from the cache and still correct.
+        let (again, _) = cached_page(&path, 10, 0, "", true);
+        assert_eq!(again.len(), 2);
+
+        // An append moves the stamp, so the cached page must not survive.
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("{\"id\":\"t2\",\"kind\":\"llm\"}\n");
+        std::fs::write(&path, text).unwrap();
+        let (grown, grown_counts) = cached_page(&path, 10, 0, "", true);
+        assert_eq!(grown.len(), 3);
+        assert_eq!(grown_counts[0], 3);
+        assert_eq!(grown_counts[1], 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn record_and_read_roundtrip() {
         // Use a unique chat id per run instead of touching the process-global
         // CODER_DATA_DIR (parallel tests read it — mutating it races).

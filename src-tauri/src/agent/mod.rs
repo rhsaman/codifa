@@ -34,6 +34,7 @@ mod checkpoint;
 mod context;
 mod events;
 mod fold;
+mod project_rules;
 mod prompt;
 mod schemas;
 mod shell_safety;

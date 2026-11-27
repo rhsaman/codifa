@@ -22,6 +22,8 @@ const PROMPT_TEMPLATE = `You are the support agent of <business name>.
  *
  *  Saves go through the same settings path as every other tab; the bridge's
  *  supervisor reconciles within seconds — no apply button needed. */
+import { nextOpenSection, type SocialSection } from '../../lib/socialSections'
+
 export function SocialPanel() {
   const social = useStore((s) => s.social)
   const setSocial = useStore((s) => s.setSocial)
@@ -37,11 +39,13 @@ export function SocialPanel() {
   const [showToken, setShowToken] = useState(false)
   const [promptInput, setPromptInput] = useState('')
   const [touched, setTouched] = useState(false)
-  const [openPrompt, setOpenPrompt] = useState<string | null>(null)
+  // ONE section open at a time. Three independent ids let Prompt, Knowledge and
+  // Greeting all expand together, so every header button read "Close" at once
+  // and the card turned into a stack of textareas nobody could tell apart.
+  const [openSection, setOpenSection] = useState<{ botId: string; section: SocialSection } | null>(
+    null,
+  )
   const [promptDraft, setPromptDraft] = useState('')
-  const [openKnowledge, setOpenKnowledge] = useState<string | null>(null)
-  const [knowledgeDraft, setKnowledgeDraft] = useState('')
-  const [openGreeting, setOpenGreeting] = useState<string | null>(null)
   const [greetingDraft, setGreetingDraft] = useState('')
 
   const refresh = useCallback(async () => {
@@ -136,6 +140,7 @@ export function SocialPanel() {
     try {
       const gone = (await window.coder?.socialBusinessDelete?.(id)) ?? 0
       patchBots(bots.filter((b) => b.id !== id))
+      if (openSection?.botId === id) setOpenSection(null)
       setLearned((prev) => {
         const next = { ...prev }
         delete next[id]
@@ -150,9 +155,14 @@ export function SocialPanel() {
     }
   }
 
-  const openSystemPrompt = (b: SocialBotEntry) => {
-    setOpenPrompt(openPrompt === b.id ? null : b.id)
-    setPromptDraft(b.systemPrompt)
+  const isOpen = (botId: string, section: SocialSection) =>
+    openSection?.botId === botId && openSection.section === section
+
+  /** Clicking the open section's own tab closes it — no separate Close button. */
+  const toggleSection = (b: SocialBotEntry, section: SocialSection) => {
+    if (section === 'prompt') setPromptDraft(b.systemPrompt)
+    if (section === 'greeting') setGreetingDraft(b.greeting ?? '')
+    setOpenSection(nextOpenSection(openSection, b.id, section))
   }
 
   const commitPrompt = (id: string) => {
@@ -160,17 +170,7 @@ export function SocialPanel() {
     if (next) {
       patchBots(bots.map((b) => (b.id === id ? { ...b, systemPrompt: next } : b)))
     }
-    setOpenPrompt(null)
-  }
-
-  const openKnowledgeEditor = (b: SocialBotEntry) => {
-    setOpenKnowledge(openKnowledge === b.id ? null : b.id)
-    setKnowledgeDraft(b.knowledge ?? '')
-  }
-
-  const commitKnowledge = (id: string) => {
-    patchBots(bots.map((b) => (b.id === id ? { ...b, knowledge: knowledgeDraft } : b)))
-    setOpenKnowledge(null)
+    setOpenSection(null)
   }
 
   // What the business LEARNED on its own (owner answers that passed the privacy
@@ -218,20 +218,15 @@ export function SocialPanel() {
       }))
   }
   useEffect(() => {
-    if (openKnowledge) void loadLearned(openKnowledge)
-  }, [openKnowledge, loadLearned])
-
-  const openGreetingEditor = (b: SocialBotEntry) => {
-    setOpenGreeting(openGreeting === b.id ? null : b.id)
-    setGreetingDraft(b.greeting ?? '')
-  }
+    if (openSection?.section === 'knowledge') void loadLearned(openSection.botId)
+  }, [openSection, loadLearned])
 
   /* An empty greeting is a real choice (the app's own welcome then answers
      `/start`), so this commits the draft as-is instead of refusing it. */
   const commitGreeting = (id: string) => {
     const next = greetingDraft.trim()
     patchBots(bots.map((b) => (b.id === id ? { ...b, greeting: next } : b)))
-    setOpenGreeting(null)
+    setOpenSection(null)
   }
 
   const connected = Boolean(status?.running)
@@ -401,30 +396,6 @@ export function SocialPanel() {
                   </div>
                 </div>
                 <div className="social-biz-actions">
-                  <button
-                    className="btn secondary"
-                    onClick={() => openSystemPrompt(b)}
-                    aria-expanded={openPrompt === b.id}
-                    title="Edit the system prompt"
-                  >
-                    {openPrompt === b.id ? 'Close' : 'Prompt'}
-                  </button>
-                  <button
-                    className="btn secondary"
-                    onClick={() => openKnowledgeEditor(b)}
-                    aria-expanded={openKnowledge === b.id}
-                    title="Edit the business knowledge base (products, prices, policies)"
-                  >
-                    {openKnowledge === b.id ? 'Close' : `Knowledge${b.knowledge ? ' ✓' : ''}`}
-                  </button>
-                  <button
-                    className="btn secondary"
-                    onClick={() => openGreetingEditor(b)}
-                    aria-expanded={openGreeting === b.id}
-                    title="The message a customer gets when they open the bot (/start)"
-                  >
-                    {openGreeting === b.id ? 'Close' : `Greeting${b.greeting ? ' ✓' : ''}`}
-                  </button>
                   <ConfirmButton
                     label="Remove"
                     confirmLabel="Remove business?"
@@ -447,7 +418,25 @@ export function SocialPanel() {
                   </label>
                 </div>
               </div>
-              {openPrompt === b.id && (
+              <div className="social-biz-tabs" role="tablist" aria-label={`${b.name} settings`}>
+                {([
+                  ['prompt', 'Prompt'],
+                  ['knowledge', `Knowledge${b.knowledge ? ' ✓' : ''}`],
+                  ['greeting', `Greeting${b.greeting ? ' ✓' : ''}`],
+                ] as [SocialSection, string][]).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    role="tab"
+                    className={`social-biz-tab${isOpen(b.id, key) ? ' on' : ''}`}
+                    aria-selected={isOpen(b.id, key)}
+                    onClick={() => toggleSection(b, key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {isOpen(b.id, 'prompt') && (
                 <div className="social-biz-prompt">
                   <label className="social-field-label" htmlFor={`sp-${b.id}`}>
                     System prompt
@@ -464,7 +453,7 @@ export function SocialPanel() {
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
                         e.stopPropagation()
-                        setOpenPrompt(null)
+                        setOpenSection(null)
                       }
                       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && promptDraft.trim()) {
                         commitPrompt(b.id)
@@ -474,7 +463,7 @@ export function SocialPanel() {
                   />
                   <div className="social-biz-prompt-actions">
                     <span className="social-field-hint">⌘/Ctrl + Enter to save</span>
-                    <button className="btn secondary" onClick={() => setOpenPrompt(null)}>
+                    <button className="btn secondary" onClick={() => setOpenSection(null)}>
                       Cancel
                     </button>
                     <button
@@ -487,7 +476,7 @@ export function SocialPanel() {
                   </div>
                 </div>
               )}
-              {openGreeting === b.id && (
+              {isOpen(b.id, 'greeting') && (
                 <div className="social-biz-prompt">
                   <label className="social-field-label" htmlFor={`gr-${b.id}`}>
                     Greeting for /start
@@ -504,7 +493,7 @@ export function SocialPanel() {
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {
                         e.stopPropagation()
-                        setOpenGreeting(null)
+                        setOpenSection(null)
                       }
                       if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) commitGreeting(b.id)
                     }}
@@ -514,7 +503,7 @@ export function SocialPanel() {
                     <span className="social-field-hint">
                       Canned answer to /start — leave empty for the default welcome
                     </span>
-                    <button className="btn secondary" onClick={() => setOpenGreeting(null)}>
+                    <button className="btn secondary" onClick={() => setOpenSection(null)}>
                       Cancel
                     </button>
                     <button
@@ -527,7 +516,7 @@ export function SocialPanel() {
                   </div>
                 </div>
               )}
-              {openKnowledge === b.id && (
+              {isOpen(b.id, 'knowledge') && (
                 <div className="social-biz-learned">
                   <div className="social-field-label">
                     Learned from your answers

@@ -229,11 +229,11 @@ function normalizeToolFallbacks(raw: unknown): Record<string, ToolFallback[]> {
   return out
 }
 
-/** The two sub-agents every install ships with (Settings → Sub-agents). They
- *  are BUILT-IN: always present, read-only in Settings, and never deletable
- *  there. Both run on the Tools → "Sub-agent" model row, and both stay inert
+/** The sub-agents every install ships with (Settings → Sub-agents). They are
+ *  BUILT-IN: always present, read-only in Settings, and never deletable there.
+ *  They run on the Tools → "Sub-agent" model row. Browser/desktop stay inert
  *  unless the parent turn has the matching switch on (Browser Use / Computer
- *  Use). */
+ *  Use); the test-runner is always reachable. */
 export function defaultCustomSubagents(): CustomSubagent[] {
   return [
     {
@@ -293,13 +293,38 @@ export function defaultCustomSubagents(): CustomSubagent[] {
       ].join('\n'),
       kind: 'computer',
     },
+    {
+      id: 'test-runner',
+      name: 'test-runner',
+      description:
+        'Delegate when tests must actually be executed (unit/integration/e2e/lint/typecheck) and a verified pass-fail report handed back — it never fixes anything. Owning `tests` means a direct terminal test run is refused this turn.',
+      prompt: [
+        'You run the project\'s tests and report the verified result. You do not fix, refactor or explain the code.',
+        '',
+        '- Run ONLY the commands the task names, in the order it names them. Do not widen to the whole suite unless the task said so.',
+        '- ONE command per call, and always pipe test output through a filter: `| tail -40`, `| grep -E "test result|FAILED|panicked"`, or both. A raw suite dump is huge and its interesting lines are at the end.',
+        '- A command that reports its output was truncated has still FINISHED: read the tail it gave you and do not re-run it to see more.',
+        '- If a command fails to compile, report the exact compiler lines verbatim and stop.',
+        '- Never modify a file, never install anything, never restart the app.',
+        '- Never READ a workspace file with the shell and never search it there: `cat`/`sed -n`/`head`/`tail` and `rg`/`grep -r`/`find`/`tree` are refused for you too — a file comes from a `read` op, a search from `grep`/`glob`, both inside ONE `batch_search`.',
+        '',
+        'REPORT: the summary line(s) (passed / failed / ignored), then for every failure the test name plus its assertion text, then the exact commands you ran. Say PASS or FAIL in the first line.',
+      ].join('\n'),
+      kind: 'research',
+      // `batch_search` is not optional: it IS the read/grep door (`read`/`grep`/
+      // `glob` are never advertised as their own schemas). Without it the child
+      // has no way to look anything up — and `lookup_door_bound` reads the door,
+      // so the shell gate would stand down for it and `cat`/`grep -r` would run
+      // there (traced: a sub-agent's `cat package.json | grep` ran in a batch).
+      tools: ['run_terminal', 'batch_search', 'read', 'grep', 'glob'],
+    },
   ]
 }
 
 /** IDs of the shipped (built-in) sub-agents. They are real rows in
  *  `customSubagents` because the backend resolves delegation from that list,
  *  but Settings treats them as fixed: no Edit, no Delete. */
-export const BUILTIN_SUBAGENT_IDS = ['browser', 'computer'] as const
+export const BUILTIN_SUBAGENT_IDS = ['browser', 'computer', 'test-runner'] as const
 
 export function isBuiltinSubagent(id: string): boolean {
   const key = id.trim().toLowerCase()
@@ -3046,14 +3071,14 @@ export const useStore = create<State>((set, get) => ({
       terminalShell:
         typeof raw.terminalShell === 'string' ? raw.terminalShell.trim() : DEFAULT_TERMINAL_SHELL,
       // App-wide proxy: carried verbatim so the on/off toggle and the URL the
-      // user typed survive a restart (the Rust side resolves BOTH transports
-      // — network + telegram — out of this same file).
+      // user typed survive a restart. It is the ONE transport switch — the
+      // Rust side reads this same block for the bot pollers too.
       network:
         raw.network && typeof raw.network === 'object'
           ? {
               proxy: typeof raw.network.proxy === 'string' ? raw.network.proxy : '',
               proxyEnabled:
-                typeof raw.network.proxyEnabled === 'boolean' ? raw.network.proxyEnabled : true,
+                typeof raw.network.proxyEnabled === 'boolean' ? raw.network.proxyEnabled : false,
             }
           : undefined,
     }

@@ -7,7 +7,9 @@ import tempfile
 
 tmp = tempfile.mkdtemp(prefix="codifa-test-")
 os.environ["CODER_DATA_DIR"] = tmp
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend"))
+sys.path.insert(
+    0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "backend")
+)
 
 # 1) build a legacy coder.db like the old schema
 db = os.path.join(tmp, "coder.db")
@@ -21,21 +23,62 @@ CREATE TABLE mcp (name TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at REAL NOT
 CREATE TABLE plan (workspace TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, updated_at REAL NOT NULL);
 """
 )
-conn.execute("INSERT INTO kv VALUES('settings', ?)", (json.dumps({"theme": "dark", "dataPath": tmp}),))
 conn.execute(
-    "INSERT INTO chat VALUES(?, ?, ?)",
-    ("c1", json.dumps({"id": "c1", "title": "T1", "root": "/proj/a", "messages": [], "createdAt": 1, "updatedAt": 1}), 1.0),
+    "INSERT INTO kv VALUES('settings', ?)",
+    (json.dumps({"theme": "dark", "dataPath": tmp}),),
 )
 conn.execute(
     "INSERT INTO chat VALUES(?, ?, ?)",
-    ("c2", json.dumps({"id": "c2", "title": "T2", "root": "", "messages": [], "createdAt": 2, "updatedAt": 2}), 2.0),
+    (
+        "c1",
+        json.dumps(
+            {
+                "id": "c1",
+                "title": "T1",
+                "root": "/proj/a",
+                "messages": [],
+                "createdAt": 1,
+                "updatedAt": 1,
+            }
+        ),
+        1.0,
+    ),
+)
+conn.execute(
+    "INSERT INTO chat VALUES(?, ?, ?)",
+    (
+        "c2",
+        json.dumps(
+            {
+                "id": "c2",
+                "title": "T2",
+                "root": "",
+                "messages": [],
+                "createdAt": 2,
+                "updatedAt": 2,
+            }
+        ),
+        2.0,
+    ),
 )
 conn.execute(
     "INSERT INTO skill VALUES(?, ?, ?, ?, ?, ?)",
-    ("Code Review", "code-review", "review helper", "db://skills/code-review", "# Code Review\nbody here", 3.0),
+    (
+        "Code Review",
+        "code-review",
+        "review helper",
+        "db://skills/code-review",
+        "# Code Review\nbody here",
+        3.0,
+    ),
 )
-conn.execute("INSERT INTO mcp VALUES(?, ?, ?)", ("Docker MCP", json.dumps({"command": "docker"}), 4.0))
-conn.execute("INSERT INTO plan VALUES(?, ?, ?, ?)", ("proj-a", "My Plan", "## Plan\nstep 1", 5.0))
+conn.execute(
+    "INSERT INTO mcp VALUES(?, ?, ?)",
+    ("Docker MCP", json.dumps({"command": "docker"}), 4.0),
+)
+conn.execute(
+    "INSERT INTO plan VALUES(?, ?, ?, ?)", ("proj-a", "My Plan", "## Plan\nstep 1", 5.0)
+)
 conn.commit()
 conn.close()
 
@@ -62,7 +105,11 @@ print("LAYOUT:", ls(tmp))
 
 # 3) skills / mcp / plans round-trip
 sk = state_db.list_skills()
-assert len(sk) == 1 and sk[0]["name"] == "Code Review" and sk[0]["content"].startswith("# Code Review"), sk
+assert (
+    len(sk) == 1
+    and sk[0]["name"] == "Code Review"
+    and sk[0]["content"].startswith("# Code Review")
+), sk
 assert state_db.list_mcp() == {"Docker MCP": {"command": "docker"}}, state_db.list_mcp()
 pl = state_db.get_plan("proj-a")
 assert pl and pl["content"].startswith("## Plan") and pl["chat_id"] == "", pl
@@ -80,7 +127,16 @@ assert state_db.get_plan("proj-a", chat_id="chat-xyz") is None
 state_db.save_settings({"theme": "light"})
 assert state_db.get_settings() == {"theme": "light"}
 state_db.save_chats(
-    [{"id": "c3", "title": "T3", "root": "/proj/b", "messages": [], "createdAt": 9, "updatedAt": 9}],
+    [
+        {
+            "id": "c3",
+            "title": "T3",
+            "root": "/proj/b",
+            "messages": [],
+            "createdAt": 9,
+            "updatedAt": 9,
+        }
+    ],
     deleted_ids=["c1"],
 )
 ids = {c["id"] for c in state_db.get_state()["chats"]}

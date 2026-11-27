@@ -1076,6 +1076,17 @@ if (params.get("scenario") === "schedules") {
     coder.probeSidecar = () => Promise.resolve(true);
   }
   const { SettingsModal } = await import("../../src/components/SettingsModal");
+  if (params.get("tab") === "tools") {
+    (useStore as any).setState({
+      toolFallbacks: {
+        support: [
+          { providerId: "openrouter", model: "model-a" },
+          { providerId: "openrouter", model: "model-b" },
+        ],
+      },
+      subagentModels: { support: "model-primary" },
+    });
+  }
   if (params.get("tab") === "social") {
     // Seed ONE business plus two LEARNED rows, so the panel's "Learned from your
     // answers" block is exercised for real: the empty hint, the count badge and

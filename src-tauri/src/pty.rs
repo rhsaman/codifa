@@ -177,6 +177,9 @@ fn default_shell(app: &AppHandle, override_shell: &str) -> (String, Vec<String>)
 fn pick_shell(picked: &str, login: impl FnOnce() -> String, fallback: &str) -> String {
     let name = picked.trim();
     if name.is_empty() {
+        // A missing default degrades to the OS login shell, which itself now
+        // falls back from zsh to bash/sh — that is what keeps a Linux container
+        // (no zsh) opening a terminal instead of failing the tab.
         return resolve_program(fallback).unwrap_or_else(login);
     }
     resolve_program(name).unwrap_or_else(login)
@@ -190,7 +193,9 @@ fn pick_shell(picked: &str, login: impl FnOnce() -> String, fallback: &str) -> S
 /// bundle may not even set.
 fn login_shell() -> String {
     resolve_program("zsh")
+        .or_else(|| resolve_program("bash"))
         .or_else(|| std::env::var("SHELL").ok())
+        .or_else(|| resolve_program("sh"))
         .unwrap_or_else(|| "/bin/sh".into())
 }
 

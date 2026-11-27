@@ -411,6 +411,49 @@
     }
 
     #[tokio::test]
+    async fn chat_stream_ignores_a_body_supplied_desk() {
+        // `desk` decides which private plugin/connector store the turn reads.
+        // The route stamps the SESSION's desk, so a body naming another desk
+        // must be overwritten rather than trusted.
+        let tmp = std::env::temp_dir().join(format!("codifa-desk-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let a = crate::db::default_user_id(&tmp).unwrap();
+        let b = crate::db::add_user(&tmp, "Desk B", "#abc").unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let req = serde_json::from_value::<agent::AgentRequest>(serde_json::json!({
+            "provider": "test",
+            "model": "test-model",
+            "root": tmp.to_string_lossy(),
+            "chat_id": "c-stamp",
+            "prompt": "hi",
+            "desk": b,
+            "data_root": tmp.to_string_lossy(),
+        }))
+        .unwrap();
+        let req = crate::webauth::REQUEST_DESK
+            .scope(a.clone(), async move {
+                let mut req = req;
+                super::chat_stream::stamp_request_desk(&mut req);
+                req
+            })
+            .await;
+        assert_eq!(req.desk, a, "the body desk must be overwritten");
+        assert_eq!(
+            req.desk_id(),
+            a,
+            "the private store must resolve to the signed-in desk"
+        );
+        assert!(
+            req.store_root().ends_with(crate::deskstore::root_for(&tmp, &a)),
+            "store root must be this desk's folder"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
     async fn skills_and_mcp_serve_natively() {
         // Isolated data root so the test never touches the real ~/.codifa.
         let tmp = std::env::temp_dir().join(format!("codifa-test-{}", std::process::id()));
@@ -480,8 +523,13 @@
             .unwrap();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["connectors"][0]["name"], "docker");
-        assert_eq!(body["connectors"][0]["cfg"]["command"], "docker");
+        // A desk's first use seeds the built-in connectors too, so the list may
+        // hold docker-mcp beside the row this test just saved.
+        let docker = body["connectors"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|c| c["name"] == "docker"))
+            .unwrap_or_else(|| panic!("saved connector missing: {body}"));
+        assert_eq!(docker["cfg"]["command"], "docker");
 
         let res = app
             .clone()
@@ -507,7 +555,14 @@
             .unwrap();
         let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["connectors"].as_array().map(Vec::len), Some(0));
+        assert!(
+            !body["connectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "docker"),
+            "the saved connector must be gone: {body}"
+        );
 
         std::fs::remove_dir_all(&tmp).ok();
     }

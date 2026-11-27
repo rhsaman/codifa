@@ -19,6 +19,20 @@ use super::*;
 /// always terminal for the attempt that produced it (see `run_turn`'s only
 /// Error emit), so a non-empty `sub_error` always means the attempt failed,
 /// with or without partial text.
+/// Whether a sub-agent attempt's SILENCE has lasted long enough to call it hung.
+///
+/// A tool call that is still RUNNING is not silence. `cargo test --lib 2>&1 |
+/// tail -60` prints nothing at all until the command exits, so the 60s idle
+/// guard declared a healthy 175-second suite hung, the ladder retried the
+/// attempt, and the whole suite ran AGAIN (traced `mwq8tsce`: the test-runner's
+/// own report shows `command output exceeded` followed by a second full run).
+/// While a tool is in flight the attempt's wall budget
+/// (`context::subagent_budget_secs`) is the bound, and it ends with a written
+/// report instead of paying for a re-run.
+pub(super) fn attempt_is_hung(silent_secs: u64, idle_secs: u64, tools_in_flight: usize) -> bool {
+    tools_in_flight == 0 && silent_secs >= idle_secs
+}
+
 /// The rung ONE step further down a try list, wrapping back to the top.
 ///
 /// Every rung gets exactly one try before the walk moves on: re-asking the model
@@ -328,9 +342,7 @@ pub(super) fn resolve_delegation_profile(parent: &AgentRequest, tool: &str) -> O
             id == key || (!id.is_empty() && crate::subagents::agent_slug(id) == key)
         })
         .cloned()
-        .or_else(|| {
-            crate::plugins::find_plugin_agent(std::path::Path::new(&parent.data_root), key)
-        })
+        .or_else(|| crate::plugins::find_plugin_agent(&parent.store_root(), key))
 }
 
 /// The capability a profile runs as. An explicit `kind` (Settings rows) wins;
@@ -2322,6 +2334,36 @@ pub(super) fn inherited_skills(parent: &AgentRequest) -> Vec<String> {
     parent.skills.clone()
 }
 
+/// A page that needs no login, no JavaScript and no interaction is cheaper
+/// through `fetch_url` than a whole Chromium round-trip (traced: navigate →
+/// snapshot → evaluate to read static docs).
+pub(super) const WEB_READER_BOUNDARY: &str = "WEB-READER BOUNDARY: a page that needs NO login, NO JavaScript and NO \
+interaction (docs, articles, API JSON) is cheaper through your `fetch_url` tool — \
+urls:[…] reads SEVERAL pages in ONE call, one section each. Keep the browser for \
+what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOOKS.";
+
+/// The door rule every CHILD turn carries, whatever its own prompt says.
+///
+/// `explore` states it inside `explore_system_prompt`, but a profile row's
+/// prompt is saved per user and cannot be edited here — so `test-runner`, the
+/// shipped browser/desktop rows and every custom agent reached the shell with
+/// nothing telling them the gate refuses `cat`/`rg` there. A refused call still
+/// bills its round, so the rule rides the per-turn suffix: it reaches ALL of
+/// them, and it is not part of any cached prefix.
+pub(super) const SHELL_DOOR_NOTE: &str = "SHELL DOOR: the terminal never reads workspace files and never searches — \
+`cat`/`sed -n`/`head`/`tail` on a workspace file and `rg`/`grep -r`/`find`/`tree`/`ls <unknown dir>` are REFUSED for you \
+too. A file's contents come from a `read` op and a search from `grep`/`glob`/`find_symbol`, all inside ONE `batch_search`; \
+the terminal is for builds, tests, git and paths outside the workspace.";
+
+/// Per-turn instruction appended to a child's own system prompt.
+pub(super) fn child_system_suffix(kind: &str) -> String {
+    if kind == "browser" {
+        format!("{WEB_READER_BOUNDARY}\n{SHELL_DOOR_NOTE}")
+    } else {
+        SHELL_DOOR_NOTE.to_string()
+    }
+}
+
 pub(super) async fn run_subagent(
     parent: &AgentRequest,
     args: &Value,
@@ -2585,9 +2627,19 @@ pub(super) async fn run_subagent(
         // Overwritten per attempt below: the first attempt starts clean, a retry
         // resumes the wire list this same delegation already built.
         restart: true,
-        system_prompt: match profile.as_ref().and_then(|p| p["prompt"].as_str()) {
-            Some(text) if !text.trim().is_empty() => text.to_string(),
-            _ => explore_system_prompt(&parent.root),
+        system_prompt: {
+            let base = match profile.as_ref().and_then(|p| p["prompt"].as_str()) {
+                Some(text) if !text.trim().is_empty() => text.to_string(),
+                _ => explore_system_prompt(&parent.root),
+            };
+            // The child carries the same standing rules the parent was given:
+            // the delegate is the one that actually opens and writes the files,
+            // so a workspace convention missing here is broken by the agent that
+            // does the work.
+            format!(
+                "{base}{}",
+                super::project_rules::project_rules_block(&parent.root)
+            )
         },
         // A sub-agent is read, not heard: never apply the live-voice rules.
         // A browser child ALSO gets the web-reader boundary: the traced runs
@@ -2595,15 +2647,7 @@ pub(super) async fn run_subagent(
         // to read STATIC docs pages that `fetch_url` returns in one call —
         // and unlike the profile prompt (saved per user row, so an edit here
         // cannot reach existing rows), this suffix rides every browser run.
-        system_suffix: if kind == "browser" {
-            "WEB-READER BOUNDARY: a page that needs NO login, NO JavaScript and NO \
-interaction (docs, articles, API JSON) is cheaper through your `fetch_url` tool — \
-urls:[…] reads SEVERAL pages in ONE call, one section each. Keep the browser for \
-what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOOKS."
-                .to_string()
-        } else {
-            String::new()
-        },
+        system_suffix: child_system_suffix(&kind),
         // A skill the user attached to this turn is MANDATORY for the work,
         // including the part a child does. Dropping it here (the request used
         // to pass `Vec::new()`) let a browser child run a live-UI task without
@@ -2646,6 +2690,9 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
         // bundle's connectors in the child's own schema list.
         mcp_active: Vec::new(),
         data_root: parent.data_root.clone(),
+        // The child reads the SAME desk's private store as its parent: its
+        // profile and every bundle it may load are personal to that desk.
+        desk: parent.desk_id(),
         subagent_models: parent.subagent_models.clone(),
         providers: parent.providers.clone(),
         // The custom sub-agent list rides along so a nested delegation from the
@@ -2740,6 +2787,8 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
         // Private mode only decides where the PARENT's answer goes. A child never
         // relays anything, so it never inherits the flag.
         private_mode: false,
+        // Nobody above a sub-agent is typing into a customer thread.
+        owner_is_typing: false,
         // …and its capabilities: a read-only parent must not become writable
         // just because it handed the work to a sub-agent.
         cap: Some(inherited_caps(parent)),
@@ -2932,9 +2981,23 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
         // unrelated LSP work must not mask a wedge.
         let progress_pulse = std::sync::Arc::new(AtomicU64::new(0));
         let progress_sink = std::sync::Arc::clone(&progress_pulse);
+        // Tool calls currently IN FLIGHT. A blocking tool emits its start and
+        // then nothing until it returns, which is the shape the idle guard used
+        // to mistake for a wedge (see `attempt_is_hung`).
+        let inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let inflight_sink = std::sync::Arc::clone(&inflight);
         let (res, was_nudged) = {
             let mut sink = |ev: &AgentEvent| {
                 pulse_sink.fetch_add(1, Ordering::Relaxed);
+                match ev {
+                    AgentEvent::ToolStart { .. } => {
+                        inflight_sink.fetch_add(1, Ordering::Relaxed);
+                    }
+                    AgentEvent::Tool { .. } => {
+                        inflight_sink.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
                 if matches!(
                     ev,
                     AgentEvent::Text { .. }
@@ -3024,6 +3087,7 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
             // "tool running" pill until the user hits Stop.
             let guard_pulse = std::sync::Arc::clone(&pulse);
             let guard_progress = std::sync::Arc::clone(&progress_pulse);
+            let guard_inflight = std::sync::Arc::clone(&inflight);
             let guard = async move {
                 let mut seen = guard_pulse.load(Ordering::Relaxed);
                 // LSP has its own heartbeat: a cold language server says nothing
@@ -3065,9 +3129,18 @@ what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOO
                             silent_since = std::time::Instant::now();
                         }
                     }
-                    if silent_since.elapsed()
-                        >= std::time::Duration::from_secs(subagent_idle_secs())
-                    {
+                    // A running tool holds the silence clock at zero, so the
+                    // verdict is measured from the moment the tool RETURNED —
+                    // otherwise a 175s suite would look 175s silent the instant
+                    // it finished and trip the guard on the very next tick.
+                    if guard_inflight.load(Ordering::Relaxed) > 0 {
+                        silent_since = std::time::Instant::now();
+                    }
+                    if attempt_is_hung(
+                        silent_since.elapsed().as_secs(),
+                        subagent_idle_secs(),
+                        guard_inflight.load(Ordering::Relaxed),
+                    ) {
                         return;
                     }
                 }

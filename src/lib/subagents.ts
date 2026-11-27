@@ -36,9 +36,10 @@ export const MAX_SUBAGENT_PROMPT_CHARS = 8000
 
 /** Ids Codifa itself owns. `browser`/`computer` are the shipped rows whose
  *  drivers are bound to the browser and desktop agents; `explore` is the
- *  builtin research agent. A user row may never take one — the delegation table
- *  would carry two tools of the same name and providers reject the request. */
-export const RESERVED_SUBAGENT_IDS = ['browser', 'computer', 'explore'] as const
+ *  builtin research agent and `test-runner` the builtin test executor. A user
+ *  row may never take one — the delegation table would carry two tools of the
+ *  same name and providers reject the request. */
+export const RESERVED_SUBAGENT_IDS = ['browser', 'computer', 'explore', 'test-runner'] as const
 
 export function isReservedSubagentId(id: string): boolean {
   return (RESERVED_SUBAGENT_IDS as readonly string[]).includes(id.trim().toLowerCase())

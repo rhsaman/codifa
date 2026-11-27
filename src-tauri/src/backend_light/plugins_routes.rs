@@ -5,7 +5,7 @@ use super::*;
 pub(super) async fn skills_list(State(st): State<AppState>) -> Response<Body> {
     // Every skill there is, from every bundle, enabled or not — a skill has no
     // store of its own any more, so this IS the list Settings edits.
-    Json(json!({ "skills": crate::plugins::all_plugin_skills(&st.root()) })).into_response()
+    Json(json!({ "skills": crate::plugins::all_plugin_skills(&st.store_root()) })).into_response()
 }
 
 /// Every skill the agent can actually load: the standalone store PLUS the
@@ -18,7 +18,7 @@ pub(super) async fn skills_list(State(st): State<AppState>) -> Response<Body> {
 /// as its own `/`-command — the name the plugin's install message tells the
 /// user to type.
 pub(super) async fn skills_available(State(st): State<AppState>) -> Response<Body> {
-    let root = st.root();
+    let root = st.store_root();
     let rows = crate::skill_router::load_skills(&root.to_string_lossy());
     Json(json!({ "skills": rows })).into_response()
 }
@@ -30,7 +30,7 @@ pub(super) struct SkillFileQuery {
 }
 
 pub(super) async fn skills_file(State(st): State<AppState>, Query(q): Query<SkillFileQuery>) -> Response<Body> {
-    let root = st.root();
+    let root = st.store_root();
     let read = match crate::plugins::skill_dir_for(&root, &q.name) {
         Some(dir) => skills::read_extra_file(&dir, &q.name, &q.file),
         None => Err(format!("skill not found: {}", q.name)),
@@ -47,7 +47,7 @@ pub(super) async fn skills_sync(State(st): State<AppState>, Json(body): Json<Val
     // A skill lives inside a bundle (its own when it is new), so the writer owns
     // the routing: it finds the owning bundle — matched on the new name AND the
     // previous one so a rename stays put — instead of the caller naming a store.
-    let root = st.root();
+    let root = st.store_root();
     if body["delete"].as_bool().unwrap_or(false) {
         let name = body["name"].as_str().unwrap_or("");
         return match crate::plugins::delete_bundle_skill(&root, name) {
@@ -67,7 +67,7 @@ pub(super) async fn skills_sync(State(st): State<AppState>, Json(body): Json<Val
 /// NOW, so Settings needed a second source to show (and edit) a switched-off
 /// bundle's contents.
 pub(super) async fn plugins_skills(State(st): State<AppState>) -> Response<Body> {
-    Json(json!({ "skills": crate::plugins::all_plugin_skills(&st.root()) })).into_response()
+    Json(json!({ "skills": crate::plugins::all_plugin_skills(&st.store_root()) })).into_response()
 }
 
 /// Every connector that exists, tagged with its owning bundle.
@@ -76,34 +76,34 @@ pub(super) async fn plugins_skills(State(st): State<AppState>) -> Response<Body>
 /// this is the single list Settings and the composer read — there is no second
 /// connector store to merge with.
 pub(super) async fn plugins_mcp(State(st): State<AppState>) -> Response<Body> {
-    Json(json!({ "connectors": crate::plugins::all_plugin_connectors(&st.root()) }))
+    Json(json!({ "connectors": crate::plugins::all_plugin_connectors(&st.store_root()) }))
         .into_response()
 }
 
 /// Every script of every plugin, enabled or not, tagged with its owning bundle.
 pub(super) async fn plugins_scripts(State(st): State<AppState>) -> Response<Body> {
-    Json(json!({ "scripts": crate::plugins::all_plugin_scripts(&st.root()) })).into_response()
+    Json(json!({ "scripts": crate::plugins::all_plugin_scripts(&st.store_root()) })).into_response()
 }
 
 /// Every slash command of every plugin, tagged with its owning bundle.
 pub(super) async fn plugins_commands(State(st): State<AppState>) -> Response<Body> {
-    Json(json!({ "commands": crate::plugins::all_plugin_commands(&st.root()) })).into_response()
+    Json(json!({ "commands": crate::plugins::all_plugin_commands(&st.store_root()) })).into_response()
 }
 
 /// Every sub-agent profile of every plugin, tagged with its owning bundle.
 pub(super) async fn plugins_agents(State(st): State<AppState>) -> Response<Body> {
-    Json(json!({ "agents": crate::plugins::all_plugin_agents(&st.root()) })).into_response()
+    Json(json!({ "agents": crate::plugins::all_plugin_agents(&st.store_root()) })).into_response()
 }
 
 pub(super) async fn plugins_mcp_save(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    match crate::plugins::save_bundle_connector(&st.root(), &body) {
+    match crate::plugins::save_bundle_connector(&st.store_root(), &body) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => bad_request(&msg),
     }
 }
 
 pub(super) async fn plugins_mcp_delete(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    match crate::plugins::delete_bundle_connector(&st.root(), &body) {
+    match crate::plugins::delete_bundle_connector(&st.store_root(), &body) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => bad_request(&msg),
     }
@@ -112,7 +112,7 @@ pub(super) async fn plugins_mcp_delete(State(st): State<AppState>, Json(body): J
 // ---------- plugins (skills + connectors as one switchable bundle) ----------
 
 pub(super) async fn plugins_list(State(st): State<AppState>) -> Response<Body> {
-    Json(crate::plugins::list_plugins(&st.root())).into_response()
+    Json(crate::plugins::list_plugins(&st.store_root())).into_response()
 }
 
 /// Query of `GET /plugins/marketplace`: the same three arguments an install
@@ -151,28 +151,28 @@ where
 }
 
 pub(super) async fn plugins_create(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    match crate::plugins::create_plugin(&st.root(), &body) {
+    match crate::plugins::create_plugin(&st.store_root(), &body) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => bad_request(&msg),
     }
 }
 
 pub(super) async fn plugins_update(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    match crate::plugins::update_plugin(&st.root(), &body) {
+    match crate::plugins::update_plugin(&st.store_root(), &body) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => bad_request(&msg),
     }
 }
 
 pub(super) async fn plugins_toggle(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    match crate::plugins::toggle_plugin(&st.root(), &body) {
+    match crate::plugins::toggle_plugin(&st.store_root(), &body) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => bad_request(&msg),
     }
 }
 
 pub(super) async fn plugins_delete(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    match crate::plugins::delete_plugin(&st.root(), &body) {
+    match crate::plugins::delete_plugin(&st.store_root(), &body) {
         Ok(v) => Json(v).into_response(),
         Err(msg) => bad_request(&msg),
     }
@@ -185,7 +185,7 @@ pub(super) async fn plugins_delete(State(st): State<AppState>, Json(body): Json<
 /// that is switched off, and it never sees a token or a command line. MCP calls
 /// speak a child process or the network, so this stays off the async worker.
 pub(super) async fn mcp_call(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    let root = st.root();
+    let root = st.store_root();
     match tokio::task::spawn_blocking(move || {
         let tool = body["tool"].as_str().unwrap_or("").trim();
         if tool.is_empty() {
@@ -218,7 +218,7 @@ pub(super) async fn mcp_call(State(st): State<AppState>, Json(body): Json<Value>
 /// Run one of a plugin's scripts. A Rust script compiles on first use, so this
 /// is a blocking task exactly like the repo read an install does.
 pub(super) async fn plugins_run(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    let root = st.root();
+    let root = st.store_root();
     match tokio::task::spawn_blocking(move || crate::plugins::run_plugin_script(&root, &body)).await {
         Ok(Ok(v)) => Json(v).into_response(),
         Ok(Err(msg)) => bad_request(&msg),
@@ -253,7 +253,7 @@ pub(super) async fn plugins_install(State(st): State<AppState>, Json(body): Json
     // skill actually shows up under Settings → Skills and an installed connector
     // under Settings → MCP.
     match tokio::task::spawn_blocking(move || {
-        crate::plugins::install_from_marketplace(&st.root(), &body)
+        crate::plugins::install_from_marketplace(&st.store_root(), &body)
     })
     .await
     {

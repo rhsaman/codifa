@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>codifa file-viewer editor layout repro</title>
+    <script>
+      // Same bridge stub as harness.html: editorLsp touches window.coder during
+      // module init and none of it is needed for a layout check.
+      (function () {
+        var stub = new Proxy(
+          {},
+          {
+            get: function (target, prop) {
+              if (prop in target) return target[prop];
+              if (typeof prop === 'string' && prop.indexOf('on') === 0) {
+                return function () {
+                  return function () {};
+                };
+              }
+              return function () {
+                return Promise.resolve(null);
+              };
+            },
+          },
+        );
+        stub.probeSidecar = function () {
+          return Promise.resolve(false);
+        };
+        window.coder = stub;
+      })();
+    </script>
+    <style>
+      html, body, #root { margin: 0; height: 100%; background: #101418; color: #ddd; }
+      #probe { white-space: pre-wrap; padding: 6px; border-top: 1px solid #444; max-height: 30%; overflow: auto; font: 12px/1.4 monospace; }
+    </style>
+  </head>
+  <body>
+    <div id="root" style="height: 70%"></div>
+    <div id="probe"></div>
+    <script type="module" src="/tests/ui/fvDock.tsx"></script>
+  </body>
+</html>

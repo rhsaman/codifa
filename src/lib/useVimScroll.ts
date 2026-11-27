@@ -70,6 +70,9 @@ export function useVimScroll(
    *  OUTSIDE the scroll container: the caret must resolve against the whole
    *  pane, or typing is judged by a stale pane click instead. */
   intentRef?: React.RefObject<HTMLElement | null>,
+  /** While `.current` is true the hook ignores every key (the pane runs its own
+   *  vim, e.g. the in-app code editor). */
+  disabledRef?: React.RefObject<boolean>,
 ): void {
   // The Ctrl+X prefix is armed by the FIRST key and runs on the second. This
   // listener is a CAPTURE one, so it would see that second key before the
@@ -94,6 +97,7 @@ export function useVimScroll(
     const GG_TIMEOUT_MS = 800
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return
+      if (disabledRef?.current) return
       if (isPrefixArmed()) return
       if (e.altKey || e.shiftKey && (e.ctrlKey || e.metaKey)) return
       const key = physicalKey(e)

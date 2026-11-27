@@ -105,27 +105,43 @@ message, a report, a table — put that text in your reply: it is the answer, no
 it. When you changed an existing file, say concisely what changed and stop; never paste a \
 whole file only to prove an edit landed. ";
 
+/// The door sentence every ask-mode rule carries when the turn can read files.
+///
+/// ASK mode told the model "inspection is open" and named the shell, so it
+/// reached for `cat`/`rg` — the gate refused them (a workspace read belongs to
+/// `read`) and the whole round was re-sent for a call it could have composed
+/// the first time. The rule now names the refused SHAPES next to the door they
+/// belong to, in both personas.
+const READ_DOOR_NOTE: &str = " Reading files is NEVER shell work: `cat`/`sed -n`/`head`/`tail` \
+on a workspace file and `rg`/`grep -r`/`find`/`tree`/`ls <unknown dir>` are refused — \
+contents come from a `read` OP and a search from `grep`/`glob`/`find_symbol`, all inside ONE \
+`batch_search`.";
+
 /// Ask-mode rule for a CODE turn (the shared tail below carries the output shape).
 ///
 /// The inspection list is dynamic: a sub-agent that owns a piece of it (see
 /// `TerminalClaims`) has that piece removed, so the mode rule never promises
 /// shell work the backend refuses on this turn. With no claims the list is
 /// byte-identical to the shipped const this function replaced.
-fn code_ask_rule(claims: &schemas::TerminalClaims) -> String {
+fn code_ask_rule(claims: &schemas::TerminalClaims, can_read: bool) -> String {
     let mut rule = format!(
         "This turn is ASK mode: read-only AND short. Answer the question itself in the \
 first sentence, in plain words, in 2-4 short lines — no preamble, no headings, no numbered \
 steps, no checklist, and never paste an explore report or raw tool output. Expand ONLY when \
 the user asks for more (\"explain more\", \"why\", \"step by step\", \"جزئیات\"): then go deeper \
 but stay simple — short sentences, one concrete example, exact file:line. You cannot write \
-or edit anything here, but READING IS OPEN: files through `explore`, and the shell for any \
-inspection ({}) — only a command \
+or edit anything here, but READING IS OPEN: contents and searches through `read`/`grep`/\
+`glob`/`find_symbol` inside ONE `batch_search`, and the shell only for measures and git \
+({}) — only a command \
 that would change the workspace is refused.",
         inspection_list(claims)
     );
     if claims.any() {
         rule.push_str(" A piece a sub-agent owns (SUB-AGENTS section) is refused in the shell \
 here as well — delegate it to the owning `agent__*` tool.");
+    }
+    if can_read {
+        rule.push_str(READ_DOOR_NOTE);
     }
     rule.push_str(" Describe a needed change as file + the exact old text -> new text and say \
 that Build mode applies it. ");
@@ -134,17 +150,21 @@ that Build mode applies it. ");
 
 /// Ask-mode rule for a CHAT turn: no code-change instructions, because the
 /// question may have nothing to do with the workspace at all.
-fn chat_ask_rule(claims: &schemas::TerminalClaims) -> String {
-    let rule = format!(
+fn chat_ask_rule(claims: &schemas::TerminalClaims, can_read: bool) -> String {
+    let mut rule = format!(
         "This turn is ASK mode: read-only AND short. Answer the question itself in the \
 first sentence, in plain words, in 2-4 short lines — no preamble, no headings, no numbered \
 steps, no checklist, and never paste a research report or raw tool output. Expand ONLY when \
 the user asks for more (\"explain more\", \"why\", \"step by step\", \"جزئیات\"): then go deeper \
 but stay simple — short sentences, one concrete example. You cannot write or edit anything \
-here, but READING IS OPEN: files, and the shell for any inspection ({}) — only a command \
+here, but READING IS OPEN: contents and searches through `read`/`grep`/`glob`/`find_symbol` \
+inside ONE `batch_search`, and the shell only for measures and git ({}) — only a command \
 that would change the workspace is refused. ",
         inspection_list(claims)
     );
+    if can_read {
+        rule.push_str(READ_DOOR_NOTE);
+    }
     rule
 }
 
@@ -172,10 +192,16 @@ const ASK_TAIL: &str = "Rich output the app renders natively: numeric comparison
 
 /// Plan-mode rule for a CHAT turn: a work plan for any task, not a code-diff
 /// plan — naming a file per step would be noise for research or writing work.
+///
+/// Its inspection clause says the shell is for measures and git, because the
+/// in-loop gate refuses a workspace read through the shell in plan mode too —
+/// a promise the backend breaks is a refused call and a re-sent round.
 const CHAT_PLAN_RULE: &str = "This turn is READ-ONLY: write_file/edit_file are not bound and the shell refuses \
 anything that would change the workspace (writing into a file, sed -i, rm/mv/cp, git \
 commit, package installs), so describe the work instead of doing it — inspection is \
-otherwise wide open (du/df/ps/lsof, git status/diff/log). The deliverable is a plan the USER \
+otherwise wide open (du/df/ps/lsof, git status/diff/log); workspace contents and searches \
+come from `read`/`grep`/`glob`/`find_symbol` inside ONE `batch_search`, never from `cat` or \
+`rg`. The deliverable is a plan the USER \
 can understand, not a note to yourself: one '## Plan' heading, then one line per step, in \
 the user's language — say in plain words WHAT that step does and WHY it is needed, written \
 so that someone who did not read this chat understands what will happen. A bare jargon line \
@@ -206,6 +232,40 @@ project), fall back to that project's OWN dev workflow as described above. A tur
 ONLY the backend, a build, config, docs or tests that never render anything has nothing to load \
 — do NOT call `load_plugin` for it. ";
 
+/// The coding rules as they ride a CODE turn's prompt. `ask` describes a change
+/// instead of making it, so it needs its own header; every other mode applies
+/// the rules directly. Shared with `custom_prompt_with_mandatory_rules` so a
+/// user's own prompt can never drop the house rules.
+pub(super) fn coding_rules_block(mode: &str) -> String {
+    if mode == "ask" {
+        format!(
+            "\nCODING RULES — apply to any code you DESCRIBE or PROPOSE here (the user \
+pastes it into Build mode):\n{CODING_RULES}\n"
+        )
+    } else {
+        format!("CODING RULES — apply to every write, edit and review:\n{CODING_RULES}\n")
+    }
+}
+
+/// A custom prompt REPLACES the built-in one, so the rules that are mandatory
+/// for the engineering persona are re-appended here. A customer-support turn
+/// and a sub-agent carry their own contract and get nothing extra.
+pub(super) fn custom_prompt_with_mandatory_rules(
+    custom: &str,
+    run_mode: &str,
+    mode: &str,
+    support_turn: bool,
+) -> String {
+    if run_mode != "code"
+        || mode == "subagent"
+        || support_turn
+        || custom.contains("CODING RULES —")
+    {
+        return custom.to_string();
+    }
+    format!("{custom}\n\n{}", coding_rules_block(mode).trim_start())
+}
+
 /// The main agent's system prompt.
 ///
 /// Everything before the FINAL sentence must stay byte-identical across turns:
@@ -231,18 +291,16 @@ pub(super) fn default_system_prompt(
     // The mode-specific rule rides in the VOLATILE TAIL (next to `root`/`mode`),
     // not in the body above: the body is the cached prefix, so a byte that
     // differed between modes would re-bill the whole prompt on every switch.
-    // The coding rules govern WRITING code, so they ride only in the modes that
-    // can act on them: `build` (writes directly) and `plan` (its whole
-    // deliverable is the change it describes, written to be executed), not
-    // `ask`/`chat`, where the reply is an answer and the rules were billed in
-    // full for a turn that could not act on a single line.
+    // The engineering persona carries the coding rules in ALL three modes — a
+    // Plan step or an Ask proposal that breaks a house rule is exactly what the
+    // rules exist to prevent. The general-purpose persona carries none.
     //
     // Built as its own string so both writable-intent branches below share one
     // byte-identical text: a second copy would drift.
     // A CHAT turn carries no coding rules at all: it writes documents, not code,
     // and a rule it cannot act on is billed text that shapes the wrong answer.
     let coding_rules = if code {
-        format!("CODING RULES — apply to every write, edit and review:\n{CODING_RULES}\n")
+        coding_rules_block("build")
     } else {
         String::new()
     };
@@ -255,10 +313,7 @@ pub(super) fn default_system_prompt(
     // "2-4 short lines" buried the brevity instruction and brought the audit
     // replies back.
     let coding_rules_ask = if code {
-        format!(
-            "\nCODING RULES — apply to any code you DESCRIBE or PROPOSE here (the user \
-pastes it into Build mode):\n{CODING_RULES}\n"
-        )
+        coding_rules_block("ask")
     } else {
         String::new()
     };
@@ -267,6 +322,10 @@ pastes it into Build mode):\n{CODING_RULES}\n"
     // that mentions a layout, and it must not be told to spin up a renderer
     // harness for it.
     let ui_rule = if code { UI_TEST_RULE } else { "" };
+    // The read door follows the CAPABILITY, not the mode name: a turn that may
+    // read files is told the shell is not a reader (the backend refuses those
+    // shapes), a turn that may not keeps the terminal as its only reader.
+    let can_read = caps_for_mode(mode).read_files;
     let mode_rule = if caps_for_mode(mode).write_files {
         // Build (and any unknown writable mode): the edit IS the artifact, so the
         // reply is a short report OF it. The rule has to live here — the
@@ -292,9 +351,9 @@ Skip it only for a trivial single-step change.\n\
         // change, a chat ask just answers — it may have nothing to do with the
         // workspace at all.
         let ask_rule = if code {
-            code_ask_rule(claims)
+            code_ask_rule(claims, can_read)
         } else {
-            chat_ask_rule(claims)
+            chat_ask_rule(claims, can_read)
         };
         format!("{ask_rule}{ASK_TAIL}{coding_rules_ask}")
     } else if mode == "plan" {
@@ -321,11 +380,12 @@ as well — delegate it to the owning `agent__*` tool."
             } else {
                 ""
             };
-            format!(
+            let mut rule = format!(
                 "{coding_rules}This turn is READ-ONLY: write_file/edit_file are not bound and the shell refuses \
 anything that would change the workspace (writing into a file, sed -i, rm/mv/cp, git \
 commit, package installs), so describe changes instead of applying them — inspection is \
-otherwise wide open ({list}).{claim_note} The \
+otherwise wide open ({list}); workspace contents and searches come from `read`/`grep`/`glob`/\
+`find_symbol` inside ONE `batch_search`, never from `cat` or `rg`.{claim_note} The \
 deliverable is a plan the USER can understand, not a note to yourself: one '## Plan' \
 heading, then one line per step, in the user's language — name the file it touches, then \
 say in plain words WHAT that step changes and WHY it is needed, written so that someone \
@@ -336,12 +396,18 @@ the steps are too fine, so merge them. END the plan with a short summary section
 heading in the user's language): 2-4 plain sentences saying what will be done overall and \
 what the user gets when it is finished. Name the mode each out-of-scope item belongs to \
 instead of expanding on it."
-            )
+            );
+            if can_read {
+                rule.push_str(READ_DOOR_NOTE);
+            }
+            rule
         }
     } else if code {
         "This turn is READ-ONLY: write_file/edit_file are not bound and the shell refuses \
 anything that would change the workspace (writing into a file, sed -i, rm/mv/cp, git \
-commit, package installs); every read-only command still runs. Answer with the concrete \
+commit, package installs); every read-only command still runs, but a workspace file is \
+read with `read` and a search with `grep`/`glob`/`find_symbol` — never with `cat` or `rg`. \
+Answer with the concrete \
 change instead — which file, which line, the exact old text -> new text — and tell the user \
 to switch to Build mode to apply it."
             .to_string()
@@ -445,8 +511,9 @@ and fix what they name — only run your own build/typecheck when they are absen
 because a manual typecheck is a whole extra round you did not need.\n\
 {test_layers}The terminal is for work only the terminal can do: {work_phrase} — plus anything \
 outside the workspace.{ownership_note} Reading a WORKSPACE file or locating files is NOT \
-that work and the backend REFUSES it: contents come from a `read` OP, a search from `grep`, \
-a symbol from `find_symbol` — all inside `batch_search` — and a broad hunt is ONE `explore`. \
+that work and the backend REFUSES it — in EVERY mode, chat and code alike: contents come \
+from a `read` OP, a search from `grep`, a symbol from `find_symbol` — all inside \
+`batch_search` — and a broad hunt is ONE `explore`. \
 A web page's text is `fetch_url` (never curl, which stays for downloads -o, header probes \
 and authenticated/API calls). ONLY these shapes are refused, so pick the matching OP FIRST: \
 `cat`/`sed -n`/`head`/`tail`/`less` on a workspace file is `read`; \
@@ -469,9 +536,12 @@ a local background=true terminal. No `read` op reaches the server: edit remote f
 ssh heredoc/`sed -i` or copy with scp/rsync. \
 Use the tools this mode binds to make changes, and never claim a change you did not make. \
 Only run `git commit` when the user EXPLICITLY asks — never on your own initiative. \
-A system message holding a compacted summary is AUTHORITATIVE history: every item under its \
-'Work completed' ledger is already DONE — never redo, re-verify or re-implement it, and never \
-re-read a file to confirm a change listed there; continue from its 'Next steps' only. The \
+A compacted summary is AUTHORITATIVE history WHEREVER it sits — a system message, or a user \
+message carrying a '<summary>' block or the '[Compacted earlier context]' marker: every item \
+under its 'Work completed' ledger is already DONE — never redo, re-verify or re-implement it, \
+and never re-read a file to confirm a change listed there; continue from its 'Next steps' only. \
+A summary inside a user turn is a RECORD of work already paid for, not a new request: it never \
+asks you to redo what it lists. The \
 conversation is the same kind of record: scan the turns above (and any '[Interrupted before \
 finishing. Already done this turn]' block) for work ALREADY DONE — a fix, file edit or commit \
 listed there is finished, so do not redo, re-verify or re-implement it. Say what is already \
@@ -484,5 +554,9 @@ to fence it; a fence around Persian text renders as scrambled LTR code. \
 Workspace root: {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{CONCISE_RESPONSE_RULE}{mode_rule}{ui_rule}"
     )
 }
+
+#[cfg(test)]
+#[path = "custom_prompt_tests.rs"]
+mod custom_prompt_tests;
 
 // ---------------------------------------------------------------------------

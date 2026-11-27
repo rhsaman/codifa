@@ -26,6 +26,9 @@ pub mod turn;
 #[path = "link_code_tests.rs"]
 mod link_code_tests;
 
+#[cfg(test)]
+mod api_tests;
+
 use platform::Platform;
 
 use serde_json::{json, Value};
@@ -148,18 +151,18 @@ pub fn start(data_root: PathBuf) {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
                     continue;
                 }
-                // Live proxy refresh from the WHOLE document: the app-wide
-                // toggle lives in `network`, the bot override in `telegram`
-                // — one resolver owns both, and riding the tag inside the
-                // poller keys means a transport change RESPAWNS the workers
-                // instead of leaving them on the old dial path.
+                // Live proxy refresh: the ONE transport switch is
+                // `network.proxy` (default OFF). Bots have no proxy of their
+                // own, so nothing here reads `telegram` for a dial path — but
+                // the value still goes through the resolver, because a
+                // transport change has to reach the shared clients the pollers
+                // already hold.
                 let full: Value = std::fs::read_to_string(data_root.join("settings.json"))
                     .ok()
                     .and_then(|raw| serde_json::from_str(&raw).ok())
                     .unwrap_or(Value::Null);
-                crate::llm::client::apply_proxy_settings(full.get("network"), full.get("telegram"));
+                crate::llm::client::apply_proxy_settings(full.get("network"));
                 let cfg = full.get("telegram").cloned().unwrap_or(Value::Null);
-                let proxy_tag = crate::telegram::api::proxy_tag();
                 let mut desired: HashMap<String, Value> = HashMap::new();
                 for bot in personal_bots(&cfg) {
                     let token = bot
@@ -175,10 +178,7 @@ pub fn start(data_root: PathBuf) {
                     if !enabled || token.is_empty() {
                         continue;
                     }
-                    desired.insert(
-                        format!("{}@{}", bot_key(&bot, &token), proxy_tag),
-                        bot,
-                    );
+                    desired.insert(bot_key(&bot, &token), bot);
                 }
                 // The Social support bots join the same reconciliation: one
                 // long-poll task per enabled bot, keyed `social:…` so the two
@@ -200,8 +200,7 @@ pub fn start(data_root: PathBuf) {
                         if !enabled || token.is_empty() {
                             continue;
                         }
-                        let key =
-                            format!("social:{}@{}", bot_key(&bot, &token), proxy_tag);
+                        let key = format!("social:{}", bot_key(&bot, &token));
                         desired.insert(key, bot);
                     }
                 }
@@ -322,6 +321,21 @@ pub(crate) fn personal_bots(cfg: &Value) -> Vec<Value> {
     })]
 }
 
+/// Whether a saved bot entry belongs to `desk`. A pre-split row carries no
+/// owner and belongs to the machine owner — the only desk such an install had.
+pub(crate) fn bot_belongs_to(bot: &Value, desk: &str, machine_owner: &str) -> bool {
+    let owner = bot
+        .get("owner")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if owner.is_empty() {
+        !machine_owner.is_empty() && desk == machine_owner
+    } else {
+        owner == desk
+    }
+}
+
 /// The endpoint ONE bot entry talks to: its explicit override, else the
 /// platform default (Telegram's api.telegram.org / Bale's tapi.bale.ai).
 pub(crate) fn bot_api_base(bot: &Value) -> String {
@@ -421,44 +435,50 @@ pub(crate) fn create_link_code(
     platform: platform::Platform,
     bot_id: Option<&str>,
 ) -> Result<Value, String> {
-    let bots = personal_bots(&config(data_root));
-    let wanted = bot_id.map(str::trim).filter(|s| !s.is_empty());
-    let username = bots
-        .iter()
+    let saved = personal_bots(&config(data_root));
+    // Pairing through another desk's bot would route this account into THAT
+    // desk. Only the caller's own rows are pairing candidates; a pre-split row
+    // belongs to the machine owner — the only desk such an install had.
+    let acting = crate::webauth::acting_desk(data_root);
+    let machine_owner = crate::db::owner_id(data_root).unwrap_or_default();
+    let bots: Vec<Value> = saved
+        .into_iter()
         .filter(|b| {
-            platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
-                == platform
+            let owner = b.get("owner").and_then(Value::as_str).unwrap_or("").trim();
+            if owner.is_empty() {
+                !machine_owner.is_empty() && acting == machine_owner
+            } else {
+                owner == acting
+            }
         })
-        .filter(|b| b.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .collect();
+    let wanted = bot_id.map(str::trim).filter(|s| !s.is_empty());
+    let live_on_platform = |b: &Value| {
+        platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
+            == platform
+            && b.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+    };
+    let named = |b: &&Value| {
+        b.get("username")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|name| !name.is_empty())
+    };
+    // A pinned entry is matched by id; when the id is not found the filter
+    // falls through to "any on this platform" rather than failing — a stale
+    // panel id must never block pairing entirely.
+    let chosen = bots
+        .iter()
+        .filter(|b| live_on_platform(b))
         .filter(|b| match wanted {
-            // A pinned entry is matched by id; when the id is not found the
-            // filter falls through to "any on this platform" rather than
-            // failing — a stale panel id must never block pairing entirely.
             Some(id) => b.get("id").and_then(Value::as_str) == Some(id),
             None => true,
         })
-        .filter_map(|b| b.get("username").and_then(Value::as_str))
-        .map(str::trim)
-        .find(|name| !name.is_empty())
-        .map(String::from);
-    // The pinned id may not exist (an older panel, a bot removed meanwhile):
-    // fall back to the first enabled bot of the platform instead of erroring.
-    let username = match username {
-        Some(name) => Some(name),
-        None if wanted.is_some() => bots
-            .iter()
-            .filter(|b| {
-                platform::Platform::parse(b.get("platform").and_then(Value::as_str).unwrap_or(""))
-                    == platform
-            })
-            .filter(|b| b.get("enabled").and_then(Value::as_bool).unwrap_or(true))
-            .filter_map(|b| b.get("username").and_then(Value::as_str))
-            .map(str::trim)
-            .find(|name| !name.is_empty())
-            .map(String::from),
-        None => None,
-    };
-    let Some(username) = username else {
+        .find(named)
+        .or_else(|| {
+            wanted.and_then(|_| bots.iter().filter(|b| live_on_platform(b)).find(named))
+        });
+    let Some(bot) = chosen else {
         return Err(format!(
             "No {} bot is saved with a username yet. Add its token under Settings → Bot first — \
              the pairing link has to open a bot that lives on {}.",
@@ -466,7 +486,21 @@ pub(crate) fn create_link_code(
             platform.as_str()
         ));
     };
-    let code = links::create_code(data_root, target_user)?;
+    let username = bot
+        .get("username")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    // The bot's owner outranks a caller-supplied target: the worker already
+    // answers as that desk, so the link must bind there too.
+    let target = bot
+        .get("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(target_user);
+    let code = links::create_code(data_root, target)?;
     Ok(json!({
         "code": code,
         "url": format!("https://{}/{username}?start={code}", platform.link_host()),
@@ -496,6 +530,15 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
         .unwrap_or_default()
         .trim()
         .to_string();
+    // THIS bot's owner desk store: its plugin commands are what its own `/`
+    // menu offers, never another desk's. A pre-split entry has no owner; use
+    // the machine owner rather than creating a fake `desks/default` store.
+    let store_desk = if bot_owner.is_empty() {
+        crate::db::owner_id(&data_root).unwrap_or_default()
+    } else {
+        bot_owner.clone()
+    };
+    let store = crate::deskstore::ensure(&data_root, &store_desk);
     // Offset lives only in memory: on restart the platform replays the last
     // day of updates, and re-answering an old message is worse than skipping
     // one. `get_updates` is asked to drop the backlog first.
@@ -522,7 +565,7 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
         // another client) must heal itself without an app restart, which is
         // what a mount-time snapshot prevented.
         let linked = linked_chat_ids(&data_root);
-        let mut menu_key = slash::commands(&data_root)
+        let mut menu_key = slash::commands(&store)
             .iter()
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>()
@@ -533,7 +576,7 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
             menu_key.push_str(&format!("|{id}"));
         }
         if registered_for != format!("{token}|{menu_key}") {
-            if publish_menu(&api, &data_root, &linked).await.is_ok() {
+            if publish_menu(&api, &store, &linked).await.is_ok() {
                 registered_for = format!("{token}|{menu_key}");
             }
         }
@@ -581,7 +624,7 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
             }
             Err(e) => {
                 eprintln!("[bot] poll: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(poll_backoff_secs(&e))).await;
             }
         }
     }
@@ -590,6 +633,20 @@ async fn run_personal_bot(data_root: PathBuf, bot: Value) {
 /// Ask a running worker to stop (Settings → Telegram toggle off).
 pub fn stop() {
     STOP.store(true, Ordering::Relaxed);
+}
+
+/// How long a FAILED poll waits before retrying.
+///
+/// A conflict means another consumer holds this token right now (a second app
+/// instance, or a worker whose abort has not released Telegram's server-side
+/// hold yet). Retrying that every 5s keeps the fight alive and the bot answers
+/// nothing, so back off past the 30s hold of the other side.
+pub(crate) fn poll_backoff_secs(err: &str) -> u64 {
+    if err.contains("Conflict") || err.contains("terminated by other") {
+        35
+    } else {
+        5
+    }
 }
 
 pub(crate) fn is_running() -> bool {
@@ -611,9 +668,15 @@ fn linked_chat_ids(data_root: &Path) -> Vec<i64> {
 /// behind by an earlier version (even an EMPTY one) shadows the default and
 /// leaves that phone with no menu. Every linked chat therefore gets the list
 /// explicitly, and the stale group-wide entry is dropped rather than rewritten.
-async fn publish_menu(api: &Api, data_root: &Path, linked: &[i64]) -> Result<(), String> {
-    let menu = slash::commands(data_root);
+async fn publish_menu(api: &Api, store: &Path, linked: &[i64]) -> Result<(), String> {
+    let menu = slash::commands(store);
     api.set_my_commands(&menu).await?;
+    // Bale 400s any `setMyCommands` body carrying `scope` and does not implement
+    // the menu button, so every scoped write below is a guaranteed failure there.
+    // The unscoped list is the whole surface it supports.
+    if !api.supports_command_scope() {
+        return Ok(());
+    }
     // `all_private_chats` is WRITTEN, not deleted. Deleting only removes the
     // scope this install knows about, so an empty entry left behind by another
     // client (or an older build) keeps shadowing the default and that phone
@@ -677,7 +740,14 @@ async fn handle_update(
     let candidate = text.trim().trim_start_matches('/');
     let candidate = candidate.strip_prefix("start").unwrap_or(candidate).trim();
     if !candidate.is_empty()
-        && links::consume_code(data_root, candidate, user_id, chat_id, &username)
+        && links::consume_code(
+            data_root,
+            candidate,
+            user_id,
+            chat_id,
+            &username,
+            api.platform.as_str(),
+        )
     {
         // Tell the user the truth about what just happened: a fresh link and a
         // move both land here, and "connected" alone would hide the move.
@@ -1190,7 +1260,11 @@ fn title_of(prompt: &str) -> String {
 /// split on paragraph boundaries.
 pub(crate) async fn send_long(api: &Api, chat_id: i64, text: &str) {
     const LIMIT: usize = 3800;
-    let escaped = gates::esc(text);
+    // Escaping is a TELEGRAM concern: its parse mode reads a stray `<` as
+    // markup. A platform that prints markup verbatim must get the raw text —
+    // escaping it there produced `&lt;b&gt;`, which the flat-text pass then
+    // decoded back into a literal `<b>` on the customer's screen.
+    let escaped = if api.html { gates::esc(text) } else { text.to_string() };
     // A swallowed send failure reads downstream as "the reply never reached
     // Telegram": the log is the only place that can say the platform said no.
     async fn chunk(api: &Api, chat_id: i64, text: &str) {
@@ -1249,7 +1323,26 @@ pub async fn relay_app_answer(data_root: &Path, app_chat_id: &str, text: &str) {
     if token.is_empty() {
         return;
     }
-    let api = Api::new(&token, &api_base(&cfg));
+    // The bot entry decides FORMATTING, not just the endpoint: `Api::new`
+    // assumes Telegram (HTML). A personal Bale bot relayed through it handed
+    // `parse_mode: HTML` to a platform that prints the tags verbatim, so the
+    // owner's own answer arrived as `<b>…</b>`. Resolve the entry by token and
+    // let `for_bot` apply the platform's rule.
+    let bot = personal_bots(&cfg)
+        .into_iter()
+        .find(|b| {
+            b.get("token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(token.trim())
+        })
+        .unwrap_or(Value::Null);
+    let base = if bot.is_null() {
+        api_base(&cfg)
+    } else {
+        bot_api_base(&bot)
+    };
+    let api = Api::for_bot(&token, &base, &bot);
     send_long(&api, tg_chat, text).await;
 }
 
@@ -1611,8 +1704,9 @@ async fn pin_model_choice(
     let link = links::get(data_root, user_id).unwrap_or(Value::Null);
     let root = link.get("root").and_then(Value::as_str).unwrap_or_default().to_string();
     let app_chat = link.get("chat").and_then(Value::as_str).unwrap_or_default().to_string();
+    let desk = link.get("user").and_then(Value::as_str).unwrap_or_default().to_string();
     if !root.trim().is_empty() && !app_chat.trim().is_empty() {
-        let _ = slash::set_model(data_root, &root, &app_chat, &pair);
+        let _ = slash::set_model(data_root, &desk, &root, &app_chat, &pair);
     }
     let _ = links::update(data_root, user_id, json!({ "model": pair }));
     let _ = api
@@ -1640,7 +1734,15 @@ fn pick_option(body: &str, idx: usize) -> String {
 /// Live status for the Settings panel.
 pub fn status(data_root: &Path) -> Value {
     let cfg = config(data_root);
-    let bots: Vec<Value> = personal_bots(&cfg)
+    let acting = crate::webauth::acting_desk(data_root);
+    let machine_owner = crate::db::owner_id(data_root).unwrap_or_default();
+    // A bot entry carries its owner's token, and the linked phones are that
+    // owner's accounts: this panel shows only the caller's own rows.
+    let own: Vec<Value> = personal_bots(&cfg)
+        .into_iter()
+        .filter(|b| bot_belongs_to(b, &acting, &machine_owner))
+        .collect();
+    let bots: Vec<Value> = own
         .iter()
         .map(|b| {
             json!({
@@ -1651,7 +1753,7 @@ pub fn status(data_root: &Path) -> Value {
             })
         })
         .collect();
-    let any_live = personal_bots(&cfg).iter().any(|b| {
+    let any_live = own.iter().any(|b| {
         b.get("enabled").and_then(Value::as_bool).unwrap_or(false)
             && !b.get("token")
                 .and_then(Value::as_str)
@@ -1659,15 +1761,54 @@ pub fn status(data_root: &Path) -> Value {
                 .trim()
                 .is_empty()
     });
+    // The pre-split flat token is the machine owner's legacy credential.
+    let legacy_token = acting == machine_owner && !token_of(&cfg).is_empty();
+    let links: Vec<Value> = links::list(data_root)
+        .into_iter()
+        .filter(|l| {
+            let bound = l.get("user").and_then(Value::as_str).unwrap_or("").trim();
+            bound == acting || (bound.is_empty() && acting == machine_owner)
+        })
+        .collect();
     json!({
         "enabled": any_live,
-        "hasToken": !token_of(&cfg).is_empty() || any_live,
+        "hasToken": legacy_token || any_live,
         "running": is_running() && any_live,
         "botUsername": cfg.get("botUsername").and_then(Value::as_str).unwrap_or(""),
-        "links": links::list(data_root),
+        "links": links,
         "bots": bots,
         "checkedAt": now_secs(),
     })
+}
+
+/// Unlink one Telegram account (empty id = every account of THIS desk).
+///
+/// A link belongs to the desk it binds to; a pre-split link with no `user`
+/// belongs to the machine owner. Another desk's phone is not the caller's to
+/// revoke, so `user_id` pinned to it is refused.
+pub fn unlink_for_desk(data_root: &Path, user_id: &str, desk: &str) -> Result<(), String> {
+    let machine_owner = crate::db::owner_id(data_root).unwrap_or_default();
+    let owns = |l: &Value| {
+        let bound = l.get("user").and_then(Value::as_str).unwrap_or("").trim();
+        bound == desk || (bound.is_empty() && desk == machine_owner)
+    };
+    let wanted = user_id.trim();
+    if wanted.is_empty() {
+        for link in links::list(data_root).iter().filter(|l| owns(l)) {
+            if let Some(id) = link.get("telegram_user_id").and_then(Value::as_i64) {
+                links::remove(data_root, &id.to_string())?;
+            }
+        }
+        return Ok(());
+    }
+    let id = wanted
+        .parse::<i64>()
+        .map_err(|_| "invalid Telegram account id".to_string())?;
+    let allowed = links::get(data_root, id).is_some_and(|l| owns(&l));
+    if !allowed {
+        return Err("that account is not linked to this desk".into());
+    }
+    links::remove(data_root, wanted)
 }
 
 /// Save the bot token (encrypted at rest) and verify it against Telegram.

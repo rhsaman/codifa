@@ -70,10 +70,15 @@ function contains(root: HTMLElement, el: Node | null): boolean {
 
 function isEditable(el: Element | null): boolean {
   // `matches` lives on the element itself — no document needed, so editable
-  // detection works in every realm (and in the plain-node tests).
+  // detection works in every realm (and in the plain-node tests). Walk UP:
+  // CodeMirror's text lives in `<span>`s inside the contenteditable host, and
+  // the keydown/mousedown target is often one of those children. Checking only
+  // the target made the viewer root steal focus from the editor on every click.
   if (!el || typeof el.matches !== 'function') return false
   try {
-    return el.matches(EDITABLE)
+    // Plain test stubs (and ancient duck-typed nodes) carry only `matches`:
+    // fall back to the target-only check instead of reporting "not editable".
+    return typeof el.closest === 'function' ? !!el.closest(EDITABLE) : el.matches(EDITABLE)
   } catch {
     return false
   }

@@ -459,6 +459,8 @@ fn bench_codifa(task: &Task, model: &str) -> Result<RunMetrics, String> {
         api_key,
         api_keys: vec![],
         allow_computer_chat: false,
+        // The bench drives a plain assistant turn: no owner is typing.
+        owner_is_typing: false,
         allow_confirm_chat: false,
         allow_media_chat: false,
         allow_ssh_hosts: vec![],
@@ -494,6 +496,8 @@ fn bench_codifa(task: &Task, model: &str) -> Result<RunMetrics, String> {
         subagent_focus: String::new(),
         providers: Default::default(),
         data_root: data_root.to_string_lossy().to_string(),
+        // The bench acts as the install's default desk.
+        desk: String::new(),
         allow_computer: false,
         // A bench turn is a plain build-mode agent run, not a support desk:
         // private mode (customer-thread isolation) stays off.

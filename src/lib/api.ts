@@ -1923,13 +1923,15 @@ export async function getSkillFile(name: string, file: string, plugin?: string):
   }
 }
 
-/** Legacy backend mode keys -> canonical ids, mirroring the backend's
- *  MODE_ALIASES and store's migrateModePrompts: older servers answer
- *  /system-prompts with only {"chat", "codewriter"}. Canonical keys win when
- *  both spellings are present; the legacy key is dropped. */
+/** Legacy backend mode keys -> the persona they belonged to before the split.
+ *  A bare key can no longer mean both personas, so it resolves to the general
+ *  agent (except the old `codewriter`, which was the engineering one). */
 const LEGACY_PROMPT_KEYS: Record<string, string> = {
-  chat: 'ask',
-  codewriter: 'build',
+  chat: 'chat:ask',
+  codewriter: 'code:build',
+  ask: 'chat:ask',
+  plan: 'chat:plan',
+  build: 'chat:build',
 }
 
 export function normalizeSystemPromptKeys(

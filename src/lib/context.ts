@@ -48,13 +48,76 @@ function budgetedSettledHistory(
   return { settled, live }
 }
 
+/** Mirrors `agent/context.rs`: one message's tool cards may recap to
+ *  `RECAP_TOTAL_CHARS`, and a whole turn shares a pool derived from the window
+ *  (`recap_pool_chars`) so a rebuilt wire is not thinner than the live one. */
+const RECAP_TOTAL_CHARS = 20_000
+const RECAP_TURN_MIN_CHARS = 120_000
+const RECAP_TURN_CEILING_CHARS = 800_000
+const RECAP_WINDOW_DIVISOR = 4
+/** Mirrors RECAP_LEDGER_CHARS / RECAP_LEDGER_TURN_CHARS: the identity-only
+ *  ledger the backend still renders once the detail pool is spent. */
+const RECAP_LEDGER_CHARS = 2_000
+const RECAP_LEDGER_TURN_CHARS = 40_000
+/** Mirrors MODEL_RESULT_CAP / RESULT_CAP_WINDOW_DIVISOR / RESULT_CAP_CEILING:
+ *  the per-result slice the LIVE turn cuts at, which the recap then re-emits. */
+const MODEL_RESULT_CAP = 16_000
+const RESULT_CAP_WINDOW_DIVISOR = 24
+const RESULT_CAP_CEILING = 48_000
+const RECAP_RESULT_ROW_CHARS = 1_000
+
+/** Mirrors `recap_pool_chars`: the characters of recap ONE turn may spend. */
+function recapPoolChars(windowTokens: number): number {
+  const derived = Math.floor((windowTokens * CHARS_PER_TOKEN) / RECAP_WINDOW_DIVISOR)
+  return Math.min(Math.max(derived, RECAP_TURN_MIN_CHARS), RECAP_TURN_CEILING_CHARS)
+}
+
+/** Mirrors `result_cap_for_window`. */
+function resultCapForWindow(windowTokens: number): number {
+  const derived = Math.floor((windowTokens * CHARS_PER_TOKEN) / RESULT_CAP_WINDOW_DIVISOR)
+  return Math.min(Math.max(derived, MODEL_RESULT_CAP), RESULT_CAP_CEILING)
+}
+
+/**
+ * Characters a message's tool cards add to the wire once the backend recaps
+ * them, capped the way `render_recap` caps them.
+ *
+ * Settled messages count EXACTLY like the live one: `history_recap` re-emits a
+ * stored row's cards on every later turn (see `agent/context.rs`), so omitting
+ * them here made the estimate blind to megabytes of real prompt — the meter
+ * collapsed the moment a compact retired the last usage-bearing row.
+ */
+function toolActivityChars(
+  acts: NonNullable<Chat['messages'][number]['toolActivity']>,
+  windowTokens: number,
+): number {
+  const detailCap = resultCapForWindow(windowTokens)
+  let chars = 0
+  for (const act of acts) {
+    chars += act.tool.length
+    if (act.args) chars += JSON.stringify(act.args).length
+    if (act.summary) chars += act.summary.length
+    if (act.diff) chars += act.diff.length
+    if (act.resultText) {
+      const cap = act.tool === 'explore' || act.tool === 'task'
+        ? detailCap * 2
+        : detailCap
+      chars += Math.min(act.resultText.length, cap)
+    }
+    for (const row of (act.results ?? []).slice(0, 2)) {
+      const body = (row as { content?: unknown }).content
+      if (typeof body === 'string') chars += Math.min(body.length, RECAP_RESULT_ROW_CHARS)
+    }
+  }
+  return chars
+}
+
 /**
  * Estimate the characters that would be sent to the model this turn:
  * system prompt + builtin/workspace note + the budget-trimmed settled
  * history (mirrors what `sliceToBudget` actually sends as `history`) + the
  * in-flight turn's own content and tool payload (name, args, result
- * summary, diff) — only the LIVE turn's tool activity counts, since past
- * turns' tool calls are never resent once a turn has finished.
+ * summary, diff).
  */
 export function estimateContextChars(
   chat: Chat | null,
@@ -79,21 +142,40 @@ export function estimateContextChars(
   const { settled, live } = budgetedSettledHistory(
     applyHistoryLimit(talk, historyLimit),
   )
+  // The turn-level recap pools, spent in transcript order exactly as the backend
+  // spends them — so this number tracks the wire instead of overshooting it.
+  const windowTokens = contextWindow && contextWindow > 0 ? contextWindow : DEFAULT_CONTEXT_WINDOW
+  const recapPool = recapPoolChars(windowTokens)
+  let recapLeft = recapPool
+  let ledgerLeft = Math.min(RECAP_LEDGER_TURN_CHARS, recapPool)
   for (const m of settled) {
     chars += m.content.length
     // Reasoning text is round-tripped to the model as a ThinkingPart on every
     // resend (see _to_model_messages), so it occupies context — count it too.
     if (m.thinking) chars += m.thinking.length
+    if (m.toolActivity?.length) {
+      const want = toolActivityChars(m.toolActivity, windowTokens)
+      if (recapLeft > 0) {
+        const recap = Math.min(want, RECAP_TOTAL_CHARS, recapLeft)
+        if (recap > 0) {
+          chars += recap
+          recapLeft -= recap
+          continue
+        }
+      }
+      // Detail pool spent: the backend still renders this row's LEDGER, so the
+      // estimate must too — otherwise the meter under-counts the newest rows.
+      if (ledgerLeft > 0) {
+        const ledger = Math.min(want, RECAP_LEDGER_CHARS, ledgerLeft)
+        chars += ledger
+        ledgerLeft -= ledger
+      }
+    }
   }
   if (live) {
     chars += live.content.length
     if (live.thinking) chars += live.thinking.length
-    for (const act of live.toolActivity ?? []) {
-      chars += act.tool.length
-      if (act.args) chars += JSON.stringify(act.args).length
-      if (act.summary) chars += act.summary.length
-      if (act.diff) chars += act.diff.length
-    }
+    if (live.toolActivity?.length) chars += toolActivityChars(live.toolActivity, windowTokens)
   }
   return chars
 }

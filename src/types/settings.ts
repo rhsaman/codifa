@@ -164,10 +164,10 @@ export interface Settings {
   /** Shell the in-app terminal tabs run (Settings → Terminal). Empty = the OS
    *  login shell ($SHELL). Read straight from settings.json by src-tauri's pty. */
   terminalShell?: string
-  /** App-wide proxy (Settings → General): every model / media / search call
-   *  dials through it when `proxyEnabled` is on. `socks5://127.0.0.1:1080` or
-   *  `http://…`. Separate from the bots' own `telegram.proxy`, which falls
-   *  back to this when unset. Read straight from settings.json by src-tauri. */
+  /** App-wide proxy (Settings → General): every app request — model, media,
+   *  search AND the bot pollers — dials through it when `proxyEnabled` is on.
+   *  `socks5://127.0.0.1:1080` or `http://…`. OFF by default. Read straight
+   *  from settings.json by src-tauri. */
   network?: { proxy?: string; proxyEnabled?: boolean }
   /** History turn limit sent to the model. 0 = full history (default). N > 0 =
    *  last N turns verbatim + a compact summary of the rest. Works with

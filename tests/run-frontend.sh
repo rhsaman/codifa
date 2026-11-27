@@ -72,6 +72,7 @@ cat > "$JOBS_LIST" <<'EOF'
 sections|tests/sections.test.ts|-
 voiceNotices|tests/voiceNotices.test.ts|-
 ownerQuestions|tests/ownerQuestions.test.ts|-
+socialSections|tests/socialSections.test.ts|-
 socialChatRoot|tests/socialChatRoot.test.ts|-
 sidebarClusterFit|tests/sidebarClusterFit.test.ts|-
 dragReorder|tests/dragReorder.test.ts|--packages=external
@@ -83,6 +84,7 @@ readingMode|tests/readingMode.ssr.test.tsx|--jsx=automatic --packages=external -
 loadingScreen|tests/loadingScreen.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
 updater-core|tests/updater-core.test.ts|-
 retry|tests/retry.test.ts|-
+modePrompts|tests/modePrompts.test.ts|--packages=external --external:electron
 errorText|tests/errorText.test.ts|-
 retryRetired|tests/retryRetired.test.ts|-
 retryResumeClock|tests/retryResumeClock.test.ts|-
@@ -243,6 +245,7 @@ viewerPages|tests/viewerPages.test.ts|--packages=external --external:electron
 toolSlots|tests/toolSlots.test.ts|
 filesPanel|tests/filesPanel.ssr.test.tsx|--jsx=automatic --loader:.png=file --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 chatNormalMode|tests/chatNormalMode.test.ts|-
+vimExCommands|tests/vimExCommands.test.ts|-
 artifactPanel|tests/artifactPanel.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 artifactsPage|tests/artifactsPage.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 tabOrder|tests/tabOrder.test.ts|-
@@ -264,6 +267,7 @@ paneCycle|tests/paneCycle.test.ts|
 paneWidths|tests/paneWidths.test.ts|--packages=external --external:electron
 prefixState|tests/prefixState.test.ts|
 panePointer|tests/panePointer.test.ts|
+refDockKeyboard|tests/refDockKeyboard.test.ts|
 chatFind|tests/chatFind.test.ts|
 ttsHighlight|tests/ttsHighlight.test.ts|
 terminalKeys|tests/terminalKeys.test.ts|

@@ -38,6 +38,29 @@
         }
     }
 
+    #[test]
+    fn a_summary_in_a_user_turn_is_authoritative_too() {
+        // A mid-turn compact checkpoint is stored as a `user` message
+        // (compact.rs), so a rule that only covered `system` messages let the
+        // agent treat a '<summary>' block as a fresh request: it re-ran the
+        // research and re-read the files the summary already listed as done.
+        for run_mode in ["chat", "code"] {
+            let prompt = default_system_prompt_plain(run_mode, "build", "/tmp");
+            // The rule used to name a `system` message only, so a '<summary>'
+            // block inside a user turn (the mid-turn compact checkpoint) was
+            // read as a fresh request and the finished work was redone.
+            assert!(
+                prompt.contains("AUTHORITATIVE history WHEREVER it sits"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("or a user message carrying a '<summary>' block"), "{prompt}");
+            assert!(
+                prompt.contains("not a new request: it never asks you to redo what it lists"),
+                "{prompt}"
+            );
+        }
+    }
+
 
     #[test]
     fn a_running_item_is_ticked_when_the_turn_ends_successfully() {
@@ -304,6 +327,109 @@
         let root = std::path::Path::new("/nonexistent-codifa-delegation-test");
         let hint = delegation_prompt_hint(root, &rows, true, false);
         assert!(hint.is_empty(), "an empty profile has no hint: {hint}");
+    }
+
+    #[test]
+    /// A blocked tool is not a wedge. The guard used to judge a sub-agent by
+    /// event silence alone, so a filtered test suite that prints nothing until
+    /// it exits was killed mid-run and the parent re-delegated the SAME job —
+    /// the "test subagent runs the tests twice" report.
+    fn a_running_tool_keeps_the_idle_guard_quiet_until_it_returns() {
+        assert!(
+            super::subagent::attempt_is_hung(600, 60, 0),
+            "a silent attempt with nothing in flight is a wedge"
+        );
+        assert!(
+            !super::subagent::attempt_is_hung(600, 60, 1),
+            "a tool in flight is not silence"
+        );
+        assert!(!super::subagent::attempt_is_hung(59, 60, 0), "under the bound");
+        assert!(super::subagent::attempt_is_hung(60, 60, 0), "at the bound");
+    }
+
+    /// The shell never reads workspace files — the main turn and a sub-agent
+    /// alike. Only a turn that may NOT read files keeps the terminal, because
+    /// then it has no other reader.
+    #[test]
+    fn every_turn_that_can_read_files_reads_them_with_read_not_the_shell() {
+        assert!(super::types::terminal_read_withheld(true));
+        assert!(!super::types::terminal_read_withheld(false));
+    }
+
+    /// The prompt must SAY the shell is not a reader — both personas, every
+    /// mode. Traced: ask mode promised "the shell for any inspection", the model
+    /// reached for `cat`/`rg`, the gate refused it, and the round was re-sent for
+    /// a call it could have composed as one `batch_search` the first time.
+    #[test]
+    fn every_prompt_says_the_shell_is_not_a_reader() {
+        for (run_mode, mode) in [
+            ("code", "build"),
+            ("chat", "build"),
+            ("code", "ask"),
+            ("chat", "ask"),
+            ("code", "plan"),
+            ("chat", "plan"),
+        ] {
+            let prompt = default_system_prompt_plain(run_mode, mode, "/tmp/ws");
+            assert!(
+                prompt.contains("Reading a WORKSPACE file or locating files is NOT"),
+                "{run_mode}/{mode} must state the division of labour"
+            );
+            assert!(
+                prompt.contains("in EVERY mode, chat and code alike"),
+                "{run_mode}/{mode} must not read as a coding-only rule"
+            );
+        }
+        for run_mode in ["code", "chat"] {
+            let prompt = default_system_prompt_plain(run_mode, "ask", "/tmp/ws");
+            assert!(
+                prompt.contains("Reading files is NEVER shell work"),
+                "{run_mode}/ask must name the refused shapes next to the door"
+            );
+        }
+    }
+
+    /// The door rule reaches EVERY child, not just `explore`.
+    ///
+    /// `explore` states it inside its own prompt, but a profile row's prompt is
+    /// saved per user and cannot be edited here — so `test-runner`, the shipped
+    /// browser/desktop rows and every custom agent reached the shell with
+    /// nothing telling them `cat`/`rg` are refused there.
+    #[test]
+    fn every_subagent_turn_carries_the_shell_door_note() {
+        for kind in ["research", "browser", "computer", ""] {
+            let suffix = super::subagent::child_system_suffix(kind);
+            assert!(
+                suffix.contains("the terminal never reads workspace files"),
+                "{kind:?} must carry the door note"
+            );
+            assert!(suffix.contains("batch_search"), "{kind:?} must name the door");
+        }
+        assert!(super::subagent::child_system_suffix("browser").contains("fetch_url"));
+        assert!(!super::subagent::child_system_suffix("research").contains("fetch_url"));
+        assert!(super::subagent::explore_system_prompt("/tmp/ws").contains("you have no shell"));
+    }
+
+    /// The prompts the app REALLY sends are `appstate::system_prompts`, not
+    /// `default_system_prompt` (the renderer always passes its own). They said
+    /// "Reading is wide open … any INSPECTION command" while the gate refused
+    /// `cat`/`rg`, which is the refused-round loop this test locks shut.
+    #[test]
+    fn the_shipped_prompts_do_not_offer_the_shell_as_a_reader() {
+        let prompts = crate::appstate::system_prompts();
+        for key in ["ask", "chat", "build", "code:build", "codewriter"] {
+            let text = prompts[key].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{key} must exist");
+            assert!(
+                text.contains("the terminal never reads"),
+                "{key} must state the door"
+            );
+            assert!(text.contains("REFUSED"), "{key} must say the shapes are refused");
+            assert!(
+                text.contains("batch_search"),
+                "{key} must name the door the model should use"
+            );
+        }
     }
 
     /// Terminal-work ownership is INFERRED from the row's own text: a row whose
@@ -2045,11 +2171,32 @@
     }
 
     #[test]
-    fn explore_report_echo_is_not_cut_below_the_recap_budget() {
-        // The recap can only carry what the UI echo kept (`resultText`), so the
-        // echo budget for a report may never be smaller than the recap's.
-        assert!(ui_echo_cap("explore") >= RECAP_EXPLORE_CHARS);
-        assert_eq!(ui_echo_cap("grep"), TOOL_RESULT_CAP);
+    fn the_echo_keeps_what_the_live_turn_paid_for() {
+        // The stored echo (`resultText`) is the only thing a later turn — and a
+        // retry rebuilt from `history` — can reconstruct from, so it may never
+        // be smaller than the copy the live wire paid for. A flat 4 KB echo made
+        // every rebuild thinner than the wire it replaced: the reported
+        // "context shrinks between turns / after a retry".
+        for window in [200_000usize, 400_000, 1_000_000] {
+            let live = result_cap_for_window(window);
+            assert_eq!(ui_echo_cap("grep", live), live);
+            assert!(ui_echo_cap("read", live) >= live);
+            assert!(
+                ui_echo_cap("explore", live) >= EXPLORE_REPORT_CAP,
+                "an explore report must survive at its own wire budget"
+            );
+            // And the recap still has the room to read it back.
+            let mut budget = RecapBudget::for_window(window);
+            let row = json!({"role": "assistant", "content": "w", "toolActivity": [{
+                "tool": "grep", "status": "done",
+                "resultText": "x".repeat(ui_echo_cap("grep", live)),
+            }]});
+            let recap = budget.take(&row);
+            assert!(
+                recap.contains(&"x".repeat(live)),
+                "a window of {window} must carry the full echo back into the wire"
+            );
+        }
     }
 
     #[test]
@@ -2627,6 +2774,44 @@
     }
 
 
+    /// The shell gates are judged by the DOOR, not by op names. `read`/`grep`/
+    /// `glob` are never advertised as their own schemas — they ride `batch_search`
+    /// as ops — so asking `bound.contains("grep")` always answered "no" and BOTH
+    /// gates stood down for every sub-agent. Probed live: `grep -rn` inside a
+    /// test-runner child RAN while the same call was refused for the main turn.
+    #[test]
+    fn the_batch_shell_gate_follows_the_lookup_door_not_the_op_names() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let build = caps_for_mode("build");
+        let door_bound: std::collections::HashSet<&str> = ["batch_search"].into_iter().collect();
+        let op_names: std::collections::HashSet<&str> = ["read", "grep"].into_iter().collect();
+        assert!(
+            super::turn::lookup_door_bound(&door_bound),
+            "batch_search IS the door to every lookup"
+        );
+        assert!(
+            !super::turn::lookup_door_bound(&op_names),
+            "the op names are never bound on their own, so they cannot answer this"
+        );
+        let door = super::turn::lookup_door_bound(&door_bound);
+        for cmd in ["grep -rn foo src", "cat src/main.rs"] {
+            let reason = batch_op_refusal(
+                &build,
+                "run_terminal",
+                &json!({ "command": cmd }),
+                "subagent",
+                root,
+                door,
+                door,
+                &TerminalClaims::default(),
+            );
+            assert!(
+                reason.map_or(false, |r| r.contains("grep") || r.contains("read")),
+                "a child whose only door is batch_search must still be refused {cmd:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_batch_is_not_a_shelter_for_the_terminal_gates() {
         // THE traced defect (`mwbmxr0r`, `mwbn4lhu`): the top-level boundary
@@ -2980,8 +3165,21 @@
         // `cd <path> && …` or with an `export`/assignment prefix. A gate that
         // reads only the raw string's first WORD lets `cd x && grep -rn foo`
         // through — the very shell search this predicate exists to refuse.
+        // `find … -newer <bin>` and `grep -rn PATTERN src src-tauri …` are the
+        // EXACT shapes the live build let through after the door shipped: both
+        // walk the workspace, one of them timed out at 120s. `-newer`'s value
+        // and a glob scope must not be mistaken for the search's own scope.
         for cmd in [
-            "cd src && grep -rn foo .",
+            format!("cd {root} && find src-tauri/src src-tauri/Cargo.toml -newer src-tauri/target/debug/codifa -name '*.rs' | head -20; echo '---BIN---'; ls -l src-tauri/target/debug/codifa"),
+            format!("cd {root} && grep -rn 'socks5://127.0.0.1:1080' src src-tauri docker* Dockerfile 2>/dev/null | head -20"),
+        ] {
+            assert!(
+                is_file_search_command(&cmd, root),
+                "{cmd:?} walks the workspace and must be refused"
+            );
+        }
+        assert!(is_file_search_command("cd src && grep -rn foo .", root));
+        for cmd in [
             "export PATH=/usr/bin:$PATH; grep -rn foo src",
             "FOO=1 cd src && find . -name '*.rs'",
             "cd a && cd b && tree src",
@@ -7005,7 +7203,6 @@
         // `python3 -c` that read the trace JSONL the turn existed to analyse,
         // `node --check`, `python3 -m py_compile`. The old predicate treated the
         // FLAG as the verdict, so any `-c`/`-e` program was a search.
-        let root = env!("CARGO_MANIFEST_DIR");
         for cmd in [
             // The shape that burned the most rounds: a pipeline parsing an API.
             "curl -s 'http://127.0.0.1:8899/api/bars' | python3 -c \"import sys,json;d=json.load(sys.stdin);print(d['bars'][-1])\"",
@@ -7568,6 +7765,7 @@
             custom_subagents: Vec::new(),
             subagent_kind: None,
             data_root: String::new(),
+            desk: String::new(),
             allow_computer: false,
             allow_computer_chat: false,
             allow_create: false,
@@ -7609,6 +7807,9 @@
             // not a sub-agent turn itself.
             chat_only: false,
             private_mode: false,
+            // A sub-agent never relays to a customer, so nobody is "typing"
+            // there — the parent's flag must not make a child's tool think so.
+            owner_is_typing: false,
             headless_banner: None,
             max_tokens: None,
         }
@@ -8509,6 +8710,50 @@
             streamed, 2,
             "opener + closer is the whole model bill for two pages: {sent:?}"
         );
+    }
+
+    #[test]
+    fn delivered_steer_is_framed_as_a_refinement_of_the_running_task() {
+        let chat = "steer-context-preservation-test-chat";
+        steer_inbox().lock().unwrap().insert(
+            chat.to_string(),
+            vec![SteerMessage {
+                id: "steer-context-preservation-test-message".to_string(),
+                prompt: "also show the cost".to_string(),
+                attachments: vec!["/tmp/notes.txt".to_string()],
+                images: Vec::new(),
+            }],
+        );
+        let mut messages = vec![
+            json!({"role": "system", "content": "Keep working on the task."}),
+            json!({"role": "user", "content": "Implement the feature."}),
+            json!({"role": "assistant", "content": "I changed the parser."}),
+            json!({
+                "role": "assistant",
+                "tool_calls": [{"id": "call-parser-test", "type": "function", "function": {"name": "run_terminal", "arguments": "{}"}}]
+            }),
+            json!({"role": "tool", "tool_call_id": "call-parser-test", "content": "Parser tests pass."}),
+        ];
+        let mut seen = Vec::new();
+        let mut emit = |event: &AgentEvent| seen.push(event.to_json());
+
+        assert_eq!(deliver_steers(&mut messages, chat, &mut emit), 1);
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[0]["content"], "Keep working on the task.");
+        assert_eq!(messages[1]["content"], "Implement the feature.");
+        assert_eq!(messages[2]["content"], "I changed the parser.");
+        assert_eq!(messages[3]["tool_calls"][0]["id"], "call-parser-test");
+        assert_eq!(messages[4]["content"], "Parser tests pass.");
+        let steer_text = messages[5]["content"][0]["text"]
+            .as_str()
+            .expect("steer should be framed as text");
+        assert!(steer_text.contains("Continue the original task"));
+        assert!(steer_text.contains("do not restart or replace it"));
+        assert!(steer_text.ends_with("also show the cost"));
+        assert_eq!(messages[5]["content"][1]["text"], "Attached files:\n/tmp/notes.txt");
+        assert_eq!(seen[0]["kind"], "steer_applied");
+
+        steer_inbox().lock().unwrap().remove(chat);
     }
 
     #[test]
@@ -10445,16 +10690,249 @@ done
     }
 
     #[test]
-    fn a_text_only_tail_has_nothing_to_split() {
-        // No tool region: the split is a no-op even when the assistant's text
-        // alone busts the budget — folding it would leave no wire at all.
+    fn a_rebuilt_recap_keeps_the_slice_the_live_turn_paid_for() {
+        // The live turn cuts a tool result at `result_cap_for_window`; the NEXT
+        // turn rebuilds that same result from the stored projection. Keeping a
+        // smaller slice in the rebuild is the "context shrank between turns"
+        // report: traced `mwvqj4fi-gxvihd9j`, a turn billed 68_275 tokens and the
+        // next rebuilt 45_940 from the same transcript, with nothing compacted.
+        for window in [200_000usize, 400_000, 1_000_000] {
+            let live = result_cap_for_window(window);
+            let mut budget = RecapBudget::for_window(window);
+            let row = json!({"role": "assistant", "content": "w", "toolActivity": [{
+                "tool": "grep", "status": "done",
+                "resultText": "x".repeat(live * 2),
+            }]});
+            let recap = budget.take(&row);
+            assert!(
+                recap.chars().count() >= live,
+                "window {window}: rebuilt recap {} < live cap {live}",
+                recap.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn the_recap_pool_scales_with_the_window() {
+        // A flat pool made the rebuild 4-8x thinner than the wire the previous
+        // turn billed on a wide window, and needlessly fat on a small one.
+        assert_eq!(recap_pool_chars(0), RECAP_TURN_CHARS);
+        assert!(recap_pool_chars(200_000) > RECAP_TURN_CHARS);
+        assert!(recap_pool_chars(1_000_000) > recap_pool_chars(200_000));
+        assert_eq!(recap_pool_chars(usize::MAX / 8), RECAP_TURN_CEILING);
+    }
+
+    #[test]
+    fn one_turns_recaps_share_a_single_budget() {
+        // Each stored row used to be able to spend its OWN RECAP_TOTAL_CHARS, so
+        // the real ceiling was messages × 20K. Traced `mwvqj4fi-gxvihd9j`: a
+        // turn re-sent 240K chars (~60K tokens) of recap rebuilt from rows that
+        // had already been billed in earlier turns.
+        let acts: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "tool": "grep",
+                    "status": "done",
+                    "resultText": format!("{i} {}", "x".repeat(4_000)),
+                })
+            })
+            .collect();
+        let row = json!({"role": "assistant", "content": "w", "toolActivity": acts});
+        let mut budget = RecapBudget::for_turn();
+        let pool = recap_pool_chars(DEFAULT_CONTEXT_WINDOW);
+        let mut total = 0usize;
+        for _ in 0..40 {
+            total += budget.take(&row).chars().count();
+        }
+        assert!(
+            total <= pool + RECAP_LEDGER_TURN_CHARS.min(pool),
+            "a turn may not recap past its pools: {total} chars"
+        );
+        assert!(total > 0, "the budget must not refuse the first row");
+        // Past BOTH pools a row keeps its PROSE: only the recap is elided, so the
+        // conversation the user sees is still on the wire.
+        assert!(budget.take(&row).is_empty());
+    }
+
+    #[test]
+    fn the_newest_rows_keep_a_ledger_after_the_detail_pool_is_spent() {
+        // The detail pool is spent FORWARD (that is what keeps the cached prefix),
+        // so it runs out at the NEWEST rows — the ones the next step continues
+        // from. Traced `mwvqj4fi-gxvihd9j`: by the last turn the pool dropped 16K
+        // chars of recap, all of it from the most recent messages, and an absent
+        // entry read as "this never ran" so the agent redid its own work.
+        let row = |tool: &str| {
+            json!({
+                "role": "assistant",
+                "content": "w",
+                "toolActivity": [{"tool": tool, "status": "done",
+                                  "resultText": "x".repeat(4_000)}],
+            })
+        };
+        let mut budget = RecapBudget::for_turn();
+        // Burn the detail pool on old rows. The pool is derived from the window,
+        // so a fixed round count would stop meaning "spent" — drive it until a
+        // row can no longer render at full detail and falls to the ledger.
+        for _ in 0..400 {
+            if budget.take(&row("grep")).chars().count() <= RECAP_LEDGER_CHARS {
+                break;
+            }
+        }
+        let newest = budget.take(&row("write_file"));
+        assert!(
+            newest.contains("write_file"),
+            "the newest row must still name the tool that ran: {newest:?}"
+        );
+        assert!(
+            newest.chars().count() <= RECAP_LEDGER_CHARS,
+            "a ledger recap stays inside its own allowance: {}",
+            newest.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_rows_recap_never_depends_on_the_rows_after_it() {
+        // The pool is spent FORWARD, so appending a later turn cannot rewrite an
+        // earlier row's recap — that is what keeps the provider's cached prefix.
+        let row = |i: usize| {
+            json!({
+                "role": "assistant",
+                "content": format!("worked {i}"),
+                "toolActivity": [{"tool": "grep", "status": "done",
+                                  "resultText": "x".repeat(3_000)}],
+            })
+        };
+        let mut first = RecapBudget::for_turn();
+        let head: Vec<String> = (0..3).map(|i| first.take(&row(i))).collect();
+        // A fresh turn that renders MORE rows must reproduce the same prefix.
+        let mut again = RecapBudget::for_turn();
+        let head2: Vec<String> = (0..3).map(|i| again.take(&row(i))).collect();
+        assert_eq!(head, head2);
+        for i in 0..3 {
+            assert_eq!(head[i], history_recap(&row(i)));
+        }
+    }
+
+    #[test]
+    fn one_messages_recap_is_bounded_however_many_calls_it_carries() {
+        // Traced `mwq8tsce-v3q7ogpc`: a single assistant row carrying 390 tool
+        // cards recapped to 1.06 M chars (~265k tokens) — the whole prompt — so
+        // every compaction folded its neighbours and rebuilt the same wire.
+        let acts: Vec<Value> = (0..400)
+            .map(|i| {
+                json!({
+                    "tool": "batch_search",
+                    "status": "done",
+                    "resultText": format!("result {i} {}", "x".repeat(4_000)),
+                })
+            })
+            .collect();
+        let m = json!({"role": "assistant", "content": "worked", "toolActivity": acts});
+        let recap = history_recap(&m);
+        assert!(
+            recap.chars().count() <= RECAP_TOTAL_CHARS + 200,
+            "one message may not recap past its budget: {} chars",
+            recap.chars().count()
+        );
+        // The newest call keeps its payload; older ones keep their IDENTITY
+        // and state why (a card that vanishes reads as "this never ran").
+        assert!(recap.contains("result 399"), "the newest call must survive");
+        assert_eq!(
+            recap.matches("- batch_search [done]").count(),
+            400,
+            "every card's identity must survive an exhausted payload budget"
+        );
+    }
+
+    #[test]
+    fn thousands_of_cards_elide_identities_with_an_explicit_count() {
+        // The identity pass is unbounded per card, so it too may overrun the
+        // budget. Then — and only then — cards are dropped, and the count is
+        // stated so the model can tell "did not run" from "was summarised away".
+        let acts: Vec<Value> = (0..2_000)
+            .map(|i| json!({ "tool": format!("probe_{i}_lookup"), "status": "done" }))
+            .collect();
+        let m = json!({ "role": "assistant", "content": "w", "toolActivity": acts });
+        let recap = history_recap(&m);
+        assert!(
+            recap.chars().count() <= RECAP_TOTAL_CHARS + 200,
+            "{} chars",
+            recap.chars().count()
+        );
+        assert!(recap.contains("older call(s) elided"), "{}", &recap[..200]);
+        // The newest cards are the ones kept.
+        assert!(recap.contains("probe_1999_lookup"), "{}", &recap[..200]);
+    }
+
+    #[test]
+    fn a_recap_is_byte_identical_however_late_it_is_rendered() {
+        // The provider cache is PREFIX based: the recap of an old message rides
+        // inside the history that follows the system prompt, so any per-turn
+        // variation (window size, round number, "how many turns have passed")
+        // would invalidate the cached prefix on every request. The rendering may
+        // depend on the MESSAGE only.
+        let acts: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({
+                    "tool": "grep",
+                    "status": "done",
+                    "args": {"pattern": format!("needle{i}")},
+                    "summary": format!("{i} hits"),
+                    "resultText": "r".repeat(500),
+                })
+            })
+            .collect();
+        let m = json!({"role": "assistant", "content": "w", "toolActivity": acts});
+        let first = history_recap(&m);
+        assert_eq!(first, history_recap(&m), "the recap must be a pure function");
+        // And it must not drift with what else is in the wire.
+        let other = json!({"role": "user", "content": "later turn"});
+        let _ = history_recap(&other);
+        assert_eq!(first, history_recap(&m));
+    }
+
+    #[test]
+    fn a_turns_own_report_is_capped_like_a_tool_card() {
+        // `preservedToolSummary` sits outside the per-card budgets, so without
+        // its own cap one message could still add an unbounded block to the
+        // wire and push the turn checkpoint past its size cap.
+        let m = json!({
+            "role": "assistant",
+            "content": "worked",
+            "preservedToolSummary": "y".repeat(50_000),
+        });
+        let recap = history_recap(&m);
+        assert!(
+            recap.chars().count() <= RECAP_PRESERVED_CHARS,
+            "{} chars",
+            recap.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_text_only_tail_over_budget_folds_but_a_fitting_one_stays_whole() {
+        // A message whose content alone busts the budget used to be returned
+        // untouched — the `tail.len() < 2` guard and the `1..tools_end` walk both
+        // skipped index 0 — so a history dominated by ONE message could never be
+        // compacted at all (traced `mwq8tsce-v3q7ogpc`).
+        let lone = vec![json!({"role": "assistant", "content": "x".repeat(9_000)})];
+        let (folded, kept) = split_oversized_tail(&lone, 10);
+        assert_eq!(folded.len(), 1, "the oversized message folds");
+        assert!(kept.is_empty());
+
         let tail = vec![
             json!({"role": "assistant", "content": "x".repeat(9_000)}),
             json!({"role": "user", "content": "next"}),
         ];
         let (folded, kept) = split_oversized_tail(&tail, 10);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(kept.len(), 1, "the live prompt always stays: {kept:?}");
+        assert_eq!(kept[0]["role"], "user");
+
+        // The fold is bounded by the budget, not by the message being text-only.
+        let (folded, kept) = split_oversized_tail(&tail, 10_000);
         assert!(folded.is_empty());
-        assert_eq!(kept, tail);
+        assert_eq!(kept, tail, "nothing may change when the block fits");
     }
 
     #[tokio::test]

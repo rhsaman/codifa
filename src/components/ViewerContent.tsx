@@ -121,6 +121,7 @@ function ViewerContentInner() {
     return (
       <FileViewerPanel
         key={active.id}
+        tabId={active.id}
         filePath={active.filePath ?? ""}
         fileLine={active.fileLine}
         fileRoot={active.fileRoot}

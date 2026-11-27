@@ -100,6 +100,17 @@ pub(super) async fn chat_slot_model(Json(body): Json<Value>) -> Response<Body> {
     Json(json!({"ok": true})).into_response()
 }
 
+/// Stamp the turn with the desk that asked.
+///
+/// The turn is spawned onto a worker, where the request-scoped desk is gone,
+/// and its plugin/skill store is personal — without this stamp two web desks
+/// would share one. OVERWRITE, never trust a body value: `desk` is an
+/// authorization boundary, so a signed-in browser could otherwise name another
+/// desk and read its private plugin/connector library.
+pub(super) fn stamp_request_desk(req: &mut agent::AgentRequest) {
+    req.desk = crate::webauth::acting_desk(std::path::Path::new(&req.data_root));
+}
+
 /// Native Rust agent turn streamed as SSE `data: {"kind": ...}` lines —
 /// the same event protocol the Python sidecar emits.
 pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Response<Body> {
@@ -112,6 +123,7 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
     if req.data_root.is_empty() {
         req.data_root = data_root.to_string_lossy().to_string();
     }
+    stamp_request_desk(&mut req);
     let (tx, rx) =
         tokio::sync::mpsc::unbounded_channel::<Result<axum::body::Bytes, std::io::Error>>();
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -194,6 +206,9 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
         // (A personal `tg-…` chat below keeps its answer relay.)
         // Set when an AUTO `soc-` turn answers a CUSTOMER: its text is relayed.
         let mut relay_soc_answer = false;
+        // The model chain a customer-facing turn walks. Empty for every other
+        // turn: only a customer is owed an answer nobody can re-ask for.
+        let mut soc_chain: Vec<crate::telegram::turn::ModelRung> = Vec::new();
         if req.chat_id.starts_with("soc-") {
             let info = crate::db::chat_body(
                 std::path::Path::new(&req.data_root),
@@ -219,13 +234,19 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
             // customer-data tools; the customer chat itself stays
             // customers-only. Backend-decided so the composer's private
             // toggle cannot silently flip a customer thread into a leak.
-            let is_owner_chat = info
+            //
+            // The `social.isOwner` stamp alone was not enough: a thread minted
+            // from the APP never passed through the platform handler that writes
+            // it, so the manager's own message ran the CUSTOMER persona and was
+            // answered «سؤال‌تان را به مدیر رساندم» — about themselves.
+            let stamped_owner = info
                 .as_ref()
                 .and_then(|b| b.get("social"))
                 .and_then(|s0| s0.get("isOwner"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if mode == "manual" && !req.private_mode && !is_owner_chat {
+            // The manual relay is about the THREAD, not the speaker.
+            if mode == "manual" && !req.private_mode && !stamped_owner {
                 let text = req.prompt.trim().to_string();
                 // A manual reply is whatever the owner wrote AND attached: the
                 // composer's files are part of the answer, not decoration.
@@ -269,12 +290,46 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
             // Auto message "private coaching", so the owner typed an answer and
             // the waiting customer heard nothing. MANUAL never reaches here: its
             // raw text was already relayed before the turn.
-            if req.private_mode || is_owner_chat {
+            // The FULL owner surface belongs to the owner's OWN thread, not to
+            // any turn the owner happens to type in a customer's thread.
+            //
+            // `is_owner_chat` is "the owner is typing" — true for every soc-
+            // thread opened in the app, since only the owner can type there. It
+            // therefore turned EVERY customer thread into a private owner chat:
+            // the agent's answer never reached the waiting customer, and the
+            // escalation loop had nothing to deliver. The thread stamp is the
+            // fact that actually distinguishes the two.
+            if req.private_mode || stamped_owner {
                 // Private owner turns use the normal assistant/tool surface but
                 // never inherit customer-facing support restrictions or delivery.
                 req.chat_only = false;
             } else {
                 relay_soc_answer = crate::social::owner_turn_reaches_customer(&mode);
+                // Every app `soc-` turn that is neither private nor the owner's
+                // own thread is the OWNER telling the agent what to say to this
+                // customer — the tool layer must not escalate it back to them.
+                req.owner_is_typing = true;
+                if relay_soc_answer {
+                    // The desk's OWN support chain answers a customer, not the
+                    // renderer's active provider. A `soc-` thread the renderer
+                    // did not create carries no model pin, so the web build fell
+                    // back to `activeProviderId` — and a desk whose active
+                    // provider was out of credits told every customer «الان
+                    // نمی‌توانم پاسخ بدهم» while the desktop, whose chat had a
+                    // pin, worked. Same chain the bot worker walks, so the app
+                    // and the phone now agree on what answers a customer.
+                    soc_chain = crate::telegram::turn::support_chain(
+                        std::path::Path::new(&req.data_root),
+                        &req.desk,
+                    );
+                    if let Some(first) = soc_chain.first() {
+                        req.provider = first.kind.clone();
+                        req.provider_id = first.provider_id.clone();
+                        req.model = first.model.clone();
+                        req.base_url = first.base_url.clone();
+                        req.api_keys = first.keys.clone();
+                    }
+                }
                 // A CUSTOMER-thread turn from the app runs the LEAN support
                 // surface: chat-only tools, the business's own prompt, no
                 // plugin/sub-agent scaffolding. The traced app turns burned
@@ -335,7 +390,12 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
             // escalation card and treat every other Auto message as "private
             // coaching" — the owner typed an answer, the agent answered the
             // OWNER, and the waiting customer heard nothing.
-            if !req.private_mode && !is_owner_chat {
+            // The guidance suffix belongs to a CUSTOMER thread. `is_owner_chat`
+            // is "the owner is typing" and is true for every soc- thread opened
+            // in the app (only the owner can type there), so it suppressed the
+            // "your reply IS the customer's answer" instruction on exactly the
+            // threads that needed it. The thread stamp decides.
+            if !req.private_mode && !stamped_owner {
                 // The reply is DELIVERED to the customer, so it must read as one:
                 // written for them, and never mentioning the owner's instructions.
                 // A thread that already has an assistant reply was greeted once —
@@ -410,7 +470,40 @@ just told you to convey."
         } else {
             None
         };
-        let turn = agent::run_turn(&req, &mut emit, &cancel).await;
+        let turn = {
+            let mut turn = agent::run_turn(&req, &mut emit, &cancel).await;
+            // A customer-facing turn walks the rest of the chain: one dead key
+            // must not leave a customer with the busy note while the desk holds
+            // dozens of healthy providers. A retry is only safe while NOTHING
+            // was streamed — re-running after partial text would double it.
+            for rung in soc_chain.iter().skip(1) {
+                let Some(err) = turn.as_ref().err() else { break };
+                if !crate::llm::should_fall_back(err) {
+                    break;
+                }
+                if relay_acc
+                    .lock()
+                    .map(|buf| !buf.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                eprintln!(
+                    "[soc-chain] chat={} {}/{} failed, retrying on {}/{}",
+                    req.chat_id, req.provider_id, req.model, rung.provider_id, rung.model
+                );
+                req.provider = rung.kind.clone();
+                req.provider_id = rung.provider_id.clone();
+                req.model = rung.model.clone();
+                req.base_url = rung.base_url.clone();
+                req.api_keys = rung.keys.clone();
+                turn = agent::run_turn(&req, &mut emit, &cancel).await;
+                if turn.is_ok() {
+                    break;
+                }
+            }
+            turn
+        };
         if let Some(t) = typing_task {
             t.abort();
         }

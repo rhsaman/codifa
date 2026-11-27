@@ -12,7 +12,7 @@
 use serde_json::{json, Value};
 use tauri::AppHandle;
 
-use super::{links, restart, start, status, stop};
+use super::{restart, start, status, stop};
 
 fn root(app: &AppHandle) -> std::path::PathBuf {
     crate::state::get_data_root(app)
@@ -64,8 +64,32 @@ pub fn telegram_create_code(
 #[tauri::command]
 pub fn telegram_unlink(app: AppHandle, user_id: String) -> Result<Value, String> {
     let data_root = root(&app);
-    links::remove(&data_root, &user_id)?;
-    Ok(json!({ "ok": true, "links": links::list(&data_root) }))
+    let desk = crate::webauth::acting_desk(&data_root);
+    super::unlink_for_desk(&data_root, &user_id, &desk)?;
+    Ok(json!({ "ok": true, "links": super::status(&data_root)["links"].clone() }))
+}
+
+/// Whether ANY bot worker should run: the personal bridge toggle OR Social's
+/// master switch with at least one enabled bot.
+///
+/// The support bots ride the SAME supervisor, so gating on the personal toggle
+/// alone left every support bot dead on an install that only configured Social
+/// — the settings panel showed it enabled, and nothing ever polled.
+fn should_run(data_root: &std::path::Path) -> bool {
+    let cfg = super::config(data_root);
+    if cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+        return true;
+    }
+    crate::social::enabled(data_root)
+        && crate::social::support_bots(data_root).iter().any(|b| {
+            b.get("enabled").and_then(Value::as_bool).unwrap_or(false)
+                && !b
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+        })
 }
 
 /// Apply the saved settings to the running worker — called after the renderer
@@ -73,9 +97,7 @@ pub fn telegram_unlink(app: AppHandle, user_id: String) -> Result<Value, String>
 #[tauri::command]
 pub fn telegram_apply(app: AppHandle) -> Value {
     let data_root = root(&app);
-    let cfg = super::config(&data_root);
-    let on = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false);
-    if on {
+    if should_run(&data_root) {
         restart(data_root.clone());
     } else {
         stop();
@@ -88,8 +110,7 @@ pub fn boot(app: &AppHandle) {
     let data_root = root(app);
     // (The old body-file backfill is gone with schemaVersion 3: chats are DB
     // rows now, so there is nothing on disk to re-index.)
-    let cfg = super::config(&data_root);
-    if cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+    if should_run(&data_root) {
         start(data_root);
     }
 }

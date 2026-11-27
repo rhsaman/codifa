@@ -48,9 +48,6 @@ export interface TelegramSettings {
   apiBase: string
   /** The personal bots list. Empty = migrate the flat block above on read. */
   bots?: TelegramBotEntry[]
-  /** Bot transport proxy (`socks5://…`/`http://…`), resolved backend-side every
-   *  reconcile pass. Absent = fall back to `network.proxy`; `""` = direct. */
-  proxy?: string
   /** Identities removed via the Remove button (`platform:username`), so the
    *  backend's bots union deletes them for real instead of resurrecting them
    *  from a stale snapshot. */
@@ -228,6 +225,9 @@ export interface CoderApi {
   setCurrentUser?(userId: string | null, pin?: string | null): Promise<boolean>
   probeSidecar(): Promise<boolean>
   secretsGetKey(): Promise<string>
+  /** Seals a secret server-side; only used when the page has no WebCrypto (plain-HTTP origin). */
+  secretsEncrypt?(plain: string): Promise<string>
+  secretsDecrypt?(value: string): Promise<string>
   telegramStatus(): Promise<TelegramStatusInfo>
   telegramTestToken(
     token: string,

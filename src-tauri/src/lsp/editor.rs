@@ -17,6 +17,18 @@
 
 use super::*;
 
+/// How long a heavy server gets to finish indexing before a location answer is
+/// taken as final. rust-analyzer loads the whole crate graph before it can
+/// resolve a reference, and the first request after `didOpen` therefore always
+/// comes back empty.
+///
+/// MEASURED on this repo: the crate graph took ~4 minutes to load (RSS climbing
+/// from 12 MB to 347 MB), so the previous 20 s window expired long before the
+/// first real answer and every `gr` on a Rust file reported "No references
+/// found" even though the server worked. This budget now matches
+/// `HEAVY_REQUEST_TIMEOUT` in the parent module.
+const HEAVY_INDEX_WAIT: Duration = Duration::from_secs(240);
+
 /// Largest buffer the editor ever sends to a language server.
 pub const MAX_LSP_BYTES: usize = 1_000_000;
 /// Completion items returned per request (servers can answer with thousands).
@@ -173,19 +185,34 @@ pub fn editor_status(root: &str, rel: &str) -> Value {
     let command = server_command(language);
     let installed = command
         .as_ref()
-        .map(|c| {
-            let p = resolve_binary(&c[0], &augmented_path());
-            p.is_absolute() && p.is_file()
-        })
+        .map(|c| super::installer::is_present(&c[0]))
+        .unwrap_or(false);
+    let installable = command
+        .as_ref()
+        .map(|c| super::installer::installable(&c[0]))
         .unwrap_or(false);
     let warm = registry().warm_server(Path::new(root), language).is_some();
     json!({
         "language": language,
         "server": command.map(|c| c[0].clone()),
         "available": installed,
+        "installable": installable,
         "heavy": is_heavy_language(language),
         "warm": warm,
     })
+}
+
+/// Install the language server for this file (or refresh it, at most daily, in
+/// the background when it is already installed). Blocking while it installs.
+pub fn editor_install(root: &str, rel: &str) -> Value {
+    let (_abs, language) = match target(root, rel) {
+        Ok(t) => t,
+        Err(reason) => return json!({"status": "unsupported", "reason": reason}),
+    };
+    match server_command(language) {
+        Some(c) => super::installer::ensure(&c[0]),
+        None => json!({"status": "unsupported"}),
+    }
 }
 
 /// Send the editor's buffer to the server, starting it when policy allows.
@@ -292,13 +319,32 @@ fn hover_markdown(contents: &Value) -> String {
 
 pub fn editor_hover(root: &str, rel: &str, line: u32, character: u32) -> Result<Value, String> {
     warm_open!(root, rel, abs, guard);
-    let result = guard.request(
-        "textDocument/hover",
-        json!({
-            "textDocument": {"uri": path_to_uri(&abs)},
-            "position": {"line": line, "character": character},
-        }),
-    )?;
+    let params = json!({
+        "textDocument": {"uri": path_to_uri(&abs)},
+        "position": {"line": line, "character": character},
+    });
+    let mut result = guard.request("textDocument/hover", params.clone())?;
+    // Same rule as `references`: a heavy server answers an EMPTY hover while the
+    // crate graph is still loading, so "not indexed yet" must not be reported as
+    // "No hover information here".
+    let blank = |v: &Value| {
+        v.get("contents")
+            .map(hover_markdown)
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    };
+    if blank(&result) && is_heavy_language(&guard.language) {
+        let deadline = Instant::now() + HEAVY_INDEX_WAIT;
+        while Instant::now() < deadline {
+            guard.drain_pending();
+            std::thread::sleep(Duration::from_millis(400));
+            result = guard.request("textDocument/hover", params.clone())?;
+            if !blank(&result) {
+                break;
+            }
+        }
+    }
     let text = result.get("contents").map(hover_markdown).unwrap_or_default();
     Ok(json!({"text": text, "range": result.get("range")}))
 }
@@ -309,6 +355,9 @@ fn locations(result: Value) -> Vec<Value> {
         v @ Value::Object(_) => vec![v],
         _ => Vec::new(),
     };
+    // A server can report the SAME location through several impls/traits; the
+    // dock must list it once, not once per route.
+    let mut seen = std::collections::HashSet::new();
     raw.iter()
         .filter_map(|loc| {
             let uri = loc
@@ -318,11 +367,13 @@ fn locations(result: Value) -> Vec<Value> {
             let range = loc
                 .get("targetSelectionRange")
                 .or_else(|| loc.get("range"))?;
-            Some(json!({
-                "path": uri_to_path(uri).to_string_lossy(),
-                "line": range.pointer("/start/line")?.as_u64()?,
-                "character": range.pointer("/start/character")?.as_u64()?,
-            }))
+            let path = uri_to_path(uri).to_string_lossy().into_owned();
+            let line = range.pointer("/start/line")?.as_u64()?;
+            let character = range.pointer("/start/character")?.as_u64()?;
+            if !seen.insert((path.clone(), line, character)) {
+                return None;
+            }
+            Some(json!({"path": path, "line": line, "character": character}))
         })
         .take(MAX_LOCATIONS)
         .collect()
@@ -351,7 +402,22 @@ pub fn editor_locations(
     if kind == "references" {
         params["context"] = json!({"includeDeclaration": false});
     }
-    let result = guard.request(method, params)?;
+    // rust-analyzer answers `references` with an EMPTY list while the crate graph
+    // is still loading, so on a heavy server an empty first answer means "not
+    // indexed yet", not "no references". Poll for a bounded window and keep the
+    // first non-empty answer instead of showing the user an empty dock.
+    let mut result = guard.request(method, params.clone())?;
+    if locations(result.clone()).is_empty() && is_heavy_language(&guard.language) {
+        let deadline = Instant::now() + HEAVY_INDEX_WAIT;
+        while Instant::now() < deadline {
+            guard.drain_pending();
+            std::thread::sleep(Duration::from_millis(400));
+            result = guard.request(method, params.clone())?;
+            if !locations(result.clone()).is_empty() {
+                break;
+            }
+        }
+    }
     Ok(Value::Array(locations(result)))
 }
 

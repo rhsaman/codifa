@@ -363,6 +363,85 @@ fn trace_page(
     (page, counts)
 }
 
+/// One page of a log plus the stamp it was computed from.
+struct CachedPage {
+    stamp: (u64, u64),
+    page: Vec<Value>,
+    counts: TraceCounts,
+}
+
+/// Last computed page per (file, limit, before, kind, sub).
+static PAGE_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, CachedPage>>> =
+    std::sync::Mutex::new(None);
+
+/// How many computed pages stay cached. Each is at most one page of entries, so
+/// the whole cache stays far below the log it saves from being re-read.
+const PAGE_CACHE_MAX: usize = 8;
+
+/// Stat stamp that changes on any append, trim or rewrite of a log.
+fn file_stamp(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos() as u64;
+    Some((mtime, meta.len()))
+}
+
+/// One page of the log at `path`, served from cache while the file is unchanged.
+///
+/// The panel polls, and every poll used to read and re-parse the WHOLE log (up to
+/// `TRACE_MAX_BYTES`) only to answer "nothing new". The stat stamp is the
+/// invalidation: an append or a trim moves it, so a stale page can never be
+/// served.
+fn cached_page(
+    path: &Path,
+    limit: usize,
+    before: usize,
+    kind: &str,
+    sub: bool,
+) -> (Vec<Value>, TraceCounts) {
+    let stamp = file_stamp(path);
+    let key = format!("{}|{limit}|{before}|{kind}|{sub}", path.display());
+    if let Some(stamp) = stamp {
+        if let Ok(guard) = PAGE_CACHE.lock() {
+            if let Some(hit) = guard.as_ref().and_then(|m| m.get(&key)) {
+                if hit.stamp == stamp {
+                    return (hit.page.clone(), hit.counts);
+                }
+            }
+        }
+    }
+    let mut page: Vec<Value> = Vec::new();
+    let mut counts: TraceCounts = [0; 6];
+    if let Ok(content) = std::fs::read_to_string(path) {
+        // Keep empty lines out so `before` counts real entries.
+        let lines: Vec<&str> = content.lines().filter(|l| !l.trim().is_empty()).collect();
+        let (p, c) = trace_page(&lines, limit, before, kind, sub);
+        page = p;
+        counts = c;
+    }
+    if let Some(stamp) = stamp {
+        if let Ok(mut guard) = PAGE_CACHE.lock() {
+            let map = guard.get_or_insert_with(Default::default);
+            if map.len() >= PAGE_CACHE_MAX {
+                map.clear();
+            }
+            map.insert(
+                key,
+                CachedPage {
+                    stamp,
+                    page: page.clone(),
+                    counts,
+                },
+            );
+        }
+    }
+    (page, counts)
+}
+
 /// Number of entries the given filter can return, from whole-log counts.
 fn matching_total(counts: &TraceCounts, kind: &str, include_sub: bool) -> usize {
     match kind {
@@ -398,20 +477,11 @@ pub async fn traces_list(
     // so the trace stopped being live. Run it on the blocking pool.
     let (before, kind, sub) = (q.before, q.kind.clone(), q.sub);
     let (page, counts) = tokio::task::spawn_blocking(move || {
-        let mut counts: TraceCounts = [0; 6];
-        let mut page: Vec<Value> = Vec::new();
         if let Some(dir) = traces_dir() {
             let path = dir.join(format!("{}.jsonl", sanitize(&chat_id)));
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                // Keep empty lines out so `before` counts real entries.
-                let lines: Vec<&str> =
-                    content.lines().filter(|l| !l.trim().is_empty()).collect();
-                let (p, c) = trace_page(&lines, limit, before, &kind, sub);
-                page = p;
-                counts = c;
-            }
+            return cached_page(&path, limit, before, &kind, sub);
         }
-        (page, counts)
+        (Vec::new(), [0; 6])
     })
     .await
     .unwrap_or_else(|_| (Vec::new(), [0; 6]));
@@ -442,6 +512,12 @@ pub async fn traces_clear(
             removed = content.lines().filter(|l| !l.trim().is_empty()).count() as u64;
         }
         let _ = std::fs::remove_file(&path);
+    }
+    // A cleared log must not be served from the page cache on the next poll.
+    if let Ok(mut guard) = PAGE_CACHE.lock() {
+        if let Some(map) = guard.as_mut() {
+            map.clear();
+        }
     }
     axum::Json(json!({ "ok": true, "removed": removed })).into_response()
 }

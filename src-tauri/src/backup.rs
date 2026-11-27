@@ -8,6 +8,10 @@
 //! The zip layout IS the data root (paths relative to it, plus a
 //! `backup.json` manifest), so unzipping into a fresh data root restores.
 //!
+//! Providers (and their `enc:v1:` API keys) are PER-USER and live in each
+//! desk's blob inside `codifa.db`, which is packed here — so a restore brings
+//! every desk back with its own list, never one shared/merged list.
+//!
 //! Default destination is the data root itself (`~/.codifa` unless moved);
 //! `Settings → Storage` lets the user pick another folder. Because the default
 //! means the archive lands INSIDE the folder it is packing, every
@@ -303,6 +307,23 @@ fn run_restore(app: &AppHandle, path: &str) -> Result<RestoreResult, String> {
     })
 }
 
+/// The most recent `backup:progress` payload.
+///
+/// A browser has no Tauri event bus, so web mode cannot receive the `emit`
+/// above. The numbers are mirrored here instead and the page polls them; the
+/// progress bar used to sit at 0% for the whole run.
+static LAST_PROGRESS: std::sync::Mutex<Option<serde_json::Value>> =
+    std::sync::Mutex::new(None);
+
+/// The last progress tick, or a zeroed one before a run starts.
+pub fn last_progress() -> serde_json::Value {
+    LAST_PROGRESS
+        .lock()
+        .ok()
+        .and_then(|v| v.clone())
+        .unwrap_or_else(|| serde_json::json!({ "label": "", "pct": 0, "files": 0, "total": 0 }))
+}
+
 /// Build the archive. Runs on a blocking thread: hundreds of megabytes of
 /// chats/uploads must never sit inside an async task that shares the UI's
 /// runtime. Progress goes out as `backup:progress` events, throttled to
@@ -333,10 +354,11 @@ fn run_backup(app: &AppHandle, dest_dir: &str) -> Result<BackupResult, String> {
             return;
         }
         last_emit = now;
-        let _ = app.emit(
-            "backup:progress",
-            serde_json::json!({ "label": label, "pct": pct, "files": done, "total": total }),
-        );
+        let payload = serde_json::json!({ "label": label, "pct": pct, "files": done, "total": total });
+        if let Ok(mut slot) = LAST_PROGRESS.lock() {
+            *slot = Some(payload.clone());
+        }
+        let _ = app.emit("backup:progress", payload);
     };
     build_backup(&src, &dest, crate::secrets::read_install_key(app).as_deref(), cancel, on_progress).map(|mut res| {
         res.elapsed_ms = started.elapsed().as_millis() as u64;

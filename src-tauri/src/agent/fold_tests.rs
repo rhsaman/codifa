@@ -75,6 +75,20 @@ fn fold_existing_tests_keep_their_boundary_after_shared_prepass_change() {
 }
 
 #[test]
+fn a_compact_that_freed_almost_nothing_does_not_pay_off() {
+    // Traced `mwq8tsce-v3q7ogpc`: three forced passes freed 15 tokens in total
+    // and billed three summarizer calls, so the turn must stop re-arming.
+    let floor = compact_reclaim_floor(326_576);
+    assert!(!compact_paid_off(327_272, 326_856, floor));
+    assert!(!compact_paid_off(327_272, 327_272, floor));
+    // A pass that clears the floor did pay for itself.
+    assert!(compact_paid_off(327_272, 200_000, floor));
+    // The boundary is the SAME floor the pre-flight gate applies.
+    assert!(compact_paid_off(100_000, 100_000 - floor, floor));
+    assert!(!compact_paid_off(100_000, 100_000 - floor + 1, floor));
+}
+
+#[test]
 fn compact_reclaim_counts_the_head_and_folded_tail_minus_the_summary() {
     let head = vec![json!({"role": "user", "content": "x".repeat(80_000)})];
     let from_tail = vec![json!({"role": "tool", "content": "y".repeat(40_000)})];

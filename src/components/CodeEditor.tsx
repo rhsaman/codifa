@@ -19,7 +19,7 @@
  * what the user is typing.
  */
 import { useEffect, useRef } from "react";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, Prec, type Extension } from "@codemirror/state";
 import {
   EditorView,
   drawSelection,
@@ -41,7 +41,7 @@ import { languages } from "@codemirror/language-data";
 import { highlightSelectionMatches, openSearchPanel, searchKeymap } from "@codemirror/search";
 import { closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { tags as t } from "@lezer/highlight";
-import { Vim, vim } from "@replit/codemirror-vim";
+import { Vim, getCM, vim } from "@replit/codemirror-vim";
 import { nextDiagnostic, previousDiagnostic } from "@codemirror/lint";
 import { LspSession, type LspBinding } from "../lib/editorLsp";
 
@@ -49,8 +49,9 @@ import { LspSession, type LspBinding } from "../lib/editorLsp";
 export interface CodeEditorHandle {
   /** Current text with the file's own line endings (CRLF files stay CRLF). */
   getText(): string;
-  /** Declare the current buffer as what is on disk (after a successful save). */
-  markSaved(): void;
+  /** Declare what is on disk after a successful save: `written` is the exact text
+   *  that was written (keystrokes typed during the write stay dirty). */
+  markSaved(written?: string): void;
   /** Replace the whole buffer with `next` (formatter output) by editing only the
    *  changed middle, so the cursor, folds and undo history survive. */
   replaceAll(next: string): void;
@@ -60,6 +61,9 @@ export interface CodeEditorHandle {
   goToLine(line: number): void;
   /** Cursor position, 0-based. */
   getCursor(): { line: number; character: number };
+  /** The selected text and its 1-based line range (for comments to the agent);
+   *  null when nothing is selected. `rect` is the selection's screen box. */
+  getSelection(): { text: string; fromLine: number; toLine: number; rect: DOMRect | null } | null;
   /** Open the editor's find panel (Ctrl+F). */
   openSearch(): void;
   focus(): void;
@@ -84,6 +88,12 @@ export interface CodeEditorProps {
   onSave?: () => boolean | void | Promise<boolean | void>;
   /** Vim `:q` / `:q!` / `:wq` — leave the editor. `force` is `:q!`. */
   onExit?: (force: boolean) => void;
+  /** Keep editor focus available to an adjacent keyboard-driven dock. */
+  focusEditorOnMount?: boolean;
+  /** A side panel owns the keyboard right now: vim must not consume keystrokes,
+   *  because in normal mode a letter is a COMMAND (`x` deletes, `i` inserts),
+   *  which reads to the user as "typing into the file". */
+  keysLocked?: boolean;
   /** Receives the handle once the editor exists (null when it is destroyed). */
   onReady?: (handle: CodeEditorHandle | null) => void;
   /** What counts as "saved" when it differs from `value` (a restored draft is
@@ -93,8 +103,12 @@ export interface CodeEditorProps {
   lsp?: LspBinding | null;
   /** Vim `:fmt` / `<Space>f`: format the buffer now. */
   onFormat?: () => void;
-  /** Vim `Ctrl-t`: return to where the last jump started. */
-  onBack?: () => void;
+  /** Vim `Ctrl-t` / `Ctrl-o`: return to where the last jump started.
+   *  Return true when the app handled it, false to fall back to vim's own
+   *  jump list (gg/G/search). */
+  onBack?: () => boolean | void;
+  /** Vim `Ctrl-i`: re-do the jump that `Ctrl-o` went back from. */
+  onForward?: () => boolean | void;
 }
 
 /** Above this many characters the grammar is skipped: highlighting a huge file
@@ -298,11 +312,27 @@ const appTheme = EditorView.theme({
     color: "var(--text)",
     backgroundColor: "transparent",
     fontSize: "var(--viewer-font-size)",
+    // The app shell is RTL. CodeMirror takes its scroll origin and the side it
+    // pins the sticky gutter to from the element's OWN direction, so an RTL
+    // ancestor moved that origin to the right: `scrollLeft` 0 then showed the
+    // END of every line and the gutter sat outside the pane. Pin it here.
+    direction: "ltr",
+    unicodeBidi: "isolate",
   },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.55", overflow: "auto" },
-  ".cm-content": { caretColor: "var(--accent)", padding: "8px 0 16px" },
-  ".cm-gutters": { backgroundColor: "transparent", color: "var(--text-dim)", border: "none" },
+  ".cm-scroller": {
+    fontFamily: "var(--font-mono)",
+    lineHeight: "1.55",
+    overflow: "auto",
+    direction: "ltr",
+  },
+  ".cm-content": { caretColor: "var(--accent)", padding: "8px 0 16px", direction: "ltr" },
+  ".cm-gutters": {
+    backgroundColor: "transparent",
+    color: "var(--text-dim)",
+    border: "none",
+    direction: "ltr",
+  },
   ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 14px" },
   ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--text) 5%, transparent)" },
   ".cm-activeLineGutter": { backgroundColor: "transparent", color: "var(--text)" },
@@ -324,6 +354,27 @@ const appTheme = EditorView.theme({
     backgroundColor: "color-mix(in srgb, var(--accent) 25%, transparent)",
     outline: "none",
   },
+  // Tooltips (hover, diagnostics, completion): CodeMirror's own light/dark
+  // base theme would otherwise win over the app's colours.
+  ".cm-tooltip": {
+    backgroundColor: "var(--bg-panel) !important",
+    color: "var(--text) !important",
+    border: "1px solid var(--hairline) !important",
+    borderRadius: "6px",
+    boxShadow: "0 6px 22px rgba(0, 0, 0, 0.35)",
+  },
+  ".cm-tooltip .cm-tooltip-arrow:before, .cm-tooltip .cm-tooltip-arrow:after": {
+    borderTopColor: "transparent !important",
+    borderBottomColor: "transparent !important",
+  },
+  ".cm-tooltip-autocomplete > ul > li": { color: "var(--text)" },
+  ".cm-tooltip-autocomplete > ul > li[aria-selected]": {
+    backgroundColor: "color-mix(in srgb, var(--accent) 28%, transparent) !important",
+    color: "var(--text) !important",
+  },
+  ".cm-completionDetail": { color: "var(--text-dim)" },
+  ".cm-lsp-hover pre, .cm-lsp-hover .cm-lsp-text": { color: "var(--text)" },
+  ".cm-lsp-hover .cm-lsp-text": { color: "var(--text-dim)" },
   ".cm-panels": {
     backgroundColor: "var(--bg-panel)",
     color: "var(--text)",
@@ -347,31 +398,68 @@ const live: {
   exit: ((force: boolean) => void) | null;
   lsp: LspSession | null;
   format: (() => void) | null;
-  back: (() => void) | null;
+  back: (() => boolean | void) | null;
+  forward: (() => boolean | void) | null;
   notice: ((message: string) => void) | null;
-} = { save: null, exit: null, lsp: null, format: null, back: null, notice: null };
+} = { save: null, exit: null, lsp: null, format: null, back: null, forward: null, notice: null };
 let vimDefined = false;
 function defineVimCommands(): void {
   if (vimDefined) return;
   vimDefined = true;
-  Vim.defineEx("write", "w", () => live.save?.());
+  // Ex commands started from normal mode don't go through the prompt's
+  // clearInputState(), so their keystrokes would be replayed into the next
+  // editor that gets focus. Reset the vim input state before leaving.
+  const clearVimState = (cm: unknown) => {
+    try {
+      const cm5 = cm as Parameters<typeof Vim.maybeInitVimState_>[0];
+      const state = Vim.maybeInitVimState_(cm5);
+      state.inputState.keyBuffer.length = 0;
+      state.status = "";
+    } catch {
+      /* bookkeeping must never keep the editor open */
+    }
+    // The `:` prompt (inside the editor's own panel) owns the keyboard while it
+    // is open, so a leave keystroke that is not a real key event — a repeat, an
+    // IME commit — could still be typed into it. Drop that focus with the state.
+    const view = (cm as { cm6?: EditorView }).cm6;
+    const focused = document.activeElement as HTMLElement | null;
+    if (view && focused && view.dom.contains(focused)) focused.blur();
+  };
+  // A bad registration (e.g. a full command name as the PREFIX, which the
+  // plugin rejects with "not a prefix of") must never take the whole editor
+  // down on open: `:fmt` was exactly that — `defineEx("format", "fmt")` threw
+  // during mount. Keep every ex command behind this guard.
+  const defineEx = (name: string, prefix: string, run: Parameters<typeof Vim.defineEx>[2]) => {
+    try {
+      Vim.defineEx(name, prefix, run);
+    } catch (e) {
+      console.warn(`[editor] vim ex command :${name} not registered`, e);
+    }
+  };
+  defineEx("write", "w", () => live.save?.());
   // Leave only once the write really happened: a failed or blocked save must
   // never close the editor on unsaved work.
-  const writeAndQuit = () => {
+  const writeAndQuit = (cm: unknown) => {
+    clearVimState(cm);
     void Promise.resolve(live.save?.()).then((ok) => {
-      if (ok !== false) live.exit?.(true);
+      if (ok !== false) live.exit?.(false);
     });
   };
-  Vim.defineEx("wq", "wq", writeAndQuit);
-  Vim.defineEx("xit", "x", writeAndQuit);
-  Vim.defineEx("quit", "q", (_cm, params) => live.exit?.(Boolean(params?.argString?.includes("!"))));
-  Vim.defineEx("format", "fmt", () => live.format?.());
+  defineEx("wq", "wq", writeAndQuit);
+  defineEx("xit", "x", writeAndQuit);
+  defineEx("quit", "q", (cm, params) => {
+    clearVimState(cm);
+    live.exit?.(Boolean(params?.argString?.includes("!")));
+  });
+  defineEx("fmt", "fmt", () => live.format?.());
 
   // Language-server motions, the nvim way: gd / gr / gy / gI / K and ]d [d.
   const viewOf = (cm: unknown) => (cm as { cm6: EditorView }).cm6;
   const withLsp = (run: (s: LspSession) => void) => () => {
     if (live.lsp) run(live.lsp);
-    else live.notice?.("No language server for this file");
+    // No session at all: the editor was mounted without a workspace root, so no
+    // server could ever serve this file.
+    else live.notice?.("This file is outside the workspace, so no language server serves it");
   };
   Vim.defineAction("lspDefinition", withLsp((s) => void s.locate("definition")));
   Vim.defineAction("lspReferences", withLsp((s) => void s.locate("references")));
@@ -380,7 +468,24 @@ function defineVimCommands(): void {
   Vim.defineAction("lspHover", withLsp((s) => void s.showHover()));
   Vim.defineAction("lspNextDiagnostic", (cm) => void nextDiagnostic(viewOf(cm)));
   Vim.defineAction("lspPrevDiagnostic", (cm) => void previousDiagnostic(viewOf(cm)));
-  Vim.defineAction("lspJumpBack", () => live.back?.());
+  /** App jumps (gd/gr/references, chat chips) live in the viewer so they can
+   *  cross files; vim's OWN jump list (gg/G/search) is the fallback when the
+   *  app stack is empty. Ctrl+O/Ctrl+I therefore work in both worlds. */
+  const vimJump = (cm: unknown, forward: boolean) => {
+    const handled = forward ? live.forward?.() : live.back?.();
+    if (handled) return;
+    try {
+      type VimCm = Parameters<ReturnType<typeof Vim.getVimGlobalState_>["jumpList"]["move"]>[0];
+      const vimCm = cm as VimCm;
+      const mark = Vim.getVimGlobalState_().jumpList.move(vimCm, forward ? 1 : -1);
+      const pos = mark?.find();
+      if (pos) vimCm.setCursor(pos);
+    } catch {
+      /* the jumplist is best-effort: never take the editor down with it */
+    }
+  };
+  Vim.defineAction("lspJumpBack", (cm) => vimJump(cm, false));
+  Vim.defineAction("lspJumpForward", (cm) => vimJump(cm, true));
   Vim.defineAction("lspFormat", () => live.format?.());
   const normal = { context: "normal" };
   Vim.mapCommand("gd", "action", "lspDefinition", {}, normal);
@@ -390,12 +495,68 @@ function defineVimCommands(): void {
   Vim.mapCommand("K", "action", "lspHover", {}, normal);
   Vim.mapCommand("]d", "action", "lspNextDiagnostic", {}, normal);
   Vim.mapCommand("[d", "action", "lspPrevDiagnostic", {}, normal);
+  Vim.mapCommand("<C-o>", "action", "lspJumpBack", {}, normal);
+  Vim.mapCommand("<C-i>", "action", "lspJumpForward", {}, normal);
   Vim.mapCommand("<C-t>", "action", "lspJumpBack", {}, normal);
   Vim.mapCommand("<Space>f", "action", "lspFormat", {}, normal);
+
+  // Vim's `*` jumps to the next match. Here it only arms the pattern and paints
+  // every match, leaving the cursor alone; `n` / `N` do the moving. The pattern
+  // must land in vim's global search state, because that is what `n` reads.
+  Vim.defineAction("searchWordHighlight", (cm) => {
+    const view = viewOf(cm);
+    const word = view.state.wordAt(view.state.selection.main.head);
+    if (!word) return;
+    const text = view.state.sliceDoc(word.from, word.to);
+    if (!text) return;
+    const query = new RegExp(`\\b${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
+    (Vim.getVimGlobalState_() as { query?: RegExp }).query = query;
+    (cm as { addOverlay?: (o: { query: RegExp }) => unknown }).addOverlay?.({ query });
+  });
+  Vim.mapCommand("*", "action", "searchWordHighlight", {}, normal);
+}
+
+/** The extension that takes the keyboard away from vim while a side panel owns
+ *  it. Text input is refused at the DOM level AND every non-chord key is marked
+ *  handled, so no normal-mode command runs either. */
+function keyboardLock(locked: boolean): Extension {
+  if (!locked) return [];
+  return [
+    EditorView.domEventHandlers({
+      keydown: (event) => {
+        // Chords (Ctrl+H/J/K/L, the browser's own) still travel: the dock uses
+        // them, and swallowing Ctrl+R would strand the user.
+        if (event.ctrlKey || event.metaKey || event.altKey) return false;
+        event.preventDefault();
+        return true;
+      },
+    }),
+  ];
 }
 
 /** The text's line break, so saving never rewrites a file's line endings:
  *  pure CRLF stays CRLF; anything else is kept character-for-character. */
+/** Vim's insert/replace flag, or null when the adapter cannot report it.
+ *  Only a CONFIRMED `false` (normal mode) may refuse text input — an
+ *  unreadable mode must fail open, or typing in insert mode would die. */
+function insertModeOf(view: EditorView): boolean | null {
+  const vim = (view as unknown as { cm?: { state?: { vim?: { insertMode?: boolean } } } }).cm?.state?.vim;
+  return typeof vim?.insertMode === "boolean" ? vim.insertMode : null;
+}
+
+/** Drop the `*` / `/` highlight while keeping the pattern, exactly as the vim
+ *  plugin does on its own Esc. The search state hangs off `cm.state.vim` and is
+ *  created lazily, so it may be absent here — the adapter's `removeOverlay`
+ *  ignores its argument and repaints with nothing, which is what clears the
+ *  `.cm-searchMatch` decorations. */
+function clearSearchPaint(cm: NonNullable<ReturnType<typeof getCM>>) {
+  const search = (cm as unknown as {
+    state?: { vim?: { searchState_?: { getOverlay(): unknown; setOverlay(o: null): void } } };
+  }).state?.vim?.searchState_;
+  cm.removeOverlay(search?.getOverlay() ?? null);
+  search?.setOverlay(null);
+}
+
 function lineBreakOf(text: string): string {
   return text.includes("\r\n") && !/[^\r]\n/.test(text) && !/^\n/.test(text) ? "\r\n" : "\n";
 }
@@ -408,16 +569,22 @@ export default function CodeEditor({
   onDirtyChange,
   onSave,
   onExit,
+  focusEditorOnMount = true,
+  keysLocked = false,
   onReady,
   baseline,
   lsp,
   onFormat,
   onBack,
+  onForward,
 }: CodeEditorProps) {
   const host = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const lockSlot = useRef(new Compartment()).current;
+  const wasLocked = useRef(false);
   // Callbacks change identity every render; the editor is created once.
-  const cb = useRef({ onDirtyChange, onSave, onExit, onReady, onFormat, onBack, lsp });
-  cb.current = { onDirtyChange, onSave, onExit, onReady, onFormat, onBack, lsp };
+  const cb = useRef({ onDirtyChange, onSave, onExit, onReady, onFormat, onBack, onForward, lsp, keysLocked });
+  cb.current = { onDirtyChange, onSave, onExit, onReady, onFormat, onBack, onForward, lsp, keysLocked };
 
   useEffect(() => {
     const parent = host.current;
@@ -472,12 +639,52 @@ export default function CodeEditor({
         syntaxHighlighting(appHighlight),
         langSlot.of([]),
         ...(session ? [session.extension] : []),
+        lockSlot.of(keyboardLock(cb.current.keysLocked)),
         EditorView.contentAttributes.of({
           spellcheck: "false",
           autocorrect: "off",
           autocapitalize: "off",
         }),
         appTheme,
+        // Normal mode must NEVER type: every text insertion reaches the DOM as a
+        // `beforeinput`, so refusing it whenever vim is not in insert mode makes
+        // "a stray key edited the file" impossible, whatever stole the focus.
+        ...(vimMode
+          ? [
+              // Normal mode must NEVER type: every text insertion reaches the DOM
+              // as a `beforeinput`, so refusing it whenever vim is not in insert
+              // mode makes "a stray key edited the file" impossible, whatever
+              // stole the focus.
+              //
+              // Ctrl+[ is Escape in nvim and codemirror-vim binds it to nothing,
+              // so insert mode survived the chord and the next keystroke was
+              // typed. `Prec.highest` keeps the vim plugin's own keydown handler
+              // — registered earlier at `vim()` — from swallowing it first.
+              Prec.highest(
+                EditorView.domEventHandlers({
+                  beforeinput: (event, view) => {
+                    if (insertModeOf(view) !== false) return false;
+                    event.preventDefault();
+                    return true;
+                  },
+                  // No insert-mode guard here: Ctrl+[ is what LEAVES insert
+                  // mode, so refusing it there made the chord do nothing.
+                  keydown: (event, view) => {
+                    // `shiftKey` excluded: Ctrl+Shift+[ is the tab-cycle chord on
+                    // Windows/Linux, and swallowing it here broke tab switching.
+                    if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
+                    // `code` as well: a non-US layout can report a different
+                    // `key` for the same physical chord.
+                    if (event.key !== "[" && event.code !== "BracketLeft") return false;
+                    event.preventDefault();
+                    const cm = getCM(view);
+                    if (cm) Vim.handleKey(cm, "<Esc>", "user");
+                    return true;
+                  },
+                }),
+              ),
+            ]
+          : []),
         // Persian/Arabic lines flow right-to-left inside an LTR editor.
         EditorView.perLineTextDirection.of(true),
         keymap.of([
@@ -507,21 +714,29 @@ export default function CodeEditor({
     });
 
     const view = new EditorView({ state, parent });
+    viewRef.current = view;
     if (anchor !== undefined) {
       view.dispatch({ effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
     }
-    view.focus();
+    if (focusEditorOnMount) {
+      view.focus();
+    }
+    const focusRaf = requestAnimationFrame(() => {
+      if (focusEditorOnMount && view.dom.isConnected && !view.hasFocus) view.focus();
+    });
 
     const mySave = () => cb.current.onSave?.();
     const myExit = (force: boolean) => cb.current.onExit?.(force);
     const myFormat = () => cb.current.onFormat?.();
     const myBack = () => cb.current.onBack?.();
+    const myForward = () => cb.current.onForward?.();
     const myNotice = (m: string) => cb.current.lsp?.onNotice?.(m);
     live.save = mySave;
     live.exit = myExit;
     live.lsp = session;
     live.format = myFormat;
     live.back = myBack;
+    live.forward = myForward;
     live.notice = myNotice;
 
     const clampPos = (line0: number, character: number) => {
@@ -538,11 +753,12 @@ export default function CodeEditor({
     };
     cb.current.onReady?.({
       getText: () => view.state.sliceDoc(0),
-      markSaved: () => {
-        savedDoc = view.state.doc;
-        if (dirty) {
-          dirty = false;
-          cb.current.onDirtyChange?.(false);
+      markSaved: (written) => {
+        savedDoc = written === undefined ? view.state.doc : view.state.toText(written);
+        const now = !view.state.doc.eq(savedDoc);
+        if (now !== dirty) {
+          dirty = now;
+          cb.current.onDirtyChange?.(now);
         }
       },
       replaceAll: (next) => {
@@ -572,6 +788,28 @@ export default function CodeEditor({
         const l = view.state.doc.lineAt(view.state.selection.main.head);
         return { line: l.number - 1, character: view.state.selection.main.head - l.from };
       },
+      getSelection: () => {
+        const r = view.state.selection.main;
+        if (r.empty) return null;
+        const doc = view.state.doc;
+        // A linewise selection ends at the start of the next line: that line
+        // is not part of it.
+        const end = doc.lineAt(r.to).from === r.to && r.to > r.from ? r.to - 1 : r.to;
+        const a = view.coordsAtPos(r.from);
+        const b = view.coordsAtPos(r.to);
+        let rect: DOMRect | null = null;
+        if (a && b) {
+          const left = Math.min(a.left, b.left);
+          const top = Math.min(a.top, b.top);
+          rect = new DOMRect(left, top, Math.max(a.right, b.right) - left, Math.max(a.bottom, b.bottom) - top);
+        }
+        return {
+          text: view.state.sliceDoc(r.from, r.to),
+          fromLine: doc.lineAt(r.from).number,
+          toLine: doc.lineAt(end).number,
+          rect,
+        };
+      },
       openSearch: () => {
         openSearchPanel(view);
         view.focus();
@@ -597,21 +835,82 @@ export default function CodeEditor({
 
     return () => {
       alive = false;
+      cancelAnimationFrame(focusRaf);
       if (live.save === mySave) live.save = null;
       if (live.exit === myExit) live.exit = null;
       if (live.lsp === session) live.lsp = null;
       if (live.format === myFormat) live.format = null;
       if (live.back === myBack) live.back = null;
+      if (live.forward === myForward) live.forward = null;
       if (live.notice === myNotice) live.notice = null;
       // didClose: the server stops tracking the document the moment the editor
       // lets go of it.
       session?.dispose();
       cb.current.onReady?.(null);
+      viewRef.current = null;
       view.destroy();
     };
     // Opened once per mount: the viewer re-mounts per file (keyed tab), and a
     // later refresh of the same file must never overwrite what is being typed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // A side panel owns the keyboard: every key is stopped BEFORE CodeMirror's
+  // keymap chain, because in normal mode a letter is a COMMAND (`x` deletes a
+  // character), which reads to the user as "typing into the file". The capture
+  // listener sits on the editor ROOT, so it runs before anything registered on
+  // the content element; the `editable(false)` lock above is the second line of
+  // defence (clipboard, IME, a synthetic insert).
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({ effects: lockSlot.reconfigure(keyboardLock(keysLocked)) });
+    if (!keysLocked) {
+      // Ctrl+H (or closing the dock) hands the keyboard back: the lock is off,
+      // but focus is still on the dock's <aside>, so the next key would go
+      // nowhere. Only an actual lock -> unlock transition may grab focus, or a
+      // tab opened behind an open dock would steal it on mount.
+      if (wasLocked.current) view.focus();
+      wasLocked.current = false;
+      return;
+    }
+    wasLocked.current = true;
+    const dom = view.dom;
+    const swallow = (e: KeyboardEvent) => {
+      // Chords the dock itself uses (Ctrl+H/J/K/L) and browser shortcuts travel.
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+    };
+    dom.addEventListener("keydown", swallow, true);
+    return () => dom.removeEventListener("keydown", swallow, true);
+  }, [keysLocked, lockSlot]);
+
+  // Ctrl+[ is nvim's Esc, and it has to survive every handler chain the event
+  // may travel through. CodeMirror binds its own keydown listener on the
+  // content element, so a CAPTURE listener on the document reaches the chord
+  // first and cannot be pre-empted by anything registered deeper. The binding
+  // in `build` stays the primary one; this only fires while the caret is inside
+  // THIS editor, and Shift is excluded so Ctrl+Shift+[ keeps cycling tabs.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.key !== "[" && e.code !== "BracketLeft") return;
+      const view = viewRef.current;
+      if (!view || !view.dom.contains(e.target as Node)) return;
+      const cm = getCM(view);
+      if (!cm) return;
+      e.preventDefault();
+      e.stopPropagation();
+      Vim.handleKey(cm, "<Esc>", "user");
+      // The static `Vim.handleKey` skips the DOM path that drops the search
+      // highlight, so a `*` would stay painted. Mirror that block, but never in
+      // insert mode: there Esc only leaves insert mode.
+      if (insertModeOf(view) !== true) clearSearchPaint(cm);
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
   }, []);
 
   return <div ref={host} className="fv-cm-host" dir="ltr" />;

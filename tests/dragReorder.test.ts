@@ -3,7 +3,8 @@
 // Settings lists (Tools fallbacks, Web Provider engines, Media Provider
 // ladders) and the provider API keys. The hook's drag events are browser-
 // bound; what can break silently is the index/shift math, so that is pinned.
-const { moveAt } = await import('../src/lib/useDragReorder')
+export {}
+const { dropInsertAt, moveAt, resolveDropInsertAt } = await import('../src/lib/useDragReorder')
 const { slotShifts } = await import('../src/lib/tabBar')
 const { previewOrder } = await import('../src/lib/tabOrder')
 
@@ -18,6 +19,30 @@ function check(name: string, cond: boolean, extra?: unknown) {
 }
 
 const abcd = ['A', 'B', 'C', 'D']
+
+// A drop can arrive with no preceding dragover (a fast drag), so the insertion
+// point is recomputed from the cursor over the captured row boxes.
+{
+  const slots = {
+    ids: ['0', '1', '2'],
+    axis: 'y' as const,
+    sign: 1 as const,
+    start: new Map([['0', 0], ['1', 38], ['2', 76]]),
+    end: new Map([['0', 30], ['1', 68], ['2', 106]]),
+    scroller: null,
+    scroll0: 0,
+  }
+  check('drop computes insertion from final cursor position', dropInsertAt(90, slots) === 2)
+  check('drop below the last row lands at the end', dropInsertAt(200, slots) === 3)
+  check('drop with no captured slots is refused', dropInsertAt(90, null) === null)
+  check('dropping on adjacent lower row resolves a near-center no-op as a swap', resolveDropInsertAt(1, 2, 2) === 3)
+  check('dropping on adjacent upper row resolves a near-center no-op as a swap', resolveDropInsertAt(2, 2, 1) === 1)
+  check('non-adjacent drop insertion is unchanged', resolveDropInsertAt(0, 2, 2) === 2)
+  // The adjacents must produce a REAL move: the raw hit-test lands on the gap
+  // the row already fills, and releasing there was the reported snap-back.
+  check('adjacent swap down is not a no-op', moveAt(abcd, 1, resolveDropInsertAt(1, 2, 2)).join('') === 'ACBD')
+  check('adjacent swap up is not a no-op', moveAt(abcd, 2, resolveDropInsertAt(2, 2, 1)).join('') === 'ACBD')
+}
 
 // Dragging "above" a row lands the item at that row's index.
 check(

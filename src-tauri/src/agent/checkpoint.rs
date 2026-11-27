@@ -88,6 +88,10 @@ pub(crate) fn snapshot_scope(mode: &str, chat_id: &str, turn_key: &str) -> Optio
 /// `pre` is the round's list BEFORE elision, `elided` what it actually sent
 /// (same messages, smaller bodies). The retry resuming `pre` re-folds for its
 /// own cost, which is exactly what a fresh attempt of the same round does.
+///
+/// That holds for ELISION only. A mid-turn COMPACT is a different thing: it was
+/// paid for, its summary went to the renderer, and the turn continues on the
+/// rebuilt list — so the baseline moves with it (see `rebase_after_compact`).
 pub(crate) fn snapshot_for_retry(pre: &[Value], elided: &[Value]) -> Vec<Value> {
     // Elision rewrites bodies in place, never adds or drops messages: a length
     // change would mean the two lists are not the same round.
@@ -97,6 +101,37 @@ pub(crate) fn snapshot_for_retry(pre: &[Value], elided: &[Value]) -> Vec<Value> 
         "a round's pre-elision and sent lists must describe the same messages"
     );
     pre.to_vec()
+}
+
+/// Move a round's retry baseline onto the wire a mid-turn COMPACT committed.
+///
+/// Elision is a per-attempt saving and must be undone for a retry; compaction is
+/// the opposite — a paid rewrite the user already sees (the summary was emitted
+/// to the renderer as a chat message) and the list the turn continues from. A
+/// snapshot left on the PRE-compact list therefore cannot resume the turn: the
+/// retry rebuilds the same fold input and buys the summarizer call a second
+/// time. Traced `mwq8tsce-v3q7ogpc`: ONE fold re-ran three times, each run
+/// reporting the identical 59_323 removed chars (44K summarizer tokens wasted
+/// across the corpus).
+///
+/// `kept_tail` is how many messages the rebuilt wire kept verbatim. Their BODIES
+/// come from `pre` — the list as it stood before this round's elision — so a
+/// retry still sees results the failed attempt never read. Index 0 (the system
+/// prompt) is preserved untouched: rewriting it would drop the cached prefix.
+/// Returns false when the lists cannot line up (a caller-side invariant this
+/// must never assume), so the caller can fall back to the rebuilt wire itself.
+pub(crate) fn rebase_after_compact(pre: &mut Vec<Value>, summary: &Value, kept_tail: usize) -> bool {
+    if kept_tail == 0 || pre.len() < kept_tail + 1 {
+        return false;
+    }
+    let start = pre.len() - kept_tail;
+    let head = std::mem::replace(&mut pre[0], Value::Null);
+    let rest: Vec<Value> = pre.drain(start..).collect();
+    pre.clear();
+    pre.push(head);
+    pre.push(summary.clone());
+    pre.extend(rest);
+    true
 }
 
 /// Folder under the data root holding one snapshot per chat.
@@ -117,6 +152,44 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Why a turn did or did not resume its own wire list.
+///
+/// The distinction is the whole point: `Missing` is what a fresh turn looks
+/// like and costs nothing, while `Expired` / `Unusable` mean a snapshot
+/// EXISTED and was thrown away — that turn can only be rebuilt from the flat
+/// `history` projection, which is a different and much smaller context. The
+/// backend used to read both as one silent `None`, so "my context shrank after
+/// a retry" had no explanation anywhere in the trace.
+pub(crate) enum LoadOutcome {
+    /// The snapshot belongs to this turn and its messages are usable.
+    Resumed(Vec<Value>),
+    /// No snapshot at all: a fresh turn, or one that never got to save.
+    Missing,
+    /// A snapshot existed but was older than `CHECKPOINT_TTL_SECS`.
+    Expired,
+    /// A snapshot existed but could not be trusted: bad JSON, another chat,
+    /// another turn's fingerprint, or no messages in it.
+    Unusable,
+}
+
+impl LoadOutcome {
+    /// One word for the `[turn-resume]` trace line.
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            LoadOutcome::Resumed(_) => "resumed",
+            LoadOutcome::Missing => "no snapshot",
+            LoadOutcome::Expired => "expired",
+            LoadOutcome::Unusable => "unusable",
+        }
+    }
+
+    /// True when a usable snapshot existed once and is gone now, so the retry
+    /// cannot continue this turn — it can only rebuild it from the transcript.
+    pub(crate) fn lost_continuation(&self) -> bool {
+        matches!(self, LoadOutcome::Expired | LoadOutcome::Unusable)
+    }
 }
 
 /// Snapshot of one chat's running turn, stored as `turn-checkpoint/<chat>.json`.
@@ -154,19 +227,31 @@ impl TurnCheckpoint {
 
     /// The snapshot's wire messages, when it belongs to this turn and is fresh.
     pub(crate) fn load(&self) -> Option<Vec<Value>> {
-        let raw = std::fs::read_to_string(&self.path).ok()?;
-        let doc: Value = serde_json::from_str(&raw).ok()?;
+        match self.load_outcome() {
+            LoadOutcome::Resumed(messages) => Some(messages),
+            _ => None,
+        }
+    }
+
+    /// Same lookup, but it says WHY a resume did not happen.
+    pub(crate) fn load_outcome(&self) -> LoadOutcome {
+        let Ok(raw) = std::fs::read_to_string(&self.path) else {
+            return LoadOutcome::Missing;
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+            return LoadOutcome::Unusable;
+        };
         if doc.get("chat_id").and_then(Value::as_str) != Some(self.chat_id.as_str()) {
-            return None;
+            return LoadOutcome::Unusable;
         }
         if doc.get("fingerprint").and_then(Value::as_str) != Some(self.fingerprint.as_str()) {
-            return None;
+            return LoadOutcome::Unusable;
         }
         let at = doc.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
         if at == 0 || now_secs().saturating_sub(at) > CHECKPOINT_TTL_SECS {
             // A snapshot nobody can resume is clutter: drop it on the way out.
             let _ = std::fs::remove_file(&self.path);
-            return None;
+            return LoadOutcome::Expired;
         }
         let messages: Vec<Value> = doc
             .get("messages")
@@ -174,32 +259,46 @@ impl TurnCheckpoint {
             .cloned()
             .unwrap_or_default();
         if messages.is_empty() {
-            None
+            LoadOutcome::Unusable
         } else {
-            Some(messages)
+            LoadOutcome::Resumed(messages)
         }
     }
 
     /// Replace the snapshot with `messages` (the full wire list, system first).
     pub(crate) fn save(&self, messages: &[Value]) {
-        if messages.is_empty() {
+        self.save_preferring(messages, messages);
+    }
+
+    /// Save `preferred`, or `fallback` when `preferred` alone exceeds the cap.
+    ///
+    /// The two lists describe the SAME messages: `preferred` keeps the bodies an
+    /// in-turn elision had already folded away and `fallback` is what was sent.
+    /// The cap exists so a turn carrying tens of megabytes of tool output does
+    /// not rewrite that much JSON on every round — NOT to forbid a resume.
+    /// Skipping the write instead left the PREVIOUS round's file on disk, and the
+    /// next attempt then resumed a context older and smaller than the wire that
+    /// failed, with nothing in the trace to explain where the messages went.
+    pub(crate) fn save_preferring(&self, preferred: &[Value], fallback: &[Value]) {
+        if preferred.is_empty() {
             return;
         }
-        let doc = json!({
-            "chat_id": self.chat_id,
-            "fingerprint": self.fingerprint,
-            "updated_at": now_secs(),
-            "messages": messages,
-        });
-        let Ok(body) = serde_json::to_string(&doc) else {
-            return;
-        };
+        let mut body = Self::encode(&self.chat_id, &self.fingerprint, preferred);
+        if body.len() > MAX_SNAPSHOT_BYTES && fallback.len() == preferred.len() {
+            body = Self::encode(&self.chat_id, &self.fingerprint, fallback);
+        }
         if body.len() > MAX_SNAPSHOT_BYTES {
             eprintln!(
                 "[checkpoint] chat={} snapshot {} bytes exceeds the cap; resume falls back to history",
                 self.chat_id,
                 body.len()
             );
+            // Drop whatever an EARLIER round wrote. Leaving it in place would
+            // resume a wire that stops at some older round: the retry would
+            // silently lose every message this turn added since, which is the
+            // same "context shrank on retry" bug wearing a different hat. A
+            // rebuild from history at least keeps the transcript the user sees.
+            let _ = std::fs::remove_file(&self.path);
             return;
         }
         let Some(dir) = self.path.parent() else {
@@ -226,6 +325,16 @@ impl TurnCheckpoint {
     /// because the next attempt of the same turn resumes from it.
     pub(crate) fn clear(&self) {
         let _ = std::fs::remove_file(&self.path);
+    }
+
+    fn encode(chat_id: &str, fingerprint: &str, messages: &[Value]) -> String {
+        json!({
+            "chat_id": chat_id,
+            "fingerprint": fingerprint,
+            "updated_at": now_secs(),
+            "messages": messages,
+        })
+        .to_string()
     }
 }
 

@@ -52,15 +52,71 @@ pub fn dispatch_bounded(
 /// name is refused instead of guessed — knowledge must never land on the
 /// wrong shop.
 fn owner_business(root: &std::path::Path, asked: &str) -> Result<String, String> {
+    resolve_business(root, asked, true)
+}
+
+/// The same lookup for a MANAGEMENT call (list / edit / forget): a mistyped name
+/// must fail instead of minting a phantom business the owner then sees in Settings.
+fn existing_business(root: &std::path::Path, asked: &str) -> Result<String, String> {
+    resolve_business(root, asked, false)
+}
+
+/// Whether a question is worth the owner's attention.
+///
+/// The traced incident: a customer typed «سلام» and the model answered «سؤال‌تان را
+/// به مدیر فروشگاه رساندم» — escalating a greeting. The customer's own words, verbatim
+/// from the transcript, are the only thing `ask_owner` has to judge, so a message made
+/// entirely of greetings/thanks/pleasantries is refused here and the model must reply
+/// itself instead of forwarding nothing.
+pub(crate) fn is_real_question(question: &str) -> bool {
+    let text = question.trim().to_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    const GREETINGS: [&str; 14] = [
+        "سلام", "درود", "وقت بخیر", "صبح بخیر", "عصر بخیر", "شب بخیر", "خوش آمدید",
+        "ممنون", "مرسی", "متشکرم", "سپاس", "ممنونم", "تشکر", "خداحافظ",
+    ];
+    const LATIN: [&str; 10] = [
+        "hi", "hello", "hey", "thanks", "thank you", "thx", "bye", "goodbye",
+        "good morning", "good evening",
+    ];
+    let mut rest = text.clone();
+    for g in GREETINGS.iter().chain(LATIN.iter()) {
+        rest = rest.replace(g, " ");
+    }
+    // Whatever is left after the pleasantries must carry some substance. A bare
+    // «?» or «؟» alone does not count — that is punctuation, not a subject.
+    rest.chars()
+        .filter(|c| c.is_alphanumeric())
+        .count()
+        >= 3
+}
+
+fn resolve_business(
+    root: &std::path::Path,
+    asked: &str,
+    create: bool,
+) -> Result<String, String> {
     let asked = asked.trim();
     let known = crate::memory_store::list_businesses(root)?;
     if !asked.is_empty() {
         if let Some((id, _)) = known.iter().find(|(id, name)| id == asked || name == asked) {
             return Ok(id.clone());
         }
-        // An unknown id is the owner naming a NEW business on purpose.
-        crate::memory_store::ensure_business(root, asked, asked)?;
-        return Ok(asked.to_string());
+        if create {
+            // An unknown id is the owner naming a NEW business on purpose.
+            crate::memory_store::ensure_business(root, asked, asked)?;
+            return Ok(asked.to_string());
+        }
+        return Err(format!(
+            "no business named {asked}; known: {}",
+            known
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     match known.len() {
         0 => Err("no business is configured yet — add its support bot first".into()),
@@ -122,6 +178,40 @@ pub fn dispatch_bounded_with(
     // value here forces a re-read round, a larger one is silently re-cut there.
     result_cap: usize,
 ) -> Result<String, String> {
+    dispatch_bounded_for_turn(
+        root,
+        name,
+        args,
+        permit,
+        data_root,
+        on_tail,
+        chat_id,
+        result_cap,
+        // Who typed the turn is a fact only the caller holds; the safe default
+        // is the customer, and an owner turn says so explicitly.
+        false,
+    )
+}
+
+/// [`dispatch_bounded_with`], told whether the BUSINESS OWNER is the one typing
+/// this turn.
+///
+/// `ask_owner` needs it. An app `soc-` thread can only be typed in by the owner,
+/// yet the tool saw a customer-facing thread and escalated the owner's own
+/// instruction («بگو ۶ تومنه») back to the owner — the customer got «نتونستم به
+/// مدیر دسترسی پیدا کنم» instead of the price. A bot turn never sets this: there
+/// the speaker IS the customer.
+pub fn dispatch_bounded_for_turn(
+    root: &str,
+    name: &str,
+    args: &Value,
+    permit: Option<&Value>,
+    data_root: Option<&str>,
+    on_tail: Option<&TailSink>,
+    chat_id: Option<&str>,
+    result_cap: usize,
+    owner_is_typing: bool,
+) -> Result<String, String> {
     // Per-customer memory scope: a customer-support chat (`soc-…`) keeps its
     // notes under the CUSTOMER's key instead of the workspace's, so every
     // customer's thread remembers its own history. Memory is the one tool a
@@ -155,6 +245,21 @@ pub fn dispatch_bounded_with(
         Some(d) if !d.trim().is_empty() => d,
         _ => root,
     };
+    // The store root and the DB root are NOT the same directory. Plugins and
+    // schedules live in `<data root>/desks/<desk>/`, but chats, memory and
+    // businesses live in `<data root>` — and an agent turn passes its
+    // `store_root()`. Resolving the app root here, once, keeps every DB arm
+    // below pointing at the database that actually holds the row; left as the
+    // store root, `ask_owner` answered "chat not found" for a chat that exists.
+    let data_root = data_root.map(|d| {
+        if d.trim().is_empty() {
+            return d.to_string();
+        }
+        crate::deskstore::app_root_of(std::path::Path::new(d))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| d.to_string())
+    });
+    let data_root = data_root.as_deref();
     match name {
         "read" => {
             let path = {
@@ -448,7 +553,32 @@ into one union — those lines are all above; do NOT re-read them]"
             ))
         }
         "find_symbol" => {
-            find_symbol_in(Path::new(root), &s("symbol"), &s("path"), &s("include"), permit)
+            // The model spells the symbol `name` or `query` far more often than
+            // `symbol`: traced across the corpus, 27 of 40 `find_symbol` ops
+            // carried one of those keys and NOT `symbol`, so every one was
+            // refused with `got ""` — a whole conversation re-sent to learn a
+            // spelling. Same alias class as `grep` above; `query` leaks in from
+            // `lsp_symbols` (which really takes it), `name` from the model's own
+            // vocabulary.
+            let mut symbol = s("symbol");
+            if symbol.trim().is_empty() {
+                for key in ["name", "query", "q", "term", "search"] {
+                    let candidate = s(key);
+                    if !candidate.trim().is_empty() {
+                        symbol = candidate;
+                        break;
+                    }
+                }
+            }
+            if symbol.trim().is_empty() {
+                return Err(
+                    "find_symbol needs a symbol: pass symbol=\"fn_name\" (this call had none — \
+                     `name`/`query` are also accepted). It takes ONE bare identifier; for a \
+                     pattern use `grep`."
+                        .into(),
+                );
+            }
+            find_symbol_in(Path::new(root), &symbol, &s("path"), &s("include"), permit)
         }
         "glob" => {
             let mut patterns = vec![s("pattern")];
@@ -1012,6 +1142,77 @@ customer's own thread instead."
             crate::memory_store::spawn_embedding_backfill(root.to_path_buf());
             Ok(format!("Saved business knowledge ({id})."))
         }
+        "list_knowledge" => {
+            // The owner's own thread only: a support turn would let a CUSTOMER
+            // enumerate the shop's prices and policies.
+            if chat_id.map(|id| id.starts_with("soc-")).unwrap_or(false) {
+                return Err("list_knowledge runs only in the owner's own chat".into());
+            }
+            let Some(dr) = data_root else {
+                return Err("business knowledge storage is unavailable in this context".into());
+            };
+            let root = std::path::Path::new(dr);
+            let business_id = existing_business(root, &s("business"))?;
+            let rows = crate::memory_store::list_knowledge(root, &business_id)?;
+            if rows.is_empty() {
+                return Ok(format!("The knowledge base of {business_id} is empty."));
+            }
+            Ok(serde_json::json!({"business": business_id, "rows": rows}).to_string())
+        }
+        "edit_knowledge" => {
+            if chat_id.map(|id| id.starts_with("soc-")).unwrap_or(false) {
+                return Err("edit_knowledge runs only in the owner's own chat".into());
+            }
+            let Some(dr) = data_root else {
+                return Err("business knowledge storage is unavailable in this context".into());
+            };
+            let row_id = s("id");
+            if row_id.trim().is_empty() {
+                return Err("edit_knowledge requires the row id from list_knowledge".into());
+            }
+            let content = s("content");
+            if content.trim().is_empty() {
+                return Err("edit_knowledge requires the replacement text".into());
+            }
+            if crate::memory_store::answer_has_customer_data(&content, "", "", "", None) {
+                return Err("not saved: this mentions a specific customer. Business knowledge \
+must be general (products, prices, policies, tone) — put customer details in that \
+customer's own thread instead."
+                    .into());
+            }
+            let root = std::path::Path::new(dr);
+            let business_id = existing_business(root, &s("business"))?;
+            if !crate::memory_store::edit_knowledge(root, &business_id, row_id.trim(), &content)? {
+                return Err(format!(
+                    "no knowledge row {} in {business_id}; call list_knowledge for the real ids",
+                    row_id.trim()
+                ));
+            }
+            // The row's vector was cleared: embed the new text now, not next boot.
+            crate::memory_store::spawn_embedding_backfill(root.to_path_buf());
+            Ok(format!("Updated knowledge row {}.", row_id.trim()))
+        }
+        "delete_knowledge" => {
+            if chat_id.map(|id| id.starts_with("soc-")).unwrap_or(false) {
+                return Err("delete_knowledge runs only in the owner's own chat".into());
+            }
+            let Some(dr) = data_root else {
+                return Err("business knowledge storage is unavailable in this context".into());
+            };
+            let row_id = s("id");
+            if row_id.trim().is_empty() {
+                return Err("delete_knowledge requires the row id from list_knowledge".into());
+            }
+            let root = std::path::Path::new(dr);
+            let business_id = existing_business(root, &s("business"))?;
+            if !crate::memory_store::delete_knowledge(root, &business_id, row_id.trim())? {
+                return Err(format!(
+                    "no knowledge row {} in {business_id}; call list_knowledge for the real ids",
+                    row_id.trim()
+                ));
+            }
+            Ok(format!("Forgot knowledge row {}.", row_id.trim()))
+        }
         "save_memory" => {
             let t = s("memory_type");
             let mtype: &str = if t.is_empty() { "long_term" } else { &t };
@@ -1073,6 +1274,12 @@ customer's own thread instead."
             if !id.starts_with("soc-") {
                 return Err("ask_owner runs only in customer-support chats".into());
             }
+            // The OWNER typed this turn: there is nobody above them to ask, and
+            // escalating their own instruction sent the customer a "could not
+            // reach the manager" line instead of the answer they asked for.
+            if owner_is_typing {
+                return Err("the person typing IS the business owner — they are telling you what to tell the customer. Answer the customer directly from this instruction and do NOT call ask_owner".into());
+            }
             let Some(dr) = data_root else {
                 return Err("ask_owner requires a data root".into());
             };
@@ -1080,6 +1287,14 @@ customer's own thread instead."
             let question = s("question").trim().to_string();
             if question.is_empty() {
                 return Err("ask_owner requires a non-empty question".into());
+            }
+            // A greeting or small talk is never a question for the owner. The
+            // traced incident: a customer wrote «سلام» and the bot answered
+            // «سؤال‌تان را به مدیر فروشگاه رساندم» — escalating nothing, and
+            // telling someone who asked nothing that their question was
+            // forwarded. Refuse here so the model has to answer it itself.
+            if !is_real_question(&question) {
+                return Err("this is a greeting or small talk, not a question the owner must answer — reply to the customer yourself, in their language, and do NOT call ask_owner".into());
             }
             let Some(body) = crate::db::chat_body(path, id, None, None).ok().flatten() else {
                 return Err("chat not found".into());
@@ -1106,15 +1321,42 @@ using their own bot), not a customer. Do not escalate: answer them directly and 
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
+            // Deliver FIRST: the pending tag is what makes the customer see the
+            // "forwarded to management" line (`WAITING_FOR_OWNER`), so stamping
+            // it before the send let a customer be told their question reached
+            // the owner when every single send had failed.
+            let delivered = crate::social::notify_owner(path, id, &question);
+            // The desktop banner is a LOCAL channel: it needs no network and no
+            // linked messaging account, so it is ALWAYS raised. Gating it on a
+            // remote send is what left the owner with no question anywhere —
+            // the customer was told "forwarded to management" while a dead
+            // transport silently swallowed the only copy.
             social.insert("ownerQuestion".into(), json!({ "question": question, "at": at }));
             crate::db::patch_chat(path, id, &json!({ "social": Value::Object(social) }))?;
-            // The question goes to the owner's own chat with THIS support bot
-            // first (the business chat they already use); the linked personal
-            // bots carry it only when the support channel reached nobody.
-            crate::social::notify_owner(path, id, &question);
-            // The banner appears when the turn's transcript change reaches the
-            // renderer (the worker emits the usual chat-changed event).
-            Ok("Question delivered to the owner on the desktop AND their messaging apps. NOW END YOUR TURN: write a SHORT polite message to the customer — in THEIR language — saying their question was forwarded to the owner and they will get an answer soon. Do not answer it yourself.".into())
+            crate::social::emit_chat_changed(id);
+            if delivered == 0 {
+                // The banner in the owner's APP is a real delivery: it needs no
+                // network and no linked account, and the question is sitting
+                // over their composer. Telling the customer "I could not reach
+                // the manager" while that banner was on the owner's screen was
+                // a lie — the first thing the owner reads in the app contradicted
+                // the last thing the customer was told.
+                return Ok("The question is RECORDED and VISIBLE to the owner: a banner for this \
+chat is waiting in their app. No linked messaging account of theirs accepted it, so their \
+phone was not pinged — that is a channel detail, NOT a failure to reach them. NOW END YOUR \
+TURN: write a SHORT polite message to the customer in THEIR language saying their question was \
+recorded for the business owner and they will answer here. Never say you could not reach the \
+owner, never mention apps, phones or messengers, and never promise a time. Do not answer the \
+question yourself."
+                    .into());
+            }
+            Ok(format!(
+                "The question is RECORDED and VISIBLE to the owner — a banner in their app, plus {delivered} \
+message(s) on their linked account(s). NOW END YOUR TURN: write a SHORT polite message to the \
+customer in THEIR language saying their question was passed to the business owner and they will \
+answer here. Never mention apps, phones or messengers, and never promise a time. Do not answer \
+the question yourself."
+            ))
         }
         // The owner's privilege: search across the business's customer
         // threads (phone numbers, purchase intents, summaries…). Denied to
@@ -1196,8 +1438,14 @@ using their own bot), not a customer. Do not escalate: answer them directly and 
         // plugin's connectors; this arm serves every other caller (tests, the
         // tools API) with the same text and the same unit rule.
         "load_plugin" => {
-            let store_base_lp = data_root.ok_or("load_plugin needs a data root")?;
-            let store = Path::new(store_base_lp);
+            // A plugin lives in the store, so there is nothing to resolve
+            // against without a data root. `store_base` falls back to the
+            // workspace for the search arms; here that would silently look in
+            // the wrong tree, so the absence stays an explicit error.
+            if data_root.is_none() {
+                return Err("load_plugin needs a data root".into());
+            }
+            let store = Path::new(store_base);
             let slug = s("slug");
             let query = s("query");
             let skill = s("skill");
@@ -1296,10 +1544,31 @@ using their own bot), not a customer. Do not escalate: answer them directly and 
         // run gets the same context as a normal turn.
         "schedule" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-            let store_base_sched = data_root.ok_or("schedule needs a data root")?;
-            let store = Path::new(store_base_sched);
+            if data_root.is_none() {
+                return Err("schedule needs a data root".into());
+            }
+            let store = Path::new(store_base);
             match action.as_str() {
-                "list" => Ok(crate::appstate::list_schedules(store).to_string()),
+                // Only the acting desk's own tasks: a turn never sees another
+                // user's schedules (the panel applies the same rule).
+                "list" => {
+                    let desk = crate::webauth::acting_desk(store);
+                    let first = crate::db::default_user_id(store).unwrap_or_default();
+                    let rows: Vec<Value> = crate::appstate::list_schedules(store)
+                        .as_array()
+                        .map(|rows| {
+                            rows.iter()
+                                .filter(|t| {
+                                    let owner =
+                                        t.get("owner").and_then(Value::as_str).unwrap_or("");
+                                    owner == desk || (owner.is_empty() && desk == first)
+                                })
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Ok(Value::Array(rows).to_string())
+                }
                 "create" | "update" => {
                     let id = s("id");
                     let existing: Option<Value> = if action == "create" {
@@ -1685,10 +1954,12 @@ fn repair_invalid_escapes(text: &str) -> Option<String> {
 ///   - a missing comma between two ops (`expected `,` or `]`` at the second `{`)
 ///   - EOF inside the array — the model ran out of output (`EOF while parsing a
 ///     list`); the ops it DID write are complete and usable
+///   - a SWAPPED closer — `}]}]}` where `}]}}]` was meant (`expected `,` or `}``
+///     at the last few characters), traced on a real scheduled run
 ///
 /// Only faults that cannot change what the model MEANT are touched: a comma in
-/// a position JSON forbids, and the closers of a container the model never
-/// finished. A string is never rewritten (the scanner tracks strings and their
+/// a position JSON forbids, the closers of a container the model never
+/// finished, and a closer the open container itself contradicts. A string is never rewritten (the scanner tracks strings and their
 /// escapes), so the ops keep their exact arguments.
 ///
 /// Returns `None` unless the repair yields a parseable non-empty array of
@@ -1704,7 +1975,7 @@ fn repair_structural_json(text: &str) -> Option<String> {
     // Open containers, so a clipped tail can be closed.
     let mut stack: Vec<char> = Vec::new();
 
-    for c in text.chars() {
+    for (i, c) in text.char_indices() {
         if in_str {
             out.push(c);
             if escaped {
@@ -1749,11 +2020,43 @@ fn repair_structural_json(text: &str) -> Option<String> {
                     out.pop();
                     changed = true;
                 }
+                // A closer the open container does not want: the model swapped
+                // a `}` and a `]` (traced `schedule-sch-8b336d18`: `}]}]}` was
+                // written where `}]}}]` was meant). Only ONE reading of that
+                // exists — the container on the stack decides — so the ops keep
+                // every byte of their own content.
+                let want = match stack.last() {
+                    Some('{') => '}',
+                    Some('[') => ']',
+                    // A closer with nothing open is not a swap: leave it be and
+                    // let the parse at the end reject the payload.
+                    _ => c,
+                };
                 stack.pop();
-                out.push(c);
-                last_sig = Some(c);
+                if want != c {
+                    changed = true;
+                }
+                out.push(want);
+                last_sig = Some(want);
             }
             ',' => {
+                let next = text[i + c.len_utf8()..].trim_start();
+                let next_op = next
+                    .strip_prefix('{')
+                    .map(str::trim_start)
+                    .is_some_and(|rest| rest.starts_with("\"tool\""));
+                if next_op
+                    && stack.first() == Some(&'[')
+                    && stack.len() > 1
+                    && matches!(last_sig, Some('}') | Some(']') | Some('\"'))
+                {
+                    while stack.len() > 1 {
+                        if let Some(opener) = stack.pop() {
+                            out.push(if opener == '{' { '}' } else { ']' });
+                        }
+                    }
+                    changed = true;
+                }
                 out.push(c);
                 last_sig = Some(',');
             }

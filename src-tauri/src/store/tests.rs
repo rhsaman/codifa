@@ -46,6 +46,48 @@
         assert_eq!(rows[1]["name"], "Edited");
     }
 
+    /// A pristine built-in default row (no key, no models, no model) must never
+    /// overwrite a configured row — the cold-start default snapshot used to
+    /// erase every stored API key and model on the next settings write.
+    #[test]
+    fn providers_pristine_default_never_wipes_keys_or_models() {
+        let stored = serde_json::json!({
+            "id": "openrouter",
+            "kind": "openrouter",
+            "apiKeys": ["enc:v1:abc.def"],
+            "models": ["a/model", "b/model"],
+            "model": "a/model",
+            "contextMap": {"a/model": 1000}
+        });
+        let pristine = serde_json::json!({
+            "id": "openrouter",
+            "kind": "openrouter",
+            "name": "OpenRouter",
+            "apiKeys": [],
+            "models": [],
+            "model": "",
+            "baseUrl": "https://openrouter.ai/api/v1"
+        });
+        let merged = merge_providers([serde_json::json!([stored]), serde_json::json!([pristine])]);
+        let row = &merged.as_array().unwrap()[0];
+        assert_eq!(row["apiKeys"], serde_json::json!(["enc:v1:abc.def"]));
+        assert_eq!(row["models"], serde_json::json!(["a/model", "b/model"]));
+        assert_eq!(row["model"], "a/model");
+        assert_eq!(row["contextMap"]["a/model"], 1000);
+
+        // A real edit still wins, including a row that ONLY has a key.
+        let edited = serde_json::json!({
+            "id": "openrouter",
+            "apiKeys": ["enc:v1:new.key"],
+            "models": [],
+            "model": ""
+        });
+        let merged = merge_providers([serde_json::json!([stored]), serde_json::json!([edited])]);
+        let row = &merged.as_array().unwrap()[0];
+        assert_eq!(row["apiKeys"], serde_json::json!(["enc:v1:new.key"]));
+        assert_eq!(row["models"], serde_json::json!([]));
+    }
+
     /// The `deleted_providers` tombstone is the explicit delete path: it outranks
     /// the union merge so a removed provider cannot be resurrected.
     #[test]
@@ -58,6 +100,320 @@
         // An empty or malformed tombstone is a no-op.
         let same = drop_deleted_providers(serde_json::json!([{"id": "a"}]), &Value::Null);
         assert_eq!(same.as_array().unwrap().len(), 1);
+    }
+
+    /// Provider WRITES are scoped to one desk: the union keeps unlisted rows,
+    /// a pristine default never wipes a configured row, a tombstone deletes for
+    /// real — and another desk's blob is never touched.
+    #[test]
+    fn provider_writes_are_scoped_to_one_desk() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-store-{}-provider-desk",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let owner = crate::db::default_user_id(&dir).unwrap();
+        let other = crate::db::add_user(&dir, "Other", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let doc = serde_json::Map::new();
+
+        // Two configured rows for the owner.
+        merge_user_providers(
+            &dir,
+            &owner,
+            &doc,
+            Some(serde_json::json!([
+                {"id": "a", "apiKeys": ["enc:v1:a"], "models": ["m/a"], "model": "m/a"},
+                {"id": "b", "apiKeys": ["enc:v1:b"], "model": "m/b"},
+            ])),
+            None,
+        )
+        .unwrap();
+        let blob = crate::db::get_user_doc(&dir, &owner).unwrap();
+        let ids: Vec<&str> = blob["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["a", "b"]);
+
+        // A cold-start snapshot lists only `a` with empty fields: `b` survives
+        // and `a` keeps its key (the pristine guard).
+        merge_user_providers(
+            &dir,
+            &owner,
+            &doc,
+            Some(serde_json::json!([
+                {"id": "a", "apiKeys": [], "models": [], "model": ""},
+            ])),
+            None,
+        )
+        .unwrap();
+        let blob = crate::db::get_user_doc(&dir, &owner).unwrap();
+        let rows = blob["providers"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "an unlisted row must never be deleted");
+        let a = rows.iter().find(|p| p["id"] == "a").unwrap();
+        assert_eq!(a["apiKeys"][0], "enc:v1:a");
+        assert_eq!(a["model"], "m/a");
+
+        // The other desk never inherits the owner's credentials.
+        assert!(
+            crate::db::get_user_doc(&dir, &other)
+                .unwrap()
+                .get("providers")
+                .is_none(),
+            "provider rows must stay personal"
+        );
+
+        // Tombstone `b`: it disappears for the owner, permanently.
+        merge_user_providers(&dir, &owner, &doc, None, Some(serde_json::json!(["b"])))
+            .unwrap();
+        let blob = crate::db::get_user_doc(&dir, &owner).unwrap();
+        let ids: Vec<&str> = blob["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["a"]);
+        assert_eq!(blob["deleted_providers"], serde_json::json!(["b"]));
+        // A later full snapshot that still carries the stale row cannot bring
+        // it back.
+        merge_user_providers(
+            &dir,
+            &owner,
+            &doc,
+            Some(serde_json::json!([
+                {"id": "a", "apiKeys": ["enc:v1:a"], "model": "m/a"},
+                {"id": "b", "apiKeys": ["enc:v1:b"], "model": "m/b"},
+            ])),
+            None,
+        )
+        .unwrap();
+        let blob = crate::db::get_user_doc(&dir, &owner).unwrap();
+        assert_eq!(blob["providers"].as_array().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The pre-split machine-level provider list is adopted into the signed-in
+    /// desk's blob once, then leaves settings.json. A second desk starts from
+    /// its own defaults — it must never inherit the first user's API keys.
+    #[test]
+    fn provider_split_adopts_legacy_rows_into_one_desk_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-store-{}-provider-split",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let owner = crate::db::default_user_id(&dir).unwrap();
+        let other = crate::db::add_user(&dir, "Other", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "providers": [
+                    {"id": "openrouter", "apiKeys": ["enc:v1:abc.def"], "models": ["m/1"]},
+                    {"id": "dead", "apiKeys": ["enc:v1:dead"]},
+                ],
+                "deleted_providers": ["dead"],
+                "backupPath": "/tmp/bk",
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let adopted = adopt_legacy_providers_core(&dir).unwrap();
+        assert_eq!(adopted, 1, "the tombstoned row must not be adopted");
+
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
+        assert!(doc.get("providers").is_none(), "machine doc kept rows: {doc}");
+        assert!(doc.get("deleted_providers").is_none(), "machine doc kept tombstones: {doc}");
+        assert_eq!(doc["backupPath"], "/tmp/bk", "other machine keys survive");
+
+        let blob = crate::db::get_user_doc(&dir, &owner).unwrap();
+        assert_eq!(blob["providers"].as_array().unwrap().len(), 1);
+        assert_eq!(blob["providers"][0]["apiKeys"][0], "enc:v1:abc.def");
+        assert!(
+            crate::db::get_user_doc(&dir, &other)
+                .unwrap()
+                .get("providers")
+                .is_none(),
+            "another desk must not inherit the legacy keys"
+        );
+
+        // Idempotent: the keys are gone from the document.
+        assert_eq!(adopt_legacy_providers_core(&dir).unwrap(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The handle-free merge (Telegram/scheduler) uses the desk's OWN provider
+    /// rows — a legacy machine copy is only a fallback, never an override.
+    #[test]
+    fn merged_settings_prefers_the_desks_own_providers() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-store-{}-provider-merge",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let owner = crate::db::default_user_id(&dir).unwrap();
+        let other = crate::db::add_user(&dir, "Other", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "providers": [{"id": "machine"}],
+                "theme": "machine-theme",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut blob = serde_json::Map::new();
+        blob.insert("providers".into(), serde_json::json!([{"id": "mine"}]));
+        blob.insert("theme".into(), serde_json::json!("blob-theme"));
+        crate::db::write_user_doc(&dir, &owner, &blob).unwrap();
+
+        let merged = merged_settings(&dir, Some(&owner));
+        assert_eq!(merged["providers"][0]["id"], "mine", "the desk's rows win");
+        assert_eq!(merged["theme"], "machine-theme", "machine keys still win");
+
+        // A desk whose blob has no providers sees the legacy list until the
+        // startup migration adopts it (never the owner's keys).
+        let other_merged = merged_settings(&dir, Some(&other));
+        assert_eq!(other_merged["providers"][0]["id"], "machine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Bot rows are a machine-wide registry (the worker polls every desk's
+    /// bots) but each row carries its owner's token. The Settings reader must
+    /// see only its own desk's rows, never another desk's credential.
+    #[test]
+    fn bot_blocks_show_only_the_desks_own_bots() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-store-{}-bot-scope",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let owner = crate::db::default_user_id(&dir).unwrap();
+        let other = crate::db::add_user(&dir, "Other", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "telegram": {
+                    "enabled": true,
+                    "bots": [
+                        {"id": "a", "platform": "telegram", "username": "a_bot",
+                         "token": "enc:a", "owner": owner},
+                        {"id": "b", "platform": "telegram", "username": "b_bot",
+                         "token": "enc:b", "owner": other},
+                        {"id": "legacy", "platform": "bale", "username": "old_bot",
+                         "token": "enc:legacy"}
+                    ]
+                },
+                "social": {
+                    "bots": [
+                        {"id": "sa", "token": "enc:sa", "desk": owner},
+                        {"id": "sb", "token": "enc:sb", "desk": other}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let a = merged_settings(&dir, Some(&owner));
+        let a_bots = a["telegram"]["bots"].as_array().unwrap();
+        assert_eq!(a_bots.len(), 2, "own bot + the pre-split legacy row: {a:?}");
+        assert!(a_bots.iter().all(|b| b["owner"] != other));
+        let a_social = a["social"]["bots"].as_array().unwrap();
+        assert_eq!(a_social.len(), 1);
+        assert_eq!(a_social[0]["id"], "sa");
+
+        let b = merged_settings(&dir, Some(&other));
+        let b_bots = b["telegram"]["bots"].as_array().unwrap();
+        assert_eq!(b_bots.len(), 1, "only desk B's own bot: {b:?}");
+        assert_eq!(b_bots[0]["id"], "b");
+        assert_eq!(b["social"]["bots"].as_array().unwrap()[0]["id"], "sb");
+        assert!(
+            !serde_json::to_string(&b).unwrap().contains("enc:a"),
+            "desk B must never see desk A's bot token"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A Bot-panel save may only union/tombstone the ACTING desk's rows, and
+    /// the server stamps the owner — a payload cannot claim another desk's bot.
+    #[test]
+    fn a_bots_save_only_touches_the_acting_desks_rows() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-store-{}-bot-save",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let owner = crate::db::default_user_id(&dir).unwrap();
+        let other = crate::db::add_user(&dir, "Other", "#abc")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "telegram".into(),
+            serde_json::json!({ "enabled": true, "bots": [
+                {"id": "a", "platform": "telegram", "username": "a_bot",
+                 "token": "enc:a", "enabled": true, "owner": owner},
+                {"id": "b", "platform": "telegram", "username": "b_bot",
+                 "token": "enc:b", "enabled": true, "owner": other}
+            ] }),
+        );
+
+        // Desk B saves its own list. It tries to claim A's bot by id, re-token
+        // B's existing bot, and add a new one naming A as the owner.
+        set_machine_setting(
+            &mut map,
+            "telegram".into(),
+            serde_json::json!({ "enabled": true, "bots": [
+                {"id": "b", "platform": "telegram", "username": "b_bot",
+                 "token": "enc:b2", "enabled": true},
+                {"id": "b2", "platform": "telegram", "username": "b2_bot",
+                 "token": "enc:b2n", "enabled": true, "owner": owner},
+                {"id": "a", "platform": "telegram", "username": "a_bot",
+                 "token": "enc:stolen", "enabled": true}
+            ] }),
+            Some(&other),
+            &dir,
+        );
+        let bots = map["telegram"]["bots"].as_array().unwrap();
+        let a = bots.iter().find(|b| b["id"] == "a").expect("A's bot survives");
+        assert_eq!(a["token"], "enc:a", "desk B must not overwrite A's bot");
+        assert_eq!(a["owner"], owner);
+        let b = bots.iter().find(|b| b["id"] == "b").unwrap();
+        assert_eq!(b["token"], "enc:b2");
+        assert_eq!(b["owner"], other);
+        let b2 = bots.iter().find(|b| b["id"] == "b2").unwrap();
+        assert_eq!(b2["owner"], other, "the server stamps the acting desk");
+        assert_eq!(bots.len(), 3, "A's row survives verbatim: {bots:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -137,7 +493,7 @@
         )
         .unwrap();
 
-        let (migrated, failed) = migrate_core(&dir).unwrap();
+        let (_, failed) = migrate_core(&dir).unwrap();
         assert_eq!(failed, 0, "no chat may fail to move: {failed}");
 
         // The transcript survived AND the newer rename won.
@@ -162,11 +518,18 @@
         let doc2: Value =
             serde_json::from_str(&fs::read_to_string(dir.join("settings.json")).unwrap()).unwrap();
         assert_eq!(doc2["schemaVersion"], 3);
-        assert_eq!(doc2["providers"].as_array().unwrap().len(), 1);
+        // Providers are PERSONAL now: the v2 root's list moves into the first
+        // user's blob instead of staying machine-wide.
+        assert!(
+            doc2.get("providers").is_none(),
+            "provider rows must never stay machine-wide: {doc2}"
+        );
         assert_eq!(doc2["telegram"]["enabled"], true);
         assert!(doc2.get("theme").is_none());
         assert!(doc2.get("chats").is_none());
         let blob = crate::db::get_user_doc(&dir, &uid).unwrap();
+        assert_eq!(blob["providers"][0]["id"], "openrouter");
+        assert_eq!(blob["providers"][0]["apiKey"], "enc:v1:x");
         assert_eq!(blob["theme"], "latte");
         assert_eq!(blob["workspaces"].as_array().unwrap().len(), 1);
 
@@ -274,6 +637,8 @@
             &mut settings,
             "telegram".to_string(),
             serde_json::json!({"enabled": true, "token": ""}),
+            None,
+            Path::new(""),
         );
 
         assert_eq!(settings["telegram"]["token"], "enc:v1:kept");
@@ -318,39 +683,36 @@
         assert_eq!(incoming["token"], "");
     }
 
-    /// The incident behind this test: the Bot panel saves the whole
-    /// `telegram` block from its own state (no proxy field of its own), and
-    /// that save wiped `telegram.proxy` — every bot silently fell back onto
-    /// the dead direct path while the log flipped `socks5… -> direct`. A
-    /// snapshot that does not MENTION the proxy must preserve the stored one;
-    /// an explicit `"proxy": ""` still means direct.
+    /// Per-bot proxies are gone: `network.proxy` (default OFF) is the only
+    /// transport switch. A save must STRIP the legacy keys so an old settings
+    /// file cannot keep steering a bot down a stale exit node behind the
+    /// user's back.
     #[test]
-    fn a_settings_write_without_proxy_keeps_the_stored_bot_proxy() {
+    fn a_settings_write_strips_the_legacy_bot_proxy() {
         let mut map = serde_json::Map::new();
         map.insert(
             "telegram".to_string(),
             serde_json::json!({ "enabled": true, "proxy": "socks5://127.0.0.1:1080" }),
         );
 
-        // A Bot-panel save: the block carries NO proxy key at all.
         set_machine_setting(
             &mut map,
             "telegram".into(),
-            serde_json::json!({ "enabled": true, "bots": [] }),
+            serde_json::json!({ "enabled": true, "bots": [
+                { "id": "bot-tg", "platform": "telegram", "username": "codifa_bot",
+                  "token": "enc:tg", "enabled": true, "proxy": "socks5://127.0.0.1:1080" }
+            ] }),
+            None,
+            Path::new(""),
         );
-        assert_eq!(
-            map["telegram"]["proxy"],
-            "socks5://127.0.0.1:1080",
-            "an absent proxy key must preserve the stored proxy"
+        assert!(
+            map["telegram"].get("proxy").is_none(),
+            "the block-level legacy proxy must be stripped"
         );
-
-        // An explicit empty string is a deliberate DIRECT choice.
-        set_machine_setting(
-            &mut map,
-            "telegram".into(),
-            serde_json::json!({ "enabled": true, "proxy": "" }),
+        assert!(
+            map["telegram"]["bots"][0].get("proxy").is_none(),
+            "the per-bot legacy proxy must be stripped"
         );
-        assert_eq!(map["telegram"]["proxy"], "", "explicit empty = direct");
     }
 
     /// THE INCIDENT, twice: adding a Bale bot saved a bots list that carried
@@ -379,6 +741,8 @@
                 { "id": "bot-bale", "platform": "bale", "username": "karinoai_bot",
                   "token": "enc:bale", "enabled": true, "proxy": "" }
             ] }),
+            None,
+            Path::new(""),
         );
         let bots = map["telegram"]["bots"].as_array().unwrap();
         assert_eq!(bots.len(), 2, "the union resurrects the missing platform");
@@ -397,6 +761,8 @@
                     { "id": "bot-bale", "platform": "bale", "username": "karinoai_bot",
                       "token": "enc:bale", "enabled": true, "proxy": "" }
                 ] }),
+            None,
+            Path::new(""),
         );
         let bots = map["telegram"]["bots"].as_array().unwrap();
         assert_eq!(bots.len(), 1, "the tombstoned bot stays deleted");

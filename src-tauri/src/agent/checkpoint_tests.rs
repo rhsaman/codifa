@@ -202,6 +202,78 @@ fn oversized_snapshots_are_refused() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The size cap must never degrade into a STALE resume: a round whose
+/// pre-elision list is too big still gets its SENT list written, so the retry
+/// continues the round that failed instead of an older, smaller one. Both lists
+/// describe the same messages — only the bodies differ.
+#[test]
+fn an_oversized_preferred_list_falls_back_to_the_sent_round() {
+    let root = scratch("cap-fallback");
+    let cp = TurnCheckpoint::new(&root, "chat-cap", "p");
+    let pre = vec![
+        wire("system", "you are an agent"),
+        wire("user", "p"),
+        wire("tool", &"x".repeat(MAX_SNAPSHOT_BYTES + 1024)),
+    ];
+    let sent = vec![
+        wire("system", "you are an agent"),
+        wire("user", "p"),
+        wire("tool", "folded away"),
+    ];
+    cp.save_preferring(&pre, &sent);
+    let restored = cp.load().expect("the elided round is still resumable");
+    assert_eq!(restored.len(), sent.len());
+    assert_eq!(restored[2]["content"], "folded away");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// When neither list fits, the OLD file must go too. Resuming it would replay a
+/// wire that ends many rounds before the failure.
+#[test]
+fn a_round_too_big_to_snapshot_drops_the_old_file() {
+    let root = scratch("cap-drop");
+    let cp = TurnCheckpoint::new(&root, "chat-drop", "p");
+    cp.save(&[wire("user", "p")]);
+    assert!(cp.load().is_some());
+    cp.save(&[wire("tool", &"x".repeat(MAX_SNAPSHOT_BYTES + 1024))]);
+    assert!(
+        cp.load().is_none(),
+        "a stale round must never be what a retry resumes"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The trace must tell a FRESH turn apart from a resume that was thrown away:
+/// only the second one means "this attempt rebuilt from the transcript", so
+/// only that one is worth explaining to the user.
+#[test]
+fn load_outcome_names_why_a_resume_did_not_happen() {
+    let root = scratch("outcome");
+    let cp = TurnCheckpoint::new(&root, "chat-o", "p");
+    let fresh = cp.load_outcome();
+    assert_eq!(fresh.label(), "no snapshot");
+    assert!(!fresh.lost_continuation());
+
+    cp.save(&[wire("user", "p")]);
+    assert_eq!(cp.load_outcome().label(), "resumed");
+
+    let dir = root.join(CHECKPOINT_DIR);
+    std::fs::write(dir.join("chat-o.json"), "{not json").unwrap();
+    let unusable = cp.load_outcome();
+    assert_eq!(unusable.label(), "unusable");
+    assert!(unusable.lost_continuation());
+
+    cp.save(&[wire("user", "p")]);
+    let path = dir.join("chat-o.json");
+    let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    doc["updated_at"] = json!(now_secs().saturating_sub(CHECKPOINT_TTL_SECS + 60));
+    std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+    let expired = cp.load_outcome();
+    assert_eq!(expired.label(), "expired");
+    assert!(expired.lost_continuation());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Garbage on disk must never break (or lie to) a turn: it is discarded, and a
 /// later save repairs it.
 #[test]
@@ -342,4 +414,48 @@ fn a_subagent_retry_continues_its_own_wire_list() {
     assert_eq!(parent.load().unwrap().len(), 2);
     assert_eq!(cp.load().unwrap().len(), built.len());
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The reported re-bill: ONE mid-turn compact ran three times on the same block
+/// because the retry baseline stayed on the PRE-compact list, so every retry
+/// rebuilt the same fold input and bought the summarizer call again (traced
+/// `mwq8tsce-v3q7ogpc`: identical `removed_chars = 59_323` on all three passes).
+/// After a committed compact the baseline is the wire the turn continues from.
+#[test]
+fn a_compacted_round_snapshots_the_rebuilt_wire_not_the_fold_input() {
+    let big = "x".repeat(6_000);
+    // The round as it started: system, the foldable head, then the kept tail.
+    let mut pre = vec![
+        wire("system", "you are an agent"),
+        wire("user", "folded into the summary"),
+        wire("assistant", "working"),
+        json!({"role": "tool", "tool_call_id": "call-1", "content": big}),
+    ];
+    let summary = wire("user", "[Compacted earlier context]\n\ndid the thing");
+
+    assert!(rebase_after_compact(&mut pre, &summary, 2));
+
+    // system + summary + the kept tail, and nothing of the folded head.
+    assert_eq!(pre.len(), 4);
+    assert_eq!(pre[0], wire("system", "you are an agent"));
+    assert_eq!(pre[1], summary);
+    assert_eq!(pre[2], wire("assistant", "working"));
+    // The kept result survives at its FULL pre-elision body: a retry must still
+    // see a result the failed attempt never read.
+    assert_eq!(pre[3]["content"].as_str().unwrap().len(), 6_000);
+    assert!(!pre.iter().any(|m| m["content"] == "folded into the summary"));
+}
+
+/// A baseline that cannot line up must say so instead of silently producing a
+/// list that is not the wire — the caller then snapshots the rebuilt wire.
+#[test]
+fn a_rebase_that_cannot_line_up_reports_false() {
+    let summary = wire("user", "summary");
+    let mut no_tail = vec![wire("system", "sys"), wire("user", "u")];
+    assert!(!rebase_after_compact(&mut no_tail, &summary, 0));
+    assert_eq!(no_tail.len(), 2, "a refused rebase must not mutate the list");
+
+    let mut too_short = vec![wire("system", "sys")];
+    assert!(!rebase_after_compact(&mut too_short, &summary, 5));
+    assert_eq!(too_short.len(), 1);
 }

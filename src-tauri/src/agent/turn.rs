@@ -23,9 +23,7 @@ pub(super) fn retain_support_profile_schemas(schemas: &mut Vec<Value>, chat_only
             "ask_owner",
             "current_time",
         ];
-        schemas.retain(|s| {
-            CUSTOMER_TOOLS.contains(&s["function"]["name"].as_str().unwrap_or(""))
-        });
+        schemas.retain(|s| CUSTOMER_TOOLS.contains(&s["function"]["name"].as_str().unwrap_or("")));
     } else {
         schemas.retain(|s| s["function"]["name"].as_str() != Some("ask_owner"));
     }
@@ -126,7 +124,7 @@ pub(super) fn elide_stale_screenshots(messages: &mut [Value], keep: usize) {
             blocks[bi] = json!({
                 "type": "text",
                 "text": "[older screenshot removed from the wire to save context — \
-action=screenshot takes a fresh one]"
+            action=screenshot takes a fresh one]"
             });
             to_elide -= 1;
         }
@@ -294,7 +292,10 @@ pub(super) fn save_checklist_and_emit(
                 .count()
         })
         .unwrap_or(0);
-    (format!("Checklist saved: {done}/{total} items completed."), true)
+    (
+        format!("Checklist saved: {done}/{total} items completed."),
+        true,
+    )
 }
 
 /// Close the checklist at a SUCCESSFUL turn end.
@@ -397,6 +398,16 @@ fn withheld_lookup_is_callable(name: &str, advertised: &[String]) -> bool {
     super::schemas::BATCH_ONLY_LOOKUPS.contains(&name)
         && advertised.iter().any(|n| crate::tools::is_batch_tool(n))
 }
+/// Whether this turn can reach the lookup door at all.
+///
+/// `read`/`grep`/`glob`/`find_symbol`/`lsp_*` are NEVER advertised as their own
+/// schemas — they are ops of `batch_search`. So asking whether those names were
+/// bound always answered "no", and both delegation gates (the shell-search one
+/// and the shell-read one) silently stood down for EVERY turn, the main one
+/// included. The door is the composer.
+pub(super) fn lookup_door_bound(bound: &std::collections::HashSet<&str>) -> bool {
+    bound.iter().any(|n| crate::tools::is_batch_tool(n))
+}
 
 /// The note appended to a withheld lookup's own result: it ran, and that cost a
 /// round the batch form would not have cost.
@@ -423,7 +434,8 @@ other lookup the next step needs."
 /// ONE constant for both guards: the top-level call and an op inside a batch.
 /// The model must read the same sentence wherever the repeat was caught, and a
 /// second spelling would drift the moment one site is edited.
-pub(super) const REPEAT_LOOKUP_NOTE: &str = "already returned above — these lines (or this exact lookup) are in your \
+pub(super) const REPEAT_LOOKUP_NOTE: &str =
+    "already returned above — these lines (or this exact lookup) are in your \
 context; use what it showed, read a DIFFERENT window, or move on";
 
 /// Whether ONE lookup is ALREADY answered in this turn — the predicate behind
@@ -476,7 +488,8 @@ pub(super) fn round_work_units(calls: &[Value]) -> usize {
 /// model-facing result budget. A flat tail cut silently discarded earlier ops.
 pub(super) fn cap_batch_sections(text: &str, cap: usize) -> Option<String> {
     const SECTION_START: &str = "\n=== [";
-    const CLIP_NOTE: &str = "\n… [this op was clipped; re-issue this batch with narrower windows for more] …\n";
+    const CLIP_NOTE: &str =
+        "\n… [this op was clipped; re-issue this batch with narrower windows for more] …\n";
 
     let starts: Vec<usize> = text.match_indices(SECTION_START).map(|(i, _)| i).collect();
     if starts.is_empty() {
@@ -550,7 +563,7 @@ pub(super) fn finish_tool(
 ) {
     // UI echo is capped; cap on a UTF-8 char boundary — byte slicing
     // mid-char panics on Persian text.
-    let echo_cap = ui_echo_cap(name);
+    let echo_cap = ui_echo_cap(name, result_cap);
     let mut shown = result.clone();
     if shown.len() > echo_cap {
         let mut end = echo_cap;
@@ -602,8 +615,16 @@ pub(super) fn finish_tool(
     } else {
         key.as_deref().is_some_and(|key| lookups.is_widened(key))
     };
-    let base_cap = if is_report { EXPLORE_REPORT_CAP } else { result_cap };
-    let cap = if widen { base_cap * WIDENED_RESULT_FACTOR } else { base_cap };
+    let base_cap = if is_report {
+        EXPLORE_REPORT_CAP
+    } else {
+        result_cap
+    };
+    let cap = if widen {
+        base_cap * WIDENED_RESULT_FACTOR
+    } else {
+        base_cap
+    };
     let mut read_resume_offset = None;
     if for_model.len() > cap {
         if is_report {
@@ -694,6 +715,15 @@ pub(super) fn finish_tool(
         for_model.push_str(&note);
     }
     let model_chars = for_model.chars().count();
+    let (batch_op_count, batch_parse_error, malformed_batch_ops) =
+        if crate::tools::is_batch_tool(name) {
+            match crate::tools::batch_ops(args) {
+                Ok(ops) => (ops.len(), None, None),
+                Err(error) => (0, Some(error), args.get("ops").and_then(Value::as_str)),
+            }
+        } else {
+            (0, None, None)
+        };
     // Trace: one tool row per executed call (args + result).
     trace.record(crate::trace::TraceEntry {
         kind: "tool".into(),
@@ -716,14 +746,9 @@ pub(super) fn finish_tool(
             // widening exists to absorb.
             "result_cut": for_model.chars().count() < result_chars_before_cap,
             "result_widened": widen,
-            // For a `batch` call: how many ops it carried (from the ARGS, not
-            // the echo — a long batch result is echo-truncated and its labels
-            // disappear, which under-counted the round-elimination metric).
-            "batch_ops": if crate::tools::is_batch_tool(name) {
-                crate::tools::batch_ops(&args).map(|a| a.len()).unwrap_or(0)
-            } else {
-                0
-            },
+            "batch_ops": batch_op_count,
+            "batch_parse_error": batch_parse_error,
+            "batch_ops_raw": malformed_batch_ops,
             // Which DETERMINISTIC levers fired on this call. Both are decided in
             // the backend (never a model choice) and both attach their payload
             // to this result, so that payload is IN `model_chars` above. Without
@@ -774,7 +799,13 @@ fn clear_turn_checkpoint(checkpoint: Option<&super::checkpoint::TurnCheckpoint>)
 /// together, which is exactly what the user saw.
 pub(super) enum SubMsg {
     Ev(AgentEvent),
-    Done { id: String, name: String, args: Value, result: String, ok: bool },
+    Done {
+        id: String,
+        name: String,
+        args: Value,
+        result: String,
+        ok: bool,
+    },
 }
 
 /// Make ONE connector's deferred tools callable in this turn.
@@ -976,17 +1007,14 @@ pub async fn run_turn(
         auto_think: crate::models::auto_think_for(&req.provider),
     };
 
-    // The skill store lives in the DATA root, not the workspace. A caller that
-    // omits `data_root` (e.g. a scheduled run) must still find the store, so
-    // fall back to the native data root rather than the workspace — reading the
-    // workspace found no skills at all, which silently shipped an empty catalog.
+    // The skill/plugin store is the ACTING DESK's private folder, not the
+    // shared data root: two desks must never see each other's bundles (and a
+    // bundle's `mcp.json` can carry a token). A caller that omits `data_root`
+    // (e.g. a scheduled run) falls back to the native data root, and an
+    // unstamped request resolves the acting desk. Created/seeded on demand.
     // Computed BEFORE the system assembly: the delegation claims below scan the
     // same store's plugin profiles.
-    let skill_root = if req.data_root.is_empty() {
-        native_data_root()
-    } else {
-        req.data_root.clone()
-    };
+    let skill_root = req.store_root().to_string_lossy().to_string();
     // Terminal-work ownership: which pieces of the static "terminal-only work"
     // list (builds / tests / git) a reachable sub-agent claims this turn. A
     // claim rewrites the prompt's enumeration, the `run_terminal` schema, the
@@ -994,7 +1022,8 @@ pub async fn run_turn(
     // promise work the backend refuses. A child cannot delegate (no agent__
     // tools) and a chat-only customer turn has no SUB-AGENTS section, so both
     // run with no claims: every prompt, schema and gate keeps its shipped text.
-    let claims = if req.mode == "subagent" || (req.chat_only && !req.private_mode) {
+    let support_turn = req.chat_only && !req.private_mode;
+    let claims = if req.mode == "subagent" || support_turn {
         schemas::TerminalClaims::default()
     } else {
         schemas::terminal_claims(
@@ -1006,10 +1035,15 @@ pub async fn run_turn(
     };
     // Assemble the message list: system + history + current user prompt.
     let mut messages: Vec<Value> = Vec::new();
-    let mut system = if req.system_prompt.is_empty() {
+    // A support turn is the BUSINESS's agent: it carries that business's prompt
+    // and contract, never the general or engineering persona, and never a
+    // built-in default (an empty business prompt stays empty).
+    let mut system = if support_turn {
+        custom_prompt_with_mandatory_rules(&req.system_prompt, &req.run_mode, &req.mode, true)
+    } else if req.system_prompt.is_empty() {
         default_system_prompt(&req.run_mode, &req.mode, &root, &claims)
     } else {
-        req.system_prompt.clone()
+        custom_prompt_with_mandatory_rules(&req.system_prompt, &req.run_mode, &req.mode, false)
     };
     // The schedule contract, in the prompt as well as in the loop: a headless
     // run has NOBODY to answer a question or approve an action. Stating it up
@@ -1033,15 +1067,20 @@ already approved with \"Always allow\".",
     // price list instead of escalating — this block is the guardrail, and it
     // is the ONE thing a chat_only turn always carries on top of the
     // business's own prompt.
-    if req.chat_only && !req.private_mode {
+    if support_turn {
         system.push_str(
             "\n\nSUPPORT CONTRACT: You are answering a CUSTOMER of a business. Never invent \
 facts — prices, availability, policies, names, numbers. Answer ONLY from (a) the business \
 prompt above, (b) your saved notes (search_memory), (c) this conversation. The customer's \
-name and phone arrive from the platform in the message context — NEVER ask for them. If \
-something else is missing, call ask_owner with ONE concrete question — the customer will \
-be told the owner will reply — and then END YOUR TURN with a short polite note. Reply in \
-the customer's language, short and polite.",
+name and phone arrive from the platform in the message context — NEVER ask for them.\n\n\
+ANSWER THE CUSTOMER YOURSELF. ask_owner is the LAST resort, never the first move: a greeting, \
+a thank-you, small talk, a question the business prompt or your notes already answers, or \
+anything you can answer from this conversation must be answered by YOU — calling ask_owner \
+for those tells a customer who asked nothing that their question was forwarded, which is \
+both false and confusing. Escalate ONLY when a specific fact a customer NEEDS (a price, \
+stock, a delivery, a policy) is genuinely absent from everything above. Then call ask_owner \
+with ONE concrete question and END YOUR TURN with a short polite note. Reply in the \
+customer's language, short and polite.",
         );
     }
     // Skills: the system prompt carries a catalog of the installed skills and
@@ -1078,10 +1117,9 @@ the customer's language, short and polite.",
     // that candidate list to its own role (a bundle can be a library).
     let missing_skills = {
         let mut attached = req.skills.clone();
-        for name in crate::plugins::bundle_skill_names(
-            std::path::Path::new(&skill_root),
-            &req.plugins,
-        ) {
+        for name in
+            crate::plugins::bundle_skill_names(std::path::Path::new(&skill_root), &req.plugins)
+        {
             if !attached.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
                 attached.push(name);
             }
@@ -1125,6 +1163,16 @@ call update_plan with the COMPLETE list (short imperative items in the user's la
 then keep it current: mark each item completed and the next one in_progress as you finish \
 it. Put update_plan in the SAME step as your other tool calls, never alone.",
         );
+    }
+    // The workspace's own AGENTS.md: the owner's standing rules for this repo.
+    // Appended HERE rather than inside `default_system_prompt` because the app
+    // always sends its own mode prompt (`req.system_prompt`), so a block added
+    // only to the default builder would never reach a real turn. Last of all the
+    // sections, so editing the file re-bills the tail only. A customer-facing
+    // support turn is exempt: its contract is the BUSINESS's prompt, not a file
+    // in whatever folder the chat happens to run in.
+    if !support_turn {
+        system.push_str(&super::project_rules::project_rules_block(&root));
     }
     // Plugin hooks: the SAME resolved list is used at all four lifecycle points
     // below, read ONCE from the bundles that are enabled. A sub-agent never runs
@@ -1256,29 +1304,24 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
         let v_provider = cfg.provider.as_str();
         let v_base_url = cfg.base_url.as_str();
         let v_api_keys: &[String] = &cfg.api_keys;
-        let results = futures_util::future::join_all(jobs.into_iter().map(
-            |(idx, text, imgs)| async move {
+        let results =
+            futures_util::future::join_all(jobs.into_iter().map(|(idx, text, imgs)| async move {
                 let outcome = run_vision_slot(
-                    client_ref,
-                    req,
-                    v_model,
-                    v_provider,
-                    v_base_url,
-                    v_api_keys,
-                    &text,
-                    &imgs,
+                    client_ref, req, v_model, v_provider, v_base_url, v_api_keys, &text, &imgs,
                 )
                 .await;
                 (idx, outcome)
-            },
-        ))
-        .await;
+            }))
+            .await;
         for (idx, outcome) in results {
             if let VisionOutcome::Ok(desc) = outcome {
                 descriptions.insert(idx, desc);
             }
         }
     }
+    // ONE recap pool for the whole wire: a per-row allowance let a long chat
+    // carry dozens × RECAP_TOTAL_CHARS and the next turn paid for all of it.
+    let mut recap_budget = super::context::RecapBudget::for_window(effective_context_window(req));
     for (idx, m) in req.history.iter().enumerate() {
         if let (Some(role), Some(content)) = (
             m.get("role").and_then(Value::as_str),
@@ -1297,7 +1340,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
             let role = if role == "system" { "user" } else { role };
             // Carry the turn's non-prose state (tools run, preserved summary,
             // checklist) into the content — see history_recap.
-            let recap = history_recap(m);
+            let recap = recap_budget.take(m);
             let text = if recap.is_empty() {
                 content.to_string()
             } else {
@@ -1341,8 +1384,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
                         blocks.push(json!({"type": "text", "text": text}));
                     }
                     for url in &hist_imgs {
-                        blocks
-                            .push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));
+                        blocks.push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));
                     }
                     messages.push(json!({"role": role, "content": blocks}));
                 }
@@ -1526,8 +1568,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
                 }));
             }
             for url in &inline_images {
-                blocks
-                    .push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));
+                blocks.push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));
             }
             messages.push(json!({"role": "user", "content": blocks}));
         }
@@ -1685,10 +1726,9 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
                  `run_terminal` attempt for it is refused.\n"
             ));
         }
-        if let Some(m) = trailing_context_message(
-            "=== SUB-AGENT OWNERSHIP (NOT A NEW REQUEST) ===\n",
-            &duty,
-        ) {
+        if let Some(m) =
+            trailing_context_message("=== SUB-AGENT OWNERSHIP (NOT A NEW REQUEST) ===\n", &duty)
+        {
             messages.push(m);
         }
     }
@@ -1728,9 +1768,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
                     tools.extend(
                         crate::agent::schemas::tool_schemas(false, false)
                             .into_iter()
-                            .filter(|s| {
-                                s["function"]["name"].as_str() == Some("run_terminal")
-                            }),
+                            .filter(|s| s["function"]["name"].as_str() == Some("run_terminal")),
                     );
                 }
             }
@@ -1805,10 +1843,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     };
     // What the tools may do this turn. A renderer that sends `cap` wins; without
     // it the mode's row is used, so a headless scheduled Ask run is read-only too.
-    let caps = req
-        .cap
-        .clone()
-        .unwrap_or_else(|| caps_for_mode(&req.mode));
+    let caps = req.cap.clone().unwrap_or_else(|| caps_for_mode(&req.mode));
     // Gate the native set BEFORE the MCP merge below: a connector must not be
     // able to re-introduce a tool the mode forbids (`write_file` through MCP).
     retain_allowed_tools(&mut schemas, &caps, &req.mode);
@@ -2060,8 +2095,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // turn's first edit of it). Every later edit of the same file is diffed
     // against it too, so the Review panel can show the NET change of the turn
     // (what `git diff` would show) rather than the sum of each intermediate edit.
-    let mut turn_base: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    let mut turn_base: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Mid-turn auto-compaction state. `compact_rounds` bounds how many times a
     // single turn may fold its history (a turn can run MAX_STEPS tool calls, so
     // folding must be possible while the agent works — but the summarizer must
@@ -2075,6 +2109,11 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // the threshold bypassed, and the same step is re-issued on the folded
     // wire. Consumed by the trigger; bounded by `compact_rounds`.
     let mut force_compact_next: bool = false;
+    // Whether the LAST mid-turn compact shrank the prompt by at least the
+    // reclaim floor. A forced pass skips that floor on the way in, so without
+    // this the turn re-armed an identical fruitless pass until
+    // `MAX_COMPACTIONS_PER_TURN` ran out (see `fold::compact_paid_off`).
+    let mut last_compact_paid_off: bool = true;
     // Prompt tokens the provider reported for the LAST round-trip of this turn.
     // This is the baseline of the mid-turn auto-compaction trigger: the fold
     // fires once the measured prompt (baseline + what this turn appended, or a
@@ -2181,10 +2220,11 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // this bounds a child that is busy but making no progress. `None` for a
     // normal turn — the user is present and can stop it.
     let turn_started = std::time::Instant::now();
-    let sub_budget = (req.mode == "subagent")
-        .then(|| crate::agent::context::subagent_budget_secs(
+    let sub_budget = (req.mode == "subagent").then(|| {
+        crate::agent::context::subagent_budget_secs(
             req.subagent_kind.as_deref().unwrap_or("research"),
-        ));
+        )
+    });
     let mut budget_nudged = false;
     // Digest of the last DISTINCT screenshot the model was sent. A mutating
     // computer action always captures the screen it changed, so a no-op action
@@ -2235,8 +2275,8 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // log, so the child lost every tool result it had paid for and forgot the
     // work in progress. Each delegation gets its own file (see
     // `snapshot_scope`), so a child can never clear or overwrite the parent's.
-    let checkpoint = super::checkpoint::snapshot_scope(&req.mode, &req.chat_id, turn_key)
-        .map(|scope| {
+    let checkpoint =
+        super::checkpoint::snapshot_scope(&req.mode, &req.chat_id, turn_key).map(|scope| {
             super::checkpoint::TurnCheckpoint::new(
                 std::path::Path::new(&data_root),
                 &scope,
@@ -2246,24 +2286,42 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     if let Some(cp) = &checkpoint {
         if req.restart {
             cp.clear();
-        } else if let Some(mut resumed) = cp.load() {
-            // The snapshot carries the system prompt of the attempt that failed.
-            // Same model → identical bytes → leave it alone (rewriting it would
-            // throw away the cached prefix). A model switch between the failure
-            // and the retry makes it STALE — the prompt is model-shape dependent
-            // — and resuming it would send the previous model's instructions to
-            // the new one, so adopt the fresh head instead.
-            if let Some(fresh) = messages.first() {
-                if super::checkpoint::adopt_fresh_system_prompt(&mut resumed, fresh) {
-                    if req.mode != "subagent" {
-                        eprintln!(
-                            "[turn-resume] chat={} system prompt refreshed on resume (model or prompt inputs changed)",
-                            req.chat_id
-                        );
+        } else {
+            // WHY the resume failed is never silent: an expired or unusable
+            // snapshot means this attempt is a REBUILD from the flat `history`
+            // projection (no assistant tool_calls, no `tool` rows), which is a
+            // different and smaller context than the turn that failed. That is
+            // the "context shrank after a retry" report, and it used to be
+            // indistinguishable from a fresh turn in the trace.
+            let outcome = cp.load_outcome();
+            if outcome.lost_continuation() {
+                eprintln!(
+                    "[turn-resume] chat={} checkpoint {} — this attempt rebuilds the turn \
+from history, so it cannot continue the failed wire",
+                    req.chat_id,
+                    outcome.label()
+                );
+            }
+            if let super::checkpoint::LoadOutcome::Resumed(mut resumed) = outcome {
+                // The snapshot carries the system prompt of the attempt that
+                // failed. Same model → identical bytes → leave it alone
+                // (rewriting it would throw away the cached prefix). A model
+                // switch between the failure and the retry makes it STALE — the
+                // prompt is model-shape dependent — and resuming it would send
+                // the previous model's instructions to the new one, so adopt the
+                // fresh head instead.
+                if let Some(fresh) = messages.first() {
+                    if super::checkpoint::adopt_fresh_system_prompt(&mut resumed, fresh) {
+                        if req.mode != "subagent" {
+                            eprintln!(
+                                "[turn-resume] chat={} system prompt refreshed on resume (model or prompt inputs changed)",
+                                req.chat_id
+                            );
+                        }
                     }
                 }
+                messages = resumed;
             }
-            messages = resumed;
         }
     }
 
@@ -2281,7 +2339,11 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
             // The cancel flag is raised by Stop OR by the router noticing the SSE
             // receiver is gone; the renderer cannot tell the two apart, so log it.
             if req.mode != "subagent" {
-                eprintln!("[turn-end] chat={} cancel flag set before step {}", req.chat_id, step + 1);
+                eprintln!(
+                    "[turn-end] chat={} cancel flag set before step {}",
+                    req.chat_id,
+                    step + 1
+                );
             }
             // A steer that arrived together with the Stop still belongs to the
             // user: hand it back so the renderer re-sends it as the next turn.
@@ -2329,7 +2391,8 @@ answer the task."
         // with no final answer, and the user's follow-up message re-read the
         // whole context just to continue. The nudge is a tail append (cache
         // safe) and asks for a clean stop, mirroring the sub-agent nudges.
-        if let Some(text) = main_wrapup_message(step, max_steps, wrapup_delivered, req.mode.as_str())
+        if let Some(text) =
+            main_wrapup_message(step, max_steps, wrapup_delivered, req.mode.as_str())
         {
             wrapup_delivered = true;
             messages.push(json!({ "role": "user", "content": text }));
@@ -2378,7 +2441,7 @@ answer the task."
         // still sends (and pays for) the elided version. Cloned only when a
         // checkpoint exists at all — a child or a headless run must not pay
         // for a copy it will never write.
-        let pre_fold = checkpoint.as_ref().map(|_| messages.clone());
+        let mut pre_fold = checkpoint.as_ref().map(|_| messages.clone());
         let wire_est = estimate_wire_tokens(&messages[1..]);
         // Include WRITER ARGUMENTS in this cheap pre-filter: their result is just
         // a short "wrote N bytes" receipt, while the full file lives in the
@@ -2392,11 +2455,8 @@ answer the task."
         {
             let mut probe = messages.clone();
             let mut probe_seen = seen_lookups.clone();
-            let (probe_chars, folded) = fold_oversized_search_results(
-                &mut probe,
-                &mut probe_seen,
-                MAIN_FOLD_KEEP_ROUNDS,
-            );
+            let (probe_chars, folded) =
+                fold_oversized_search_results(&mut probe, &mut probe_seen, MAIN_FOLD_KEEP_ROUNDS);
             let probe_tokens = probe_chars.div_ceil(4);
             if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
                 let (removed, folded) = fold_oversized_search_results(
@@ -2429,8 +2489,7 @@ answer the task."
             // the fold ends up rejected.
             let mut probe = messages.clone();
             let mut probe_seen = seen_lookups.clone();
-            let (probe_chars, folded) =
-                fold_stale_tool_results(&mut probe, &mut probe_seen);
+            let (probe_chars, folded) = fold_stale_tool_results(&mut probe, &mut probe_seen);
             // `fold_with` reports CHARACTERS (that is what it removes from the
             // wire text), while the floor is in TOKENS — the same ~4 chars per
             // token estimate `record_fold` uses below. Comparing the raw char
@@ -2440,8 +2499,7 @@ answer the task."
             // refuse everything under 4_000 tokens.
             let probe_tokens = probe_chars.div_ceil(4);
             if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
-                let (removed, folded) =
-                    fold_stale_tool_results(&mut messages, &mut seen_lookups);
+                let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen_lookups);
                 last_fold_step = step;
                 record_fold(
                     &trace,
@@ -2486,12 +2544,21 @@ answer the task."
             // BOTH arguments (`fold_with` also mutates `seen`).
             let mut probe = messages.clone();
             let mut probe_seen = seen_lookups.clone();
-            let (probe_chars, folded) =
-                fold_subagent_tool_results(&mut probe, &mut probe_seen);
+            let (probe_chars, folded) = fold_subagent_tool_results(&mut probe, &mut probe_seen);
             let probe_tokens = probe_chars.div_ceil(4);
             if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
-                let (removed, folded) = fold_subagent_tool_results(&mut messages, &mut seen_lookups);
-                record_fold(&trace, "explore", step, step + 1, (max_steps != usize::MAX).then(|| max_steps - step), before, removed, folded);
+                let (removed, folded) =
+                    fold_subagent_tool_results(&mut messages, &mut seen_lookups);
+                record_fold(
+                    &trace,
+                    "explore",
+                    step,
+                    step + 1,
+                    (max_steps != usize::MAX).then(|| max_steps - step),
+                    before,
+                    removed,
+                    folded,
+                );
             }
         }
         // The sub-agent's OWN oversized pass — same shape as the main one: an
@@ -2499,10 +2566,7 @@ answer the task."
         // re-sent every round), and its turn gate is the same 20K whole-prompt
         // threshold that mid-size runs never reach. Reports (explore results)
         // are excluded here the same way — the run's report is its deliverable.
-        if SUB_FOLD_ENABLED
-            && req.mode == "subagent"
-            && fold_pays_off(max_steps - step)
-        {
+        if SUB_FOLD_ENABLED && req.mode == "subagent" && fold_pays_off(max_steps - step) {
             if fold_candidates_present(&messages, SUB_FOLD_KEEP_ROUNDS) {
                 let before = estimate_wire_tokens(&messages[1..]);
                 let mut probe = messages.clone();
@@ -2556,12 +2620,8 @@ answer the task."
             // usage on the previous round-trip its number is ground truth — it
             // already includes system + schemas + tool-call arguments, so the
             // trigger and the meter agree.
-            let measured = measured_prompt_tokens(
-                &messages,
-                tools_chars,
-                measured_upto,
-                last_prompt_tokens,
-            );
+            let measured =
+                measured_prompt_tokens(&messages, tools_chars, measured_upto, last_prompt_tokens);
             // messages[0] is the system prompt; the wire history is the rest.
             let fold_at = fold_prefix_len(&messages[1..]);
             // A provider-declared overflow bypasses the threshold: the 400 IS
@@ -2569,8 +2629,12 @@ answer the task."
             // one forced pass; a compact that still cannot shrink below the
             // real window re-400s and re-arms, until `compact_rounds` runs out
             // and the provider's error surfaces unchanged.
-                        let forced = std::mem::take(&mut force_compact_next);
-            let fold_wanted = fold_at > 0 && (forced || measured >= threshold);
+            let forced = std::mem::take(&mut force_compact_next);
+            // A pass that just proved it cannot shrink the wire is not repeated:
+            // the next one rebuilds the same prompt and bills another summarizer
+            // call (traced `mwq8tsce-v3q7ogpc`: four passes, 15 tokens freed).
+            let fold_wanted =
+                fold_at > 0 && (forced || (last_compact_paid_off && measured >= threshold));
             // Scale the reclaim floor to this model's window: 14K can never be
             // reached on a small-window model, and refusing there would leave
             // the turn to hard-fail on a provider 400 instead of compacting.
@@ -2586,18 +2650,20 @@ answer the task."
             //
             // The estimate and the tail split both run ONLY when a compact is
             // on the table, so the common step pays neither.
-            let (folded_from_tail, tail, reclaim, tail_budget): (Vec<Value>, Vec<Value>, usize, usize) =
-                if fold_wanted {
-                    let tail_budget =
-                        crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
-                    let (folded_from_tail, tail) =
-                        split_oversized_tail(&messages[1 + fold_at..], tail_budget);
-                    let reclaim =
-                        compact_reclaim_tokens(&messages[1..1 + fold_at], &folded_from_tail);
-                    (folded_from_tail, tail, reclaim, tail_budget)
-                } else {
-                    (Vec::new(), Vec::new(), 0, 0)
-                };
+            let (folded_from_tail, tail, reclaim, tail_budget): (
+                Vec<Value>,
+                Vec<Value>,
+                usize,
+                usize,
+            ) = if fold_wanted {
+                let tail_budget = crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
+                let (folded_from_tail, tail) =
+                    split_oversized_tail(&messages[1 + fold_at..], tail_budget);
+                let reclaim = compact_reclaim_tokens(&messages[1..1 + fold_at], &folded_from_tail);
+                (folded_from_tail, tail, reclaim, tail_budget)
+            } else {
+                (Vec::new(), Vec::new(), 0, 0)
+            };
             if fold_wanted && !forced && reclaim < reclaim_floor {
                 emit(&AgentEvent::Warn {
                     content: format!(
@@ -2636,14 +2702,15 @@ answer the task."
                 // The effective slot provider id is unused here: the in-turn
                 // fold emits usage via the chat's own accounting path, not the
                 // manual-compact usage event.
-                let (slot_model, slot_base, slot_keys, slot_provider_id) = crate::backend_light::resolve_slot_target(
-                    crate::backend_light::other_slot_entry(&req.subagent_models),
-                    &cfg.model,
-                    &cfg.base_url,
-                    &cfg.api_keys,
-                    &req.provider_id,
-                    &req.providers,
-                );
+                let (slot_model, slot_base, slot_keys, slot_provider_id) =
+                    crate::backend_light::resolve_slot_target(
+                        crate::backend_light::other_slot_entry(&req.subagent_models),
+                        &cfg.model,
+                        &cfg.base_url,
+                        &cfg.api_keys,
+                        &req.provider_id,
+                        &req.providers,
+                    );
                 let _ = &slot_provider_id;
                 // The "Other" group's own fallback list (Settings → Tools): the
                 // summariser's OWN models, top to bottom. Resolved through the
@@ -2764,8 +2831,7 @@ answer the task."
                     },
                 )
                 .await;
-                match compact_result
-                {
+                match compact_result {
                     Ok(Some(out)) if !out.summary.trim().is_empty() => {
                         // Keep the marker opencode/compact.rs uses so a later
                         // fold MERGES this summary instead of stacking a second
@@ -2775,8 +2841,7 @@ answer the task."
                             .to_lowercase()
                             .starts_with("[compacted earlier context]")
                         {
-                            summary_text =
-                                format!("[Compacted earlier context]\n\n{summary_text}");
+                            summary_text = format!("[Compacted earlier context]\n\n{summary_text}");
                         }
                         // Rebuild the conversation: system + summary + the
                         // verbatim tail. The tail always starts at an assistant
@@ -2786,6 +2851,18 @@ answer the task."
                         next.push(messages[0].clone());
                         next.push(json!({"role": "user", "content": summary_text}));
                         next.extend(tail.iter().cloned());
+                        // The compact is COMMITTED, so the retry baseline moves
+                        // with it — otherwise a retry of this very turn resumes
+                        // the pre-compact list and pays for the same summary
+                        // again (see `rebase_after_compact`).
+                        if let Some(pre) = pre_fold.as_mut() {
+                            if !super::checkpoint::rebase_after_compact(pre, &next[1], tail.len()) {
+                                // Cannot line the two lists up: the rebuilt wire
+                                // is still a correct baseline, just without the
+                                // pre-elision bodies of the kept tail.
+                                *pre = next.clone();
+                            }
+                        }
                         messages = next;
                         // The summarized `older` half is no longer on the wire,
                         // so every lookup it answered is unreachable now. The
@@ -2814,6 +2891,8 @@ answer the task."
                         // re-bill was indistinguishable from a provider-side
                         // cache miss.
                         let after_est = estimate_prompt_tokens(&messages, tools_chars);
+                        last_compact_paid_off =
+                            compact_paid_off(measured, after_est, reclaim_floor);
                         trace.record(crate::trace::TraceEntry {
                             kind: "compact".into(),
                             summary: format!(
@@ -2901,7 +2980,11 @@ answer the task."
         if let (Some(cp), Some(pre)) = (&checkpoint, pre_fold.as_deref()) {
             let mut snapshot = super::checkpoint::snapshot_for_retry(pre, &messages);
             strip_stale_hints(&mut snapshot);
-            cp.save(&snapshot);
+            if snapshot.len() == messages.len() {
+                cp.save_preferring(&snapshot, &messages);
+            } else {
+                cp.save(&snapshot);
+            }
         }
         let stream_started = std::time::Instant::now();
         let acc = match stream_chat(
@@ -2920,7 +3003,10 @@ answer the task."
                 if e == "aborted by steer" && !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     // Keep partial prose in the model context, but discard unfinished
                     // tool-call fragments: they were never completed and must not run.
-                    let partial = stream_partial.lock().map(|text| text.clone()).unwrap_or_default();
+                    let partial = stream_partial
+                        .lock()
+                        .map(|text| text.clone())
+                        .unwrap_or_default();
                     if !partial.trim().is_empty() {
                         messages.push(json!({"role":"assistant", "content":partial.clone()}));
                         prior_text.push(partial);
@@ -2928,7 +3014,8 @@ answer the task."
                     let delivered = deliver_steers(&mut messages, steer_chat, emit);
                     if delivered > 0 {
                         if let (Some(cp), Some(pre)) = (&checkpoint, pre_fold.as_deref()) {
-                            let mut snapshot = super::checkpoint::snapshot_for_retry(pre, &messages);
+                            let mut snapshot =
+                                super::checkpoint::snapshot_for_retry(pre, &messages);
                             strip_stale_hints(&mut snapshot);
                             cp.save(&snapshot);
                         }
@@ -2957,8 +3044,7 @@ answer the task."
                 // carried images, so the error below is the real one.
                 if looks_like_image_error(&e) {
                     let client = crate::llm::http_client();
-                    let changed =
-                        degrade_images_to_text(&client, req, &cfg, &mut messages).await;
+                    let changed = degrade_images_to_text(&client, req, &cfg, &mut messages).await;
                     if changed > 0 {
                         emit(&AgentEvent::Text {
                             content: "\n\n> This model rejected the image; retrying with \
@@ -2993,7 +3079,11 @@ the Vision model's description instead.\n"
                 // recorded as a successful run whose "final answer" was the
                 // first narration message, with nothing anywhere saying why the
                 // rest of the turn never happened.
-                eprintln!("[turn-end] chat={} step={} stream error: {named}", req.chat_id, step + 1);
+                eprintln!(
+                    "[turn-end] chat={} step={} stream error: {named}",
+                    req.chat_id,
+                    step + 1
+                );
                 // The failed attempt IS a burned round: record it, or the
                 // baseline counts successes only and every retry is invisible
                 // (a stream that dies before any usage never reached the llm
@@ -3053,6 +3143,7 @@ the Vision model's description instead.\n"
                     && req.mode != "subagent"
                     && (overflow || slow_body)
                     && compact_rounds < MAX_COMPACTIONS_PER_TURN
+                    && last_compact_paid_off
                     && fold_prefix_len(&messages[1..]) > 0
                 {
                     // Teach the window store BEFORE folding: this provider just
@@ -3096,6 +3187,23 @@ the Vision model's description instead.\n"
                     });
                     continue;
                 }
+                // Falling through with an overflow means compaction cannot fix
+                // this turn: either every pass is spent or the last one freed
+                // less than the floor, so re-sending reproduces the same
+                // refusal. Name what the user can act on instead of echoing the
+                // provider's raw 400 — the shape traced on
+                // `mwq8tsce-v3q7ogpc`, where that banner four times and then a
+                // usage-cap error were the whole visible outcome.
+                let named = if overflow || slow_body {
+                    format!(
+                        "{named}\n\nThis conversation is larger than the model's window and \
+                         compaction cannot shrink it further, so retrying the same \
+                         request cannot succeed. Start a new chat, delete the heaviest \
+                         messages, or switch to a model with a larger context window."
+                    )
+                } else {
+                    named
+                };
                 if req.headless {
                     // A headless caller (the scheduler) has no SSE client to
                     // receive the Error/Done protocol: it records the run and
@@ -3189,7 +3297,11 @@ the Vision model's description instead.\n"
             sub: req.mode == "subagent",
             // The prompt the provider just billed — the same baseline the
             // auto-compaction trigger compares against (0 when unreported).
-            context_tokens: if req.mode == "subagent" { 0 } else { prompt_basis },
+            context_tokens: if req.mode == "subagent" {
+                0
+            } else {
+                prompt_basis
+            },
             // The denominator the trigger divides by, so the renderer's ring
             // reaches 100% exactly when compaction fires even when it could not
             // resolve the model's window itself.
@@ -3396,9 +3508,7 @@ the Vision model's description instead.\n"
                 // rounds then only carry the closing summary, which must not
                 // win over the document the planner actually wrote.
                 let from_artifact = plan_artifact.is_some();
-                let doc = plan_artifact
-                    .clone()
-                    .or_else(|| extract_plan_body(&full));
+                let doc = plan_artifact.clone().or_else(|| extract_plan_body(&full));
                 let has_plan = crate::plans::get_plan(&data_root, &ws, &req.chat_id).is_some();
                 let wrote_document = from_artifact
                     || doc
@@ -3420,13 +3530,9 @@ the Vision model's description instead.\n"
                         // so the plan looked saved in the chat but was missing
                         // from disk after a restart. Surface it as a warn the
                         // renderer shows, and name the target path in the log.
-                        if let Err(e) = crate::plans::save_plan(
-                            &data_root,
-                            &ws,
-                            &title,
-                            &body,
-                            &req.chat_id,
-                        ) {
+                        if let Err(e) =
+                            crate::plans::save_plan(&data_root, &ws, &title, &body, &req.chat_id)
+                        {
                             eprintln!(
                                 "[plan] save failed (root={data_root} ws={ws} chat={}): {e}",
                                 req.chat_id
@@ -3612,7 +3718,9 @@ the Vision model's description instead.\n"
             // prompts: it reports back and the parent turn owns the question.
             if req.mode != "subagent" && !name.starts_with(crate::mcp::TOOL_PREFIX) {
                 if let Some(ask) = outside_target(name, &args, &root, permit.as_ref(), &caps) {
-                    if ask_outside_access(emit, &req.chat_id, cancel, name, &ask, req.headless).await {
+                    if ask_outside_access(emit, &req.chat_id, cancel, name, &ask, req.headless)
+                        .await
+                    {
                         grant_folder(&mut permit, &ask.folder);
                     } else {
                         // The card must appear even when the call is refused:
@@ -3702,10 +3810,7 @@ the Vision model's description instead.\n"
                         id.clone(),
                         name.clone(),
                         args,
-                        format!(
-                            "blocked by a plugin hook (`{}`): {}",
-                            name, guard.reason
-                        ),
+                        format!("blocked by a plugin hook (`{}`): {}", name, guard.reason),
                     ));
                     continue;
                 }
@@ -3718,8 +3823,8 @@ the Vision model's description instead.\n"
             // panel would never list it. The sequential arm is the only path
             // whose chain ends in agent_terminals::spawn (with the chat_id the
             // panel needs), so a background call must always land there.
-            let background_call = name == "run_terminal"
-                && args["background"].as_bool().unwrap_or(false);
+            let background_call =
+                name == "run_terminal" && args["background"].as_bool().unwrap_or(false);
             if is_readonly(name) || (shell_read && !background_call) {
                 emit(&AgentEvent::Status {
                     stage: "tool".into(),
@@ -3738,7 +3843,10 @@ the Vision model's description instead.\n"
                 let key = lookup_key(name, &args);
                 let covered_read = name == "read"
                     && read_windows_covered(&seen_lookups, &tools::read_windows_of(&args));
-                let is_repeat = covered_read || key.as_ref().is_some_and(|k| !seen_lookups.insert(k.clone()));
+                let is_repeat = covered_read
+                    || key
+                        .as_ref()
+                        .is_some_and(|k| !seen_lookups.insert(k.clone()));
                 // A repeat of a lookup whose result was CUT is not a lazy
                 // duplicate: it is the model asking for the part the cap
                 // removed. Answering "already returned above" points at text it
@@ -3755,8 +3863,8 @@ the Vision model's description instead.\n"
                 } else {
                     false
                 };
-                let exact_widened_retry = is_repeat
-                    && key.as_deref().is_some_and(|lookup| lookups.take(lookup));
+                let exact_widened_retry =
+                    is_repeat && key.as_deref().is_some_and(|lookup| lookups.take(lookup));
                 let range_read_widened_retry = name == "read"
                     && args["ranges"].is_array()
                     && key.as_deref().is_some_and(|exact_key| {
@@ -3831,11 +3939,12 @@ the Vision model's description instead.\n"
                     let id_tail = id.clone();
                     let tail_tx = tail_tx.clone();
                     let turn_chat_id = turn_chat_id.clone();
+                    let owner_typing = req.owner_is_typing;
                     let sink: tools::TailSink = Arc::new(move |tail: &str| {
                         let _ = tail_tx.send((id_tail.clone(), tail.to_string()));
                     });
                     tokio::task::spawn_blocking(move || {
-                        let out = tools::dispatch_bounded_with(
+                        let out = tools::dispatch_bounded_for_turn(
                             &root,
                             &name,
                             &args,
@@ -3844,6 +3953,7 @@ the Vision model's description instead.\n"
                             Some(&sink),
                             Some(&turn_chat_id),
                             result_cap,
+                            owner_typing,
                         );
                         drop(sink);
                         match out {
@@ -3862,15 +3972,11 @@ the Vision model's description instead.\n"
                 emit(&AgentEvent::ToolOutput { id, tail });
             }
             for ((id, name, args), handle) in batch.into_iter().zip(handles) {
-                let (result, ok) = handle
-                    .await
-                    .unwrap_or(("tool task failed".into(), false));
+                let (result, ok) = handle.await.unwrap_or(("tool task failed".into(), false));
                 // Headless error log — see the sequential arm below.
                 if !ok && req.headless {
                     let brief: String = result.chars().take(200).collect();
-                    eprintln!(
-                        "[tool] {name} failed: {brief}"
-                    );
+                    eprintln!("[tool] {name} failed: {brief}");
                 }
                 if let Some(p) = crate::commands::image_read_path(&result) {
                     step_read_images.push(p);
@@ -3956,8 +4062,7 @@ the Vision model's description instead.\n"
                 // constant. Applies to `explore` and to every plugin profile
                 // alike, because both go through this one branch.
                 if req.mode == "subagent" {
-                    let args: Value =
-                        serde_json::from_str(&call.2).unwrap_or_else(|_| json!({}));
+                    let args: Value = serde_json::from_str(&call.2).unwrap_or_else(|_| json!({}));
                     finish_tool(
                         &mut messages,
                         emit,
@@ -3976,8 +4081,7 @@ the Vision model's description instead.\n"
                     );
                     continue;
                 }
-                let args: Value =
-                    serde_json::from_str(&call.2).unwrap_or_else(|_| json!({}));
+                let args: Value = serde_json::from_str(&call.2).unwrap_or_else(|_| json!({}));
                 emit(&AgentEvent::Status {
                     stage: "tool".into(),
                     content: delegation_display_name(req, &call.1),
@@ -4154,12 +4258,7 @@ your context above. Use that report, or ask a DIFFERENT, narrower question"
             // run_subagent, whose child turn calls run_turn again. The Box is
             // the indirection that keeps that cycle from being infinite-sized.
             let (result, ok) = Box::pin(run_subagent(
-                &req_c,
-                &args,
-                branch,
-                &name,
-                &mut sink,
-                cancel,
+                &req_c, &args, branch, &name, &mut sink, cancel,
             ))
             .await;
             if !ok && req.headless {
@@ -4237,9 +4336,8 @@ your context above. Use that report, or ask a DIFFERENT, narrower question"
                 writer_target_paths(name, &args)
                     .into_iter()
                     .map(|p| {
-                        let old =
-                            crate::tools::read_pre_edit(&root, &p, permit.as_ref())
-                                .unwrap_or_default();
+                        let old = crate::tools::read_pre_edit(&root, &p, permit.as_ref())
+                            .unwrap_or_default();
                         (p, old)
                     })
                     .collect()
@@ -4333,7 +4431,7 @@ Valid names: {}",
                     false,
                 )
             } else if name == "run_terminal"
-                && req.mode != "subagent"
+                && super::types::terminal_read_withheld(caps.read_files)
                 && terminal_commands(&args).any(|c| workspace_file_read(c, &root))
             {
                 // A WORKSPACE file is read with `read`, which takes several
@@ -4489,13 +4587,16 @@ in the shell. The terminal keeps the work no sub-agent owns."
                 // it gets its own line in the refusal so the model does not
                 // retry the SAME command and burn the round twice.
                 let cmd = args["command"].as_str().unwrap_or_default();
-                let mut msg = "blocked: this turn is read-only — `run_terminal` may only inspect here \
+                let mut msg =
+                    "blocked: this turn is read-only — `run_terminal` may only inspect here \
 (build, test, lint, git status/diff/log). Writing through the shell is not allowed in this \
  mode; give the concrete change instead and tell the user to switch to Build mode to apply it."
                         .to_string();
                 if !is_mutating_command(cmd) {
-                    msg.push_str("\n(this command itself is not a workspace write — it launches or \
-controls an outside app; switch to Build mode, or ask the user to run it)");
+                    msg.push_str(
+                        "\n(this command itself is not a workspace write — it launches or \
+controls an outside app; switch to Build mode, or ask the user to run it)",
+                    );
                 }
                 (msg, false)
             } else if name == "run_terminal" && args["background"].as_bool().unwrap_or(false) {
@@ -4507,7 +4608,11 @@ controls an outside app; switch to Build mode, or ask the user to run it)");
                 // foreground one, so a read-only mode is still read-only here.
                 // Attributed to req.chat_id so the right panel lists the
                 // terminal under the chat that started it.
-                match crate::agent_terminals::spawn(&root, &req.chat_id, args["command"].as_str().unwrap_or_default()) {
+                match crate::agent_terminals::spawn(
+                    &root,
+                    &req.chat_id,
+                    args["command"].as_str().unwrap_or_default(),
+                ) {
                     Ok(info) => (crate::agent_terminals::model_text(&info), true),
                     Err(e) => (format!("cannot start background terminal: {e}"), false),
                 }
@@ -4521,7 +4626,11 @@ controls an outside app; switch to Build mode, or ask the user to run it)");
                 // like `run_terminal`, so they stay; only the write actions need
                 // the flag, and the schema already hides them (this is the
                 // backstop for a stale transcript).
-                let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                let action = args["action"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 if plugin_action_needs_authoring(&action) && !req.allow_create {
                     (
                         format!(
@@ -4565,12 +4674,10 @@ user to ask for it. Available this turn: `list` and `run`."
                             // create announces itself once and is done — the
                             // user never keeps working on what they merely built.
                             if action == "update" {
-                                let data_root = if req.data_root.trim().is_empty() {
-                                    native_data_root()
-                                } else {
-                                    req.data_root.clone()
-                                };
-                                let store = std::path::Path::new(&data_root);
+                                // The bundle lives in THIS desk's store; pinning
+                                // the shared data root pointed the badge at a
+                                // folder the update never wrote.
+                                let store = std::path::Path::new(&skill_root);
                                 let slug = crate::plugins::plugin_ref(&args);
                                 let pin_name = {
                                     let n = args["name"].as_str().unwrap_or("").trim();
@@ -4601,7 +4708,11 @@ user to ask for it. Available this turn: `list` and `run`."
                 // its schema is list-only (`compact_schedule_schema`) and any
                 // create/update/toggle/delete that still arrives is a stale
                 // transcript — refused before it reaches the store.
-                let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                let action = args["action"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 match schedule_mode_refusal(&action, true) {
                     Some(refusal) => (refusal, false),
                     None => {
@@ -4657,8 +4768,13 @@ user to ask for it. Available this turn: `list` and `run`."
                     } else {
                         req.data_root.clone()
                     };
+                    // The list belongs to the desk that asked. Falling back to
+                    // `default_user_id` wrote one desk's sub-agents into the
+                    // install owner's settings blob.
+                    let desk = req.desk_id();
                     match crate::subagents::manage(
                         std::path::Path::new(&data_root),
+                        Some(&desk),
                         action,
                         &args,
                     ) {
@@ -4706,8 +4822,11 @@ user to ask for it. Available this turn: `list` and `run`."
                         // as `run_terminal`, so gating on the raw name let a
                         // read-only turn slip a mutating shell op through this
                         // very gate and only discover it one level down.
-                        let raw =
-                            op["tool"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+                        let raw = op["tool"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
                         let tool = tools::batch_tool_name(&raw).unwrap_or(raw);
                         let reason = batch_op_refusal(
                             &caps,
@@ -4715,10 +4834,14 @@ user to ask for it. Available this turn: `list` and `run`."
                             &op["args"],
                             &req.mode,
                             &root,
-                            // The child's REAL tool list, not a guess: a profile
-                            // narrowed to `read` has no `grep` to switch to.
-                            bound.contains("grep"),
-                            bound.contains("read"),
+                            // The door to every lookup is `batch_search`, NOT the
+                            // op names: `read`/`grep`/`glob` are withheld from every
+                            // advertised set and ride the composer instead. Asking
+                            // whether those names were bound always answered "no",
+                            // so both gates below silently stood down — for the main
+                            // turn too (traced: `cat`/`sed -n`/`ls` ran freely).
+                            lookup_door_bound(&bound),
+                            lookup_door_bound(&bound),
                             &claims,
                         );
                         if let Some(reason) = reason {
@@ -4735,8 +4858,11 @@ user to ask for it. Available this turn: `list` and `run`."
                     // echo the text so op order and labels stay identical —
                     // same round-trip, no extra call.
                     for op in ops.iter_mut() {
-                        let raw =
-                            op["tool"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+                        let raw = op["tool"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase();
                         if tools::batch_tool_name(&raw).unwrap_or(raw) != "update_plan" {
                             continue;
                         }
@@ -4765,10 +4891,9 @@ user to ask for it. Available this turn: `list` and `run`."
                     tokio::sync::mpsc::unbounded_channel::<(String, String)>();
                 let id_tail = id.clone();
                 let tail_tx_sink = tail_tx.clone();
-                let sink: tools::TailSink =
-                    Arc::new(move |tail: &str| {
-                        let _ = tail_tx_sink.send((id_tail.clone(), tail.to_string()));
-                    });
+                let sink: tools::TailSink = Arc::new(move |tail: &str| {
+                    let _ = tail_tx_sink.send((id_tail.clone(), tail.to_string()));
+                });
                 let root_sb = root.clone();
                 let name_sb = name.to_string();
                 let skill_root_sb = skill_root.clone();
@@ -4848,7 +4973,10 @@ user to ask for it. Available this turn: `list` and `run`."
                     ok
                 };
                 if !allowed {
-                    (denied_desktop(&crate::computer::permission_reason(&args)), false)
+                    (
+                        denied_desktop(&crate::computer::permission_reason(&args)),
+                        false,
+                    )
                 } else {
                     match crate::computer::run(&args) {
                         Ok(o) => {
@@ -4919,9 +5047,7 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                     }
                 }
             } else if name == "load_plugin"
-                && args["server"]
-                    .as_str()
-                    .is_none_or(|s| s.trim().is_empty())
+                && args["server"].as_str().is_none_or(|s| s.trim().is_empty())
             {
                 // The plugin is ALWAYS the unit that gets loaded: `slug` alone
                 // returns every skill body and activates its connectors.
@@ -5161,7 +5287,8 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                             true,
                         )
                     } else {
-                        let list: Vec<&str> = connectors.iter().map(|c| c.server.as_str()).collect();
+                        let list: Vec<&str> =
+                            connectors.iter().map(|c| c.server.as_str()).collect();
                         (
                             format!(
                                 "no such MCP connector: {asked:?}. Switched on here: {}",
@@ -5208,38 +5335,36 @@ assumption in your final output, and continue."
                         true,
                     )
                 } else {
-                // Blocking question: emit the popup request, then WAIT (no
-                // deadline — the user may take as long as they need).
-                let gate = next_gate_id();
-                emit(&AgentEvent::Ask {
-                    id: gate.clone(),
-                    question: args["question"].as_str().unwrap_or_default().to_string(),
-                    options: args["options"].clone(),
-                    // The multi-part form rides through raw: the renderer
-                    // coerces titles/options and drops malformed sections.
-                    sections: args["sections"].clone(),
-                });
-                match await_answer(&gate, &req.chat_id, cancel).await {
-                    Some(v) => (
-                        format!(
-                            "The user answered: {}",
-                            v["answer"].as_str().unwrap_or_default()
+                    // Blocking question: emit the popup request, then WAIT (no
+                    // deadline — the user may take as long as they need).
+                    let gate = next_gate_id();
+                    emit(&AgentEvent::Ask {
+                        id: gate.clone(),
+                        question: args["question"].as_str().unwrap_or_default().to_string(),
+                        options: args["options"].clone(),
+                        // The multi-part form rides through raw: the renderer
+                        // coerces titles/options and drops malformed sections.
+                        sections: args["sections"].clone(),
+                    });
+                    match await_answer(&gate, &req.chat_id, cancel).await {
+                        Some(v) => (
+                            format!(
+                                "The user answered: {}",
+                                v["answer"].as_str().unwrap_or_default()
+                            ),
+                            true,
                         ),
-                        true,
-                    ),
-                    None => (
-                        "The user did not answer (the turn was stopped).".to_string(),
-                        false,
-                    ),
-                }
+                        None => (
+                            "The user did not answer (the turn was stopped).".to_string(),
+                            false,
+                        ),
+                    }
                 }
             } else if name == "confirm_action" || name == "request_permission" {
                 // Same schedule contract: nobody can approve a headless run, so
                 // DENY at once instead of parking the run on an open gate.
                 if req.headless {
-                    eprintln!(
-                        "[tool] {name}: auto-denied (scheduled run has no user to approve)"
-                    );
+                    eprintln!("[tool] {name}: auto-denied (scheduled run has no user to approve)");
                     (
                         "NOT approved: this is a SCHEDULED run and nobody can approve anything. \
 Do NOT perform the action. Keep the work inside the workspace, the OS temp folder and \
@@ -5260,59 +5385,59 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         true,
                     )
                 } else {
-                // Blocking permission gate: the action is NOT performed until
-                // the user approves it in the popup.
-                let gate = next_gate_id();
-                let scope = if name == "confirm_action" {
-                    "confirm"
-                } else {
-                    "permission"
-                };
-                emit(&AgentEvent::Permission {
-                    id: gate.clone(),
-                    action: args["action"]
-                        .as_str()
-                        .or_else(|| args["command"].as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    // MEASURED on live popups: the model usually omits `path`
-                    // and names the target only inside `command`, so the card
-                    // rendered no path at all. Derive it from the command's own
-                    // shell targets — the same parse the access gate uses — so
-                    // the user always sees WHICH path is being requested.
-                    path: {
-                        let explicit = args["path"].as_str().unwrap_or_default().trim();
-                        if !explicit.is_empty() {
-                            explicit.to_string()
-                        } else {
-                            shell_targets(args["command"].as_str().unwrap_or_default())
-                                .into_iter()
-                                .next()
-                                .unwrap_or_default()
-                        }
-                    },
-                    reason: args["reason"].as_str().unwrap_or_default().to_string(),
-                    scope: scope.to_string(),
-                    // A model-driven request names no subtree; only the
-                    // outside-workspace gate (`ask_outside_access`) computes one.
-                    folder: String::new(),
-                });
-                match await_answer(&gate, &req.chat_id, cancel).await {
-                    Some(v) if v["allowed"].as_bool().unwrap_or(false) => (
-                        "The user APPROVED the action — proceed with it.".to_string(),
-                        true,
-                    ),
-                    Some(_) => (
-                        "The user DENIED the action. Do NOT perform it — find another \
-                         approach or ask what to do instead."
+                    // Blocking permission gate: the action is NOT performed until
+                    // the user approves it in the popup.
+                    let gate = next_gate_id();
+                    let scope = if name == "confirm_action" {
+                        "confirm"
+                    } else {
+                        "permission"
+                    };
+                    emit(&AgentEvent::Permission {
+                        id: gate.clone(),
+                        action: args["action"]
+                            .as_str()
+                            .or_else(|| args["command"].as_str())
+                            .unwrap_or_default()
                             .to_string(),
-                        false,
-                    ),
-                    None => (
-                        "The user did not answer (the turn was stopped).".to_string(),
-                        false,
-                    ),
-                }
+                        // MEASURED on live popups: the model usually omits `path`
+                        // and names the target only inside `command`, so the card
+                        // rendered no path at all. Derive it from the command's own
+                        // shell targets — the same parse the access gate uses — so
+                        // the user always sees WHICH path is being requested.
+                        path: {
+                            let explicit = args["path"].as_str().unwrap_or_default().trim();
+                            if !explicit.is_empty() {
+                                explicit.to_string()
+                            } else {
+                                shell_targets(args["command"].as_str().unwrap_or_default())
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or_default()
+                            }
+                        },
+                        reason: args["reason"].as_str().unwrap_or_default().to_string(),
+                        scope: scope.to_string(),
+                        // A model-driven request names no subtree; only the
+                        // outside-workspace gate (`ask_outside_access`) computes one.
+                        folder: String::new(),
+                    });
+                    match await_answer(&gate, &req.chat_id, cancel).await {
+                        Some(v) if v["allowed"].as_bool().unwrap_or(false) => (
+                            "The user APPROVED the action — proceed with it.".to_string(),
+                            true,
+                        ),
+                        Some(_) => (
+                            "The user DENIED the action. Do NOT perform it — find another \
+                         approach or ask what to do instead."
+                                .to_string(),
+                            false,
+                        ),
+                        None => (
+                            "The user did not answer (the turn was stopped).".to_string(),
+                            false,
+                        ),
+                    }
                 }
             } else if name == "web_search" {
                 // Native web search: the engine chain is the user's Settings →
@@ -5395,16 +5520,14 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                     .unwrap_or_default();
                 if !urls.is_empty() {
                     let urls = &urls[..urls.len().min(crate::websearch::WEB_SEARCH_AUTO_FETCH_MAX)];
-                    let futs = urls
-                        .iter()
-                        .map(|u| {
-                            crate::websearch::fetch_page(
-                                &client,
-                                u,
-                                crate::websearch::FETCH_EXCERPT_CHARS,
-                                0,
-                            )
-                        });
+                    let futs = urls.iter().map(|u| {
+                        crate::websearch::fetch_page(
+                            &client,
+                            u,
+                            crate::websearch::FETCH_EXCERPT_CHARS,
+                            0,
+                        )
+                    });
                     let pages = futures_util::future::join_all(futs).await;
                     let mut out = String::new();
                     let mut rows = Vec::new();
@@ -5413,7 +5536,11 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                             Ok(page) => {
                                 out.push_str(&format!(
                                     "===== {} =====\n{}\n\n",
-                                    if page.title.is_empty() { page.url.clone() } else { page.title.clone() },
+                                    if page.title.is_empty() {
+                                        page.url.clone()
+                                    } else {
+                                        page.title.clone()
+                                    },
                                     page.url
                                 ));
                                 out.push_str(&page.content);
@@ -5456,7 +5583,11 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // (Settings → Media Providers). Async provider HTTP, so this is
                 // an in-loop arm like web_search; the fallback ladder is the
                 // slot's own ordered fallbacks, walked per call.
-                let prompt = args["prompt"].as_str().unwrap_or_default().trim().to_string();
+                let prompt = args["prompt"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 // Resolved up front: the argument checks below need them, and a
                 // call that cannot succeed must never reach the paid gate.
                 let data_root = if req.data_root.trim().is_empty() {
@@ -5468,13 +5599,8 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // Malformed arguments are a bad request, not a permission question:
                 // they are caught first, so no card is popped and a scheduled run
                 // never spends its one generation on a call that cannot succeed.
-                let arg_error = media_arg_error(
-                    &name,
-                    &args,
-                    req.root.trim(),
-                    &data_root,
-                    &chat_id,
-                );
+                let arg_error =
+                    media_arg_error(&name, &args, req.root.trim(), &data_root, &chat_id);
                 // Approval comes BEFORE the provider call — it is a paid API —
                 // but never for a call the checks above already refused, and
                 // never again after this turn's user said no.
@@ -5526,21 +5652,22 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 } else if let Some(msg) = media_denial {
                     (msg, false)
                 } else {
-                    let (slot_provider, slot_model, slot_fallbacks, slot_word) = if name == "generate_video" {
-                        (
-                            req.video_provider_id.as_str(),
-                            req.video_model.as_str(),
-                            req.video_fallbacks.clone(),
-                            "video",
-                        )
-                    } else {
-                        (
-                            req.image_provider_id.as_str(),
-                            req.image_model.as_str(),
-                            req.image_fallbacks.clone(),
-                            "image",
-                        )
-                    };
+                    let (slot_provider, slot_model, slot_fallbacks, slot_word) =
+                        if name == "generate_video" {
+                            (
+                                req.video_provider_id.as_str(),
+                                req.video_model.as_str(),
+                                req.video_fallbacks.clone(),
+                                "video",
+                            )
+                        } else {
+                            (
+                                req.image_provider_id.as_str(),
+                                req.image_model.as_str(),
+                                req.image_fallbacks.clone(),
+                                "image",
+                            )
+                        };
                     // The SLOT default model is the only model reachable here:
                     // the schema exposes no per-call `model` argument, so a
                     // tool-supplied override is impossible by construction
@@ -5553,7 +5680,9 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                     );
                     if ladder.is_empty() {
                         (
-                            crate::media_gen::not_configured_error(&format!("{slot_word} generation")),
+                            crate::media_gen::not_configured_error(&format!(
+                                "{slot_word} generation"
+                            )),
                             false,
                         )
                     } else {
@@ -5562,7 +5691,11 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         // not AIM the write: `output` is ignored there, so the
                         // file always lands on the minted unique chat-media
                         // name and can never overwrite anything by name.
-                        let output = if caps.write_files { args["output"].as_str() } else { None };
+                        let output = if caps.write_files {
+                            args["output"].as_str()
+                        } else {
+                            None
+                        };
                         // Media lives under the DATA ROOT, scoped to THIS chat
                         // (`~/.codifa/media/<chat>/…`) — never in the workspace.
                         // The workspace root stays available as a SOURCE for edit
@@ -5591,20 +5724,18 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                             for rung in &ladder {
                                 let attempt = if name == "generate_image" {
                                     crate::media_gen::generate_image(
-                                        &data_root,
-                                        &chat_id,
-                                        rung,
-                                        &prompt,
-                                        size,
-                                        output,
+                                        &data_root, &chat_id, rung, &prompt, size, output,
                                     )
                                     .await
                                 } else if name == "edit_image" {
                                     let path = args["path"].as_str().unwrap_or_default().trim();
                                     if path.is_empty() {
-                                        Err("edit_image needs the `path` of the image to edit".to_string())
+                                        Err("edit_image needs the `path` of the image to edit"
+                                            .to_string())
                                     } else {
-                                        let mask = crate::media_gen::MaskRegion::from_args(&args["mask_region"]);
+                                        let mask = crate::media_gen::MaskRegion::from_args(
+                                            &args["mask_region"],
+                                        );
                                         crate::media_gen::edit_image(
                                             req.root.trim(),
                                             &data_root,
@@ -5674,7 +5805,11 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // LOCAL ffmpeg editing — no provider, no credit, just the
                 // provisioned binary. Blocking children, so spawn_blocking;
                 // the first call may download ffmpeg (~80MB, once).
-                let action = args["action"].as_str().unwrap_or_default().trim().to_string();
+                let action = args["action"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 // Sources may be workspace files; OUTPUTS land in the chat's
                 // media folder under the data root (never the workspace).
                 let media_ctx = crate::media_edit::MediaCtx {
@@ -5818,9 +5953,16 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                     Ok(Ok((files, line))) => {
                         if !files.is_empty() {
                             // Row array, same contract as the provider arm above.
-                            ui_results = Some(json!(files.iter().map(|f| {
-                                crate::media_gen::media_file_row(f, 0, crate::media_gen::mime_for_path(f))
-                            }).collect::<Vec<_>>() ));
+                            ui_results = Some(json!(files
+                                .iter()
+                                .map(|f| {
+                                    crate::media_gen::media_file_row(
+                                        f,
+                                        0,
+                                        crate::media_gen::mime_for_path(f),
+                                    )
+                                })
+                                .collect::<Vec<_>>()));
                         }
                         // The display contract rides on EVERY success: the
                         // model must copy the reference into its reply.
@@ -5843,7 +5985,11 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // Artifacts must emit an event so the transcript grows a card
                 // while the turn is still running — that is why this one is
                 // handled inline instead of in `tools::dispatch`.
-                let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+                let action = args["action"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
                 let data_root = if req.data_root.trim().is_empty() {
                     native_data_root()
                 } else {
@@ -5877,13 +6023,9 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                                 // Plan mode may save the plan as a markdown
                                 // artifact instead of writing it in prose.
                                 if req.mode == "plan" && saved["kind"].as_str() == Some("md") {
-                                    let title =
-                                        saved["title"].as_str().unwrap_or_default();
-                                    let content =
-                                        saved["content"].as_str().unwrap_or_default();
-                                    if let Some(doc) =
-                                        plan_document_from_artifact(title, content)
-                                    {
+                                    let title = saved["title"].as_str().unwrap_or_default();
+                                    let content = saved["content"].as_str().unwrap_or_default();
+                                    if let Some(doc) = plan_document_from_artifact(title, content) {
                                         // A plan is a Plan-tab document, not an
                                         // artifact: tag it so the Artifacts page
                                         // stops listing it. The transcript card
@@ -5918,7 +6060,10 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                                     id: saved["id"].as_str().unwrap_or_default().to_string(),
                                     title: saved["title"].as_str().unwrap_or_default().to_string(),
                                     kind: saved["kind"].as_str().unwrap_or_default().to_string(),
-                                    content: saved["content"].as_str().unwrap_or_default().to_string(),
+                                    content: saved["content"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_string(),
                                     version: saved["version"].as_u64().unwrap_or(1),
                                     assets: saved["assets"]
                                         .as_array()
@@ -5947,7 +6092,9 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         }
                     }
                     other => (
-                        format!("artifact requires action create, update or delete (got {other:?})"),
+                        format!(
+                            "artifact requires action create, update or delete (got {other:?})"
+                        ),
                         false,
                     ),
                 }
@@ -5960,7 +6107,8 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // the pump forwards every tail to the UI and ends exactly when
                 // the task drops the sender — so the emit stays single-threaded
                 // and the await below sees the final result as before.
-                let (tail_tx, mut tail_rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+                let (tail_tx, mut tail_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<(String, String)>();
                 let id_tail = id.clone();
                 let tail_tx_sink = tail_tx.clone();
                 let sink: tools::TailSink = Arc::new(move |tail: &str| {
@@ -5990,10 +6138,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 while let Some((cid, tail)) = tail_rx.recv().await {
                     emit(&AgentEvent::ToolOutput { id: cid, tail });
                 }
-                match handle
-                    .await
-                    .unwrap_or(Err("tool task failed".into()))
-                {
+                match handle.await.unwrap_or(Err("tool task failed".into())) {
                     Ok(r) => (r, true),
                     Err(e) => (e, false),
                 }
@@ -6035,9 +6180,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                             path: p.clone(),
                             diff: diff.clone(),
                         });
-                        applied_diff
-                            .get_or_insert_with(String::new)
-                            .push_str(&diff);
+                        applied_diff.get_or_insert_with(String::new).push_str(&diff);
                     }
                 }
             }
@@ -6110,6 +6253,13 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 }
             }
         }
+        // A steer that landed while this step's tools ran is applied here, on the
+        // completed tool_calls/tool-result exchange: the step-end guards below can
+        // `break`, which would leave it queued with no model call left to carry
+        // it. A running tool is never cut — the steer waits for its result.
+        if !steer_chat.is_empty() && steer_pending(steer_chat) {
+            deliver_steers(&mut messages, steer_chat, emit);
+        }
 
         // A step with a single call is a wasted model round trip when more
         // lookups were foreseeable. The hint rides on that call's own result,
@@ -6151,17 +6301,15 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
         // speak" is answered by the value rather than re-derived.
         let streak_hint = discovery_streak_hint(&req.mode, discovery_streak);
         let hint: Option<Cow<'_, str>> = if hints_are_quiet {
-            streak_hint
-                .map(Cow::Borrowed)
-                .or_else(|| {
-                    single_call_hint_with(
-                        &batch_caps,
-                        &req.mode,
-                        &tool_calls,
-                        lone_mutating_rounds,
-                        &root,
-                    )
-                })
+            streak_hint.map(Cow::Borrowed).or_else(|| {
+                single_call_hint_with(
+                    &batch_caps,
+                    &req.mode,
+                    &tool_calls,
+                    lone_mutating_rounds,
+                    &root,
+                )
+            })
         } else {
             // The escalating form keeps this slot for the WHOLE turn. It used to
             // yield to `discovery_streak_hint` once its cap was spent — and that
@@ -6301,8 +6449,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
             let raw_count = urls.len();
             let mut vision_note = String::new();
             let vision = model_supports_vision(&req.providers, &req.provider_id, &cfg.model);
-            let try_slot =
-                vision == Some(false) || (vision.is_none() && req.mode == "subagent");
+            let try_slot = vision == Some(false) || (vision.is_none() && req.mode == "subagent");
             if !urls.is_empty() && try_slot {
                 let summary = if step_shots.is_empty() {
                     "Image(s) read by the agent.".to_string()
@@ -6571,8 +6718,8 @@ tool-call support."
         messages.push(json!({
             "role": "user",
             "content": "The work window is over. Do NOT call any tools. Write your \
-final report now from the tool results above: what you saw, what you did, and what you \
-could not verify. Be concise and factual, and answer the task as it was given."
+        final report now from the tool results above: what you saw, what you did, and what you \
+        could not verify. Be concise and factual, and answer the task as it was given."
         }));
         let mut forced = String::new();
         let mut sink = |sig: StreamSignal| {
@@ -6620,8 +6767,7 @@ could not verify. Be concise and factual, and answer the task as it was given."
         }
     }
     if req.mode == "subagent" {
-        let mut report =
-            String::from("[Tool budget exhausted] Findings gathered so far:\n");
+        let mut report = String::from("[Tool budget exhausted] Findings gathered so far:\n");
         // Newest first: the most recent searches are the ones the report was
         // building toward, so they must survive the cap below.
         for m in messages.iter().rev() {
@@ -6670,4 +6816,3 @@ could not verify. Be concise and factual, and answer the task as it was given."
     emit(&AgentEvent::Done { aborted: false });
     Ok(())
 }
-

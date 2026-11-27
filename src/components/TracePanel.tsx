@@ -661,6 +661,16 @@ export function TraceTurnGroup({
  *  This mirrors the Rust default in `trace.rs`. */
 const TRACE_PAGE = 200;
 
+/** Ceiling on entries kept in the renderer, whatever the user scrolled into.
+ *  Pagination bounds one request, not the buffer: every older page used to be
+ *  prepended forever, and an idle chat never shrank it (the poll only trims when
+ *  it finds something new, which an idle chat never produces). */
+const TRACE_MAX_ENTRIES = TRACE_PAGE * 3;
+
+/** Live poll cadence. Each tick costs a page read on the backend, so 1s bought
+ *  nothing a user can see while keeping the sidecar busy on an idle panel. */
+const TRACE_POLL_MS = 3000;
+
 export function TracePanel(props?: {
   chatId?: string
   initialTab?: TraceTab
@@ -724,6 +734,10 @@ export function TracePanel(props?: {
   const [serverTotal, setServerTotal] = useState(0);
   // True once an older page request came back empty (log start reached).
   const [reachedStart, setReachedStart] = useState(false);
+  // The buffer hit TRACE_MAX_ENTRIES: older pages exist, but loading them would
+  // only grow the heap. Deliberately separate from `reachedStart`, which claims
+  // the log itself ended.
+  const [bufferFull, setBufferFull] = useState(false);
 
   const dragCleanup = useRef<(() => void) | null>(null);
   useEffect(() => {
@@ -796,6 +810,7 @@ export function TracePanel(props?: {
         setServerCounts(null);
         setServerTotal(0);
         setReachedStart(false);
+        setBufferFull(false);
         return;
       }
       // A silent poll must NOT invalidate the poll still in flight: every call
@@ -831,8 +846,9 @@ export function TracePanel(props?: {
             // the viewport cost DOM and heap for no benefit, and the user can
             // always scroll back up to re-fetch them.
             const merged = [...prev, ...fresh];
-            const cap = TRACE_PAGE * 2;
-            return merged.length > cap ? merged.slice(merged.length - cap) : merged;
+            return merged.length > TRACE_MAX_ENTRIES
+              ? merged.slice(merged.length - TRACE_MAX_ENTRIES)
+              : merged;
           });
           if (!silent) setError(null);
         } else if (!silent) {
@@ -865,8 +881,18 @@ export function TracePanel(props?: {
    *  have" — no ids to track and no way to skip a row.
    */
   const loadingOlderRef = useRef(false);
+  // Entries held, readable from `loadOlder` without making it depend on the
+  // array (that would rebuild the scroll handler on every poll).
+  const entriesLenRef = useRef(0);
+  useEffect(() => {
+    entriesLenRef.current = entries.length;
+  }, [entries.length]);
   const loadOlder = useCallback(async () => {
-    if (!activeChatId || loadingOlderRef.current || reachedStart) return;
+    if (!activeChatId || loadingOlderRef.current || reachedStart || bufferFull) return;
+    if (entriesLenRef.current >= TRACE_MAX_ENTRIES) {
+      setBufferFull(true);
+      return;
+    }
     loadingOlderRef.current = true;
     setOlderLoading(true);
     try {
@@ -903,7 +929,7 @@ export function TracePanel(props?: {
       loadingOlderRef.current = false;
       setOlderLoading(false);
     }
-  }, [activeChatId, taskId, tab, reachedStart]);
+  }, [activeChatId, taskId, tab, reachedStart, bufferFull]);
 
   useEffect(() => {
     if (!activeChatId) {
@@ -912,11 +938,12 @@ export function TracePanel(props?: {
     }
     let cancelled = false;
     void fetchAll(false).catch(() => {});
-    // پولینگ زنده هر ثانیه تا حین اجرای چت، لاگ‌ها لایو اضافه شوند
+    // پولینگ زنده هر ۳ ثانیه تا حین اجرای چت، لاگ‌ها لایو اضافه شوند
     // (درخواست هم‌پوشان شروع نمی‌شود؛ silentBusyRef).
     const timer = window.setInterval(() => {
-      if (!cancelled) void fetchAll(true).catch(() => {});
-    }, 1000);
+      // A backgrounded window shows nothing: its polls are pure backend work.
+      if (!cancelled && !document.hidden) void fetchAll(true).catch(() => {});
+    }, TRACE_POLL_MS);
     return () => {
       cancelled = true;
       // درخواست قدیمی اگر بعداً برگردد نادیده گرفته می‌شود (fetchSeqRef)
@@ -1046,6 +1073,7 @@ export function TracePanel(props?: {
   // tab switch would leave the panel convinced it had reached the log start.
   useEffect(() => {
     setReachedStart(false);
+    setBufferFull(false);
     prependAnchorRef.current = null;
   }, [activeChatId, tab, taskId]);
 
@@ -1101,6 +1129,7 @@ export function TracePanel(props?: {
                   setServerCounts(null);
                   setServerTotal(0);
                   setReachedStart(false);
+                  setBufferFull(false);
                 })();
               }}
             >
@@ -1188,7 +1217,7 @@ export function TracePanel(props?: {
           </div>
         ) : (
           <div className="trace-panel-list" ref={listRef} onScroll={onListScroll}>
-            {(olderLoading || (!reachedStart && serverTotal > visible.length)) && (
+            {(olderLoading || (!reachedStart && !bufferFull && serverTotal > visible.length)) && (
               <div className="trace-load-older">
                 {olderLoading ? "loading older…" : "scroll up for older events"}
               </div>

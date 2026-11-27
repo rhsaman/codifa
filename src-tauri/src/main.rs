@@ -29,6 +29,7 @@ mod memory_store;
 mod backend_light;
 mod commands;
 mod compact;
+mod deskstore;
 mod docs;
 mod websearch;
 mod git;
@@ -257,6 +258,7 @@ fn main() {
             // in-app editor: format-on-save + language-server calls
             editor_tools::editor_format,
             editor_tools::editor_lsp_status,
+            editor_tools::editor_lsp_install,
             editor_tools::editor_lsp_sync,
             editor_tools::editor_lsp_completion,
             editor_tools::editor_lsp_hover,
@@ -295,6 +297,8 @@ fn main() {
             commands::sidecar_probe,
             // secrets
             commands::secrets_get_key,
+            commands::secrets_encrypt,
+            commands::secrets_decrypt,
             // telegram bridge (Settings → Telegram)
             telegram::commands::telegram_status,
             telegram::commands::telegram_test_token,
@@ -384,61 +388,18 @@ fn main() {
             // until the disk fills. Owns its thread, so boot is never blocked.
             {
                 let root = state::get_data_root(app.handle());
-                // Fold the two standalone stores into bundles BEFORE any reader
-                // runs: every stored skill and connector becomes a bundle of its
-                // own, so from here on "plugin" is the only concept the rest of
-                // the app has to know about. One-shot and idempotent.
-                let folded = migrate::standalone_stores_to_bundles(&root);
-                if folded > 0 {
-                    println!("[plugins] migrated {folded} stored skill/connector(s) into bundles");
-                }
-                // Take the two store folders away once their content is IN a
-                // bundle. The migration copies (it must not lose the only copy on
-                // a failure) and its marker stops it from ever running again, so
-                // without this the stale `skills/` and `mcp/` folders outlive the
-                // change for good and Settings looks like both worlds exist.
-                let pruned = migrate::prune_migrated_stores(&root);
-                if pruned > 0 {
-                    println!("[plugins] removed {pruned} leftover store entr(ies) now in bundles");
-                }
-                // Two seeded bundles were renamed after they shipped. Move an
-                // existing folder (and every user addition inside it) before the
-                // seeder runs, or the old name and the new one both survive.
-                let renamed = migrate::rename_builtin_bundles(&root);
-                if renamed > 0 {
-                    println!("[plugins] renamed builtin bundles / updated {renamed} reference(s)");
-                }
-                // Repair the heading stack the old writer left: every editor
-                // save used to prepend one more `# {name}`, and installing a
-                // body that carries its own title opened the file with two H1s
-                // (real stores grew to 133 stacked copies on one skill). One
-                // pass, idempotent, BEFORE the seeder reads the files so its
-                // user-edit decisions land on the repaired shapes.
-                let deduped = skills::dedupe_skill_headings(&root);
-                if deduped > 0 {
-                    println!("[skills] deduped stacked headings in {deduped} skill file(s)");
-                }
-                // Collect the shipped library into ONE bundle: the per-skill
-                // folders an older seeder made are folded together when the user
-                // has not touched them, so Settings shows one card for the
-                // built-in skills instead of one per file.
-                let moved = plugins::fold_builtin_skills_into_one(&root);
-                if moved > 0 {
-                    println!("[plugins] folded {moved} builtin skill(s) into one bundle");
-                }
-                // Recompute the library's own description even when nothing
-                // moved: an earlier version filled it from whichever skill came
-                // first in the folder, so the bundle described one topic while
-                // other skills lived in it. Idempotent.
-                plugins::refresh_builtin_bundle_view(&root);
-                // A shipped skill that was RENAMED would otherwise sit beside its
-                // replacement forever (the seeder only ever adds or updates), so
-                // the withdrawn name is retired here — never a version the user
-                // edited (the marker decides).
-                let gone = plugins::retire_builtin_skills(&root);
-                if !gone.is_empty() {
-                    println!("[plugins] retired renamed builtin skill(s): {gone:?}");
-                }
+                // Plugins, skills and MCP connectors are PERSONAL: the store
+                // lives under `desks/<desk>/`. The first boot after this split
+                // adopts the old machine-wide library into the signed-in desk
+                // once, then every desk gets its own copy of the shipped
+                // built-ins. Models are NOT here — weights stay machine-wide.
+                deskstore::remember_shipped_skills(skills::shipped_skills_dir(app.handle()));
+                let desk = webauth::acting_desk(&root);
+                deskstore::provision(
+                    &root,
+                    &desk,
+                    deskstore::shipped_skills().as_deref(),
+                );
                 // Prime the at-rest key while a handle still exists: the
                 // scheduler and the router run on handle-free threads and must
                 // still be able to decrypt provider keys from settings.json.
@@ -456,46 +417,20 @@ fn main() {
                 // bridges) BEFORE booting them: their "chat changed" events
                 // must reach the renderer from the very first message.
                 webmode::set_ui_app(app.handle().clone());
-                // Proxies (settings.network.proxy = app-wide, with its on/off
-                // toggle; settings.telegram.proxy = bots only, falling back to
-                // the app-wide one): the bridge's long-polls dial
-                // api.telegram.org DIRECTLY, and an ISP that strangles that
-                // path left the bridge "Connecting…" forever while the
-                // machine's own proxy sat idle on localhost. One resolver owns
-                // both transports.
+                // Proxies: ONE app-wide switch (`settings.network.proxy`,
+                // default OFF) covers every request including the bot
+                // long-polls. There is no per-bot transport.
                 {
                     let doc: serde_json::Value = std::fs::read_to_string(root.join("settings.json"))
                         .ok()
                         .and_then(|raw| serde_json::from_str(&raw).ok())
                         .unwrap_or(serde_json::Value::Null);
-                    crate::llm::client::apply_proxy_settings(doc.get("network"), doc.get("telegram"));
+                    crate::llm::client::apply_proxy_settings(doc.get("network"));
                 }
                 // Telegram bridge: a long-poll worker that turns Telegram
                 // messages into real agent turns. Started only when the user
                 // left it enabled, and stoppable without an app restart.
                 telegram::commands::boot(app.handle());
-                // Install the built-in connector bundle (docker) that is missing
-                // — a connector rides on a bundle like everything else — then drop
-                // the retired browser connector from installs that were seeded
-                // before the native driver replaced it.
-                let seeded = plugins::seed_builtin_connectors(&root);
-                if !seeded.is_empty() {
-                    println!("[mcp] seeded builtin connector bundles: {}", seeded.join(", "));
-                }
-                let retired = plugins::retire_builtin_connector(&root);
-                if !retired.is_empty() {
-                    println!("[mcp] retired builtin connector bundles: {}", retired.join(", "));
-                }
-                // Seed/re-sync the shipped built-in skills (migrated from the
-                // Python sidecar's sync_builtin_skills). The shipped markdown
-                // lives with the Rust app now (src-tauri/skills, bundled as the
-                // `skills/` resource) — it is NOT part of the Python backend.
-                if let Some(shipped) = skills::shipped_skills_dir(app.handle()) {
-                    let seeded = skills::seed_builtin_skills(&root, &shipped);
-                    if !seeded.is_empty() {
-                        println!("[skills] seeded builtin skills: {}", seeded.join(", "));
-                    }
-                }
                 // Runs a sweep immediately and keeps re-running it while the
                 // app is open (see `start_janitor`), so the TTLs hold for a
                 // session that is never restarted.
@@ -528,10 +463,16 @@ fn main() {
                 let cfg = webmode::active().unwrap();
                 eprintln!(
                     "[web] Codifa server ready: http://{}:{}?token={}",
-                    if cfg.host == "0.0.0.0" { "localhost".to_string() } else { cfg.host.clone() },
+                    webmode::public_host(&cfg.host),
                     cfg.port,
                     token
                 );
+                if cfg.host == "0.0.0.0" && std::path::Path::new("/.dockerenv").exists() {
+                    eprintln!(
+                        "[web] note: that address is the container's; open the HOST's IP and \
+                         port instead, or set CODIFA_PUBLIC_HOST to print it here"
+                    );
+                }
                 eprintln!("[web] token also saved to {}", root.join("web-token").display());
                 if webmode::dist_dir().is_none() {
                     eprintln!(

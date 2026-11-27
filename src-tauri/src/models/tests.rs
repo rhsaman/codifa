@@ -208,25 +208,36 @@
 
     #[test]
     fn cloudflare_account_comes_from_the_base_url_or_the_env() {
-        // The endpoint the UI builds from the row's Account ID field.
+        // The endpoint the UI builds from the row's Account ID field. The
+        // URL half is tested without the env fallback: a developer machine
+        // that exports CLOUDFLARE_ACCOUNT_ID would otherwise mask it.
         assert_eq!(
-            cloudflare_account("https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1"),
+            cloudflare_account_from_url("https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1"),
             Some("abc123".to_string())
         );
         // The unexpanded template is not an id — and the UI never sends one.
         assert_eq!(
-            cloudflare_account("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"),
+            cloudflare_account_from_url("https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1"),
             None
         );
-        assert_eq!(cloudflare_account("https://api.cloudflare.com/client/v4/accounts//ai/v1"), None);
-        assert_eq!(cloudflare_account("https://api.cloudflare.com/client/v4"), None);
-        assert_eq!(cloudflare_account(""), None);
+        assert_eq!(cloudflare_account_from_url("https://api.cloudflare.com/client/v4/accounts//ai/v1"), None);
+        assert_eq!(cloudflare_account_from_url("https://api.cloudflare.com/client/v4"), None);
+        assert_eq!(cloudflare_account_from_url(""), None);
     }
 
     #[test]
     fn cloudflare_endpoint_requires_an_account_id() {
-        let err = models_endpoint("cloudflare", "https://api.cloudflare.com/client/v4")
-            .expect_err("a missing account id must fail loudly");
+        // Pin the env fallback blank so an exported CLOUDFLARE_ACCOUNT_ID
+        // cannot turn the missing-id case into a success. No other test reads
+        // the variable, so the temporary write cannot race one.
+        let previous = std::env::var("CLOUDFLARE_ACCOUNT_ID").ok();
+        std::env::set_var("CLOUDFLARE_ACCOUNT_ID", "");
+        let err = models_endpoint("cloudflare", "https://api.cloudflare.com/client/v4");
+        match previous {
+            Some(v) => std::env::set_var("CLOUDFLARE_ACCOUNT_ID", v),
+            None => std::env::remove_var("CLOUDFLARE_ACCOUNT_ID"),
+        }
+        let err = err.expect_err("a missing account id must fail loudly");
         assert!(err.contains("account id"), "{err}");
     }
 

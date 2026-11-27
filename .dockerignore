@@ -6,13 +6,13 @@ src-tauri/target/
 target/
 node_modules/
 
-# The host crate cache is COPIED IN by the Dockerfile (COPY .docker-cargo) so
-# the build resolves offline. It must stay VISIBLE to the context for that COPY
-# to resolve — the transfer is local (host → Docker VM), not over the network.
+# The renderer is built INSIDE the image (the `web` stage), so a host dist/ must
+# never reach the context: otherwise the image silently bakes whatever stale
+# build happens to be sitting in the working tree.
+dist/
 
-# `dist/` is intentionally INCLUDED: the renderer is built on the host (npm run
-# build) and embedded into the binary by tauri::generate_context!, so the image
-# build must see it. It is platform-independent.
+# Obsolete: crates are downloaded by cargo itself into a cache mount.
+.docker-cargo/
 
 # Local model weights and the Python virtualenv are DOWNLOADED at runtime into
 # the data volume from Settings → Local models. A venv is machine-specific and a

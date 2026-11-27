@@ -122,15 +122,21 @@ console.log('۵) رویداد sidecar:dead از سمت Electron → کش پاک 
   check('آدرس معتبر برمیگردد', url === 'http://127.0.0.1:8899', url)
 }
 
-console.log('۶) normalizeSystemPromptKeys: legacy backend keys → canonical mode ids:')
+console.log('۶) normalizeSystemPromptKeys: legacy backend keys → persona-scoped prompt keys:')
 {
   const { normalizeSystemPromptKeys } = await import('../src/lib/api')
   const legacy = normalizeSystemPromptKeys({ chat: 'ask prompt', codewriter: 'build prompt' })
-  check('chat maps to ask', legacy.ask === 'ask prompt', legacy)
-  check('codewriter maps to build', legacy.build === 'build prompt', legacy)
+  check('chat maps to chat:ask', legacy['chat:ask'] === 'ask prompt', legacy)
+  check('codewriter maps to code:build', legacy['code:build'] === 'build prompt', legacy)
   check('legacy keys dropped', !('chat' in legacy) && !('codewriter' in legacy), legacy)
-  const both = normalizeSystemPromptKeys({ ask: 'new prompt', chat: 'old prompt' })
-  check('canonical key wins over legacy', both.ask === 'new prompt', both)
+  const both = normalizeSystemPromptKeys({ 'chat:ask': 'new prompt', chat: 'old prompt' })
+  check('composite key wins over legacy', both['chat:ask'] === 'new prompt', both)
+  const bare = normalizeSystemPromptKeys({ plan: 'legacy plan' })
+  check(
+    'a bare plan lands on the general persona only',
+    bare['chat:plan'] === 'legacy plan' && bare['code:plan'] === undefined,
+    bare,
+  )
 }
 
 console.log('۷) پل IPC غایب است (window.coder نیست) → رد نمیشود، null برمیگردد:')

@@ -6,56 +6,30 @@
 //! works without a code change and no credential is ever hard-coded.
 
 use serde_json::{json, Value};
-use std::sync::RwLock;
 
 /// Default Bot API origin (overridable through `telegram.apiBase`).
 pub const DEFAULT_API_BASE: &str = "https://api.telegram.org";
 
-/// The proxy every bot API client dials through (`socks5://host:port`,
-/// `http://host:port`), set from `settings.telegram.proxy`.
-///
-/// Why this exists: the provider client is deliberately `no_proxy`, and in a
-/// network where api.telegram.org is intermittently strangled by the ISP, the
-/// bot's own long-polls go over that same strangled direct path — the app
-/// shows "Connecting…" forever while the machine's own proxy (xray et al) sits
-/// idle on localhost. One setting routes the bridge around it. An empty
-/// string clears it (direct again).
-static API_PROXY: RwLock<Option<String>> = RwLock::new(None);
-
-/// Point every bot API client at `proxy` (or back at direct with `None`/empty).
-pub fn set_proxy(proxy: Option<String>) {
-    let proxy = proxy.filter(|p| !p.trim().is_empty());
-    if let Ok(mut g) = API_PROXY.write() {
-        if *g != proxy {
-            let p = proxy.clone();
-            eprintln!(
-                "[telegram] bot api proxy -> {}",
-                p.as_deref().unwrap_or("direct")
-            );
-            *g = p;
-        }
+/// `reqwest`'s `Display` prints only "error sending request for url (…)" and
+/// drops the cause, which made every bot transport failure undiagnosable — the
+/// log said "error sending request" 2671 times with no reason. Walk the source
+/// chain so the real cause (TLS reset, connection closed mid-hold, dead proxy)
+/// lands in the log.
+fn err_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut src = e.source();
+    while let Some(s) = src {
+        out.push_str(" <- ");
+        out.push_str(&s.to_string());
+        src = s.source();
     }
-}
-
-fn current_proxy() -> Option<String> {
-    API_PROXY.read().ok().and_then(|g| g.clone())
-}
-
-/// The effective bot proxy as a stable string ("" = direct) — the poller keys
-/// ride on it, so a transport change RESPAWNS the workers instead of leaving
-/// them on the old dial path.
-pub fn proxy_tag() -> String {
-    current_proxy().unwrap_or_default()
+    out
 }
 
 /// The bot API client: the provider client's timeouts/keepalive, optionally
 /// through the configured proxy. A proxy needs its OWN client — reqwest bakes
 /// the proxy in at build time, so the shared `no_proxy` client cannot be
 /// reused for this.
-fn build_client(proxy: Option<&str>) -> reqwest::Client {
-    crate::llm::client::build_shared_client(proxy)
-}
-
 /// Does this Bot API error mean the BODY's markup was rejected?
 ///
 /// Only these can be repaired by resending without `parse_mode`; every other
@@ -71,13 +45,24 @@ fn is_entity_error(err: &str) -> bool {
 
 /// Telegram HTML reduced to what a plain-text send accepts.
 ///
-/// Tags are dropped and the entities this app itself emits are decoded; `&amp;`
-/// is decoded LAST so a literal `&amp;lt;` survives as `&lt;` instead of turning
-/// into a tag-like `<`.
+/// The entities this app itself emits are decoded FIRST, and only then are the
+/// tags removed. That order is the whole point: a body that had already been
+/// escaped (`&lt;b&gt;…`, which is what `gates::esc` produces) has no raw `<`
+/// left to strip, so stripping first and decoding afterwards re-materialized
+/// the tag as visible text — the literal `<b>وضعیت</b>` a Bale customer saw.
+/// Decoding first restores the real markup, and the strip then removes it.
+/// `&amp;lt;` (a literal `&lt;` the user typed) is left alone: it contains no
+/// `&lt;` substring, so it survives as text instead of becoming a tag.
 pub(crate) fn strip_html(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let decoded = text
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    let mut out = String::with_capacity(decoded.len());
     let mut in_tag = false;
-    for ch in text.chars() {
+    for ch in decoded.chars() {
         match ch {
             '<' => in_tag = true,
             '>' if in_tag => in_tag = false,
@@ -85,11 +70,7 @@ pub(crate) fn strip_html(text: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&amp;", "&")
+    out
 }
 
 pub struct Api {
@@ -99,51 +80,49 @@ pub struct Api {
     /// Whether this platform renders `parse_mode: HTML`. A platform that shows
     /// the markup verbatim (Bale) sends plain text instead — see `body_text`.
     pub(crate) html: bool,
+    /// The platform this handle speaks for, so a caller can ask whether an
+    /// optional surface (a contact button, a scoped command menu) exists here at
+    /// all instead of firing a request the platform is known to reject.
+    pub(crate) platform: super::platform::Platform,
 }
 
 impl Api {
+    /// Every bot dials through the SHARED app client, so the one transport
+    /// switch in Settings → General (`network.proxy`, default OFF) covers the
+    /// bots exactly like every other request. There is no per-bot proxy: two
+    /// independent dial paths per bot is what let one stale override strand a
+    /// whole platform while the app itself was fine.
     pub fn new(token: &str, base: &str) -> Self {
-        Self::finish(token, base, match current_proxy() {
-            Some(p) => build_client(Some(&p)),
-            None => crate::llm::http_client(),
-        })
-    }
-
-    /// Explicitly DIRECT: ignores the global proxy even when one is set — a
-    /// domestic platform (Bale) must not detour through a foreign exit node.
-    pub fn direct(token: &str, base: &str) -> Self {
         Self::finish(token, base, crate::llm::http_client())
     }
 
-    /// Dial through ONE specific proxy URL (`socks5://…` / `http://…`).
-    pub fn with_proxy(token: &str, base: &str, proxy: &str) -> Self {
-        Self::finish(token, base, build_client(Some(proxy))
-        )
+    /// Kept as the explicit spelling for "the app client" — identical to `new`
+    /// now that no per-bot transport exists.
+    pub fn direct(token: &str, base: &str) -> Self {
+        Self::new(token, base)
     }
 
-    /// The handle a bot dials through: an explicit `proxy` on the bot entry
-    /// wins (`""` = direct), otherwise the PLATFORM decides (see
-    /// `Platform::uses_global_proxy`) — a domestic platform must not detour
-    /// through a foreign exit node.
+    /// A bot handle whose BODY formatting follows its platform: one that
+    /// ignores `parse_mode` must never be handed markup.
     pub fn for_bot(token: &str, base: &str, bot: &Value) -> Self {
-        // The platform decides how this bot's body is FORMATTED, not only where
-        // it dials: one that ignores `parse_mode` must never be handed markup.
         let platform = super::platform::Platform::parse(
             bot.get("platform").and_then(Value::as_str).unwrap_or(""),
         );
-        let mut api = match bot.get("proxy").and_then(Value::as_str) {
-            Some("") => Self::direct(token, base),
-            Some(p) => Self::with_proxy(token, base, p),
-            None => {
-                if platform.uses_global_proxy(bot.get("apiBase").and_then(Value::as_str)) {
-                    Self::new(token, base)
-                } else {
-                    Self::direct(token, base)
-                }
-            }
-        };
+        let mut api = Self::new(token, base);
         api.html = platform.parses_html();
+        api.platform = platform;
         api
+    }
+
+    /// Whether `setMyCommands` accepts a `scope` here (Bale 400s every scoped
+    /// write) — checked by both menu publishers.
+    pub(crate) fn supports_command_scope(&self) -> bool {
+        self.platform.supports_command_scope()
+    }
+
+    /// Whether a `request_contact` reply keyboard works here.
+    pub(crate) fn supports_contact_request(&self) -> bool {
+        self.platform.supports_contact_request()
     }
 
     /// Flatten every body: for a platform that renders no markup.
@@ -163,6 +142,7 @@ impl Api {
             },
             http,
             html: true,
+            platform: super::platform::Platform::Telegram,
         }
     }
 
@@ -201,7 +181,7 @@ impl Api {
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("{method}: {e}"))?;
+            .map_err(|e| format!("{method}: {}", err_chain(&e)))?;
         let status = res.status();
         let raw = res.text().await.unwrap_or_default();
         let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -237,6 +217,15 @@ impl Api {
     /// phone with no menu at all. Writing the default alone therefore cannot
     /// fix a chat that already carries its own empty list — the chat scope has
     /// to be written explicitly.
+    /// Drop the `/` menu entirely (the platform default).
+    ///
+    /// `setMyCommands` with an empty list is not enough: Bale keeps showing the
+    /// last list it was given, so a support bot kept offering the desktop's
+    /// `/compact` / `/undo` to customers. This is the call that removes it.
+    pub async fn delete_my_commands(&self) -> Result<(), String> {
+        self.call("deleteMyCommands", json!({})).await.map(|_| ())
+    }
+
     pub async fn set_my_commands_in(
         &self,
         scope: Option<Value>,
@@ -253,6 +242,16 @@ impl Api {
             body["scope"] = scope;
         }
         self.call("setMyCommands", body).await.map(|_| ())
+    }
+
+    /// Drop the `/` menu back to the platform default (no command list).
+    pub async fn clear_chat_menu_button(&self) -> Result<(), String> {
+        self.call(
+            "setChatMenuButton",
+            json!({ "menu_button": { "type": "default" } }),
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Make the chat's menu button open that same command list.
@@ -278,7 +277,7 @@ impl Api {
             }))
             .send()
             .await
-            .map_err(|e| format!("getUpdates: {e}"))?;
+            .map_err(|e| format!("getUpdates: {}", err_chain(&e)))?;
         let status = res.status();
         let raw = res.text().await.unwrap_or_default();
         let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
@@ -390,7 +389,7 @@ impl Api {
     }
 
     pub async fn send_chat_action(&self, chat_id: i64, action: &str) -> Result<(), String> {
-        self.call("sendChatAction", json!({ "chat_id": chat_id, "action": action }))
+        self.call("sendChatAction", chat_action_body(chat_id, action))
             .await
             .map(|_| ())
     }
@@ -467,6 +466,17 @@ impl Api {
         }
         Ok(())
     }
+}
+
+/// The `sendChatAction` body for both platforms.
+///
+/// `chat_id` MUST be a string. Bale reads a JSON NUMBER as an empty chat id and
+/// answers `400 Bad Request: chat id is empty`, so every "typing…" was dropped
+/// in silence there while Telegram worked — the asymmetry the owner reported
+/// ("in Bale it never shows it is writing"). Telegram accepts the string form
+/// too, so one spelling serves both.
+pub(crate) fn chat_action_body(chat_id: i64, action: &str) -> Value {
+    json!({ "chat_id": chat_id.to_string(), "action": action })
 }
 
 /// One-column inline keyboard from `(label, callback_data)` pairs.

@@ -14,11 +14,18 @@ fn data_root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").expect("HOME")).join(".codifa")
 }
 
+/// The signed-in desk's private plugin store — the one Telegram reads.
+fn store_root() -> PathBuf {
+    let base = data_root();
+    let desk = codifa::webauth::acting_desk(&base);
+    codifa::deskstore::ensure(&base, &desk)
+}
+
 /// A plugin's own `/command` must reach the Telegram menu, not just the palette.
 #[test]
 #[ignore = "reads the installed plugin bundles"]
 fn plugin_commands_reach_the_telegram_menu() {
-    let root = data_root();
+    let root = store_root();
     let shipped = codifa::plugins::enabled_plugin_commands(&root);
     if shipped.is_empty() {
         println!("no enabled bundle ships a command — nothing to compare");
@@ -29,7 +36,7 @@ fn plugin_commands_reach_the_telegram_menu() {
         .map(|(name, _)| name)
         .collect();
     let mut missing: Vec<String> = Vec::new();
-    let mut unpublishable: Vec<String> = Vec::new();
+    let unpublishable: Vec<String> = Vec::new();
     for row in &shipped {
         let Some(name) = row.get("name").and_then(|v| v.as_str()) else {
             continue;
@@ -56,7 +63,7 @@ fn plugin_commands_reach_the_telegram_menu() {
 #[test]
 #[ignore = "reads the installed plugin bundles"]
 fn every_menu_entry_is_publishable() {
-    let root = data_root();
+    let root = store_root();
     for (name, desc) in codifa::telegram::slash::commands(&root) {
         assert!(
             (1..=32).contains(&name.len()),

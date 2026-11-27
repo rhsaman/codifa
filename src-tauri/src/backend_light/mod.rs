@@ -92,6 +92,15 @@ impl AppState {
     pub fn root(&self) -> PathBuf {
         crate::state::current_data_root().unwrap_or_else(|| self.data_root.clone())
     }
+
+    /// The ACTING desk's private file store (plugins, skills, MCP connectors).
+    ///
+    /// Plugin bundles carry connector tokens, so this is never the shared data
+    /// root: serve mode resolves the session's desk, the desktop app the
+    /// signed-in one. Created and seeded on first use.
+    pub fn store_root(&self) -> PathBuf {
+        crate::deskstore::acting_root(&self.root())
+    }
 }
 
 pub fn new_state(data_root: PathBuf) -> AppState {
@@ -301,6 +310,8 @@ pub fn router(state: AppState) -> Router {
             .route("/web/upload", post(crate::webapi::web_upload))
             .route("/web/download", get(crate::webapi::web_download))
             .route("/web/backup-download", get(crate::webapi::web_backup_download))
+            .route("/web/backup-progress", get(crate::webapi::web_backup_progress))
+            .route("/web/local-models-progress", get(crate::webapi::web_local_models_progress))
             .route("/web/backup-info-upload", post(crate::webapi::web_backup_info_upload))
             .route("/web/restore-upload", post(crate::webapi::web_restore_upload))
             .route("/web/plugin-upload", post(crate::webapi::web_plugin_upload))

@@ -293,7 +293,7 @@ pub use images::{IMAGE_READ_MARK, computer_permissions, image_data_url, image_da
 
 pub use system::{capture_screen, copy_text, get_env, import_file, window_under_cursor};
 
-pub use app::{get_data_path, has_settings_file, move_data_path, restart_app, secrets_get_key, sidecar_probe, sidecar_url};
+pub use app::{get_data_path, has_settings_file, move_data_path, restart_app, secrets_decrypt, secrets_encrypt, secrets_get_key, sidecar_probe, sidecar_url};
 
 pub use launch::{open_external, open_external_chrome, open_file_external, open_workspace_folder, open_workspace_terminal};
 

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>codifa reference dock repro</title>
+    <script>
+      // Same bridge stub as harness.html: the editor and editorLsp touch
+      // window.coder during module init, and none of it is needed here.
+      (function () {
+        var stub = new Proxy(
+          {},
+          {
+            get: function (target, prop) {
+              if (prop in target) return target[prop];
+              if (typeof prop === 'string' && prop.indexOf('on') === 0) {
+                return function () {
+                  return function () {};
+                };
+              }
+              return function () {
+                return Promise.resolve(null);
+              };
+            },
+          },
+        );
+        stub.probeSidecar = function () {
+          return Promise.resolve(false);
+        };
+        window.coder = stub;
+      })();
+    </script>
+    <style>
+      html, body { margin: 0; height: 100%; background: #1e1e1e; color: #ddd; font: 13px/1.4 monospace; }
+      #root { display: flex; flex-direction: column; height: 100%; }
+      #probe { white-space: pre-wrap; padding: 6px; border-top: 1px solid #444; max-height: 40%; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/tests/ui/refDock.tsx"></script>
+  </body>
+</html>

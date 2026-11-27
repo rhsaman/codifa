@@ -61,7 +61,7 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
           { content: 'R2'.repeat(500) },
           { content: 'R3'.repeat(500) },
         ],
-        resultText: 'T'.repeat(20_000),
+        resultText: 'T'.repeat(60_000),
         children: [{ tool: 'grep', status: 'done' }],
         callId: 'c1',
         elapsedMs: 12,
@@ -90,7 +90,10 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
     'each result content capped at 1000 (RECAP_RESULT_ROW_CHARS)',
     results.every((r) => (r.content ?? '').length === 1_000),
   )
-  check('resultText capped at 8000', (act.resultText as string).length === 8_000)
+  check(
+    'resultText capped at RESULT_CAP_CEILING (48000), never below what the turn stored',
+    (act.resultText as string).length === 48_000,
+  )
   const args = act.args as Record<string, string>
   check('long arg strings capped', args.content.length === 400)
   check('short arg strings untouched', args.filePath === '/a.ts')
@@ -131,6 +134,18 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
   check('the finished card survives', out.toolActivity?.[0]?.tool === 'grep')
   check('preservedToolSummary survives', out.preservedToolSummary === 'SUMMARY')
   check('plan/checklist survives', out.plan?.[0]?.status === 'completed')
+}
+
+{
+  console.log('── a huge preserved summary is capped, like the backend caps it ──')
+  const out = projectHistoryMessage(
+    base({ preservedToolSummary: 'y'.repeat(50_000) }),
+  )
+  check(
+    'capped at PRESERVED_SUMMARY_CAP (4000)',
+    (out.preservedToolSummary ?? '').length === 4_000,
+    (out.preservedToolSummary ?? '').length,
+  )
 }
 
 {

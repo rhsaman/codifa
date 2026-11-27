@@ -165,7 +165,7 @@ pub async fn status(headers: HeaderMap) -> Response {
     let Some(root) = data_root() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no data root").into_response();
     };
-    let desk = session_desk(&headers);
+    let desk = session_desk(&headers).or_else(dev_desk);
     let credentials = crate::db::credential_count(&root);
     // The handle is what Settings → Security shows above the password fields, so
     // the owner can see WHICH account they are about to re-key.
@@ -266,6 +266,29 @@ pub struct LoginBody {
 /// it that way) or in the `codifa_token` cookie (every request after it). It is
 /// checked BEFORE the password so a wrong password can never be used to probe
 /// whether a token is valid.
+/// DEV-ONLY: a debug build that also set `CODIFA_DEV_NO_AUTH=1` runs the whole
+/// web surface already signed in as the machine's owner, so the bots can be
+/// exercised from a plain browser instead of typing the access link and a
+/// password on every restart.
+///
+/// Both gates are deliberate and neither is a variable a shipped server can
+/// turn on: `cfg!(debug_assertions)` is compile-time (a release binary never
+/// compiles this branch into a session), and the env var must be set to `1`
+/// explicitly. Release builds therefore keep the token-plus-password gate.
+pub fn dev_desk() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let turned_on = std::env::var("CODIFA_DEV_NO_AUTH")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false);
+    if !turned_on {
+        return None;
+    }
+    let root = data_root()?;
+    crate::db::owner_id(&root).or_else(|| Some(crate::db::current_user_id(&root)))
+}
+
 pub async fn login(headers: HeaderMap, Json(body): Json<LoginBody>) -> Response {
     let Some(root) = data_root() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no data root").into_response();
@@ -312,6 +335,17 @@ pub async fn login(headers: HeaderMap, Json(body): Json<LoginBody>) -> Response 
             .into_response();
     }
     webauth::clear_failures(&root, &handle);
+    // The desk's private plugin/skill store is created and seeded before the
+    // first page loads, so Settings → Plugins is never empty on a first sign-in.
+    {
+        let seed_root = root.clone();
+        let seed_desk = cred.user_id.clone();
+        let shipped = crate::deskstore::shipped_skills();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::deskstore::provision(&seed_root, &seed_desk, shipped.as_deref())
+        })
+        .await;
+    }
     match webauth::issue_session(&root, &cred.user_id) {
         Ok(token) => {
             let mut res = Json(json!({ "ok": true, "desk": cred.user_id })).into_response();
@@ -356,7 +390,9 @@ pub async fn switch_desk(headers: HeaderMap, Json(body): Json<SwitchBody>) -> Re
     let Some(root) = data_root() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no data root").into_response();
     };
-    let Some(desk) = session_desk(&headers) else {
+    // A debug build with `CODIFA_DEV_NO_AUTH=1` acts as the owner here, so the
+    // user picker can open another desk without a password (see `dev_desk`).
+    let Some(desk) = session_desk(&headers).or_else(dev_desk) else {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "sign in first" })),
@@ -393,6 +429,15 @@ pub async fn switch_desk(headers: HeaderMap, Json(body): Json<SwitchBody>) -> Re
     }
     match webauth::issue_session(&root, target) {
         Ok(token) => {
+            // The owner opened this desk: seed its private store before the
+            // page loads, exactly like a first sign-in.
+            let seed_root = root.clone();
+            let seed_desk = target.to_string();
+            let shipped = crate::deskstore::shipped_skills();
+            let _ = tokio::task::spawn_blocking(move || {
+                crate::deskstore::provision(&seed_root, &seed_desk, shipped.as_deref())
+            })
+            .await;
             let mut res = Json(json!({ "ok": true, "desk": target })).into_response();
             if let Ok(hv) = header::HeaderValue::from_str(&session_cookie(&token, &headers)) {
                 res.headers_mut().append(header::SET_COOKIE, hv);

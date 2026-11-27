@@ -392,7 +392,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "save_knowledge",
-            "Save one fact the OWNER explicitly asked to keep in a business's knowledge base (products, prices, policies, tone). ONLY on an explicit owner command — never save proactively, and never infer a save from a conversation. NEVER store anything about one particular customer (their name, phone, handle, order or invoice): that belongs in that customer's own thread. To CHANGE a row that already exists, confirm the old and new text with confirm_action first.",
+            "Save one fact the OWNER explicitly asked to keep in a business's knowledge base (products, prices, policies, tone). ONLY on an explicit owner command — never save proactively, and never infer a save from a conversation. NEVER store anything about one particular customer (their name, phone, handle, order or invoice): that belongs in that customer's own thread. To CHANGE a row that already exists, use list_knowledge then edit_knowledge.",
             json!({
                 "content": {"type": "string", "description": "The general business fact, in the customer's language. No customer names, phones, handles or order numbers."},
                 "kind": {"type": "string", "enum": ["policy", "qa", "fact"], "description": "policy (a rule the business applies), qa (an owner-approved answer), or fact (anything else confirmed)."},
@@ -412,6 +412,30 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             "Delete ONE saved note by its id (the `id` field returned by search_memory). Use it to drop a note that turned out to be wrong or obsolete.",
             json!({
                 "memory_id": {"type": "string", "description": "Id of the note to delete (from search_memory)"}
+            }),
+        ),
+        (
+            "list_knowledge",
+            "List the rows a business's knowledge base actually holds (id, kind, content, source). Call it BEFORE editing or forgetting a row, so you name a real id instead of guessing one.",
+            json!({
+                "business": {"type": "string", "description": "Business id. Omit when the desk runs exactly one business."}
+            }),
+        ),
+        (
+            "edit_knowledge",
+            "Replace the text of ONE existing knowledge row, by an id from list_knowledge. Use it when the owner says a saved fact is wrong or out of date — correct that row instead of saving a second, contradicting one.",
+            json!({
+                "id": {"type": "string", "description": "Row id from list_knowledge"},
+                "content": {"type": "string", "description": "The corrected fact, in the customer's language. No customer names, phones, handles or order numbers."},
+                "business": {"type": "string", "description": "Business id. Omit when the desk runs exactly one business."}
+            }),
+        ),
+        (
+            "delete_knowledge",
+            "Remove ONE knowledge row by an id from list_knowledge, when the owner says a saved fact must be forgotten.",
+            json!({
+                "id": {"type": "string", "description": "Row id from list_knowledge"},
+                "business": {"type": "string", "description": "Business id. Omit when the desk runs exactly one business."}
             }),
         ),
         (

@@ -70,23 +70,6 @@ impl Platform {
         }
     }
 
-    /// Whether an entry that names NO proxy of its own dials through the global
-    /// `telegram.proxy`.
-    ///
-    /// Telegram is routinely throttled by domestic ISPs, so it rides the
-    /// proxy. Bale is a DOMESTIC service: a foreign exit node only adds a
-    /// failure (measured — `getUpdates: error sending request` on
-    /// tapi.bale.ai while the same token answered direct), so it dials direct.
-    /// An entry that names its own `apiBase` (a self-hosted Bot API clone) is
-    /// the exception: nothing proves that host is reachable from here, so it
-    /// keeps the global proxy.
-    pub(crate) fn uses_global_proxy(self, api_base: Option<&str>) -> bool {
-        match self {
-            Platform::Telegram => true,
-            Platform::Bale => api_base.is_some_and(|s| !s.trim().is_empty()),
-        }
-    }
-
     /// Whether this platform actually RENDERS the HTML parse mode.
     ///
     /// Telegram does. Bale accepts the field without complaint and then shows
@@ -96,6 +79,32 @@ impl Platform {
     /// that). A platform that lies about what it parsed cannot be repaired by a
     /// fallback, so its bodies are flattened BEFORE sending.
     pub(crate) fn parses_html(self) -> bool {
+        match self {
+            Platform::Telegram => true,
+            Platform::Bale => false,
+        }
+    }
+
+    /// Whether a `request_contact` reply keyboard actually works here.
+    ///
+    /// Telegram does. Bale rejects the WHOLE sendMessage with 403 when the
+    /// keyboard carries a `request_contact` button, so the nudge — and with it
+    /// the customer's first message — never reached the phone at all. A platform
+    /// that cannot ask for the number has to ask in words instead.
+    pub(crate) fn supports_contact_request(self) -> bool {
+        match self {
+            Platform::Telegram => true,
+            Platform::Bale => false,
+        }
+    }
+
+    /// Whether `setMyCommands` accepts a `scope` on this platform.
+    ///
+    /// Bale answers 400 "malformed" to any body carrying `scope`, so every
+    /// SCOPED menu write fails there while the unscoped one succeeds. Callers use
+    /// this to skip the scoped writes instead of firing three doomed requests
+    /// per poll cycle.
+    pub(crate) fn supports_command_scope(self) -> bool {
         match self {
             Platform::Telegram => true,
             Platform::Bale => false,
@@ -132,11 +141,19 @@ mod tests {
     /// A domestic platform bypasses the global proxy; only an explicit custom
     /// endpoint (a self-hosted clone) may still need it.
     #[test]
-    fn bale_dials_direct_unless_it_has_a_custom_endpoint() {
-        assert!(Platform::Telegram.uses_global_proxy(None));
-        assert!(!Platform::Bale.uses_global_proxy(None));
-        assert!(!Platform::Bale.uses_global_proxy(Some("   ")));
-        assert!(Platform::Bale.uses_global_proxy(Some("https://bots.example.ir")));
+    fn every_platform_dials_through_the_shared_app_client() {
+        assert!(Platform::Telegram.parses_html());
+        assert!(!Platform::Bale.parses_html());
+    }
+
+    /// Bale 403s the whole message when the keyboard carries `request_contact`,
+    /// and 400s any `setMyCommands` body with a `scope`.
+    #[test]
+    fn bale_lacks_contact_buttons_and_command_scopes() {
+        assert!(Platform::Telegram.supports_contact_request());
+        assert!(!Platform::Bale.supports_contact_request());
+        assert!(Platform::Telegram.supports_command_scope());
+        assert!(!Platform::Bale.supports_command_scope());
     }
 
     /// Bale shows the tags on screen, so it must never be handed any.

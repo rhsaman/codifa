@@ -108,8 +108,9 @@ pub(super) async fn telegram_unlink(
     Json(body): Json<UnlinkBody>,
 ) -> Response<Body> {
     let root = st.root();
-    match crate::telegram::links::remove(&root, &body.user_id) {
-        Ok(()) => Json(json!({ "ok": true, "links": crate::telegram::links::list(&root) }))
+    let acting = crate::webauth::acting_desk(&root);
+    match crate::telegram::unlink_for_desk(&root, &body.user_id, &acting) {
+        Ok(()) => Json(json!({ "ok": true, "links": crate::telegram::status(&root)["links"].clone() }))
             .into_response(),
         Err(e) => bad_request(&e),
     }

@@ -32,10 +32,18 @@ const PREFIX_ENC: &str = "enc:v1:";
 static CACHED_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn plain_key_file(app: &tauri::AppHandle) -> PathBuf {
-    app.path()
-        .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("secrets.key")
+    // The per-OS app-data dir is not writable in every server/container setup.
+    // When it is not, the old fallback was the RELATIVE path "." — so the write
+    // failed, the next call found no file, and every call minted a DIFFERENT
+    // key: secrets saved with the previous one became undecryptable and the
+    // renderer reported "encryption key unavailable". The data root always
+    // exists (it holds settings.json), so it is the fallback.
+    if let Ok(dir) = app.path().app_data_dir() {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            return dir.join("secrets.key");
+        }
+    }
+    crate::state::get_data_root(app).join("secrets.key")
 }
 
 fn read_plain_fallback(app: &tauri::AppHandle) -> Option<String> {
@@ -117,6 +125,20 @@ pub fn refresh_cached_key(app: &tauri::AppHandle) {
 /// would re-trigger the macOS password prompt. We touch the keychain only
 /// when the cache does not exist yet (first ever run).
 pub fn get_secrets_key(app: &tauri::AppHandle) -> String {
+    let b64 = resolve_secrets_key(app);
+    // Keep the process-global copy in step. `prime_key` is no longer the only
+    // way CACHED_KEY gets filled: a handle-free caller (scheduler, axum router)
+    // that ran before priming must not decrypt with a different key, which is
+    // what produced silent empties instead of provider keys.
+    if let Ok(mut g) = CACHED_KEY.lock() {
+        if g.is_none() {
+            *g = Some(b64.clone());
+        }
+    }
+    b64
+}
+
+fn resolve_secrets_key(app: &tauri::AppHandle) -> String {
     // 1) Plain-file cache written by an earlier run — no keychain access.
     if let Some(b64) = read_plain_fallback(app) {
         return b64;
@@ -242,6 +264,22 @@ pub fn encrypt_at_rest(plain: &str) -> Result<String, String> {
         .map_err(|e| format!("encrypt: {e}"))?;
     let b64 = base64::engine::general_purpose::STANDARD;
     Ok(format!("{PREFIX_ENC}{}.{}", b64.encode(iv), b64.encode(ct)))
+}
+
+/// Seal one secret for storage, priming the install key first.
+///
+/// The renderer normally seals with WebCrypto, which a browser does not expose
+/// on a plain-HTTP origin — the LAN address the server prints. Same key, same
+/// `enc:v1:` form, just performed where the key lives.
+pub fn seal_at_rest(app: &tauri::AppHandle, plain: &str) -> Result<String, String> {
+    get_secrets_key(app);
+    encrypt_at_rest(plain)
+}
+
+/// Open one sealed secret, priming the install key first.
+pub fn open_at_rest(app: &tauri::AppHandle, value: &str) -> String {
+    get_secrets_key(app);
+    decrypt_at_rest(value)
 }
 
 /// Decrypt every provider's API key inside a raw settings document, in place.

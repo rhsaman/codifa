@@ -12,9 +12,20 @@ import type { Settings, ProviderConfig, SearchPluginConfig } from '../types'
 
 const PREFIX = 'enc:v1:'
 
+/**
+ * WebCrypto only exists in a secure context, and the server prints a plain
+ * `http://<lan-ip>:<port>` address — there `crypto.subtle` is undefined. Sealing
+ * then falls back to the backend, which owns the same install key and writes the
+ * same `enc:v1:` form, so a value sealed on either side opens on both.
+ */
+function localCrypto(): SubtleCrypto | null {
+  return typeof crypto !== 'undefined' && crypto.subtle ? crypto.subtle : null
+}
+
 let keyPromise: Promise<CryptoKey | null> | null = null
 
 function getKey(): Promise<CryptoKey | null> {
+  if (!localCrypto()) return Promise.resolve(null)
   if (!keyPromise) {
     const p = (async () => {
       try {
@@ -57,7 +68,11 @@ function fromB64(s: string): Uint8Array<ArrayBuffer> {
 export async function encryptSecret(plain: string): Promise<string> {
   if (!plain) return ''
   const k = await getKey()
-  if (!k) throw new Error('encryption key unavailable — refusing to store secret in plaintext')
+  if (!k) {
+    const sealed = await window.coder.secretsEncrypt?.(plain)
+    if (sealed) return sealed
+    throw new Error('encryption key unavailable — refusing to store secret in plaintext')
+  }
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new Uint8Array(enc.encode(plain))))
   return `${PREFIX}${toB64(iv)}.${toB64(ct)}`
@@ -67,7 +82,13 @@ export async function encryptSecret(plain: string): Promise<string> {
 export async function decryptSecret(val: string): Promise<string> {
   if (!val || !val.startsWith(PREFIX)) return val
   const k = await getKey()
-  if (!k) return ''
+  if (!k) {
+    try {
+      return (await window.coder.secretsDecrypt?.(val)) ?? ''
+    } catch {
+      return ''
+    }
+  }
   try {
     const body = val.slice(PREFIX.length)
     const sep = body.indexOf('.')

@@ -69,8 +69,18 @@ console.log('4) reserved ids are the built-ins:')
 {
   check('browser is reserved', isReservedSubagentId('browser'))
   check('explore is reserved', isReservedSubagentId('explore'))
+  check('test-runner is reserved', isReservedSubagentId('test-runner'))
   check('the check is case-insensitive', isReservedSubagentId('Computer'))
   check('an ordinary id is free', !isReservedSubagentId('reviewer'))
+}
+
+console.log('4b) test-runner is a shipped built-in, not a user row:')
+{
+  // The row itself lives in the store's shipped set; that the id is RESERVED is
+  // what guarantees a user row can never shadow it, and a missing shipped row
+  // would leave the id reserved for nothing.
+  check('its id is reserved', isReservedSubagentId('test-runner'))
+  check('it slugs to a delegable tool name', slugifySubagent('test-runner') === 'test-runner')
 }
 
 console.log('5) the delegation predicates cover both spellings:')

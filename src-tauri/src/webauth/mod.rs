@@ -17,7 +17,7 @@
 mod routes;
 
 pub use routes::{
-    login, login_page, logout, operator_token, password, regenerate_token, session_desk, status,
+    dev_desk, login, login_page, logout, operator_token, password, regenerate_token, session_desk, status,
     switch_desk, token_cookie,
 };
 

@@ -41,6 +41,15 @@ pub const SYMBOLS_CAP: usize = 400;
 /// already done, so the next call started over from zero and LSP never became
 /// warm.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Budget for a request to a HEAVY language server.
+///
+/// A heavy server answers from its project index, and `rust-analyzer` only
+/// builds that index after `initialize` returns: MEASURED on this repo, the
+/// resident set sat at 5 MB and every `hover`/`references` came back `null` for
+/// the first ~4 minutes, then jumped past 340 MB and started answering. 60s
+/// expires inside that window, so every call on a cold heavy server failed
+/// while the server was still doing exactly what it was supposed to.
+const HEAVY_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Budget for the `initialize` handshake of a COLD server.
 ///
 /// rust-analyzer runs `cargo metadata` and starts loading the project before it
@@ -119,10 +128,15 @@ const HEAVY_LANGUAGES: [&str; 8] = [
 
 /// Idle TTL for a HEAVY language server.
 ///
-/// Two minutes, not ten: one of these outweighs the rest of the app combined, so
-/// freeing it quickly matters far more than saving a cold start nobody asked
-/// for. A light server (TypeScript, Python) is cheap to keep warm.
-const LSP_HEAVY_IDLE_TTL: Duration = Duration::from_secs(120);
+/// It must outlive the COLD START of the server it reaps. MEASURED on this repo:
+/// `rust-analyzer` answers `initialize` in under a second, then spends ~2.5–4
+/// minutes building the crate graph before its first `hover`/`references`
+/// returns anything. A 2-minute TTL killed it INSIDE that window, so it never
+/// finished indexing and every Rust request came back empty no matter how long
+/// the user waited — the server was restarted from zero each time. Six minutes
+/// leaves the measured load real headroom while still giving the memory back
+/// once the user actually stops touching Rust files.
+const LSP_HEAVY_IDLE_TTL: Duration = Duration::from_secs(360);
 
 /// Languages worth SPECULATIVELY starting before any LSP call asks for them.
 ///
@@ -270,6 +284,8 @@ fn server_command(language: &str) -> Option<Vec<String>> {
         "vue" => &["vue-language-server", "--stdio"],
         "yaml" => &["yaml-language-server", "--stdio"],
         "zig" => &["zls"],
+        "xml" => &["lemminx"],
+        "graphql" => &["graphql-lsp", "server", "-m", "stream"],
         "tailwind" => &["tailwindcss-language-server", "--stdio"],
         "eslint" => &["vscode-eslint-language-server", "--stdio"],
         _ => return None,
@@ -317,6 +333,8 @@ fn language_for_suffix(suffix: &str) -> Option<&'static str> {
         ".vue" => "vue",
         ".yaml" | ".yml" => "yaml",
         ".zig" => "zig",
+        ".xml" | ".xsd" | ".xsl" => "xml",
+        ".graphql" | ".gql" => "graphql",
         _ => return None,
     })
 }
@@ -396,7 +414,7 @@ pub(crate) fn augmented_path() -> std::ffi::OsString {
         .map(PathBuf::from)
         .collect();
     if let Some(home) = dirs::home_dir() {
-        for rel in [".cargo/bin", ".local/bin", "go/bin", ".volta/bin", ".bun/bin", ".pyenv/shims"] {
+        for rel in [".cargo/bin", ".local/bin", "go/bin", ".volta/bin", ".bun/bin", ".pyenv/shims", ".codifa/lsp/bin", ".codifa/lsp/node/node_modules/.bin", ".codifa/lsp/py/bin", ".dotnet/tools"] {
             extra.push(home.join(rel));
         }
         if let Ok(rd) = std::fs::read_dir(home.join(".nvm/versions/node")) {
@@ -427,6 +445,31 @@ pub(crate) fn resolve_binary(cmd0: &str, path_env: &std::ffi::OsStr) -> PathBuf 
     PathBuf::from(cmd0)
 }
 
+/// Directory the server should treat as the project root.
+///
+/// `rootUri` is the WORKSPACE the file lives in, which for a Tauri app is one
+/// level above the crate. rust-analyzer reads `Cargo.toml` at `rootUri` and
+/// loads no crate graph at all when it finds none — every hover and every
+/// reference then answers empty, which reads as "LSP is broken". The manifest's
+/// directory is what makes answers exist.
+fn project_root(root: &Path, language: &str) -> PathBuf {
+    const MANIFEST: &str = "Cargo.toml";
+    if language != "rust" || root.join(MANIFEST).is_file() {
+        return root.to_path_buf();
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return root.to_path_buf();
+    };
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|dir| dir.join(MANIFEST).is_file())
+        .collect();
+    // Sorted so a layout with several crates resolves the same way every run.
+    candidates.sort();
+    candidates.into_iter().next().unwrap_or_else(|| root.to_path_buf())
+}
+
 struct Server {
     child: Child,
     stdin: ChildStdin,
@@ -441,6 +484,12 @@ struct Server {
     /// A channel lets every wait below carry a real deadline, and a dead server
     /// disconnects it instead of blocking.
     rx: std::sync::mpsc::Receiver<Value>,
+    /// How many messages the reader thread has queued and not yet consumed.
+    ///
+    /// Advisory messages are dropped once this reaches `NOTIFY_QUEUE`, which
+    /// keeps the memory bound WITHOUT ever parking the reader thread (see
+    /// `spawn`).
+    queued: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Set by the reader thread the moment it stops (the server closed stdout or
     /// the process died).
     ///
@@ -520,7 +569,7 @@ impl Server {
             .spawn()
             .map_err(|e| {
                 format!(
-                    "LSP unavailable: could not start {} ({e}) — the language server is not installed or not on PATH. Put `grep` + `read` in ONE `batch_search` for {language} files instead of retrying.",
+                    "LSP unavailable: could not start {} ({e}) — the language server is not installed or not on PATH.",
                     cmd[0]
                 )
             })?;
@@ -532,7 +581,9 @@ impl Server {
         //
         // BOUNDED on purpose — see NOTIFY_QUEUE: an unbounded queue grew with
         // every notification the server produced while nobody was listening.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Value>(NOTIFY_QUEUE);
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let queued = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let queued_reader = std::sync::Arc::clone(&queued);
         let dead = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dead_reader = std::sync::Arc::clone(&dead);
         std::thread::spawn(move || {
@@ -540,22 +591,23 @@ impl Server {
             while let Ok(msg) = read_message(&mut reader) {
                 // A message carrying an `id` is something a call is WAITING for
                 // (a response) or something the server WAITS on us for (a
-                // server->client request): sent with a blocking send so it is
-                // never dropped. Everything else is advisory (progress,
-                // diagnostics, logMessage) — if the queue is full nobody is
-                // listening, so dropping it is exactly the intent of the bound.
+                // server->client request): it is NEVER dropped. Everything else
+                // is advisory (progress, diagnostics, logMessage) and is dropped
+                // once the queue is full, because nobody is listening.
+                //
+                // The send must never BLOCK. A bounded channel plus a blocking
+                // send parked this thread as soon as the queue filled, which
+                // stopped draining the server's stdout — and a server that fills
+                // its pipe stops mid-index (measured: rust-analyzer frozen at
+                // 5 MB RSS for minutes, answering every request with `null`).
+                // The counter keeps the same memory bound without ever blocking.
                 let needed = msg.get("id").is_some();
-                let keep_reading = if needed {
-                    tx.send(msg).is_ok()
-                } else {
-                    match tx.try_send(msg) {
-                        Ok(()) => true,
-                        // Full: nobody is reading right now — drop this one.
-                        Err(std::sync::mpsc::TrySendError::Full(_)) => true,
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => false,
-                    }
-                };
-                if !keep_reading {
+                let pending = queued_reader.load(Ordering::Relaxed);
+                if !needed && pending >= NOTIFY_QUEUE {
+                    continue;
+                }
+                queued_reader.fetch_add(1, Ordering::Relaxed);
+                if tx.send(msg).is_err() {
                     break;
                 }
             }
@@ -566,6 +618,7 @@ impl Server {
             child: process,
             stdin,
             rx,
+            queued,
             dead,
             initialized: false,
             initialize_sent: false,
@@ -595,6 +648,7 @@ impl Server {
             touch();
             match self.rx.recv_timeout(remaining.min(LSP_PULSE_SLICE)) {
                 Ok(msg) => {
+                    self.queued.fetch_sub(1, Ordering::Relaxed);
                     self.note(&msg);
                     return Ok(msg);
                 }
@@ -676,6 +730,7 @@ impl Server {
     /// seen here are answered like anywhere else, so nothing is lost by draining.
     fn drain_pending(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
+            self.queued.fetch_sub(1, Ordering::Relaxed);
             self.note(&msg);
             if msg.get("method").is_some() && msg.get("id").is_some() {
                 self.answer_server_request(&msg);
@@ -687,7 +742,7 @@ impl Server {
         if self.initialized {
             return Ok(());
         }
-        let root_uri = path_to_uri(root);
+        let root_uri = path_to_uri(&project_root(root, &self.language));
         // Per-server initialization options. A language not listed here gets
         // none and keeps its own defaults.
         //
@@ -736,6 +791,9 @@ impl Server {
         let params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri,
+            // rust-analyzer needs the folders explicitly: with `rootUri` alone it
+            // treats the workspace as a single, manifest-less folder.
+            "workspaceFolders": [{"uri": root_uri.clone(), "name": "workspace"}],
             "initializationOptions": initialization_options,
             "capabilities": initialize_capabilities(),
         });
@@ -755,11 +813,11 @@ impl Server {
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err("LSP server did not finish starting (initialize timed out) — it may still be indexing; retry, or issue `grep` + `read` as ops of ONE `batch_search`".into());
+                return Err("LSP server did not finish starting (initialize timed out) — it may still be indexing; retry".into());
             }
             let msg = self.next_message(remaining).map_err(|e| {
                 if e == "timed out" {
-                    "LSP server did not finish starting (initialize timed out) — it may still be indexing; retry, or issue `grep` + `read` as ops of ONE `batch_search`".to_string()
+                    "LSP server did not finish starting (initialize timed out) — it may still be indexing; retry".to_string()
                 } else {
                     e
                 }
@@ -846,7 +904,12 @@ impl Server {
         self.drain_pending();
         let id = next_id();
         write_message(&mut self.stdin, &json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let budget = if is_heavy_language(&self.language) {
+            HEAVY_REQUEST_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+        let deadline = Instant::now() + budget;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -859,7 +922,7 @@ impl Server {
                     // start that over — which is exactly why LSP never got warm.
                     // The late response is not a desync risk: every message we
                     // send carries its own id and unmatched ones are skipped.
-                    format!("{method} timed out after {}s — the language server is still indexing; retry, or issue `grep` + `read` as ops of ONE `batch_search`", REQUEST_TIMEOUT.as_secs())
+                    format!("{method} timed out after {}s — the language server is still indexing; retry", budget.as_secs())
                 } else {
                     e
                 }
@@ -964,11 +1027,28 @@ fn path_to_uri(path: &Path) -> String {
 /// nothing and starts no work — the server simply keeps doing what it did.
 fn initialize_capabilities() -> Value {
     json!({
+        // rust-analyzer refuses to load a crate graph it was not told about:
+        // without `workspaceFolders` it treats `rootUri` as a single folder and
+        // answers `references` with an empty list. These three also let it push
+        // its own indexing progress instead of staying silent.
+        "workspace": {
+            "workspaceFolders": true,
+            "configuration": true,
+            "didChangeWatchedFiles": { "dynamicRegistration": false },
+        },
+        "window": { "workDoneProgress": true },
         "textDocument": {
             // Without hierarchicalDocumentSymbolSupport servers answer
             // documentSymbol with flat SymbolInformation (handled in `symbols`).
             "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
             "publishDiagnostics": { "relatedInformation": true },
+            "synchronization": {
+                "dynamicRegistration": false,
+                "didSave": true,
+            },
+            "references": { "dynamicRegistration": false },
+            "definition": { "dynamicRegistration": false },
+            "hover": { "contentFormat": ["markdown", "plaintext"] },
         },
     })
 }
@@ -1941,6 +2021,7 @@ warnings.",
 /// for the in-app code editor). Lives beside the agent's tools so both share
 /// ONE server per (root, language).
 pub mod editor;
+pub mod installer;
 
 #[cfg(test)]
 mod tests;

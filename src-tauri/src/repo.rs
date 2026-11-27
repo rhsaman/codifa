@@ -22,6 +22,11 @@ const GITHUB_API: &str = "https://api.github.com";
 const GITHUB_RAW: &str = "https://raw.githubusercontent.com";
 /// Timeout for one request.
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A clone moves a whole tree, so it gets far longer than a single API read —
+/// but still a bound, or a stalled transfer hangs the install forever.
+const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const GIT_CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 /// How many times one download is attempted before it is called failed.
 ///
 /// An install reads ~120 bundle files one request each, and a SINGLE dropped
@@ -375,12 +380,44 @@ fn github_default_branch(repo: &RepoRef) -> Result<String, String> {
     }
 }
 
+/// `Command::output()` waits forever. A clone that stalls mid-transfer (a dead
+/// socket, a proxy that accepts and then goes silent) parks the install request
+/// with no bytes and no error, which the UI shows as an install frozen at
+/// `listing`. Bound it and kill the child, so a stuck network fails loudly.
+fn output_with_timeout(
+    mut cmd: std::process::Command,
+    limit: std::time::Duration,
+    what: &str,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("git is unavailable: {e}"))?;
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{what} timed out after {}s — check the network and try again",
+                    limit.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(120)),
+            Err(e) => return Err(format!("{what} failed: {e}")),
+        }
+    }
+    child
+        .wait_with_output()
+        .map_err(|e| format!("{what} failed: {e}"))
+}
+
 fn git_default_branch_via_ls(repo: &RepoRef) -> Result<String, String> {
     let url = format!("https://github.com/{}/{}.git", repo.owner, repo.name);
-    let out = std::process::Command::new("git")
-        .args(["ls-remote", "--symref", &url, "HEAD"])
-        .output()
-        .map_err(|e| format!("git is unavailable: {e}"))?;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["ls-remote", "--symref", &url, "HEAD"]);
+    let out = output_with_timeout(cmd, GIT_TIMEOUT, "git ls-remote")?;
     if !out.status.success() {
         return Err(format!(
             "ls-remote failed: {}",
@@ -435,19 +472,18 @@ fn git_clone_list(repo: &RepoRef, git_ref: &str) -> Result<Vec<String>, String> 
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let url = format!("https://github.com/{}/{}.git", repo.owner, repo.name);
-    let out = std::process::Command::new("git")
-        .args([
-            "clone",
-            "--depth",
-            "1",
-            "--single-branch",
-            "--branch",
-            git_ref,
-            &url,
-            dir.to_str().unwrap_or("."),
-        ])
-        .output()
-        .map_err(|e| format!("git is unavailable: {e}"))?;
+    let mut cmd = std::process::Command::new("git");
+    cmd.args([
+        "clone",
+        "--depth",
+        "1",
+        "--single-branch",
+        "--branch",
+        git_ref,
+        &url,
+        dir.to_str().unwrap_or("."),
+    ]);
+    let out = output_with_timeout(cmd, GIT_CLONE_TIMEOUT, "git clone")?;
     if !out.status.success() {
         return Err(format!(
             "clone failed: {}",

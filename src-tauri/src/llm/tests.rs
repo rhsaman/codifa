@@ -1727,58 +1727,48 @@
         assert!(hits.is_empty(), "unsanitized fixture content:\n{}", hits.join("\n"));
     }
 
-    /// The proxy resolver: the app-wide toggle gates the app transport; the
-    /// bot transport takes `telegram.proxy` when present, falls back to the
-    /// app-wide one when absent, and an EXPLICIT empty bot proxy means direct
-    /// (a domestic platform must not detour through a foreign exit node).
+    /// The ONE transport switch: `network.proxy`, gated by its toggle and OFF
+    /// by default. There is no per-bot proxy — every request (model, media,
+    /// search, bot poll) rides this single client.
     #[test]
-    fn proxy_settings_resolve_both_transports() {
-        // App-wide ON + no bot override: the bots follow the app proxy.
-        crate::llm::client::apply_proxy_settings(
-            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true })),
-            Some(&json!({})),
-        );
-        assert_eq!(crate::telegram::api::proxy_tag(), "socks5://127.0.0.1:1080");
-
-        // The bot's OWN override wins — an explicit empty one means DIRECT
-        // even while the app-wide proxy is on.
-        crate::llm::client::apply_proxy_settings(
-            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true })),
-            Some(&json!({ "proxy": "" })),
-        );
+    fn proxy_settings_resolve_the_single_app_transport() {
+        // Toggle ON with a URL: proxied.
+        crate::llm::client::apply_proxy_settings(Some(
+            &json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true }),
+        ));
         assert_eq!(
-            crate::telegram::api::proxy_tag(),
-            "",
-            "an explicit empty bot proxy = direct"
+            crate::llm::client::app_proxy_for_test().as_deref(),
+            Some("socks5://127.0.0.1:1080")
         );
 
-        // App-wide OFF: the bot keeps its own proxy...
-        crate::llm::client::apply_proxy_settings(
-            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": false })),
-            Some(&json!({ "proxy": "http://127.0.0.1:8899" })),
-        );
-        assert_eq!(crate::telegram::api::proxy_tag(), "http://127.0.0.1:8899");
-        // ...and without one it dials direct — the OFF toggle must not leak
-        // the app proxy into the bots.
-        crate::llm::client::apply_proxy_settings(
-            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": false })),
-            Some(&json!({})),
-        );
-        assert_eq!(crate::telegram::api::proxy_tag(), "");
+        // Toggle OFF: direct, even though a URL is still stored.
+        crate::llm::client::apply_proxy_settings(Some(
+            &json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": false }),
+        ));
+        assert_eq!(crate::llm::client::app_proxy_for_test(), None);
 
-        // Absent blocks are a no-op for their transport: a partial payload
-        // (the renderer sends the settings it holds) must not clear the other
-        // transport's proxy.
-        crate::llm::client::apply_proxy_settings(
-            Some(&json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true })),
+        // No `proxyEnabled` key at all: OFF is the default, never ON.
+        crate::llm::client::apply_proxy_settings(Some(
+            &json!({ "proxy": "socks5://127.0.0.1:1080" }),
+        ));
+        assert_eq!(
+            crate::llm::client::app_proxy_for_test(),
             None,
+            "an absent toggle means OFF"
         );
+
+        // An ABSENT network block is a partial payload: it must not clear the
+        // transport (the incident that stranded every bot poller).
+        crate::llm::client::apply_proxy_settings(Some(
+            &json!({ "proxy": "socks5://127.0.0.1:1080", "proxyEnabled": true }),
+        ));
+        crate::llm::client::apply_proxy_settings(None);
         assert_eq!(
-            crate::telegram::api::proxy_tag(),
-            "socks5://127.0.0.1:1080",
-            "an absent telegram block falls back to the app proxy"
+            crate::llm::client::app_proxy_for_test().as_deref(),
+            Some("socks5://127.0.0.1:1080"),
+            "an absent network block keeps the current transport"
         );
 
         // Leave the process state clean for other tests.
-        crate::llm::client::apply_proxy_settings(None, None);
+        crate::llm::client::apply_proxy_settings(Some(&json!({ "proxyEnabled": false })));
     }

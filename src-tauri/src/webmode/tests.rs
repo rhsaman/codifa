@@ -8,6 +8,14 @@
     }
 
     #[test]
+    fn public_host_keeps_an_explicit_bind() {
+        // A concrete bind address is already what the operator asked for.
+        if std::env::var("CODIFA_PUBLIC_HOST").is_err() {
+            assert_eq!(public_host("10.1.2.3"), "10.1.2.3");
+        }
+    }
+
+    #[test]
     fn serve_config_reads_cli_flags() {
         // Directly exercise the flag parser via a fake argv is awkward with
         // std::env::args pinned to the test binary, so only assert the

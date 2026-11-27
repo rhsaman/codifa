@@ -1,3 +1,24 @@
+/* The pane's content row: the open tab on the left, the reference dock on the
+   right. There is ONE dock per pane (not one per file tab), so switching tabs
+   keeps the list and `gr` in one file can answer for another. */
+.viewer-content-row {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  /* Code first, dock second, in every app direction. */
+  direction: ltr;
+  align-items: stretch;
+  overflow: hidden;
+}
+
+.viewer-content-row > *:not(.fv-locations):not(.fv-locations-group) {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
 /* In-app file editor (CodeMirror + vim keys + language server) inside the file
    viewer pane. Colours come from the theme variables, so every theme works. */
 
@@ -11,17 +32,49 @@
   position: relative;
 }
 
+/* The editor and the reference dock sit side by side; the dock only exists
+   while a reference list is open. `min-width: 0` on both is what keeps the
+   code's longest line from becoming the ROW's minimum width: without it the
+   row grew past the pane and, in an RTL shell, the overflow spilled to the
+   LEFT — clipping the gutter and the first characters of every line. */
+.fv-editor-split {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  /* Code first, dock second, in every app direction. */
+  direction: ltr;
+  align-items: stretch;
+  overflow: hidden;
+}
+
 .fv-cm-host {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
 }
 
 .fv-cm-host .cm-editor {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   height: 100%;
+}
+
+/* CodeMirror derives its scroll origin AND the side its sticky gutter pins to
+   from the element's own `direction`: under the app's RTL shell that origin sat
+   on the right, so `scrollLeft: 0` showed the END of each line and the gutter
+   fell outside the pane. Pin the direction on the layers themselves. */
+.fv-cm-host .cm-editor,
+.fv-cm-host .cm-scroller,
+.fv-cm-host .cm-content,
+.fv-cm-host .cm-gutters {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .fv-cm-host .cm-scroller {
@@ -162,32 +215,64 @@ button.fv-lsp-chip:hover {
   background: var(--hairline);
 }
 
-/* ── references / ambiguous definition list ──────────────────────────────── */
+/* ── reference dock (right of the code, persists until ✕) ────────────────── */
+
+.fv-locations-group {
+  display: flex;
+  /* The dock may shrink below its content: without this every long reference
+     path sets the group's intrinsic width and the panel can only grow. */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 50%;
+  height: 100%;
+  direction: ltr;
+  margin-left: auto;
+}
+
+.fv-locations-resize {
+  flex: 0 0 8px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+  position: relative;
+}
+
+.fv-locations-resize::after {
+  content: "";
+  position: absolute;
+  inset: 0 3px;
+  background: transparent;
+}
+
+.fv-locations-resize:hover::after,
+.fv-locations-resize:focus-visible::after {
+  background: var(--accent);
+}
 
 .fv-locations {
-  position: absolute;
-  z-index: 20;
-  right: 12px;
-  bottom: 12px;
-  width: min(520px, calc(100% - 24px));
-  max-height: 45%;
+  flex: 0 1 auto;
+  max-width: 100%;
+  align-self: stretch;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   background: var(--bg-panel);
-  border: 1px solid var(--hairline);
-  border-radius: 8px;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  border-left: 1px solid var(--hairline);
   font-size: 12px;
   overflow: hidden;
+  outline: none;
 }
 
 .fv-locations-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--hairline);
   color: var(--text-dim);
+  flex: 0 0 auto;
 }
 
 .fv-locations-head button {
@@ -198,7 +283,29 @@ button.fv-lsp-chip:hover {
   font: inherit;
 }
 
+/* The dock's own ex-line (`:q`): a slim bar over the list while it is typed. */
+.fv-locations-command {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-panel);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  flex: 0 0 auto;
+}
+
+.fv-locations-command span {
+  color: var(--text-dim);
+  font-family: var(--font-ui, inherit);
+  font-size: 11px;
+}
+
 .fv-locations-list {
+  flex: 1 1 auto;
   overflow: auto;
   padding: 4px;
 }
@@ -226,7 +333,29 @@ button.fv-lsp-chip:hover {
   outline: none;
 }
 
-/* ── CodeMirror tooltips: hover, diagnostics, completion ─────────────────── */
+.fv-locations-list button.active {
+  background: var(--hairline);
+}
+
+/* ── "save changes?" modal raised by `:q` on a dirty buffer ──────────────── */
+
+.fv-exit-modal {
+  width: min(440px, calc(100vw - 32px));
+}
+
+.fv-exit-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.fv-exit-text {
+  margin: 0 0 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
 
 .cm-tooltip {
   background: var(--bg-panel);
@@ -256,6 +385,71 @@ button.fv-lsp-chip:hover {
 .cm-lsp-doc {
   white-space: pre-wrap;
   color: var(--text-dim);
+}
+
+/* Ctrl+K diagnostic tooltip: severity badge, source, then the message. */
+.cm-lsp-diags {
+  max-width: 560px;
+  max-height: 320px;
+  overflow: auto;
+  padding: 4px 0;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cm-lsp-diag {
+  padding: 5px 10px 6px;
+  border-left: 3px solid var(--text-dim);
+}
+
+.cm-lsp-diag + .cm-lsp-diag {
+  border-top: 1px solid var(--hairline);
+}
+
+.cm-lsp-diag.error {
+  border-left-color: var(--danger);
+}
+
+.cm-lsp-diag.warning {
+  border-left-color: var(--thinking);
+}
+
+.cm-lsp-diag.info {
+  border-left-color: var(--link);
+}
+
+.cm-lsp-diag-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.cm-lsp-diag-sev {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-dim);
+}
+
+.cm-lsp-diag.error .cm-lsp-diag-sev {
+  color: var(--danger);
+}
+
+.cm-lsp-diag.warning .cm-lsp-diag-sev {
+  color: var(--thinking);
+}
+
+.cm-lsp-diag-src {
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.cm-lsp-diag-msg {
+  white-space: pre-wrap;
+  color: var(--text);
 }
 
 .cm-lsp-doc {
@@ -296,12 +490,14 @@ button.fv-lsp-chip:hover {
 .cm-lintRange-error {
   background-image: none;
   text-decoration: underline wavy var(--danger);
+  text-decoration-skip-ink: none;
   text-underline-offset: 3px;
 }
 
 .cm-lintRange-warning {
   background-image: none;
   text-decoration: underline wavy var(--thinking);
+  text-decoration-skip-ink: none;
   text-underline-offset: 3px;
 }
 
@@ -309,6 +505,7 @@ button.fv-lsp-chip:hover {
 .cm-lintRange-hint {
   background-image: none;
   text-decoration: underline dotted var(--text-dim);
+  text-decoration-skip-ink: none;
   text-underline-offset: 3px;
 }
 

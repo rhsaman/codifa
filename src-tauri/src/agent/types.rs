@@ -117,6 +117,14 @@ pub struct AgentRequest {
     /// and silently shipped an empty catalog.
     #[serde(default)]
     pub data_root: String,
+    /// The desk this turn belongs to (the store root is `desks/<desk>/`).
+    ///
+    /// The renderer never sends it: the server stamps the request with the
+    /// session/desk before spawning the turn, because a spawned turn loses the
+    /// request-scoped task-local. Telegram and the scheduler stamp the bot's
+    /// or task's owner. Empty falls back to the acting desk.
+    #[serde(default)]
+    pub desk: String,
     /// The composer's Computer Use switch. When false the `computer` tool is
     /// never bound, so the agent cannot touch the desktop at all.
     #[serde(default)]
@@ -307,6 +315,12 @@ pub struct AgentRequest {
     /// Owner's private assistant turn in a Social customer thread; do not relay or apply customer guidance.
     #[serde(default)]
     pub private_mode: bool,
+    /// The BUSINESS OWNER is the one typing this turn, even though the thread
+    /// belongs to a customer. `ask_owner` refuses on it: there is nobody above
+    /// the owner to escalate to, and escalating their own instruction sent the
+    /// customer a "could not reach the manager" line instead of the answer.
+    #[serde(default)]
+    pub owner_is_typing: bool,
     /// Say the headless banner? `None` follows `headless`. The support worker
     /// runs headless (nobody can answer a gate mid-turn) but its turns DO talk
     /// to a customer — the scheduler banner ("there is NO user here") must not
@@ -404,6 +418,24 @@ pub fn caps_for_mode(mode: &str) -> ToolCaps {
     }
 }
 
+/// Whether a terminal FILE READ is withheld this turn.
+///
+/// The shell is not the door to workspace files — for the MAIN agent and for
+/// every sub-agent alike: `read` answers several files and windows in ONE
+/// bounded call, while `cat`/`sed -n` answers one file into a whole round whose
+/// result the model then has to re-read. Traced (`mwq8tsce`) the test-runner
+/// read source with `sed -n`, and the main turn followed with `cat`/`tail` on
+/// the same files — a million tokens for one search.
+///
+/// The gate therefore follows the READ CAPABILITY, not the caller's mode: a
+/// turn that may read the workspace has the `read`/`batch_search` door, so the
+/// shell stays for what only it can do. A turn that may NOT read files keeps
+/// the terminal — it has no other reader, and the caps gate already bounds what
+/// it can reach.
+pub(super) fn terminal_read_withheld(can_read_files: bool) -> bool {
+    can_read_files
+}
+
 /// The refusal text when this turn's capabilities forbid ONE op inside a
 /// `batch`, else `None`.
 ///
@@ -455,7 +487,12 @@ pub(super) fn batch_op_refusal(
                         .to_string(),
                 );
             }
-            if (mode != "subagent" || can_read) && terminal_commands(args).any(|c| workspace_file_read(c, root)) {
+            // Withheld when the turn may read files AND really has `read`
+            // bound: a child narrowed away from `read` keeps the terminal, since
+            // then it has no other reader.
+            if terminal_read_withheld(caps.read_files && can_read)
+                && terminal_commands(args).any(|c| workspace_file_read(c, root))
+            {
                 return Some(
                     "the terminal does not read workspace files. Put a `read` op with ranges=[{path,offset,limit}] in `batch_search` — it takes SEVERAL files and windows in ONE call."
                         .to_string(),
@@ -881,6 +918,7 @@ impl AgentRequest {
             allow_subagents: false,
             providers: self.providers.clone(),
             data_root: self.data_root.clone(),
+            desk: self.desk.clone(),
             allow_computer: self.allow_computer,
             allow_create: self.allow_create,
             allow_browser: self.allow_browser,
@@ -950,11 +988,44 @@ impl AgentRequest {
             // Private mode routes the PARENT turn's answer away from the
             // customer; a sub-agent never relays anything, so it starts off.
             private_mode: false,
+            // Nor does anybody above a sub-agent type into a customer thread.
+            owner_is_typing: false,
             // Media tooling is the parent's decision; a support parent strips
             // it for the whole tree.
             chat_only: self.chat_only,
             max_tokens: self.max_tokens,
         }
+    }
+
+    /// The desk this turn belongs to.
+    ///
+    /// The server stamps `desk` before spawning the turn; an older caller (or
+    /// a unit test) leaves it empty, in which case the acting desk resolves
+    /// exactly as the desktop app always did.
+    pub fn desk_id(&self) -> String {
+        let explicit = self.desk.trim();
+        if !explicit.is_empty() {
+            return explicit.to_string();
+        }
+        let base = if self.data_root.trim().is_empty() {
+            native_data_root()
+        } else {
+            self.data_root.clone()
+        };
+        crate::webauth::acting_desk(std::path::Path::new(&base))
+    }
+
+    /// This turn's PRIVATE plugin/skills/MCP store: `desks/<desk>/`.
+    ///
+    /// Created and first-use seeded on demand, so a caller that reaches a desk
+    /// before any login (a scheduled run, a bot) still finds the built-ins.
+    pub fn store_root(&self) -> std::path::PathBuf {
+        let base = if self.data_root.trim().is_empty() {
+            native_data_root()
+        } else {
+            self.data_root.clone()
+        };
+        crate::deskstore::ensure(std::path::Path::new(&base), &self.desk_id())
     }
 }
 

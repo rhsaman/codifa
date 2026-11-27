@@ -172,7 +172,7 @@ import {
 } from "../lib/thinking-options";
 import { isWireHistoryMessage, projectHistoryMessage } from "../lib/historyPayload";
 import { applyHistoryLimit } from "../lib/historyWindow";
-import { allModes, getMode, readModePrompt } from "../lib/modes";
+import { allModes, getMode, promptKey, readModePrompt } from "../lib/modes";
 import {
   extractMentionSkills,
   ensureSkillsList,
@@ -413,8 +413,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   const historyLimit = useStore((s) => s.historyLimit ?? 0);
   const modes = useMemo(() => allModes(settings), [settings]);
   const wroot = chat?.root || root;
+  const chatRunMode = normalizeRunMode(
+    useStore((s) => s.workspaceRunModes[workspaceKeyFor(wroot)]),
+  );
   const userSystemPrompt = useStore((s) =>
-    chat ? (s.settings.systemPrompts?.[chat.mode] ?? "") : "",
+    chat ? readModePrompt(s.settings.systemPrompts, chatRunMode, chat.mode) : "",
   );
   // The REAL system prompt sent this turn: the user's per-mode override when
   // set, otherwise the backend's built-in prompt for this mode (fetched once).
@@ -432,7 +435,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     };
   }, []);
   const systemPrompt =
-    userSystemPrompt || builtinPrompts[chat?.mode ?? ""] || "";
+    userSystemPrompt ||
+    builtinPrompts[promptKey(chatRunMode, chat?.mode ?? "ask")] ||
+    builtinPrompts[chat?.mode ?? "ask"] ||
+    "";
 
   // The panel now stays mounted across chat switches (no key={activeChatId}),
   // so per-chat UI state must reset explicitly when the active chat changes.
@@ -648,18 +654,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     chat?.messages.some((m) => m.retry?.reconnecting === true) ?? false;
   const queuedMsgs = chat?.queued?.filter((q) => !q.sent) ?? [];
   // Drag-to-reorder for the queue cards above the composer — the same shared
-  // HTML5 hook the Settings lists use (grip starts the drag, captured slot
-  // geometry keeps the slide preview stable, `moveAt` lands the commit).
+  // pointer-driven hook the Settings lists use (grip starts the drag, captured
+  // slot geometry keeps the slide preview stable, `moveAt` lands the commit).
   const queueDrag = useDragReorder(
     "chat-queue",
     queuedMsgs.length,
     (from, insertAt) => {
       useStore.getState().moveQueuedMessage(chatIdRef.current, from, insertAt);
     },
-    // No text/plain payload: the chat-window split panes read ANY text/plain
-    // drag as "a chat dragged in from outside" and light up their drop zones —
-    // the queue drag must stay a pure queue reorder.
-    { plainText: false },
   );
   const busy = busyLocal || chatHasStreaming || chatReconnecting;
   const [sidecarStatus, setSidecarStatus] = useState<"ok" | "fail">("ok");
@@ -3389,7 +3391,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // can restart with new prompts — retry whenever this mode's built-in
     // prompt is still missing so the popover's System prompt row isn't stuck
     // at zero.
-    if (!builtinPrompts[chat?.mode ?? ""]) {
+    if (!builtinPrompts[promptKey(chatRunMode, chat?.mode ?? "ask")]) {
       void fetchSystemPrompts().then((p) => {
         if (Object.keys(p).length > 0)
           setBuiltinPrompts((prev) => ({ ...prev, ...p }));
@@ -3424,10 +3426,29 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     let lastGoodDoc: Document | null = null;
     let persistEls: HTMLElement[] = [];
     const POPUP_SEL = ".fv-comment-pop, .fv-comment-float, .fv-comment-box, .fv-comment-input";
+    // The in-app code editor (CodeMirror) OWNS its DOM: it renders lines from
+    // its own state and rewrites any foreign node it finds. Wrapping an editor
+    // selection in persist spans therefore starts a mutation loop — CM repairs
+    // the line, the body observer below sees the spans vanish and re-wraps, CM
+    // repairs again, forever — which froze the whole app on "select text in the
+    // editor, open the comment box". The viewer freezes the quote in React
+    // state, so an editor selection needs no DOM highlight at all.
+    const EDITOR_SEL = ".fv-cm-host, .cm-editor, .cm-content";
     function isInsidePopup(node: Node | null) {
       if (!node) return false;
       const el = node instanceof Element ? node : node.parentElement;
       return !!el?.closest?.(POPUP_SEL);
+    }
+    function isInsideEditor(node: Node | null): boolean {
+      if (!node) return false;
+      const el = node instanceof Element ? node : node.parentElement;
+      return !!el?.closest?.(EDITOR_SEL);
+    }
+    function forgetSavedRange() {
+      lastGoodRange = null;
+      lastGoodText = "";
+      lastGoodRoot = null;
+      lastGoodDoc = null;
     }
     function popupOpen() {
       return !!document.querySelector(".fv-comment-pop, .fv-comment-float, .fv-comment-box");
@@ -3584,6 +3605,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       }
       const range = sel.getRangeAt(0);
       if (isInsidePopup(range.commonAncestorContainer)) return;
+      // Never mirror an editor selection (see EDITOR_SEL): drop any earlier
+      // saved range too, so a popup opened from the editor cannot fall back to
+      // wrapping that old text or the editor's own nodes.
+      if (isInsideEditor(range.commonAncestorContainer)) {
+        forgetSavedRange();
+        return;
+      }
       saveRange(range, sel.toString(), document);
     }
     // Wrap a substring inside a single text node with the persist class.
@@ -3627,6 +3655,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         for (const node of ordered) {
           if (!docHas(rootDoc, node)) continue;
           if (node.parentElement?.closest?.(".fv-comment-highlight-persist")) continue;
+          if (node.parentElement?.closest?.(EDITOR_SEL)) continue;
           if ((node.nodeValue || "").includes(key)) return node;
         }
       } catch {
@@ -3700,7 +3729,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         let n = walker.nextNode() as Text | null;
         while (n) {
           const parentEl = n.parentElement;
-          if (n.nodeValue && n.nodeValue.trim() !== "" && !parentEl?.closest?.(POPUP_SEL)) {
+          if (
+            n.nodeValue &&
+            n.nodeValue.trim() !== "" &&
+            !parentEl?.closest?.(POPUP_SEL) &&
+            !parentEl?.closest?.(EDITOR_SEL)
+          ) {
             nodes.push(n);
           }
           n = walker.nextNode() as Text | null;
@@ -3731,6 +3765,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // viewer root in order and find the contiguous word sequence matching
     // the saved selection, then wrap those whole word nodes.
     function wrapByWordSequence(root: Element, text: string): boolean {
+      if (root.closest?.(EDITOR_SEL)) return false;
       const norm = text.replace(/\s+/g, " ").trim();
       if (norm.length < 2) return false;
       const selWords = norm.split(" ").filter((w) => w.length > 0);
@@ -3749,6 +3784,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             n.nodeValue.trim() !== "" &&
             !parentEl?.closest?.(POPUP_SEL) &&
             !parentEl?.closest?.(".fv-comment-highlight-persist") &&
+            !parentEl?.closest?.(EDITOR_SEL) &&
             wdoc.contains(n)
           ) {
             nodes.push(n);
@@ -3822,7 +3858,31 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         }
       }
     }
+    /** The caret/selection WebKit reports right now, if it sits in the code
+     *  editor. Checked live because Reply clears the saved clone BEFORE the
+     *  popup mounts, and the collapse of the CM selection is not guaranteed
+     *  to have happened by the first persist call. */
+    function liveSelectionInEditor(): boolean {
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return false;
+        return isInsideEditor(sel.getRangeAt(0).commonAncestorContainer);
+      } catch {
+        return false;
+      }
+    }
     function persistHighlight() {
+      // A popup opened from the editor must not touch CodeMirror's DOM (see
+      // EDITOR_SEL). Drop the saved editor range so closure-time fallbacks
+      // cannot resurrect it either.
+      if (
+        isInsideEditor(lastGoodRange?.commonAncestorContainer ?? null) ||
+        lastGoodRoot?.closest?.(EDITOR_SEL) ||
+        liveSelectionInEditor()
+      ) {
+        forgetSavedRange();
+        return;
+      }
       // Drop spans wiped by React re-renders so highlight can be re-applied
       // while the popup stays open.
       if (persistEls.length > 0) {
@@ -3837,7 +3897,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && !sel.isCollapsed) {
           const live = sel.getRangeAt(0);
-          if (!isInsidePopup(live.commonAncestorContainer)) {
+          if (isInsidePopup(live.commonAncestorContainer)) {
+            // Popup text is not the quote; keep the saved range.
+          } else if (isInsideEditor(live.commonAncestorContainer)) {
+            forgetSavedRange();
+            return;
+          } else {
             saveRange(live, sel.toString(), document);
           }
         } else {
@@ -3900,6 +3965,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         root = ancestor instanceof Element ? ancestor : ancestor.parentElement;
       }
       if (!root || (!document.contains(root) && !docHas(activeDoc(), root))) return;
+      if (root.closest?.(EDITOR_SEL)) {
+        forgetSavedRange();
+        return;
+      }
       let candidates: Text[] = [];
       try {
         const cdoc = root.ownerDocument ?? activeDoc();
@@ -3916,7 +3985,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               if (
                 !parentEl?.closest?.(
                   ".fv-comment-pop, .fv-comment-float, .fv-comment-input",
-                )
+                ) &&
+                !parentEl?.closest?.(EDITOR_SEL)
               ) {
                 candidates.push(node);
               }
@@ -12007,11 +12077,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   <span className="social-owner-question-hint">
                     {isManual
                       ? fa
-                        ? "متن‌تان مستقیم برای همین مشتری فرستاده می‌شود، بدون دخالت ایجنت."
-                        : "Your text goes straight to this customer, with no agent involved."
+                        ? "پاسخ را همین‌جا در کادر پیام بنویسید — مستقیم برای همین مشتری می‌رود، بدون دخالت ایجنت."
+                        : "Write the reply in the composer below — it goes straight to this customer, with no agent involved."
                       : fa
-                        ? "پاسخ را در کادر پایین بنویسید؛ ایجنت آن را برای همین مشتری می‌فرستد."
-                        : "Write the reply below — the agent sends it to this customer."}
+                        ? "پاسخ را همین‌جا در کادر پیام بنویسید؛ ایجنت آن را برای همین مشتری می‌فرستد."
+                        : "Write the reply in the composer below — the agent sends it to this customer."}
                   </span>
                   <button
                     type="button"
@@ -12281,7 +12351,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 key={q.id}
                 data-drag-row
                 style={queueDrag.shiftStyle(qi)}
-                {...queueDrag.rowProps(qi)}
               >
                 <div className="queue-row">
                   <span className="queue-grip" {...queueDrag.handleProps(qi)} title="Drag to reorder">

@@ -247,7 +247,7 @@ pub(super) fn steer_pending(chat_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Move every queued steer into the running conversation and tell the renderer.
+/// Move queued steer instructions into the running conversation without replacing its task.
 /// Returns how many steers were delivered.
 ///
 /// Called at the top of every step AND right before the turn would end. The
@@ -269,28 +269,23 @@ pub(super) fn deliver_steers(
         if !steer.is_deliverable() {
             continue;
         }
-        // Text-only steers keep the original wire shape (a plain string), so
-        // the provider's prompt prefix stays byte-identical to before.
-        if steer.attachments.is_empty() && steer.images.is_empty() {
-            messages.push(json!({"role": "user", "content": steer.prompt}));
-        } else {
-            // Same neutral content-block shape a normal turn uses for images
-            // (see run_turn); llm.rs translates it per provider.
-            let mut blocks: Vec<Value> = Vec::new();
-            if !steer.prompt.trim().is_empty() {
-                blocks.push(json!({"type": "text", "text": steer.prompt}));
-            }
-            if !steer.attachments.is_empty() {
-                blocks.push(json!({
-                    "type": "text",
-                    "text": format!("Attached files:\n{}", steer.attachments.join("\n")),
-                }));
-            }
-            for url in &steer.images {
-                blocks.push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));
-            }
-            messages.push(json!({"role": "user", "content": blocks}));
+        let mut blocks: Vec<Value> = vec![json!({
+            "type": "text",
+            "text": format!(
+                "Additional instruction for the current task. Continue the original task and preserve all completed work and context; do not restart or replace it. Apply this instruction as a refinement: {}",
+                steer.prompt.trim()
+            ),
+        })];
+        if !steer.attachments.is_empty() {
+            blocks.push(json!({
+                "type": "text",
+                "text": format!("Attached files:\n{}", steer.attachments.join("\n")),
+            }));
         }
+        for url in &steer.images {
+            blocks.push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));
+        }
+        messages.push(json!({"role": "user", "content": blocks}));
         ids.push(steer.id);
     }
     let n = ids.len();

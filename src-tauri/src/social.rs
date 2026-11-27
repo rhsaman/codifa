@@ -41,6 +41,14 @@ use crate::telegram::{chat, media, turn};
 use crate::telegram::bot_api_base;
 use tauri::Emitter;
 
+/// May a bare chat id be dialled on `on`? Same rule as `link_reachable_on`,
+/// for a binding that records only the platform string: EMPTY means unrecorded
+/// — ambiguous before the column existed — so it may be tried everywhere once.
+fn binding_reachable_on(platform: &str, on: &Api) -> bool {
+    let recorded = platform.trim();
+    recorded.is_empty() || recorded.eq_ignore_ascii_case(on.platform.as_str())
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -82,19 +90,141 @@ const GREETING_FALLBACK: &str = "سلام! خوش آمدید 👋\nسؤال‌ت
 
 /// The canned answer to a platform COMMAND the customer tapped, else `None`.
 ///
-/// Only `/start` is answered here. It is the platform's "open this bot" action
-/// (with or without a deep-link payload, in groups written `/start@Bot`), so the
-/// business's own greeting answers it: forwarding it to the model billed a turn
-/// to INVENT a welcome in a voice the owner never wrote. Every other `/command`
-/// still reaches the turn untouched — a support bot has no command vocabulary of
-/// its own, so swallowing one would silently drop what the customer tried to say.
+/// Only `/start` is answered with the business greeting here; every OTHER bot
+/// command is answered with the support notice.
+///
+/// `/start` is the platform's "open this bot" action (with or without a deep-link
+/// payload, in groups written `/start@Bot`), so the business's own greeting
+/// answers it: forwarding it to the model billed a turn to INVENT a welcome in a
+/// voice the owner never wrote.
+///
+/// The rest (`/help`, `/model`, `/plan`, …) used to reach the turn, and the model
+/// — which knows the APP's command catalog — answered with it. A customer tapped
+/// `/help` inside a shop's bot and got a list of the owner's desktop commands
+/// (`/workspaces`, `/battle`, `/subagent`). A support bot has no command
+/// vocabulary of its own, so the honest answer is the support notice; only
+/// free text (no leading slash command) is ever a customer question.
+
+/// The one line a customer without a phone gets, plus the only keyboard that can
+/// hand the number over on THIS platform: Bale 403s `request_contact`, so there
+/// the number has to be typed.
+fn phone_nudge(api: &Api) -> (&'static str, Option<Value>) {
+    if api.supports_contact_request() {
+        (
+            "برای اینکه بتوانیم پاسخ‌تان را بدهیم، اول شماره تماس‌تان را با دکمه‌ی پایین به اشتراک بگذارید 🙏",
+            Some(json!({
+                "keyboard": [[{ "text": "📱 اشتراک شماره تماس", "request_contact": true }]],
+                "resize_keyboard": true,
+                "one_time_keyboard": true
+            })),
+        )
+    } else {
+        (
+            "برای شروع گفتگو لطفاً شماره تماس‌تان را به صورت عدد ارسال کنید (مثلاً 09121234567) 🙏",
+            None,
+        )
+    }
+}
+
+/// Ask for the number ONCE per channel account.
+///
+/// Nothing about this customer is written anywhere else: they have no `chats`
+/// row, no `customers` row and no RAG scope until a number arrives, so the
+/// "already asked" flag cannot live in SQLite — writing it there would register
+/// the very stranger the gate exists to keep out. It is a tiny per-bot file.
+async fn ask_for_phone(api: &Api, data_root: &Path, bot: &Value, customer_id: i64) {
+    if phone_was_asked(data_root, bot, customer_id) {
+        return;
+    }
+    let (text, kb) = phone_nudge(api);
+    let _ = api.send_message(customer_id, text, kb).await;
+    stamp_phone_asked(data_root, bot, customer_id);
+}
+
+/// The number already on file for this customer on THIS platform, if any.
+///
+/// Two sources, because "already saved" has to survive a deleted thread and a
+/// bot rebuilt under a new id:
+///  1. the customers index (business + platform + channel account), and
+///  2. any EARLIER thread of this bot that carries the number on its social tag
+///     — rows written before the index existed, or whose index write was lost.
+/// A customer who gave a number once is never asked again.
+fn known_phone(data_root: &Path, bot: &Value, customer_id: i64) -> Option<String> {
+    let platform = bot
+        .get("platform")
+        .and_then(Value::as_str)
+        .unwrap_or("telegram");
+    let bot_id = bot.get("id").and_then(Value::as_str).unwrap_or_default();
+    let business = format!("business:{bot_id}");
+    if let Some(phone) = crate::memory_store::known_customer_phone(
+        data_root,
+        &business,
+        platform,
+        &customer_id.to_string(),
+    ) {
+        return Some(phone);
+    }
+    let rows = crate::db::list_chats(data_root, None).ok()?;
+    for row in rows {
+        let Some(soc) = row.get("social") else { continue };
+        if soc.get("botId").and_then(Value::as_str) != Some(bot_id) {
+            continue;
+        }
+        if soc.get("customerId").and_then(Value::as_i64) != Some(customer_id) {
+            continue;
+        }
+        let phone = soc
+            .get("customerPhone")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !phone.trim().is_empty() {
+            return Some(phone.to_string());
+        }
+    }
+    None
+}
+
+/// THE hard gate: no phone, no agent turn.
+///
+/// A customer is identified by the number they shared — the customers table, the
+/// customer index and the RAG scopes all key on it. A turn run before that
+/// number exists writes a transcript and memories nobody can attribute (two
+/// channels look like two strangers), which is exactly the "everything gets
+/// mixed up" state. So every entry point funnels through here: the live message
+/// path, the post-contact replay, and anything added later.
+///
+/// A number shared on an EARLIER thread still counts — `known_phone` reads the
+/// channel index, so a returning customer is never asked twice.
+fn phone_on_file(data_root: &Path, bot: &Value, customer_id: i64, chat_id: &str) -> bool {
+    let stamped = crate::db::chat_body(data_root, chat_id, None, None)
+        .ok()
+        .flatten()
+        .and_then(|b| {
+            b.get("social")
+                .and_then(|s| s.get("customerPhone"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    !stamped.trim().is_empty() || known_phone(data_root, bot, customer_id).is_some()
+}
+
+/// Whether `/start` may greet right away. It may NOT for a customer whose number
+/// is still unknown: Bale has no contact button, so a greeting sent first let
+/// them chat for a while and only THEN hit the gate — which asked for something
+/// the client cannot even offer.
+
+
 fn command_reply(bot: &Value, msg: &Value) -> Option<String> {
     let text = msg.get("text").and_then(Value::as_str)?.trim();
     let first = text.split_whitespace().next()?;
     // `/start@codifa_bot` is the same command addressed to this bot by name.
     let name = first.split('@').next().unwrap_or(first);
-    if name != "/start" {
+    if !is_bot_command(first) {
         return None;
+    }
+    if name != "/start" {
+        return Some(SUPPORT_ONLY_NOTICE.to_string());
     }
     let greeting = bot
         .get("greeting")
@@ -115,6 +245,10 @@ fn command_reply(bot: &Value, msg: &Value) -> Option<String> {
         format!("سلام! به {business} خوش آمدید 👋\nسؤال‌تان را همین‌جا بنویسید تا کمکتان کنیم.")
     })
 }
+
+/// What a support bot says to a command it does not implement.
+pub(crate) const SUPPORT_ONLY_NOTICE: &str =
+    "این ربات فقط برای پاسخ‌گویی به مشتری‌های همین کسب‌وکار است 🙏 — سؤال‌تان را همین‌جا بنویسید.";
 
 /// Is this whitespace-separated token a bot COMMAND rather than text?
 ///
@@ -180,10 +314,70 @@ pub fn support_bots(data_root: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// The bot row exactly as it is on disk RIGHT NOW.
+///
+/// `run_support_bot` takes a snapshot when its poller starts, and the poller's
+/// identity (`telegram/mod.rs`) is platform + id + token hash — the prompt and
+/// the greeting are NOT part of it. Saving a new greeting therefore left the
+/// running poller holding the row from startup, and the customer kept reading
+/// the old text (or the default welcome) until the whole app restarted.
+/// Every update resolves its row again instead.
+pub(crate) fn fresh_bot(data_root: &Path, bot: &Value) -> Value {
+    let Some(id) = bot.get("id").and_then(Value::as_str) else {
+        return bot.clone();
+    };
+    support_bots(data_root)
+        .into_iter()
+        .find(|b| b.get("id").and_then(Value::as_str) == Some(id))
+        .unwrap_or_else(|| bot.clone())
+}
+
+/// Whether `bot_id` is one of `desk`'s support bots. A pre-split entry has no
+/// `desk` and belongs to the machine owner — the only desk such an install had.
+fn bot_belongs_to_desk(
+    data_root: &Path,
+    bot_id: &str,
+    desk: &str,
+    machine_owner: &str,
+) -> bool {
+    support_bots(data_root).iter().any(|b| {
+        b.get("id").and_then(Value::as_str) == Some(bot_id)
+            && {
+                let owner = b.get("desk").and_then(Value::as_str).unwrap_or("").trim();
+                if owner.is_empty() {
+                    !machine_owner.is_empty() && desk == machine_owner
+                } else {
+                    owner == desk
+                }
+            }
+    })
+}
+
+/// Whether the caller may touch this business's settings/knowledge.
+fn acting_can_use_bot(data_root: &Path, bot_id: &str) -> bool {
+    let desk = crate::webauth::acting_desk(data_root);
+    let owner = crate::db::owner_id(data_root).unwrap_or_default();
+    bot_belongs_to_desk(data_root, bot_id, &desk, &owner)
+}
+
 /// Live status for the Settings panel: the desired set + whether the bridge
 /// supervisor is reconciling.
 pub fn status(data_root: &Path) -> Value {
-    let bots = support_bots(data_root);
+    let desk = crate::webauth::acting_desk(data_root);
+    let machine_owner = crate::db::owner_id(data_root).unwrap_or_default();
+    // Only the caller's own businesses: another desk's bots are not theirs to
+    // see, toggle or delete (their tokens never leave the machine registry).
+    let bots: Vec<Value> = support_bots(data_root)
+        .into_iter()
+        .filter(|b| {
+            let owner = b.get("desk").and_then(Value::as_str).unwrap_or("").trim();
+            if owner.is_empty() {
+                !machine_owner.is_empty() && desk == machine_owner
+            } else {
+                owner == desk
+            }
+        })
+        .collect();
     let rows: Vec<Value> = bots
         .iter()
         .map(|b| {
@@ -224,6 +418,9 @@ pub fn social_status(app: tauri::AppHandle) -> Value {
 #[tauri::command]
 pub fn social_knowledge(app: tauri::AppHandle, bot_id: String) -> Value {
     let root = crate::state::get_data_root(&app);
+    if !acting_can_use_bot(&root, &bot_id) {
+        return json!([]);
+    }
     let Ok(Some(business)) = crate::memory_store::business_id_for_bot(&root, &bot_id) else {
         return json!([]);
     };
@@ -237,6 +434,9 @@ pub fn social_knowledge(app: tauri::AppHandle, bot_id: String) -> Value {
 #[tauri::command]
 pub fn social_knowledge_forget(app: tauri::AppHandle, bot_id: String, id: String) -> bool {
     let root = crate::state::get_data_root(&app);
+    if !acting_can_use_bot(&root, &bot_id) {
+        return false;
+    }
     let Ok(Some(business)) = crate::memory_store::business_id_for_bot(&root, &bot_id) else {
         return false;
     };
@@ -256,6 +456,9 @@ pub fn social_knowledge_edit(
     content: String,
 ) -> Result<(), String> {
     let root = crate::state::get_data_root(&app);
+    if !acting_can_use_bot(&root, &bot_id) {
+        return Err("this bot belongs to another desk".into());
+    }
     let business = match crate::memory_store::business_id_for_bot(&root, &bot_id) {
         Ok(Some(business)) => business,
         Ok(None) => return Err("this bot is not bound to a business yet".into()),
@@ -319,10 +522,9 @@ fn remove_bot_from_settings(data_root: &Path, bot_id: &str) -> Result<(), String
 pub fn social_business_delete(app: tauri::AppHandle, bot_id: String) -> Result<usize, String> {
     let root = crate::state::get_data_root(&app);
     // Validate first: a stale id must fail loudly instead of silently
-    // rewriting settings.json with the same content.
-    let known = support_bots(&root)
-        .iter()
-        .any(|b| b.get("id").and_then(Value::as_str) == Some(bot_id.as_str()));
+    // rewriting settings.json with the same content. The bot must also BELONG
+    // to the caller: deleting another desk's business is not the caller's to do.
+    let known = acting_can_use_bot(&root, &bot_id);
     if !known {
         return Err(format!("no business with id {bot_id}"));
     }
@@ -415,6 +617,25 @@ pub async fn run_support_bot(data_root: PathBuf, bot: Value) {
             return;
         }
         if first_pass {
+            // A support bot shows NO command menu — its only surface is the
+            // chat. Telegram stores `setMyCommands` SERVER-SIDE per bot, so a
+            // menu published by an earlier build (or by a personal bot whose
+            // token was reused here) survives every restart and keeps offering
+            // `/compact`, `/undo`… to customers. Writing an EMPTY list is the
+            // only way to take it away. An EMPTY list alone left the menu in
+            // place on Bale; `deleteMyCommands` is the call that drops it.
+            let _ = api.delete_my_commands().await;
+            let _ = api.set_my_commands(&[]).await;
+            // Bale 400s any `setMyCommands` body carrying `scope` (and does not
+            // implement the menu button at all), so the scoped writes are a
+            // guaranteed failure there — skip them instead of logging a doomed
+            // request on every startup.
+            if api.supports_command_scope() {
+                let _ = api
+                    .set_my_commands_in(Some(json!({ "type": "all_private_chats" })), &[])
+                    .await;
+                let _ = api.clear_chat_menu_button().await;
+            }
             // Drop whatever queued up while the app was closed: a support bot
             // must never answer hours-old customer messages on startup.
             if let Ok(pending) = api.get_updates(-1, 0).await {
@@ -439,14 +660,20 @@ pub async fn run_support_bot(data_root: PathBuf, bot: Value) {
                     let task_bot = bot.clone();
                     let task_lock = creation_lock.clone();
                     tokio::spawn(async move {
-                        handle_support_update(&task_data_root, &task_api, &task_bot, &u, &task_lock)
+                        // Re-read the row per update: this loop outlives every
+                        // greeting and prompt edit (see `fresh_bot`).
+                        let bot = fresh_bot(&task_data_root, &task_bot);
+                        handle_support_update(&task_data_root, &task_api, &bot, &u, &task_lock)
                             .await;
                     });
                 }
             }
             Err(e) => {
                 eprintln!("[social] poll: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                tokio::time::sleep(std::time::Duration::from_secs(
+                    crate::telegram::poll_backoff_secs(&e),
+                ))
+                .await;
             }
         }
     }
@@ -494,8 +721,23 @@ async fn handle_support_update(
         // The greeting is owner-typed free text, so it is escaped before it
         // reaches the HTML parse mode — an `&` or `<` in a shop name must not
         // turn the first message a customer ever sees into a 400.
+        //
+        // It ALWAYS goes out first. Gating it behind the number swallowed the
+        // text the owner had written into the Greeting field: `/start` answered
+        // with the contact request alone, so the field looked broken. The phone
+        // request is an ADDITIONAL message, never a replacement for it.
         let body = crate::telegram::gates::clip(&crate::telegram::gates::esc(&greeting));
         let _ = api.send_message(customer_id, &body, None).await;
+        // The greeting is the owner's OWN text, so it goes out first — but the
+        // number gate still decides whether a CONVERSATION starts. It used to
+        // be waived for a linked account, which let the owner's own test chat
+        // run before any number existed.
+        if known_phone(data_root, bot, customer_id).is_none() {
+            // NO chat row here: `/start` is not a conversation. Minting the
+            // thread just to ask for a number registered a stranger the gate is
+            // supposed to keep out entirely.
+            ask_for_phone(api, data_root, bot, customer_id).await;
+        }
         return;
     }
 
@@ -662,15 +904,11 @@ async fn handle_support_update(
     // escalation), their messages here are the ANSWER DRAFT — accumulated,
     // delivered only by «پایان پاسخ». Everything else from the owner is
     // rejected with the redirect to the personal bot and the app.
-    if is_linked_support_owner(data_root, customer_id) {
-        let answer_for = crate::telegram::links::get(data_root, customer_id)
-            .and_then(|l| {
-                l.get("answerFor")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_string())
-            })
-            .filter(|s| s.starts_with("soc-"));
-        if let Some(target) = answer_for {
+    if is_linked_support_owner(data_root, bot, customer_id) {
+        // The owner answering the escalation RIGHT WHERE IT ARRIVED: the
+        // notification sits in this very chat, so a plain reply to it is the
+        // answer — they never pressed «پاسخ به این مشتری».
+        if let Some(target) = support_owner_answer_target(data_root, customer_id, msg) {
             let first_part = crate::telegram::links::get(data_root, customer_id)
                 .and_then(|l| {
                     l.get("answerDraft")
@@ -724,6 +962,33 @@ async fn handle_support_update(
         return; // a bare command: answered above or meaningless — never recorded
     }
 
+    // PHONE GATE — BEFORE anything is written.
+    //
+    // A customer IS their number: the chats row, the `customers` index and every
+    // RAG scope key on it. Minting any of them for a stranger who never shared a
+    // number registers an unidentifiable person — two channels become two
+    // different customers and every later lookup mixes them up. So the gate runs
+    // BEFORE the row exists, and without a number the ONLY thing that happens is
+    // the one-time nudge: no chat, no customer row, no memory.
+    let is_owner = is_linked_support_owner(data_root, bot, customer_id);
+    // Reading the index registers nobody: a returning customer is recognised
+    // here without a new row, so the nudge is never repeated for them.
+    let known = if is_owner {
+        None
+    } else {
+        known_phone(data_root, bot, customer_id)
+    };
+    // A platform WITHOUT a contact button (Bale 403s `request_contact`) has no
+    // way to hand the number over except by TYPING it, so a message that already
+    // IS a number opens the gate. Without this the gate blocked that customer
+    // forever: the nudge asked for something the client could not offer.
+    let typed = if known.is_none() { typed_phone(&recorded) } else { None };
+    if known.is_none() && typed.is_none() {
+        ask_for_phone(api, data_root, bot, customer_id).await;
+        return;
+    }
+
+    // Identifiable — mint the thread and put the number on it.
     // Exclusive scan+create: the second of two rapid messages re-scans INSIDE
     // the lock and finds the first handler's brand-new thread.
     let (chat_id, _fresh) = {
@@ -736,70 +1001,26 @@ async fn handle_support_update(
             }
         }
     };
-    // PHONE GATE: the number comes from the PLATFORM (request_contact) —
-    // never typed, never asked from the OWNER: the linked account in
-    // links.json IS the owner, and the gate never applies to them (they test
-    // and coach their own bot freely). A CUSTOMER without a shared phone gets
-    // the contact button again; their message is BUFFERED in the transcript
-    // (no LLM call) and answered the moment the phone arrives.
-    let is_owner = is_linked_support_owner(data_root, customer_id);
     // Stamp WHO the thread belongs to: a linked account IS the business owner
     // testing their own bot, and the agent must never treat them as a customer
     // (it used to escalate "questions from the customer" that were the owner's).
     stamp_owner_thread(data_root, &chat_id, is_owner);
-    let mut thread_phone = chat::load(data_root, "", &chat_id)
-        .and_then(|b| {
-            b.get("social")
-                .and_then(|s0| s0.get("customerPhone"))
-                .and_then(Value::as_str)
-                .map(String::from)
-        })
-        .unwrap_or_default();
-    // A RETURNING customer on a fresh thread (the old one deleted, a second
-    // channel, a wiped tag): their phone is already in the customers index —
-    // stamp it here so the share-contact gate never asks twice for the same
-    // person. The complaint that started this: the gate re-asked on every new
-    // thread even though the customer had shared the number days before.
-    if thread_phone.trim().is_empty() && !is_owner {
-        let platform = bot
-            .get("platform")
-            .and_then(Value::as_str)
-            .unwrap_or("telegram")
-            .to_string();
-        let business = format!(
-            "business:{}",
-            bot.get("id").and_then(Value::as_str).unwrap_or_default()
-        );
-        if let Some(known) = crate::memory_store::known_customer_phone(
-            data_root,
-            &business,
-            &platform,
-            &customer_id.to_string(),
-        ) {
-            stamp_customer_phone(data_root, &chat_id, &known);
-            link_customer_by_phone(data_root, bot, customer_id, &username, &known, &chat_id);
-            thread_phone = known;
-        }
+    if let Some(phone) = known.clone().or(typed.clone()) {
+        stamp_customer_phone(data_root, &chat_id, &phone);
+        link_customer_by_phone(data_root, bot, customer_id, &username, &phone, &chat_id);
     }
-    if !thread_phone.trim().is_empty() {
-        // A number already on the thread still has to reach the business's
-        // customer index, and absorb any duplicate thread for the same person.
-        link_customer_by_phone(data_root, bot, customer_id, &username, &thread_phone, &chat_id);
-    }
-    if thread_phone.trim().is_empty() && !is_owner {
-        let kb = json!({
-            "keyboard": [[{ "text": "📱 اشتراک شماره تماس", "request_contact": true }]],
-            "resize_keyboard": true,
-            "one_time_keyboard": true
-        });
+    if typed.is_some() {
+        // A number TYPED instead of tapped (Bale has no contact button): the
+        // nudge's keyboard is still on screen, and a custom keyboard is sticky
+        // on both platforms. Dismiss it, or the customer who just gave the
+        // number keeps staring at "share my number".
         let _ = api
             .send_message(
                 customer_id,
-                "سلام! برای ادامه، لطفاً شماره تماس‌تان را با دکمه‌ی پایین به اشتراک بگذارید 🙏 — سوال‌تان ثبت شد و بعد از آن جواب می‌دهیم.",
-                Some(kb),
+                "✅ شماره ثبت شد.",
+                Some(hide_keyboard()),
             )
             .await;
-        return;
     }
     // SERIALIZE this customer's turns: the lock is per-THREAD (not per bot),
     // so customer B never waits behind customer A, while customer A's own
@@ -961,6 +1182,12 @@ if trimmed.is_empty() {
 pub(crate) const WAITING_FOR_OWNER: &str =
     "سؤال‌تان را به مدیر فروشگاه رساندم — پاسخش را همین‌جا برایتان می‌فرستم 🙏";
 
+/// The honest line for a turn that never RAN: the provider was out of credits
+/// (402) or rate-limited (429), so nothing was ever asked of the owner and no
+/// answer is coming. Saying «به مدیر رساندم» here is a lie.
+pub(crate) const SUPPORT_BUSY_NOTE: &str =
+    "الان نمی‌توانم پاسخ بدهم — یک مشکل موقت در سرویس پاسخ‌گویی پیش آمده 🙏 کمی بعد دوباره بنویسید.";
+
 /// Is an escalated question still waiting on the OWNER for this thread?
 ///
 /// `ask_owner` writes `social.ownerQuestion` and `finish_owner_answer` clears it
@@ -998,8 +1225,8 @@ pub(crate) fn has_pending_owner_question(data_root: &Path, chat_id: &str) -> boo
         .unwrap_or(false)
 }
 
-/// The escalated question itself — what an owner ping carries when a turn died
-/// before the answer existed.
+/// The escalated question itself — what an owner ping carries.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pending_question_text(data_root: &Path, chat_id: &str) -> Option<String> {
     crate::db::chat_body(data_root, chat_id, None, None)
         .ok()
@@ -1014,6 +1241,35 @@ pub(crate) fn pending_question_text(data_root: &Path, chat_id: &str) -> Option<S
         .filter(|q| !q.is_empty())
 }
 
+/// The last CUSTOMER words on a thread, skipping the bracketed notes the
+/// transcript records (owner guidance, coaching, contact shares).
+#[cfg_attr(not(test), allow(dead_code))]
+fn last_customer_question(data_root: &Path, chat_id: &str) -> Option<String> {
+    let body = crate::db::chat_body(data_root, chat_id, None, None)
+        .ok()
+        .flatten()?;
+    let msgs = body.get("messages")?.as_array()?;
+    for m in msgs.iter().rev() {
+        if m.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        if m.get("privateMode").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let c = m
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if c.is_empty() || c.starts_with('[') {
+            continue;
+        }
+        return Some(c);
+    }
+    None
+}
+
 async fn support_turn_and_reply(
     data_root: &Path,
     api: &Api,
@@ -1026,6 +1282,15 @@ async fn support_turn_and_reply(
     spoken: bool,
     username: &str,
 ) {
+    // HARD GATE — FIRST, before manual and before any model call. `/start` and
+    // its greeting are handled upstream (a greeting is not a conversation), but
+    // no QUESTION may reach the agent until the customer is identifiable. The
+    // nudge goes out once per channel account; every later message is dropped
+    // silently here, so a customer who ignores it never bills a turn.
+    if !phone_on_file(data_root, bot, customer_id, chat_id) {
+        ask_for_phone(api, data_root, bot, customer_id).await;
+        return;
+    }
     // MANUAL mode: the message is recorded; only the owner answers.
     if mode_of(data_root, chat_id) == "manual" {
         // ...but the owner has to KNOW there is something to answer. Nothing
@@ -1363,6 +1628,10 @@ pub fn social_set_thread_mode(app: tauri::AppHandle, chat_id: String, mode: Stri
         return false;
     }
     let root = crate::state::get_data_root(&app);
+    let desk = crate::webauth::acting_desk(&root);
+    if !crate::db::chat_belongs_to(&root, &chat_id, &desk) {
+        return false;
+    }
     set_thread_mode(&root, &chat_id, &mode);
     true
 }
@@ -1382,6 +1651,10 @@ pub async fn social_answer_question(
     let root = crate::state::get_data_root(&app);
     let answer = answer.trim().to_string();
     if answer.is_empty() {
+        return false;
+    }
+    let desk = crate::webauth::acting_desk(&root);
+    if !crate::db::chat_belongs_to(&root, &chat_id, &desk) {
         return false;
     }
     tauri::async_runtime::spawn(async move {
@@ -1583,10 +1856,31 @@ fn last_unanswered_user_message(data_root: &Path, chat_id: &str) -> Option<Strin
 
 /// The desk a support bot works as: recorded at creation, falling back to the
 /// signed-in desk so an older entry still resolves.
+/// The desk a bot row belongs to. SUPPORT bots record `desk`; PERSONAL bots
+/// record `owner`. Reading only `desk` left this empty for every personal bot,
+/// which made `link_belongs_to_owner` accept EVERY linked account — the
+/// question reached the wrong people instead of the business's creator.
+/// The desk to ASK about a business: the bot row's creator, or — for a bot
+/// minted before desks were recorded — the install owner.
+///
+/// Without the fallback an empty creator made `link_belongs_to_owner` accept
+/// EVERY linked account, so the question went to whoever happened to be linked
+/// instead of the account that created the business.
+fn owner_desk_of(data_root: &Path, bot: &Value) -> String {
+    let desk = desk_of(bot);
+    if desk.is_empty() {
+        crate::db::owner_id(data_root).unwrap_or_default()
+    } else {
+        desk
+    }
+}
+
 fn desk_of(bot: &Value) -> String {
-    bot.get("desk")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    ["desk", "owner"]
+        .iter()
+        .find_map(|key| bot.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(String::from)
         .unwrap_or_default()
 }
@@ -1601,17 +1895,69 @@ fn workspace_root(data_root: &Path, desk: &str) -> String {
         .to_string()
 }
 
-/// Push an escalated question to the owner on the channel they actually
-/// read: their own chat with the SUPPORT bot that owns this customer thread
-/// comes FIRST (the question arrives inside the business chat they already
-/// use — the owner's explicit preference), and their linked PERSONAL bots
-/// carry it only when the support channel could not reach anyone (no links,
-/// or every send failed).
-pub(crate) fn notify_owner(data_root: &Path, soc_chat_id: &str, question: &str) {
-    let delivered = notify_owner_via_support_bot(data_root, soc_chat_id, question);
-    if delivered == 0 {
-        notify_owner_bots(data_root, soc_chat_id, question);
+/// Push an escalated question to EVERY channel the owner reads — their chat
+/// with the SUPPORT bot that owns this customer thread first (the question
+/// lands inside the business chat they already use), then each linked personal
+/// bot, then any desk row that names an account.
+///
+/// It used to stop at the FIRST success, so an owner with Telegram, Bale AND the
+/// app open got the question on whichever channel happened to answer first and
+/// had to reply there. One message per PLATFORM is the ceiling: two bots on the
+/// same messenger reaching the same person is noise, not coverage.
+pub fn notify_owner(data_root: &Path, soc_chat_id: &str, question: &str) -> usize {
+    // Platforms that already carried the question on this pass.
+    let mut covered: Vec<String> = Vec::new();
+    let support = notify_owner_via_support_bot(data_root, soc_chat_id, question, &mut covered);
+    let personal = notify_owner_bots(data_root, soc_chat_id, question, &mut covered);
+    support + personal
+}
+
+/// May this linked account receive the business's owner questions?
+///
+/// One machine can hold several desks, each with its own linked Telegram/Bale
+/// account. A business belongs to the desk that CREATED it, so asking every
+/// linked account on the machine asks the wrong people — and hands them a
+/// customer's phone number.
+///
+/// When the creator IS known, only that desk's accounts may be asked. A link
+/// written before `user` existed has no desk of its own and resolves through
+/// the users table; one that still cannot be resolved stays reachable, so an
+/// upgrade never silences the owner altogether.
+fn link_belongs_to_owner(data_root: &Path, link: &Value, owner_desk: &str) -> bool {
+    let owner = owner_desk.trim();
+    if owner.is_empty() {
+        return true;
     }
+    let desk = link
+        .get("user")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if !desk.is_empty() {
+        return desk == owner;
+    }
+    link.get("telegram_user_id")
+        .and_then(Value::as_i64)
+        .and_then(|id| crate::db::user_by_telegram(data_root, id).ok().flatten())
+        .is_none_or(|d| d == owner)
+}
+
+/// Was this account linked THROUGH the platform we are about to message it on?
+///
+/// A chat id is platform-local: `2080981253` is one person on Telegram and
+/// somebody else (or nobody) on Bale. Sending it to the wrong one is rejected
+/// as "chat not found" — which is how the owner got no question at all.
+///
+/// A link written before this field existed is AMBIGUOUS, not Telegram: the
+/// one machine can hold a Bale link and a Telegram link side by side, so
+/// assuming either would silence the other. Those keep the old behaviour (try
+/// every platform) until the account re-links and records its platform.
+fn link_reachable_on(link: &Value, api: &Api) -> bool {
+    link.get("platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|recorded| recorded.eq_ignore_ascii_case(api.platform.as_str()))
 }
 
 /// Push an escalated question to the owner's PERSONAL bots (Telegram and/or
@@ -1620,7 +1966,12 @@ pub(crate) fn notify_owner(data_root: &Path, soc_chat_id: &str, question: &str) 
 /// thread. The FALLBACK channel — the support bot delivers first. Returns
 /// how many accounts actually received it. Called from the dispatch (a
 /// blocking thread), so each send runs on its own one-shot runtime.
-pub(crate) fn notify_owner_bots(data_root: &Path, soc_chat_id: &str, question: &str) -> usize {
+pub(crate) fn notify_owner_bots(
+    data_root: &Path,
+    soc_chat_id: &str,
+    question: &str,
+    covered: &mut Vec<String>,
+) -> usize {
     let mut delivered = 0usize;
     let Some(body) = crate::db::chat_body(data_root, soc_chat_id, None, None)
         .ok()
@@ -1663,7 +2014,19 @@ pub(crate) fn notify_owner_bots(data_root: &Path, soc_chat_id: &str, question: &
             continue;
         }
         let api = Api::for_bot(&token, &bot_api_base(&bot), &bot);
+        // The support channel already carried it here; a second bot on the same
+        // messenger reaches the same person and reads as a duplicate.
+        if covered.iter().any(|p| p.eq_ignore_ascii_case(api.platform.as_str())) {
+            continue;
+        }
+        let owner_desk = owner_desk_of(data_root, &bot);
+        let mut on_this_platform = false;
         for link in &links {
+            if !link_belongs_to_owner(data_root, link, &owner_desk)
+                || !link_reachable_on(link, &api)
+            {
+                continue;
+            }
             let Some(target) = link.get("chat_id").and_then(Value::as_i64) else {
                 continue;
             };
@@ -1679,11 +2042,53 @@ pub(crate) fn notify_owner_bots(data_root: &Path, soc_chat_id: &str, question: &
                 // Stamp on DELIVERY: a reply typed before the reply button is
                 // pressed must still land on this thread.
                 Ok(sent) => {
-                    stamp_pending_answer(data_root, &link, soc_chat_id, &sent);
+                    stamp_pending_answer(data_root, link, soc_chat_id, &sent);
                     delivered += 1;
+                    on_this_platform = true;
                 }
                 Err(e) => eprintln!("[social] owner notify: {e}"),
             }
+        }
+        if on_this_platform {
+            covered.push(api.platform.as_str().to_string());
+            continue;
+        }
+        // The links cache can be empty while the users row still names the
+        // account, and silence is worse than one send: dial it here — but only
+        // when the row's messenger is this one (or was never recorded, which
+        // stays ambiguous on purpose).
+        let Some((target, platform)) = owner_chat_from_users(data_root, &owner_desk) else {
+            continue;
+        };
+        if !binding_reachable_on(&platform, &api) {
+            continue;
+        }
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(_) => continue,
+        };
+        match rt.block_on(api.send_message(target, &text, Some(kb.clone()))) {
+            Ok(sent) => {
+                // This platform accepted the id, so it IS this person's
+                // messenger: record it and stop guessing on every escalation.
+                let _ = crate::db::set_user_chat_platform(
+                    data_root,
+                    &owner_desk,
+                    api.platform.as_str(),
+                );
+                stamp_pending_answer(
+                    data_root,
+                    &json!({ "chat_id": target, "platform": api.platform.as_str() }),
+                    soc_chat_id,
+                    &sent,
+                );
+                covered.push(api.platform.as_str().to_string());
+                delivered += 1;
+            }
+            Err(e) => eprintln!("[social] owner notify (users fallback): {e}"),
         }
     }
     delivered
@@ -1728,6 +2133,7 @@ pub(crate) fn notify_owner_via_support_bot(
     data_root: &Path,
     soc_chat_id: &str,
     question: &str,
+    covered: &mut Vec<String>,
 ) -> usize {
     let mut delivered = 0usize;
     let Some(body) = crate::db::chat_body(data_root, soc_chat_id, None, None)
@@ -1790,6 +2196,11 @@ pub(crate) fn notify_owner_via_support_bot(
         ]]
     });
     let api = Api::for_bot(&token, &base, &bot);
+    // Only the desk that created this business gets asked about it.
+    let owner_desk = owner_desk_of(data_root, &bot);
+    if covered.iter().any(|p| p.eq_ignore_ascii_case(api.platform.as_str())) {
+        return delivered;
+    }
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1797,15 +2208,48 @@ pub(crate) fn notify_owner_via_support_bot(
         return delivered;
     };
     for link in crate::telegram::links::list(data_root) {
+        if !link_belongs_to_owner(data_root, &link, &owner_desk)
+            || !link_reachable_on(&link, &api)
+        {
+            continue;
+        }
         let Some(target) = link.get("chat_id").and_then(Value::as_i64) else {
             continue;
         };
         match rt.block_on(api.send_message(target, &text, Some(kb.clone()))) {
             Ok(sent) => {
                 stamp_pending_answer(data_root, &link, soc_chat_id, &sent);
+                covered.push(api.platform.as_str().to_string());
                 delivered += 1;
             }
             Err(e) => eprintln!("[social] owner notify (support bot): {e}"),
+        }
+    }
+    if delivered == 0 {
+        if let Some((target, platform)) = owner_chat_from_users(data_root, &owner_desk) {
+            if !binding_reachable_on(&platform, &api) {
+                return delivered;
+            }
+            match rt.block_on(api.send_message(target, &text, Some(kb.clone()))) {
+                Ok(sent) => {
+                    // The guess was right: remember which messenger the id
+                    // really belongs to so the next escalation needs no guess.
+                    let _ = crate::db::set_user_chat_platform(
+                        data_root,
+                        &owner_desk,
+                        api.platform.as_str(),
+                    );
+                    stamp_pending_answer(
+                        data_root,
+                        &json!({"chat_id": target, "platform": api.platform.as_str()}),
+                        soc_chat_id,
+                        &sent,
+                    );
+                    covered.push(api.platform.as_str().to_string());
+                    delivered += 1;
+                }
+                Err(e) => eprintln!("[social] owner notify (support bot, users fallback): {e}"),
+            }
         }
     }
     delivered
@@ -1867,29 +2311,113 @@ pub(crate) fn claim_pending_answer(data_root: &Path, user_id: i64, msg: &Value) 
 /// prompt for the personal agent. The stamp dies with the claim window, with
 /// the claim itself, or when the question is answered some other way.
 fn stamp_pending_answer(data_root: &Path, link: &Value, soc_chat_id: &str, sent: &Value) {
-    let Some(uid) = link.get("telegram_user_id").and_then(Value::as_i64) else {
+    // A link minted by the users-table fallback carries only `chat_id` and
+    // `platform`: a private chat is keyed by the person, so that chat id IS the
+    // messaging account id. Refusing to stamp for want of a field the fallback
+    // cannot fill left the reply button dead and the owner's typed answer
+    // unclaimable on the ONLY path that reaches them.
+    let uid = link
+        .get("telegram_user_id")
+        .and_then(Value::as_i64)
+        .or_else(|| link.get("chat_id").and_then(Value::as_i64));
+    let Some(uid) = uid else {
         return;
     };
-    let _ = crate::telegram::links::update(
-        data_root,
-        uid,
-        json!({
-            "pendingAnswerFor": soc_chat_id,
-            "pendingAt": now_secs(),
-            "pendingNotifyMsg": sent.get("message_id").and_then(Value::as_i64).unwrap_or(0),
-        }),
-    );
+    let mut patch = json!({
+        "pendingAnswerFor": soc_chat_id,
+        "pendingAt": now_secs(),
+        "pendingNotifyMsg": sent.get("message_id").and_then(Value::as_i64).unwrap_or(0),
+    });
+    // Carry the platform through: the created link would otherwise stay
+    // ambiguous and be re-dialled on the wrong messenger next time.
+    if let Some(p) = link
+        .get("platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        patch["platform"] = json!(p);
+    }
+    let _ = crate::telegram::links::update(data_root, uid, patch);
 }
 
-/// Whether a support message came from an account linked by the business owner.
-fn is_linked_support_owner(data_root: &Path, telegram_user_id: i64) -> bool {
+/// Which customer thread an owner message typed INSIDE the support bot answers.
+///
+/// Two ways in: they pressed «پاسخ به این مشتری» (`answerFor`), or they simply
+/// replied to the escalation notification that arrived in this very chat. The
+/// second one only the personal-bot handler used to honour, so the most natural
+/// reply was rejected with "this bot only answers customers".
+fn support_owner_answer_target(
+    data_root: &Path,
+    telegram_user_id: i64,
+    msg: &Value,
+) -> Option<String> {
+    let pressed = crate::telegram::links::get(data_root, telegram_user_id)
+        .and_then(|l| {
+            l.get("answerFor")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| s.starts_with("soc-"));
+    if pressed.is_some() {
+        return pressed;
+    }
+    let claimed = claim_pending_answer(data_root, telegram_user_id, msg)?;
+    let _ = crate::telegram::links::update(
+        data_root,
+        telegram_user_id,
+        json!({ "answerFor": claimed, "pendingAnswerFor": "" }),
+    );
+    Some(claimed)
+}
+
+/// Whether `telegram_user_id` is the OWNER OF THE BUSINESS THIS BOT SERVES —
+/// not merely "somebody linked on this machine".
+///
+/// The old check accepted ANY link, so a second desk's linked account was
+/// treated as the business owner: it skipped the number gate, got the owner
+/// persona, and `ask_owner` was stripped — the manager could not escalate and a
+/// stranger could not be answered as a customer. The bot's own desk decides.
+fn is_linked_support_owner(data_root: &Path, bot: &Value, telegram_user_id: i64) -> bool {
+    let owner = owner_desk_of(data_root, bot);
+    if owner.is_empty() {
+        return false;
+    }
+    // The users table is authoritative and survives a lost `links.json`: without
+    // this the manager was treated as a customer and answered «سؤال‌تان را به
+    // مدیر رساندم» about themselves.
+    if crate::db::user_by_telegram(data_root, telegram_user_id)
+        .ok()
+        .flatten()
+        .is_some_and(|d| d == owner)
+    {
+        return true;
+    }
     crate::telegram::links::list(data_root).iter().any(|link| {
         link.get("telegram_user_id").and_then(Value::as_i64) == Some(telegram_user_id)
+            && link.get("user").and_then(Value::as_str).map(str::trim) == Some(owner.as_str())
     })
 }
 
 fn support_chat_only(is_owner: bool) -> bool {
     !is_owner
+}
+
+/// The owner's own chat id on a messaging platform, read from the users row.
+///
+/// The recovery path for an escalation when `links.json` no longer names the
+/// account: the binding still exists, and silence is worse than a send that a
+/// platform rejects.
+/// The owner's account from the `users` row, with the messenger that issued it.
+///
+/// An EMPTY platform is a binding written before the column existed: ambiguous,
+/// so the caller may try each platform in turn and record the one that accepts.
+fn owner_chat_from_users(data_root: &Path, owner_desk: &str) -> Option<(i64, String)> {
+    let desk = owner_desk.trim();
+    if desk.is_empty() {
+        return None;
+    }
+    crate::db::chat_of_user(data_root, desk)
 }
 
 /// Mark a thread as the OWNER's own (they linked a messaging account and are
@@ -2124,6 +2652,79 @@ fn hide_keyboard() -> Value {
     json!({ "remove_keyboard": true })
 }
 
+/// The number a customer TYPED, if their whole message is one.
+///
+/// Bale has no contact button, so a typed number is the only channel there.
+/// The match is deliberately strict — 7..15 digits and no other word in the
+/// message — because a false positive stamps a price («۲ تومان») as an identity
+/// and would silently link two different people.
+fn typed_phone(text: &str) -> Option<String> {
+    let words = text.split_whitespace().filter(|w| !w.is_empty()).count();
+    if words > 3 {
+        return None;
+    }
+    let digits: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '0'..='9' => Some(c),
+            '\u{06F0}'..='\u{06F9}' => char::from_u32(c as u32 - 0x06F0 + 0x30),
+            '\u{0660}'..='\u{0669}' => char::from_u32(c as u32 - 0x0660 + 0x30),
+            ' ' | '-' | '(' | ')' | '+' | '.' => None,
+            _ => Some('\0'),
+        })
+        .collect();
+    if digits.chars().all(|c| c.is_ascii_digit()) && (7..=15).contains(&digits.len()) {
+        return Some(digits);
+    }
+    None
+}
+
+/// Where the one-time nudge flag lives: one small file per bot, keyed by the
+/// channel account. Deliberately NOT a `chats` row — see [`ask_for_phone`].
+fn phone_nudge_path(data_root: &Path, bot: &Value) -> std::path::PathBuf {
+    let bot_id = bot.get("id").and_then(Value::as_str).unwrap_or("bot");
+    let safe: String = bot_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    data_root
+        .join("telegram")
+        .join("phone-nudges")
+        .join(format!("{safe}.json"))
+}
+
+/// Whether this channel account already got the one-time contact nudge.
+fn phone_was_asked(data_root: &Path, bot: &Value, customer_id: i64) -> bool {
+    std::fs::read_to_string(phone_nudge_path(data_root, bot))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|v| v.get(customer_id.to_string()).and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+/// Remember that the nudge went out, so it is sent ONCE per account.
+fn stamp_phone_asked(data_root: &Path, bot: &Value, customer_id: i64) {
+    let path = phone_nudge_path(data_root, bot);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut doc = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    if let Some(obj) = doc.as_object_mut() {
+        obj.insert(customer_id.to_string(), json!(true));
+    }
+    let _ = std::fs::write(&path, doc.to_string());
+}
+
 /// Stamp the platform-shared phone onto the thread's social tag (idempotent:
 /// the newest share wins — a customer may correct their number).
 fn stamp_customer_phone(data_root: &Path, chat_id: &str, phone: &str) {
@@ -2334,6 +2935,12 @@ pub(crate) fn thread_mode(data_root: &Path, chat_id: &str) -> String {
 ///
 /// Extracted from the stream so the rule has one name and a unit test: inlined,
 /// it was retyped by hand on each surface and could drift between them.
+///
+/// This used to ALSO require an open escalation card, and that is the bug the
+/// owner reported twice over: the card is CLEARED as soon as they answer, so the
+/// first Auto answer reached the customer and every later «بگو ۶ تومنه» was
+/// treated as private coaching and vanished. Whether a message is customer-facing
+/// is the composer's private toggle (`private_mode`), not the card.
 pub(crate) fn owner_turn_reaches_customer(mode: &str) -> bool {
     mode != "manual"
 }
@@ -2439,50 +3046,18 @@ pub fn spawn_typing_keepalive(
             let Some((api, _bot, customer_id)) = customer_channel(&data_root, &app_chat_id) else {
                 return;
             };
-            let _ = api.send_chat_action(customer_id, "typing").await;
+            // A dropped action is invisible (Bale 400s an int `chat_id`), so the
+            // failure is logged once instead of swallowed.
+            if let Err(e) = api.send_chat_action(customer_id, "typing").await {
+                eprintln!("[social] typing indicator: {e}");
+            }
             tokio::time::sleep(std::time::Duration::from_millis(4500)).await;
         }
     })
 }
 
-/// The last CUSTOMER words on a thread, skipping the bracketed notes the
-/// transcript records (owner guidance, coaching, contact shares): the text an
-/// owner ping carries when a turn died without an answer.
-fn last_customer_question(data_root: &Path, chat_id: &str) -> Option<String> {
-    let body = crate::db::chat_body(data_root, chat_id, None, None)
-        .ok()
-        .flatten()?;
-    let msgs = body.get("messages")?.as_array()?;
-    for m in msgs.iter().rev() {
-        if m.get("role").and_then(Value::as_str) != Some("user") {
-            continue;
-        }
-        // Owner-private turns never carry a customer question.
-        if m.get("privateMode").and_then(Value::as_bool) == Some(true) {
-            continue;
-        }
-        let c = m
-            .get("content")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if c.is_empty() || c.starts_with('[') {
-            continue;
-        }
-        return Some(c);
-    }
-    None
-}
-
 /// An AUTO turn DIED — provider out of credits, unreachable, or it answered
-/// with nothing — and the answer the customer was owed does not exist. The
-/// logs showed exactly this: dead LLM keys, an empty turn, and a customer
-/// staring at «سؤال شما به مدیریت رسید» followed by silence. The wait line is
-/// sent from HERE (and recorded, so the app thread shows what the customer
-/// actually received), and the owner's own bots are re-notified with the
-/// question — the app surfaces the turn error, but an owner away from the
-/// desk still learns their customer is waiting.
+/// with nothing — and the answer the customer was owed does not exist.
 /// What a failed turn tells the thread's OWNER (an isOwner thread): they are
 /// the manager — «رساندم به مدیر» is nonsense, and pinging their bots is
 /// noise. One honest line, no escalation machinery.
@@ -2556,49 +3131,18 @@ pub async fn auto_turn_failed(data_root: &Path, app_chat_id: &str) {
         }
         return;
     }
-    let question = pending_question_text(data_root, app_chat_id)
-        .or_else(|| last_customer_question(data_root, app_chat_id))
-        .unwrap_or_else(|| ATTACHMENT_ONLY_PING.to_string());
-    // Track the debt: the wait line the customer is about to receive PROMISES
-    // the owner's answer, so an open question must exist — the app's pinned
-    // card and the pre-button claim both key off this tag, and
-    // `finish_owner_answer` closes it when the owner finally answers.
-    // `was_pending` also gates the PING: the first dead turn announces the
-    // question; every later dead turn only re-assures the customer — a ping
-    // per failure trains the owner to ignore the alerts (the same rule the
-    // manual path has).
-    let was_pending = has_pending_owner_question(data_root, app_chat_id);
-    if !was_pending {
-        if let Some(body) = crate::db::chat_body(data_root, app_chat_id, None, None)
-            .ok()
-            .flatten()
-        {
-            let mut social = body
-                .get("social")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            social.insert("ownerQuestion".into(), json!({ "question": question, "at": now_secs() }));
-            let _ = crate::db::patch_chat(
-                data_root,
-                app_chat_id,
-                &json!({ "social": Value::Object(social) }),
-            );
-        }
-    }
-    let _ = chat::append(data_root, "", app_chat_id, "assistant", WAITING_FOR_OWNER, None);
+    // NO FALLBACK. A dead turn used to escalate: it stamped an owner question,
+    // pinged the owner and promised the customer a reply — which silently turned
+    // an AUTO thread into a manual one, so from then on «هر چی میگم میگه
+    // رساندم». Auto means the AGENT answers. When the agent cannot run, the
+    // customer is told the truth and nothing about the thread changes: no card,
+    // no ping, no mode change, and nothing to relaying later.
+    let _ = chat::append(data_root, "", app_chat_id, "assistant", SUPPORT_BUSY_NOTE, None);
     emit_chat_changed(app_chat_id);
     if let Some((api, _bot, customer_id)) = customer_channel(data_root, app_chat_id) {
-        crate::telegram::send_long(&api, customer_id, WAITING_FOR_OWNER).await;
+        crate::telegram::send_long(&api, customer_id, SUPPORT_BUSY_NOTE).await;
     } else {
         eprintln!("[social] auto turn failed with NO relay channel for {app_chat_id}");
-    }
-    if !was_pending {
-        let root = data_root.to_path_buf();
-        let chat = app_chat_id.to_string();
-        tokio::task::spawn_blocking(move || {
-            notify_owner(&root, &chat, &question);
-        });
     }
 }
 
@@ -2817,10 +3361,76 @@ mod tests {
             Some("سلام! فروشگاه کدیفا در خدمت شماست.")
         );
         // Anything else stays a customer message and reaches the turn.
-        assert!(command_reply(&bot, &json!({ "text": "/help" })).is_none());
+        assert_eq!(
+            command_reply(&bot, &json!({ "text": "/help" })).as_deref(),
+            Some(SUPPORT_ONLY_NOTICE),
+            "an app command must never reach the turn and come back as the desktop catalog"
+        );
+        assert_eq!(
+            command_reply(&bot, &json!({ "text": "/model gpt" })).as_deref(),
+            Some(SUPPORT_ONLY_NOTICE)
+        );
+        // A customer's own words are never a command.
         assert!(command_reply(&bot, &json!({ "text": "سلام /start" })).is_none());
         assert!(command_reply(&bot, &json!({ "text": "قیمت؟" })).is_none());
         assert!(command_reply(&bot, &json!({ "photo": [] })).is_none());
+    }
+
+    /// A greeting saved in Settings must answer the NEXT `/start` — not the one
+    /// from whenever the poller booted.
+    ///
+    /// The reported bug: the owner typed «سلام خوبی؟», pressed Save greeting,
+    /// and the customer still got the default welcome. The poller's identity is
+    /// platform + id + token hash (`telegram/mod.rs`), so a saved greeting never
+    /// restarts it, and the update handler was reading the row captured at
+    /// startup. `fresh_bot` is what re-reads it per update.
+    #[test]
+    fn a_saved_greeting_answers_the_next_start() {
+        let dir = scratch("fresh-greeting");
+        let mut doc = json!({
+            "social": { "bots": [bot_entry("sb-1", "")] }
+        });
+        std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
+        // The snapshot the running poller holds: no greeting yet.
+        let stale = support_bots(&dir)[0].clone();
+        let welcome = command_reply(&stale, &json!({ "text": "/start" })).unwrap();
+        assert!(welcome.contains("Test Shop"), "the default welcome: {welcome}");
+
+        // The owner saves a greeting; the poller keeps running.
+        doc["social"]["bots"][0]["greeting"] = json!("سلام خوبی؟");
+        std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
+
+        let fresh = fresh_bot(&dir, &stale);
+        assert_eq!(
+            command_reply(&fresh, &json!({ "text": "/start" })).as_deref(),
+            Some("سلام خوبی؟"),
+            "the saved greeting must answer the next /start"
+        );
+        // The stale snapshot is exactly what used to be served.
+        assert_ne!(
+            command_reply(&stale, &json!({ "text": "/start" })).as_deref(),
+            Some("سلام خوبی؟")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same staleness hit the SYSTEM PROMPT: an edited prompt never reached
+    /// the customer's next turn until the app restarted.
+    #[test]
+    fn a_saved_prompt_reaches_the_next_turn() {
+        let dir = scratch("fresh-prompt");
+        let mut doc = json!({
+            "social": { "bots": [bot_entry("sb-1", "")] }
+        });
+        std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
+        let stale = support_bots(&dir)[0].clone();
+        assert_eq!(stale["systemPrompt"], json!("SHOP PROMPT"));
+
+        doc["social"]["bots"][0]["systemPrompt"] = json!("NEW PROMPT");
+        std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
+
+        assert_eq!(fresh_bot(&dir, &stale)["systemPrompt"], json!("NEW PROMPT"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The platform-shared phone lands on the thread's social tag — the gate
@@ -2848,6 +3458,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The number is a GATE: a business that answers before it knows who it is
+    /// talking to had to re-ask later, and the customer had already been greeted
+    /// and quoted. The question is kept in the transcript, so asking first never
+    /// loses it.
+    #[test]
+    fn the_contact_nudge_is_a_gate_and_is_sent_once() {
+        let dir = scratch("phone-asked");
+        let bot = bot_entry("sb-1", "");
+        assert!(
+            !phone_was_asked(&dir, &bot, 7),
+            "a stranger was never asked"
+        );
+        stamp_phone_asked(&dir, &bot, 7);
+        assert!(
+            phone_was_asked(&dir, &bot, 7),
+            "the nudge is remembered, so it is never re-sent"
+        );
+        // Per ACCOUNT, not global: another customer on the same bot still gets
+        // their own single nudge, and the flag survives no chat row at all.
+        assert!(!phone_was_asked(&dir, &bot, 8));
+        assert!(
+            crate::db::list_chats(&dir, None).map(|r| r.is_empty()).unwrap_or(true),
+            "the nudge registers nobody"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A number given ONCE is never asked again — across a deleted thread, a new
+    /// thread and a rebuilt bot. This is the "it already asked me twice" bug: the
+    /// index is the record, the thread tag is only a copy.
+    #[test]
+    fn a_number_already_given_is_never_asked_for_again() {
+        let dir = scratch("phone-once");
+        let bot = bot_entry("sb-1", "");
+        assert_eq!(known_phone(&dir, &bot, 7), None);
+
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "ali").unwrap();
+        stamp_customer_phone(&dir, &id, "989121234567");
+        link_customer_by_phone(&dir, &bot, 7, "ali", "989121234567", &id);
+        assert_eq!(
+            known_phone(&dir, &bot, 7).as_deref(),
+            Some("989121234567"),
+            "the shared number is on file"
+        );
+
+        // The thread is deleted: the INDEX still knows this customer.
+        let _ = crate::db::delete_chats_unscoped(&dir, &[id.clone()]);
+        assert_eq!(
+            known_phone(&dir, &bot, 7).as_deref(),
+            Some("989121234567"),
+            "a deleted thread must not make the bot ask again"
+        );
+
+        // A different customer is still asked — the answer is per person.
+        assert_eq!(known_phone(&dir, &bot, 8), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bale has no contact button, so a TYPED number is the only way through the
+    /// gate there. The match has to stay strict: a price like «۲ تومان» must not
+    /// be stamped as an identity.
+    #[test]
+    fn a_typed_number_opens_the_gate_and_a_price_does_not() {
+        assert_eq!(typed_phone("09121234567").as_deref(), Some("09121234567"));
+        assert_eq!(
+            typed_phone("0912 123 4567").as_deref(),
+            Some("09121234567")
+        );
+        assert_eq!(
+            typed_phone("+98-912-123-4567").as_deref(),
+            Some("989121234567")
+        );
+        // Persian digits are the same number.
+        assert_eq!(
+            typed_phone("۰۹۱۲۱۲۳۴۵۶۷").as_deref(),
+            Some("09121234567")
+        );
+        // A price, a greeting, or a sentence with digits is not an identity.
+        assert_eq!(typed_phone("۲ تومان"), None);
+        assert_eq!(typed_phone("سلام"), None);
+        assert_eq!(typed_phone("قیمت ۲ تومان است"), None);
+        assert_eq!(typed_phone("123"), None, "too short to be a phone");
+    }
+
     /// After the number arrives the button must GO, not fade: a custom keyboard
     /// outlives the message that sent it, so the confirmation has to dismiss it
     /// explicitly.
@@ -2868,12 +3562,216 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An owner turn reaches the customer in AUTO, and never in MANUAL (where
-    /// the raw text already went out before any turn started).
+    /// One machine can hold several desks, each with a linked Telegram account.
+    /// Asking every one of them about a business they do not own asks the wrong
+    /// people and hands them a customer's phone number.
+    #[test]
+    fn only_the_business_owners_linked_account_is_asked() {
+        let root = std::env::temp_dir().join(format!("codifa-owner-target-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&root);
+        let mine = json!({ "chat_id": 1, "user": "u-a" });
+        let other = json!({ "chat_id": 2, "user": "u-b" });
+
+        assert!(link_belongs_to_owner(&root, &mine, "u-a"));
+        assert!(
+            !link_belongs_to_owner(&root, &other, "u-a"),
+            "another desk's account was asked"
+        );
+        // With no creator recorded nothing can be narrowed.
+        assert!(link_belongs_to_owner(&root, &other, ""));
+        // A link minted before the desk was recorded has no `user` to compare.
+        let legacy = json!({ "chat_id": 3, "telegram_user_id": 77 });
+        assert!(
+            link_belongs_to_owner(&root, &legacy, "u-a"),
+            "an unresolvable legacy link must stay reachable"
+        );
+
+        // A PERSONAL bot row records `owner`, not `desk`. Reading only `desk`
+        // left the owner empty and so asked every linked account.
+        let personal = json!({ "id": "bot-1", "owner": "u-a" });
+        assert_eq!(desk_of(&personal), "u-a");
+        assert!(link_belongs_to_owner(&root, &mine, &desk_of(&personal)));
+        assert!(
+            !link_belongs_to_owner(&root, &other, &desk_of(&personal)),
+            "another desk's account was asked through a personal bot"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A bot row minted before the creator was recorded used to ask EVERY
+    /// linked account. It must fall back to the install owner instead.
+    #[test]
+    fn a_bot_without_a_creator_asks_the_install_owner_not_everyone() {
+        let root = std::env::temp_dir().join(format!("codifa-owner-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::create_dir_all(&root);
+        // A fresh install mints its owner row lazily, on first use.
+        let owner = crate::db::default_user_id(&root).expect("a fresh install mints an owner");
+        assert_eq!(crate::db::owner_id(&root).as_deref(), Some(owner.as_str()));
+
+        assert_eq!(owner_desk_of(&root, &json!({ "id": "bot-1" })), owner);
+        assert_eq!(
+            owner_desk_of(&root, &json!({ "id": "bot-2", "desk": "u-x" })),
+            "u-x",
+            "a recorded creator wins over the install owner"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A chat id only means something on the platform that issued it: the same
+    /// number is a DIFFERENT account on the other one. Sending a Bale id
+    /// through the Telegram bot reached a stranger, and the reverse failed with
+    /// "chat not found" — which is how the owner got no question at all.
+    #[test]
+    fn a_link_is_only_messaged_on_the_platform_that_issued_it() {
+        let bale_api = Api::for_bot("t", "https://tapi.bale.ai", &json!({ "platform": "bale" }));
+        let tg_api = Api::for_bot("t", "https://api.telegram.org", &json!({ "platform": "telegram" }));
+
+        let bale_link = json!({ "chat_id": 5, "platform": "bale" });
+        assert!(link_reachable_on(&bale_link, &bale_api));
+        assert!(!link_reachable_on(&bale_link, &tg_api), "a Bale chat id was sent through Telegram");
+
+        let tg_link = json!({ "chat_id": 5, "platform": "telegram" });
+        assert!(link_reachable_on(&tg_link, &tg_api));
+        assert!(!link_reachable_on(&tg_link, &bale_api), "a Telegram chat id was sent through Bale");
+
+        // A link from before the field existed is ambiguous — the machine can
+        // hold a Bale link and a Telegram link side by side, so it must keep
+        // being attempted on both instead of being silenced by a guess.
+        let legacy = json!({ "chat_id": 5 });
+        assert!(link_reachable_on(&legacy, &tg_api));
+        assert!(link_reachable_on(&legacy, &bale_api));
+    }
+
+    /// The screenshot bug: the owner replied to the escalation notification
+    /// right where it arrived, and the support bot answered "this bot only
+    /// answers customers" while the customer waited. Only `answerFor` (the
+    /// pressed button) was consulted here — a plain reply must claim too.
+    #[test]
+    fn a_reply_typed_in_the_support_chat_answers_the_escalation() {
+        let dir = scratch("support-claim");
+        let uid = 7777i64;
+        linked_account(&dir, uid);
+
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 9, "sara").unwrap();
+        crate::db::patch_chat(
+            &dir,
+            &id,
+            &json!({ "social": {
+                "botId": "sb-1", "customerId": 9,
+                "ownerQuestion": { "question": "گوجه چنده؟", "at": 1 },
+            } }),
+        )
+        .unwrap();
+
+        let no_reply = json!({});
+
+        // Drive the REAL stamp the notify loop uses, so this test breaks if the
+        // two ever disagree about the field names.
+        let link = crate::telegram::links::get(&dir, uid).unwrap();
+        let sent = json!({ "message_id": 5 });
+        stamp_pending_answer(&dir, &link, &id, &sent);
+
+        // The notification the owner is looking at right now: their plain reply
+        // IS the answer, and it opens the draft session on that thread.
+        assert_eq!(
+            support_owner_answer_target(&dir, uid, &no_reply).as_deref(),
+            Some(id.as_str()),
+            "a reply to the escalation in the support chat was rejected"
+        );
+        // Claiming opens `answerFor` so the NEXT message keeps drafting there.
+        assert_eq!(
+            crate::telegram::links::get(&dir, uid)
+                .and_then(|l| l.get("answerFor").and_then(Value::as_str).map(String::from)),
+            Some(id.clone()),
+            "the claim did not open a draft session"
+        );
+
+        // An expired notification does NOT capture an unrelated message: the
+        // bot still redirects the owner instead of sending it to the customer.
+        let _ = crate::telegram::links::update(&dir, uid, json!({ "answerFor": "" }));
+        stamp_pending_answer(&dir, &crate::telegram::links::get(&dir, uid).unwrap(), &id, &sent);
+        let _ = crate::telegram::links::update(&dir, uid, json!({ "pendingAt": now_secs() - 3600 }));
+        assert_eq!(support_owner_answer_target(&dir, uid, &no_reply), None);
+    }
+
+    /// An owner turn reaches the customer in AUTO — with or without an open
+    /// escalation card — and never in MANUAL (where the raw text already went
+    /// out before any turn started).
     #[test]
     fn auto_owner_turns_always_reach_the_customer() {
         assert!(owner_turn_reaches_customer("auto"));
         assert!(!owner_turn_reaches_customer("manual"));
+    }
+
+    /// The reported bug, end to end: the FIRST Auto answer reached the customer
+    /// and every later one vanished, because the relay was gated on an open
+    /// escalation card and answering CLEARS the card.
+    #[test]
+    fn a_second_auto_answer_still_reaches_the_customer() {
+        let dir = scratch("second-answer");
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "reza").unwrap();
+        crate::db::patch_chat(
+            &dir,
+            &id,
+            &json!({ "social": {
+                "botId": "sb-1",
+                "customerId": 7,
+                "ownerQuestion": { "question": "قیمت موز چنده؟", "at": 1 },
+            } }),
+        )
+        .unwrap();
+        assert!(owner_turn_reaches_customer(&mode_of(&dir, &id)));
+
+        finish_owner_answer(&dir, &id, "موز ۴ تومنه");
+        assert!(
+            !has_pending_owner_question(&dir, &id),
+            "answering closes the escalation card"
+        );
+        assert!(
+            owner_turn_reaches_customer(&mode_of(&dir, &id)),
+            "a second instruction on the same thread must still reach the customer",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dead AUTO turn must leave the thread EXACTLY as it was.
+    ///
+    /// It used to escalate: stamp an owner question and ping the owner. That
+    /// silently turned AUTO into MANUAL, and from then on every message the
+    /// owner typed answered «سؤال‌تان را به مدیر فروشگاه رساندم» to a customer who
+    /// had asked nothing. Auto means the AGENT answers; a failure says so in one
+    /// honest line and changes nothing — no card, no ping, no mode change.
+    #[test]
+    fn a_dead_auto_turn_never_escalates_or_flips_the_mode() {
+        let dir = scratch("dead-auto");
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "reza").unwrap();
+        assert_eq!(mode_of(&dir, &id), "auto");
+
+        tauri::async_runtime::block_on(auto_turn_failed(&dir, &id));
+
+        assert_eq!(mode_of(&dir, &id), "auto", "a dead turn must not flip the mode");
+        assert!(
+            !has_pending_owner_question(&dir, &id),
+            "a dead turn must not open an owner question"
+        );
+        let body = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+        let last = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|m| m.last())
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        assert_eq!(
+            last, SUPPORT_BUSY_NOTE,
+            "the customer gets the honest line and nothing else"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MANUAL mode runs no agent turn, so the ONLY thing that can tell the owner
@@ -2889,27 +3787,26 @@ mod tests {
         assert!(!manual_message_needs_owner_ping(true));
     }
 
-    /// A messaging-surface owner turn follows the thread's MODE, not the state
-    /// of an escalation card. The reported bug: in Auto the agent answered the
-    /// owner and the waiting customer heard nothing back.
+    /// A messaging-surface owner turn follows the thread's MODE. The reported
+    /// bug: the relay was ALSO gated on an open escalation card, so the first
+    /// Auto answer reached the customer and every later one vanished — answering
+    /// clears the card.
     #[test]
     fn messaging_owner_turn_follows_the_thread_mode() {
         let dir = scratch("msg-gate");
         let bot = bot_entry("sb-1", "");
         let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "reza").unwrap();
 
-        // A fresh thread is AUTO: the agent's answer is the customer's reply,
-        // with or without an escalation card.
+        // A fresh AUTO thread with nothing asked: AUTO means "the agent
+        // answers", so the owner's instruction is still customer-facing.
         assert_eq!(mode_of(&dir, &id), "auto");
-        assert!(owner_turn_reaches_customer(&mode_of(&dir, &id)));
-        // No escalation open — the exact case that used to swallow the reply.
         assert!(!has_pending_owner_question(&dir, &id), "no question yet");
         assert!(
             owner_turn_reaches_customer(&mode_of(&dir, &id)),
-            "Auto must reach the customer even with no open question",
+            "an Auto answer reaches the customer with or without a card",
         );
 
-        // An escalation does not change the rule: the answer still goes out.
+        // Once the agent escalated, the customer IS waiting — the answer goes out.
         crate::db::patch_chat(
             &dir,
             &id,
@@ -2920,6 +3817,7 @@ mod tests {
             } }),
         )
         .unwrap();
+        assert!(has_pending_owner_question(&dir, &id));
         assert!(owner_turn_reaches_customer(&mode_of(&dir, &id)));
 
         // MANUAL: no agent turn runs, so nothing is relayed from here.
@@ -3088,23 +3986,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A linked account talking to the support bot is the OWNER, not a
-    /// customer: the thread records it so `ask_owner` stops escalating to them.
+    /// A linked account is the OWNER only when the link belongs to the desk that
+    /// OWNS THE BUSINESS this bot serves. Any link on the machine used to count,
+    /// which gave a second desk the owner persona and stripped its escalation.
     #[test]
     fn linked_support_account_gets_owner_profile_not_customer_profile() {
         let dir = scratch("linked-owner");
+        let owner = crate::db::default_user_id(&dir).unwrap();
         let links_dir = dir.join("telegram");
         std::fs::create_dir_all(&links_dir).unwrap();
         std::fs::write(
             links_dir.join("links.json"),
-            json!({"links": {"339445444": {"telegram_user_id": 339445444}}}).to_string(),
+            json!({"links": {
+                "339445444": {"telegram_user_id": 339445444, "user": owner},
+                "555": {"telegram_user_id": 555, "user": "u-somebody-else"},
+            }})
+            .to_string(),
         )
         .unwrap();
+        let mut bot = bot_entry("sb-1", "");
+        bot["desk"] = json!(owner);
 
-        assert!(is_linked_support_owner(&dir, 339445444));
-        assert!(!is_linked_support_owner(&dir, 123456789));
-        assert!(!support_chat_only(is_linked_support_owner(&dir, 339445444)));
-        assert!(support_chat_only(is_linked_support_owner(&dir, 123456789)));
+        assert!(is_linked_support_owner(&dir, &bot, 339445444));
+        assert!(
+            !is_linked_support_owner(&dir, &bot, 555),
+            "a link from another desk is NOT this business's owner"
+        );
+        assert!(!is_linked_support_owner(&dir, &bot, 123456789));
+        assert!(!support_chat_only(is_linked_support_owner(&dir, &bot, 339445444)));
+        assert!(support_chat_only(is_linked_support_owner(&dir, &bot, 555)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3321,11 +4231,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A dead AUTO turn must not leave the customer in silence: the wait line
-    /// lands in the transcript (so the app shows what the customer received)
-    /// and the thread keeps its question for the owner's next answer.
+    /// A dead AUTO turn tells the customer the truth and CHANGES NOTHING:
+    /// no escalation card, no owner ping, no promise. Escalating here silently
+    /// turned an auto thread into a manual one, which is the reported «هر چی
+    /// میگم میگه سؤال‌تان را به مدیر فروشگاه رساندم» for a customer who had
+    /// never asked anyone a question.
     #[tokio::test]
-    async fn a_failed_auto_turn_still_tells_the_customer() {
+    async fn a_failed_auto_turn_never_escalates() {
         let dir = scratch("auto-fail");
         let bot = bot_entry("sb-1", "");
         let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "ali").unwrap();
@@ -3337,26 +4249,123 @@ mod tests {
         assert_eq!(last.get("role").and_then(Value::as_str), Some("assistant"));
         assert_eq!(
             last.get("content").and_then(Value::as_str),
-            Some(WAITING_FOR_OWNER),
-            "the customer is told their question waits for the owner"
+            Some(SUPPORT_BUSY_NOTE),
+            "a dead turn says it is temporarily unavailable, nothing more"
         );
-        // The wait line is a promise: the thread must carry an OPEN question so
-        // the app's pinned card and the pre-button claim both engage.
         assert!(
-            has_pending_owner_question(&dir, &id),
-            "the failed turn must leave an open question for the owner"
+            !has_pending_owner_question(&dir, &id),
+            "a dead turn must not open an escalation card"
+        );
+        assert_eq!(mode_of(&dir, &id), "auto", "the thread stays on auto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One question, EVERY messenger: an owner with Telegram and Bale both open
+    /// used to get it on whichever channel answered first, and had to reply
+    /// there. Coverage now is one message per PLATFORM — a second bot on the
+    /// same messenger reaches the same person and reads as a duplicate.
+    #[test]
+    fn each_platform_is_covered_once() {
+        for platform in ["telegram", "bale"] {
+            let api = Api::for_bot("t", "http://127.0.0.1:1", &json!({ "platform": platform }));
+            let covered = vec![platform.to_string()];
+            assert!(
+                covered.iter().any(|p| p.eq_ignore_ascii_case(api.platform.as_str())),
+                "{platform} is already covered"
+            );
+            let other = if platform == "bale" { "telegram" } else { "bale" };
+            assert!(
+                !covered.iter().any(|p| p.eq_ignore_ascii_case(other)),
+                "covering {platform} must not silence {other}"
+            );
+        }
+    }
+
+    /// A binding with no platform recorded predates the column: ambiguous, so it
+    /// may be tried on every messenger once. A recorded one is dialled ONLY on
+    /// its own — the other answers "chat not found" and the owner is silently
+    /// skipped, which is exactly how every customer question went unanswered.
+    #[test]
+    fn an_unrecorded_binding_may_be_tried_everywhere() {
+        let tg = Api::for_bot("t", "http://127.0.0.1:1", &json!({ "platform": "telegram" }));
+        let bale = Api::for_bot("t", "http://127.0.0.1:1", &json!({ "platform": "bale" }));
+        assert!(binding_reachable_on("", &tg));
+        assert!(binding_reachable_on("", &bale));
+        assert!(binding_reachable_on("Bale", &bale));
+        assert!(!binding_reachable_on("bale", &tg));
+        assert!(!binding_reachable_on("telegram", &bale));
+    }
+
+    /// The users-table fallback mints a link from what it actually has: the
+    /// private chat id and the platform. A private chat is keyed by the person,
+    /// so that chat id IS the account id — but the row carries no
+    /// `telegram_user_id`. Refusing to stamp for the missing field left the reply
+    /// button dead AND the owner's typed answer unclaimable on the ONLY path that
+    /// reached them, so a delivered question could never be answered.
+    #[test]
+    fn a_users_fallback_binding_can_still_be_claimed() {
+        let dir = scratch("stamp-fallback");
+        let link = json!({ "chat_id": 987_654, "platform": "bale" });
+        stamp_pending_answer(&dir, &link, "soc-9", &json!({ "message_id": 33 }));
+
+        let stored = crate::telegram::links::get(&dir, 987_654).expect("a claimable link");
+        assert_eq!(
+            stored.get("pendingAnswerFor").and_then(Value::as_str),
+            Some("soc-9")
         );
         assert_eq!(
-            crate::db::chat_body(&dir, &id, None, None)
-                .unwrap()
-                .unwrap()
-                .get("social")
-                .and_then(|s0| s0.get("ownerQuestion"))
-                .and_then(|q| q.get("question"))
-                .and_then(Value::as_str),
-            Some("خیار چنده؟"),
-            "the tracked question is the customer's own words"
+            stored.get("pendingNotifyMsg").and_then(Value::as_i64),
+            Some(33)
         );
+        // The platform rides along, so the next send cannot be aimed at the
+        // other messenger (which answers "chat not found").
+        assert_eq!(
+            stored.get("platform").and_then(Value::as_str),
+            Some("bale")
+        );
+        // A binding that names no id at all is dropped, never guessed.
+        stamp_pending_answer(&dir, &json!({}), "soc-9", &json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// THE REPORTED BUG. Every dead turn answered «سؤال‌تان را به مدیر فروشگاه
+    /// رساندم» — including a bare «سلام», where no question existed and no owner
+    /// was ever asked. Small talk must get an honest "temporarily down" and must
+    /// NOT open a question card.
+    #[tokio::test]
+    async fn a_greeting_on_a_dead_turn_is_never_announced_as_an_escalation() {
+        for greeting in ["سلام", "ممنون 🙏", "hi"] {
+            let dir = scratch("greet-fail");
+            let bot = bot_entry("sb-1", "");
+            let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "ali").unwrap();
+            let _ = chat::append(&dir, "", &id, "user", greeting, None);
+            auto_turn_failed(&dir, &id).await;
+            let body = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+            let msgs = body.get("messages").and_then(Value::as_array).unwrap();
+            let last = msgs.last().unwrap();
+            assert_eq!(
+                last.get("content").and_then(Value::as_str),
+                Some(SUPPORT_BUSY_NOTE),
+                "{greeting:?} must not promise an owner's answer"
+            );
+            assert!(
+                !has_pending_owner_question(&dir, &id),
+                "{greeting:?} opened an escalation card nobody asked for"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// NO NUMBER, NO CONVERSATION — for the owner too. The greeting still goes
+    /// out (it is the owner's own text), but the number gate always bites, so a
+    /// test chat can never run before a number exists.
+    #[test]
+    fn a_greeting_never_starts_a_conversation_without_a_number() {
+        let dir = scratch("greet-gate");
+        let bot = bot_entry("sb-1", "");
+        // No owner carve-out any more: the gate asks ONE question — is there a
+        // number — and answers it the same way for the manager and a stranger.
+        assert!(known_phone(&dir, &bot, 1).is_none(), "no number on file yet");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

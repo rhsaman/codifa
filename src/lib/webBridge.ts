@@ -27,7 +27,11 @@ import type {
   TerminalSessionInfo,
   UserInfo,
 } from '../types/coderApi'
-import type { LocalModelEntry, LocalModelsStatus } from '../types/localModels'
+import type {
+  LocalModelEntry,
+  LocalModelsProgress,
+  LocalModelsStatus,
+} from '../types/localModels'
 // The serve-mode session switch lives in the auth client: it is the same
 // cookie the sign-in sets, so one import keeps the credential in one place.
 import { switchDesk } from './webAuth'
@@ -279,6 +283,8 @@ const bridge: CoderApi = {
     }
   },
   secretsGetKey: () => call<string>('secrets_get_key'),
+  secretsEncrypt: (plain) => call<string>('secrets_encrypt', { plain }),
+  secretsDecrypt: (value) => call<string>('secrets_decrypt', { value }),
   telegramStatus: () => call('telegram_status'),
   telegramTestToken: (token: string, platform?: 'telegram' | 'bale', apiBase?: string) =>
     call('telegram_test_token', { token, platform: platform ?? null, apiBase: apiBase ?? null }) as Promise<{
@@ -345,7 +351,47 @@ const bridge: CoderApi = {
       'Opening a folder needs the desktop app — the weights live in the server\'s data volume.',
     )
   },
-  onLocalModelsProgress: async () => () => {},
+  // The server emits `local-models:progress` on the Tauri bus, which a browser
+  // cannot receive. Web mode polls the same tick over HTTP — the no-op this
+  // replaces left the bar at 0% for the whole run, so a healthy multi-GB
+  // download was indistinguishable from a hung one.
+  onLocalModelsProgress: async (cb: (p: LocalModelsProgress) => void) => {
+    let stop = false
+    let lastKey = ''
+    const tick = async (): Promise<void> => {
+      while (!stop) {
+        try {
+          const p = await fetch(`${ORIGIN}/web/local-models-progress`, {
+            credentials: 'same-origin',
+          }).then((r) => (r.ok ? r.json() : null))
+          if (p && typeof p.modelId === 'string' && p.modelId) {
+            // The tick is a LATEST-VALUE snapshot, so the same one comes back
+            // on every poll: deliver each distinct tick once, or the panel
+            // would re-refresh the catalog four times a second.
+            const key = `${p.modelId}|${p.file}|${p.received}|${p.done}`
+            if (key !== lastKey) {
+              lastKey = key
+              cb({
+                modelId: p.modelId,
+                file: String(p.file ?? ''),
+                received: Number(p.received) || 0,
+                total: Number(p.total) || 0,
+                done: p.done === true,
+                ...(p.error ? { error: String(p.error) } : {}),
+              })
+            }
+          }
+        } catch {
+          /* a dropped poll must not end the subscription */
+        }
+        await new Promise((r) => setTimeout(r, 400))
+      }
+    }
+    void tick()
+    return () => {
+      stop = true
+    }
+  },
 
   // Serve mode has no Tauri event bus; the panel reloads on its own.
   onTelegramChat: () => () => {},
@@ -520,7 +566,36 @@ const bridge: CoderApi = {
 
   createBackup: (destDir) => call('create_backup', { dest_dir: destDir }),
   cancelBackup: () => call<void>('cancel_backup'),
-  onBackupProgress: () => () => {},
+  // The server emits `backup:progress` on the Tauri bus, which a browser cannot
+  // receive. Web mode polls the same numbers from /web/backup-progress instead;
+  // the no-op is what left the bar frozen at 0% while the archive was built.
+  onBackupProgress: (cb) => {
+    let stop = false
+    const tick = async (): Promise<void> => {
+      while (!stop) {
+        try {
+          const p = await fetch(`${ORIGIN}/web/backup-progress`, {
+            credentials: 'same-origin',
+          }).then((r) => (r.ok ? r.json() : null))
+          if (p && typeof p.pct === 'number') {
+            cb({
+              label: typeof p.label === 'string' ? p.label : '',
+              pct: p.pct,
+              files: Number(p.files) || 0,
+              total: Number(p.total) || 0,
+            })
+          }
+        } catch {
+          /* a dropped poll must not end the subscription */
+        }
+        await new Promise((r) => setTimeout(r, 250))
+      }
+    }
+    void tick()
+    return () => {
+      stop = true
+    }
+  },
   onRestoreProgress: () => () => {},
   backupInfo: (path) =>
     call<{
@@ -581,4 +656,13 @@ export function installWebBridge(): boolean {
 /** True when this page is served by a codifa server (not the Tauri shell). */
 export function isWebMode(): boolean {
   return typeof window !== 'undefined' && (window as unknown as { coder?: unknown }).coder === bridge
+}
+
+/**
+ * Dispatch a `/web/call` command directly — the same `{cmd, args}` contract the
+ * Tauri IPC offers, for modules (the editor's LSP client) that talk to the
+ * backend through `invoke` rather than through the `window.coder` surface.
+ */
+export function webCall<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
+  return call<T>(cmd, args)
 }

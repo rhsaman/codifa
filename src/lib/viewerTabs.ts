@@ -825,17 +825,18 @@ function persistFullscreen(v: boolean) {
 
 const PANE_KEY = 'coder:viewerPane'
 
-/** No recorded choice yet → keep the pre-pane behavior: the group follows
- *  whether any tab exists. */
-function loadPaneOpen(tabCount: number): boolean {
+/** No recorded choice yet → CLOSED. Restoring the pane because some tab
+ *  survived from an earlier session is what made the viewer pop open on
+ *  launch with nothing the user asked for; a tab can be revealed by the
+ *  action that opens it. */
+function loadPaneOpen(): boolean {
   try {
     const raw = localStorage.getItem(PANE_KEY)
     if (raw === '1') return true
-    if (raw === '0') return false
   } catch {
     /* storage unavailable */
   }
-  return tabCount > 0
+  return false
 }
 
 function persistPaneOpen(v: boolean) {
@@ -924,7 +925,7 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
   expandedByChat: {},
   filesReveal: null,
   fullscreen: typeof window !== 'undefined' ? loadFullscreen() : false,
-  paneOpen: typeof window !== 'undefined' ? loadPaneOpen(initial.tabs.length) : false,
+  paneOpen: typeof window !== 'undefined' ? loadPaneOpen() : false,
   setPaneOpen: (v) =>
     set(() => {
       persistPaneOpen(v)

@@ -112,6 +112,7 @@ function ViewerLeafBody({ tabId }: { tabId: string }) {
     return (
       <FileViewerPanel
         key={tab.id}
+        tabId={tab.id}
         filePath={tab.filePath ?? ""}
         fileLine={tab.fileLine}
         fileRoot={tab.fileRoot}

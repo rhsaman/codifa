@@ -96,6 +96,7 @@ pub fn consume_code(
     user_id: i64,
     chat_id: i64,
     username: &str,
+    platform: &str,
 ) -> bool {
     let mut doc = read_doc(data_root);
     let now = now_secs();
@@ -165,6 +166,9 @@ pub fn consume_code(
         eprintln!("[telegram] could not bind the telegram account to {local}");
         return false;
     }
+    // Record WHICH messenger this id came from: the same number is a different
+    // account on the other one, so an unrecorded binding cannot be dialled.
+    let _ = crate::db::set_user_chat_platform(data_root, &local, platform);
     // The account switched desks (a re-link that picked a different target):
     // its chats must follow, or they stay owned by the old desk and vanish
     // from the sidebar — the sidebar lists only the signed-in desk's chats.
@@ -192,6 +196,10 @@ pub fn consume_code(
         "model": "",
         "mode": "",
         "user": local,
+        // A chat id is only meaningful on the platform that issued it: the
+        // same number is a DIFFERENT account on the other one. Recorded so a
+        // notification can never be aimed at the wrong platform's user.
+        "platform": platform,
     });
     // A re-link keeps the workspace/chat the user already picked.
     for key in ["root", "chat", "model", "mode", "user"] {
@@ -265,17 +273,40 @@ pub fn is_linked(data_root: &Path, user_id: i64) -> bool {
     get(data_root, user_id).is_some()
 }
 
-/// Patch one link's fields (`root`, `chat`, `model`, `mode`).
+/// Patch one link's fields (`root`, `chat`, `model`, `mode`, `pendingAnswerFor`).
+///
+/// A link the cache does not hold yet is CREATED, not refused: the users table
+/// is the authoritative binding, so `links.json` being migrated to empty must
+/// not silently swallow every escalation stamp — which is what left the reply
+/// button dead ("this button is for the business owner only") and the owner's
+/// typed answer unclaimable, so the customer waited forever.
 pub fn update(data_root: &Path, user_id: i64, patch: Value) -> Result<(), String> {
     let mut doc = read_doc(data_root);
     let key = user_id.to_string();
-    let Some(link) = doc
-        .get_mut("links")
-        .and_then(Value::as_object_mut)
-        .and_then(|l| l.get_mut(&key))
-    else {
-        return Err("this Telegram account is not linked".into());
+    if !doc.get("links").map(Value::is_object).unwrap_or(false) {
+        doc["links"] = json!({});
+    }
+    let links = match doc["links"].as_object_mut() {
+        Some(l) => l,
+        None => return Err("links document is not an object".into()),
     };
+    let link = links.entry(key).or_insert_with(|| {
+        let desk = crate::db::user_by_telegram(data_root, user_id)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        json!({
+            "telegram_user_id": user_id,
+            "chat_id": user_id,
+            "username": "",
+            "linked_at": now_secs(),
+            "root": "",
+            "chat": "",
+            "model": "",
+            "mode": "",
+            "user": desk,
+        })
+    });
     if let (Some(dst), Some(src)) = (link.as_object_mut(), patch.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
@@ -284,6 +315,7 @@ pub fn update(data_root: &Path, user_id: i64, patch: Value) -> Result<(), String
     write_doc(data_root, &doc)
 }
 
+/// Every linked account, newest first.
 /// Every linked account, newest first.
 pub fn list(data_root: &Path) -> Vec<Value> {
     let mut out: Vec<Value> = read_doc(data_root)
@@ -386,7 +418,7 @@ mod tests {
         // First pairing: a code with NO target → its own desk (legacy default),
         // the way the account is paired today.
         let code = create_code(&dir, None).unwrap();
-        assert!(consume_code(&dir, &code, 1, 555, "tester"));
+        assert!(consume_code(&dir, &code, 1, 555, "tester", "telegram"));
         let old = get(&dir, 1)
             .unwrap()
             .get("user")
@@ -403,7 +435,7 @@ mod tests {
 
         // Re-link with an explicit target = the main desk: the chats follow.
         let code = create_code(&dir, Some(&main)).unwrap();
-        assert!(consume_code(&dir, &code, 1, 555, "tester"));
+        assert!(consume_code(&dir, &code, 1, 555, "tester", "telegram"));
         assert_eq!(
             get(&dir, 1).unwrap().get("user").and_then(Value::as_str),
             Some(main.as_str())
@@ -415,6 +447,44 @@ mod tests {
             moved.get("userId").and_then(Value::as_str),
             Some(main.as_str()),
             "the chat now belongs to the new desk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stamp for an account the cache does not hold must be CREATED, not
+    /// refused. The reported bug: `links.json` had been migrated to empty while
+    /// the users row still carried the binding, so every escalation stamp came
+    /// back `Err` — `pendingAnswerFor` was never written, the owner's typed
+    /// answer could not claim the thread, and the reply button answered "this
+    /// button is for the business owner only" on the owner's own account.
+    #[test]
+    fn a_stamp_creates_the_link_it_cannot_find() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-links-stamp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let desk = crate::db::default_user_id(&dir).unwrap();
+        assert!(crate::db::set_user_telegram(&dir, &desk, Some(4242)).unwrap());
+        assert!(get(&dir, 4242).is_none(), "nothing linked yet");
+
+        update(&dir, 4242, json!({ "pendingAnswerFor": "soc-1", "pendingAt": 7 }))
+            .expect("an unlinked stamp must not be dropped");
+        let link = get(&dir, 4242).expect("the link was created");
+        assert_eq!(
+            link.get("pendingAnswerFor").and_then(Value::as_str),
+            Some("soc-1")
+        );
+        // …and it knows which desk it belongs to, so the owner gate agrees.
+        assert_eq!(link.get("user").and_then(Value::as_str), Some(desk.as_str()));
+        // A later patch keeps what was already there.
+        update(&dir, 4242, json!({ "chat": "c-1" })).unwrap();
+        let link = get(&dir, 4242).unwrap();
+        assert_eq!(link.get("chat").and_then(Value::as_str), Some("c-1"));
+        assert_eq!(
+            link.get("pendingAnswerFor").and_then(Value::as_str),
+            Some("soc-1")
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -432,7 +502,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let code = create_code(&dir, None).unwrap();
-        assert!(consume_code(&dir, &code, 2, 777, "tester"));
+        assert!(consume_code(&dir, &code, 2, 777, "tester", "telegram"));
 
         let doc = crate::telegram::chat::create(&dir, "/tmp/ws", "", "t", "", "", "build");
         let chat_id = doc

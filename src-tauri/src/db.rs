@@ -243,6 +243,12 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "users", "username", "TEXT")?;
     ensure_column(conn, "users", "password_hash", "TEXT")?;
     ensure_column(conn, "users", "password_salt", "TEXT")?;
+    // WHICH messenger issued `telegram_user_id`. The column name predates the
+    // second channel and stays for the installed base, but the id itself is
+    // platform-local: the same number is one person on Telegram and somebody
+    // else on Bale, so dialling the wrong one fails with "chat not found" and
+    // the owner never sees the question.
+    ensure_column(conn, "users", "chat_platform", "TEXT")?;
     // Usernames are the login handle, so they must be unique when present.
     // SQLite has no ADD CONSTRAINT, hence a partial unique index.
     conn.execute_batch(
@@ -370,7 +376,10 @@ fn default_user_name() -> String {
 fn ensure_first_user(conn: &Connection) -> rusqlite::Result<String> {
     let existing: Option<String> = conn
         .query_row(
-            "SELECT id FROM users ORDER BY created_at ASC, id ASC LIMIT 1",
+            // `rowid` (insertion order) breaks a same-millisecond tie: two
+            // desks created back-to-back used to flip "the first user" by
+            // random id, which decides who owns pre-multi-user data.
+            "SELECT id FROM users ORDER BY created_at ASC, rowid ASC LIMIT 1",
             [],
             |r| r.get(0),
         )
@@ -769,6 +778,48 @@ pub fn set_user_telegram(
         let n = conn.execute(
             "UPDATE users SET telegram_user_id = ?2 WHERE id = ?1",
             rusqlite::params![user_id, telegram_user_id],
+        )?;
+        Ok(n > 0)
+    })
+}
+
+/// The messaging account bound to a user row AND the messenger that issued it.
+///
+/// A bare id cannot be dialled: `2080981253` is one person on Telegram and
+/// nobody at all on Bale, so a send without the platform is a guess that fails
+/// as "chat not found". An EMPTY platform means the binding predates the column
+/// — ambiguous, not Telegram, so callers may still try every platform.
+pub fn chat_of_user(data_root: &Path, user_id: &str) -> Option<(i64, String)> {
+    let (id, platform) = with_conn(data_root, |conn| {
+        let row: Option<(Option<i64>, String)> = conn
+            .query_row(
+                "SELECT telegram_user_id, COALESCE(chat_platform, '') FROM users WHERE id = ?1",
+                rusqlite::params![user_id],
+                |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .ok();
+        Ok(row)
+    })
+    .ok()
+    .flatten()?;
+    Some((id?, platform))
+}
+
+/// Record which messenger a bound account belongs to — on every successful link
+/// and on the self-heal after a delivery proves the recorded guess wrong.
+pub fn set_user_chat_platform(
+    data_root: &Path,
+    user_id: &str,
+    platform: &str,
+) -> Result<bool, String> {
+    let platform = platform.trim();
+    if platform.is_empty() {
+        return Ok(false);
+    }
+    with_conn(data_root, |conn| {
+        let n = conn.execute(
+            "UPDATE users SET chat_platform = ?2 WHERE id = ?1",
+            rusqlite::params![user_id, platform],
         )?;
         Ok(n > 0)
     })

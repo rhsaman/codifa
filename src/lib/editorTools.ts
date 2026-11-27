@@ -5,7 +5,7 @@
  * Desktop only. The web build has no native process to run, so every call there
  * rejects with "unavailable" and callers simply treat the feature as absent.
  */
-import { isWebMode } from "./webBridge";
+import { isWebMode, webCall } from "./webBridge";
 
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -19,6 +19,11 @@ function invokeFn(): Promise<Invoke | null> {
 }
 
 async function call<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+  // Serve mode has no Tauri IPC, but the language servers run on that same
+  // machine: route through `/web/call`, whose `editor_*` arms wrap the very
+  // functions the Tauri commands do. Without this every language reported
+  // "unavailable" in the browser.
+  if (isWebMode()) return webCall<T>(cmd, args);
   const invoke = await invokeFn();
   if (!invoke) throw new Error("unavailable");
   return invoke<T>(cmd, args);
@@ -36,6 +41,8 @@ export interface LspStatus {
   server?: string | null;
   /** The server binary is installed. */
   available: boolean;
+  /** A recipe exists to install this server automatically. */
+  installable?: boolean;
   /** A server for this language holds a whole-project index (GBs of memory). */
   heavy?: boolean;
   /** A server for this project and language is already running. */
@@ -91,6 +98,16 @@ export type LocationKind = "definition" | "typeDefinition" | "implementation" | 
 
 export const formatText = (root: string, rel: string, text: string) =>
   call<FormatResult>("editor_format", { root, rel, text });
+
+export interface InstallResult {
+  /** `present`: already installed (a background refresh may have started). */
+  status: "present" | "installed" | "unsupported" | "error";
+  error?: string;
+}
+
+/** Install the language server for this file, or refresh it when it exists. */
+export const lspInstall = (root: string, rel: string) =>
+  call<InstallResult>("editor_lsp_install", { root, rel });
 
 export const lspStatus = (root: string, rel: string) =>
   call<LspStatus>("editor_lsp_status", { root, rel });

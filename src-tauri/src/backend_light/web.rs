@@ -150,6 +150,13 @@ pub(super) async fn web_auth(req: Request<Body>, next: Next) -> Response<Body> {
         return next.run(req).await;
     }
 
+    // DEBUG BUILDS ONLY, and only when `CODIFA_DEV_NO_AUTH=1` was set: the
+    // request runs as the machine's owner. The access link is still required —
+    // this skips the PASSWORD, not the credential, so a browser can exercise the
+    // bots without signing in on every restart. A release build never reaches
+    // here (see `webauth::dev_desk`).
+    let dev_desk = crate::webauth::dev_desk();
+
     // Step 1: does this caller hold the access link, in any of its three
     // carriers (query on the first visit, then the cookie, or an API header)?
     //
@@ -200,8 +207,9 @@ pub(super) async fn web_auth(req: Request<Body>, next: Next) -> Response<Body> {
         return res;
     }
 
-    // Step 3: everything else needs a live session.
-    let session_desk = crate::webauth::session_desk(req.headers());
+    // Step 3: everything else needs a live session — or, in a debug build with
+    // `CODIFA_DEV_NO_AUTH=1`, the dev desk stands in for one.
+    let session_desk = crate::webauth::session_desk(req.headers()).or(dev_desk);
     if let Some(desk) = session_desk {
         // Every handler below now knows WHICH desk is asking, without reading a
         // process-wide variable two concurrent browsers would fight over.

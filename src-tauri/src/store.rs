@@ -171,14 +171,17 @@ pub(crate) fn safe_id(raw: &str) -> String {
 /// user is signed in. EVERY other key in a settings payload belongs to the
 /// signed-in user's blob in `codifa.db` (their workspaces, active root, theme,
 /// model prefs, …) — the user's answer to "keys shared, rest personal".
+///
+/// `providers` / `deleted_providers` are deliberately NOT here: API keys are
+/// personal credentials, so every desk owns its own provider list (and its own
+/// tombstones). The list is unioned by id inside that desk's blob — see the
+/// settings branch of `store_set`.
 pub const MACHINE_KEYS: &[&str] = &[
-    // Shared provider list with the `enc:v1:` API keys (unioned by id on
-    // write — see the settings branch of `store_set`).
-    "providers",
-    "deleted_providers",
-    // The bot token/config belongs to the machine, not to a user's desk.
+    // The bot REGISTRY belongs to the machine (one worker polls every desk's
+    // bots), but each row is stamped with its owner desk and only that desk
+    // sees its token — see `scope_bot_blocks`/`set_machine_setting`.
     "telegram",
-    // The Social support bots (customer-facing; social.rs).
+    // The Social support bots (customer-facing; social.rs) — same per-desk rows.
     "social",
     // The data root location itself and the store's own schema version.
     "dataPath",
@@ -308,6 +311,13 @@ pub fn migrate_to_sqlite(app: &AppHandle) {
     let data_root = get_data_root(app);
     if let Err(e) = migrate_core(&data_root) {
         eprintln!("[store] sqlite migration did not complete: {e}");
+    }
+    // Providers are PER-USER: adopt a pre-split machine-level list into the
+    // desk signed in now, then drop it from settings.json so no other desk can
+    // inherit those API keys. Idempotent, so it also repairs a restore from an
+    // older archive (where the list still lived in settings.json).
+    if let Err(e) = adopt_legacy_providers_core(&data_root) {
+        eprintln!("[store] provider split migration did not complete: {e}");
     }
 }
 
@@ -449,6 +459,62 @@ pub fn migrate_core(data_root: &Path) -> Result<(usize, usize), String> {
     Ok((migrated, failed))
 }
 
+/// Provider rows became PERSONAL after v3 shipped. Old v3 installs still carry
+/// ONE shared `providers` array (with `enc:v1:` keys) plus its tombstone in
+/// settings.json. This one-shot migration adopts that list into the desk
+/// signed in at upgrade time — unioned with whatever its blob already has, so
+/// neither copy loses a row — then removes both keys from the machine document.
+///
+/// Removing the keys matters: any later desk must start from its own defaults,
+/// never inherit the previous user's API keys. Idempotent (no keys = no-op),
+/// and safe when the file is missing (fresh install).
+pub fn adopt_legacy_providers_core(data_root: &Path) -> Result<usize, String> {
+    let _guard = write_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = data_root.join("settings.json");
+    let mut doc: serde_json::Map<String, Value> = match fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default(),
+        Err(_) => return Ok(0),
+    };
+    let legacy_rows = doc
+        .get("providers")
+        .cloned()
+        .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+    let legacy_dead = doc
+        .get("deleted_providers")
+        .cloned()
+        .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+    if legacy_rows.is_none() && legacy_dead.is_none() {
+        return Ok(0);
+    }
+    let user = fallback_user(data_root);
+    // No `incoming`: the doc rows are the OLDER copy, so the helper unions
+    // them UNDER the blob (a post-split edit in the blob always wins).
+    merge_user_providers(data_root, &user, &doc, None, None)?;
+    doc.remove("providers");
+    doc.remove("deleted_providers");
+    if !write_document(&path, &doc) {
+        return Err("cannot write settings.json after the provider split".into());
+    }
+    {
+        let mut cache = cache_slot().lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some(DocCache {
+            value: Arc::new(doc),
+            at: Instant::now(),
+        });
+    }
+    let count = crate::db::get_user_doc(data_root, &user)
+        .ok()
+        .and_then(|b| b.get("providers").and_then(Value::as_array).map(|a| a.len()))
+        .unwrap_or(0);
+    println!(
+        "[store] providers are per-user now: adopted {count} legacy row(s) into desk {user}"
+    );
+    Ok(count)
+}
+
 fn read_all(app: &AppHandle) -> Arc<serde_json::Map<String, Value>> {
     // Newest state lives in the write queue until the writer flushes it —
     // the on-disk file may lag behind by up to WRITE_DEBOUNCE.
@@ -538,9 +604,10 @@ fn desk_or_default(data_root: &Path, desk: Option<&str>) -> String {
     }
 }
 
-/// The merged settings view for handle-free readers (Telegram worker,
-/// desk's personal blob. `None` picks the signed-in desk (falling back to the
-/// first user), `Some("")` degrades to the machine view only.
+/// The merged settings view for handle-free readers (the Telegram worker, the
+/// scheduler): machine keys from settings.json plus `user`'s personal desk
+/// blob. `None` picks the signed-in desk (falling back to the first user),
+/// `Some("")` degrades to the machine view only.
 pub fn merged_settings(
     data_root: &Path,
     user: Option<&str>,
@@ -555,11 +622,27 @@ pub fn merged_settings(
         _ => fallback_user(data_root),
     };
     // Same rule as store_get("settings"): the machine keys (from the doc)
-    // win over any stale blob copy of the same key.
+    // win over any stale blob copy of the same key — EXCEPT the personal
+    // provider list, where the blob must win so one desk never sees (or
+    // overwrites) another desk's API keys. The doc's rows are only a fallback
+    // until `adopt_legacy_providers_core` moves them into the blob.
     let mut merged = crate::db::get_user_doc(data_root, &uid).unwrap_or_default();
-    for (k, v) in doc {
-        merged.insert(k, v);
+    for (k, v) in &doc {
+        if k == "providers" || k == "deleted_providers" {
+            continue;
+        }
+        merged.insert(k.clone(), v.clone());
     }
+    for legacy in ["providers", "deleted_providers"] {
+        if !merged.contains_key(legacy) {
+            if let Some(v) = doc.get(legacy) {
+                merged.insert(legacy.to_string(), v.clone());
+            }
+        }
+    }
+    // A bot row carries its owner's token, so the machine registry is split
+    // per desk on the way out.
+    scope_bot_blocks(&mut merged, data_root, &uid);
     merged
 }
 
@@ -596,32 +679,53 @@ pub async fn store_set_for(app: AppHandle, key: String, value: Value, desk: Opti
                 let data_root = get_data_root(&app);
                 let user = desk_or_default(&data_root, desk.as_deref());
                 let mut personal = serde_json::Map::new();
+                // Provider rows and their tombstones are PERSONAL: they live in
+                // the signed-in desk's blob, never in machine-wide settings.json.
+                // Two desks on one machine must not see (or wipe) each other's
+                // API keys, so the payload is handed to the per-user merge below
+                // instead of being inserted into `map`.
+                let mut provider_rows: Option<Value> = None;
+                let mut provider_dead: Option<Value> = None;
                 for (k, v) in incoming {
-                    // Providers are UNIONED by id instead of replaced. The old
-                    // shallow key merge let any settings payload carrying a
-                    // stale or trimmed `providers` array (a partial hydrate, a
-                    // cold-start default snapshot) silently DELETE every row it
-                    // did not list — including rows holding `enc:v1:` API keys.
+                    // Providers are UNIONED by id instead of replaced. A stale
+                    // or trimmed `providers` array (a partial hydrate, a
+                    // cold-start default snapshot) must never delete a row it
+                    // did not list — including rows holding `enc:v1:` keys.
                     // Deleting a provider is explicit: the renderer publishes
-                    // the id to the `deleted_providers` tombstone below.
+                    // the id to the `deleted_providers` tombstone.
                     if k == "providers" {
-                        let stored = map.get("providers").cloned().unwrap_or(Value::Null);
-                        let merged = merge_providers([stored, v]);
-                        // Re-apply the tombstones on every settings write: a
-                        // payload that still carries a removed provider row
-                        // (a stale renderer snapshot) must not resurrect it.
-                        let dead = map.get("deleted_providers").cloned().unwrap_or(Value::Null);
-                        map.insert(k, drop_deleted_providers(merged, &dead));
+                        provider_rows = Some(v);
+                    } else if k == "deleted_providers" {
+                        provider_dead = Some(v);
                     } else if k == "telegram" || k == "social" {
                         // A blank token can mean decryption failed, so preserve
                         // the stored ciphertext instead of disabling the bot.
-                        set_machine_setting(&mut map, k, v);
+                        set_machine_setting(&mut map, k, v, Some(&user), &data_root);
                     } else if is_machine_key(&k) {
                         map.insert(k, v);
                     } else {
                         personal.insert(k, v);
                     }
                 }
+                // A legacy install still carries `providers` in settings.json;
+                // the helper adopts those rows into this user's blob even when
+                // this payload does not mention them (a partial snapshot).
+                let legacy = map.contains_key("providers") || map.contains_key("deleted_providers");
+                if provider_rows.is_some() || provider_dead.is_some() || legacy {
+                    if let Err(e) = merge_user_providers(
+                        &data_root,
+                        &user,
+                        &map,
+                        provider_rows,
+                        provider_dead,
+                    ) {
+                        eprintln!("[store] provider settings merge failed: {e}");
+                    }
+                }
+                // Never let provider rows (or legacy copies) reach the machine
+                // document again: they are personal and would shadow the blob.
+                map.remove("providers");
+                map.remove("deleted_providers");
                 if !personal.is_empty() {
                     if let Err(e) = crate::db::merge_user_doc(&data_root, &user, &personal) {
                         eprintln!("[store] personal settings merge failed: {e}");
@@ -630,13 +734,19 @@ pub async fn store_set_for(app: AppHandle, key: String, value: Value, desk: Opti
             }
         } else {
             if key == "deleted_providers" {
-                // A tombstone is authoritative: drop the tombstoned rows in the
-                // same write so the union above can never resurrect them.
-                let stored = map.get("providers").cloned().unwrap_or(Value::Null);
-                map.insert("providers".to_string(), drop_deleted_providers(stored, &value));
-                // The tombstone list itself is stored verbatim so the next
-                // write can consult it.
-                map.insert("deleted_providers".to_string(), value);
+                // PER-USER tombstone: dropping the rows happens in this desk's
+                // blob only, so removing a provider can never touch another
+                // user's list. The tombstone stays in the blob for the next
+                // settings write to consult.
+                let data_root = get_data_root(&app);
+                let user = desk_or_default(&data_root, desk.as_deref());
+                if let Err(e) =
+                    merge_user_providers(&data_root, &user, &map, None, Some(value))
+                {
+                    eprintln!("[store] provider tombstone merge failed: {e}");
+                }
+                map.remove("providers");
+                map.remove("deleted_providers");
             } else if key == "chats" {
                 // A chats write merges into the DB, never replaces. Rows that
                 // carry `messages` own the body (full upsert); rows without it
@@ -735,7 +845,9 @@ pub async fn store_set_for(app: AppHandle, key: String, value: Value, desk: Opti
                 crate::appstate::purge_workspaces(&data_root, &roots, &tombstones);
                 map.insert("deleted_workspaces".to_string(), value);
             } else if key == "telegram" || key == "social" {
-                set_machine_setting(&mut map, key, value);
+                let data_root = get_data_root(&app);
+                let acting = desk_or_default(&data_root, desk.as_deref());
+                set_machine_setting(&mut map, key, value, Some(&acting), &data_root);
             } else {
                 // Tombstone keys and any other store keys are stored verbatim
                 // so the next write can consult them.
@@ -747,7 +859,7 @@ pub async fn store_set_for(app: AppHandle, key: String, value: Value, desk: Opti
         // in each, so every mid-stream store_set duplicated the whole document.
         // Before it ships: resolve the transports out of the NEW document, so
         // the proxy toggles (network / telegram) land live, no restart.
-        crate::llm::client::apply_proxy_settings(map.get("network"), map.get("telegram"));
+        crate::llm::client::apply_proxy_settings(map.get("network"));
         let shared = Arc::new(map);
         {
             let mut cache = cache_slot().lock().unwrap();
@@ -820,10 +932,37 @@ pub async fn store_get_for(app: AppHandle, key: String, desk: Option<String>) ->
                     Default::default()
                 }
             };
+            // Providers are PER-USER: the blob is authoritative and the
+            // machine document must never shadow it (a legacy copy would show
+            // one desk's keys to another). The document's rows are only a
+            // fallback until the startup migration adopts them.
             for (k, v) in doc.iter() {
+                if k == "providers" || k == "deleted_providers" {
+                    continue;
+                }
                 merged.insert(k.clone(), v.clone());
             }
+            for legacy in ["providers", "deleted_providers"] {
+                if !merged.contains_key(legacy) {
+                    if let Some(v) = doc.get(legacy) {
+                        merged.insert(legacy.to_string(), v.clone());
+                    }
+                }
+            }
+            // The bot registry is machine-wide for the worker but private per
+            // desk here: another desk's bot entry carries its token.
+            scope_bot_blocks(&mut merged, &data_root, &user);
             return Some(Value::Object(merged));
+        }
+        if key == "deleted_providers" {
+            // The tombstone list is personal like the rows it deletes.
+            let data_root = get_data_root(&app);
+            let user = desk_or_default(&data_root, desk.as_deref());
+            let blob = crate::db::get_user_doc(&data_root, &user).unwrap_or_default();
+            return blob
+                .get("deleted_providers")
+                .cloned()
+                .or_else(|| doc.get("deleted_providers").cloned());
         }
         if key == "chats" {
             // INDEX ONLY, scoped to the signed-in user's desk. Message bodies
@@ -850,6 +989,41 @@ pub async fn store_get_for(app: AppHandle, key: String, desk: Option<String>) ->
 /// is the source of truth for edits), while rows the payload does not mention
 /// are preserved — a partial settings snapshot must never delete a provider.
 /// Same shape as `merge_chat_lists`, keyed on `id` instead of `updatedAt`.
+///
+/// EXCEPTION: a row that carries NO user data at all (no API key, no fetched
+/// models, no selected model — exactly the built-in `defaultProviders()`
+/// shape) never replaces a configured row. The renderer's cold-start snapshot
+/// used to ship those five pristine rows and wipe every stored key/model on
+/// the next settings write; the user saw an empty provider list while the
+/// ciphertext was already gone. A row with a key, a model or a model list is
+/// a real edit and still wins.
+fn is_pristine_provider(v: &Value) -> bool {
+    let text = |key: &str| {
+        v.get(key)
+            .and_then(Value::as_str)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let has_keys = v
+        .get("apiKeys")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter().any(|k| {
+                k.as_str()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+        || text("apiKey");
+    let has_models = v
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    !has_keys && !has_models && !text("model")
+}
+
 fn merge_providers(lists: impl IntoIterator<Item = Value>) -> Value {
     fn upsert(obj: Value, best: &mut serde_json::Map<String, Value>, order: &mut Vec<String>) {
         let Some(id) = obj.get("id").and_then(|v| v.as_str().map(String::from)) else {
@@ -858,7 +1032,13 @@ fn merge_providers(lists: impl IntoIterator<Item = Value>) -> Value {
         if !best.contains_key(&id) {
             order.push(id.clone());
         }
-        best.insert(id, obj);
+        let keep_stored = best
+            .get(&id)
+            .map(|old| is_pristine_provider(&obj) && !is_pristine_provider(old))
+            .unwrap_or(false);
+        if !keep_stored {
+            best.insert(id, obj);
+        }
     }
     let mut best = serde_json::Map::new();
     let mut order: Vec<String> = Vec::new();
@@ -870,6 +1050,87 @@ fn merge_providers(lists: impl IntoIterator<Item = Value>) -> Value {
         }
     }
     Value::Array(order.into_iter().filter_map(|id| best.remove(&id)).collect())
+}
+
+/// Union two provider-tombstone lists (ids). First-seen order is kept and a
+/// tombstone is never forgotten: a stale snapshot that omits an id must not
+/// resurrect the provider it deleted.
+fn merge_tombstones(stored: Value, incoming: Value) -> Value {
+    let mut out: Vec<String> = Vec::new();
+    for list in [stored, incoming] {
+        if let Value::Array(items) = list {
+            for id in items {
+                if let Some(id) = id.as_str() {
+                    if !id.is_empty() && !out.iter().any(|s| s == id) {
+                        out.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Value::Array(out.into_iter().map(Value::String).collect())
+}
+
+/// Merge provider rows / tombstones into ONE desk's blob — providers are
+/// PERSONAL, so every write is scoped to `user` and the machine document is
+/// only read for the legacy pre-split list.
+///
+/// `doc` is the machine settings document, `incoming_rows` / `incoming_dead`
+/// are the values from the live payload (`None` = untouched). Legacy doc rows
+/// are adopted (union; blob rows are newer and win) so upgrading cannot lose a
+/// key. Tombstones are re-applied on every write, so a stale renderer snapshot
+/// can never resurrect a provider the user deleted.
+///
+/// Returns whether anything was persisted.
+pub(crate) fn merge_user_providers(
+    data_root: &Path,
+    user: &str,
+    doc: &serde_json::Map<String, Value>,
+    incoming_rows: Option<Value>,
+    incoming_dead: Option<Value>,
+) -> Result<bool, String> {
+    let blob = crate::db::get_user_doc(data_root, user).unwrap_or_default();
+    let blob_rows = blob.get("providers").cloned();
+    let legacy_rows = doc
+        .get("providers")
+        .cloned()
+        .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+    let legacy_dead = doc
+        .get("deleted_providers")
+        .cloned()
+        .filter(|v| v.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+    // Blob rows are newer (a post-split edit) and overwrite the legacy copy;
+    // legacy rows the blob does not mention survive the union.
+    let mut rows = match (&legacy_rows, &blob_rows) {
+        (Some(legacy), Some(stored)) => merge_providers([legacy.clone(), stored.clone()]),
+        (Some(legacy), None) => legacy.clone(),
+        (None, Some(stored)) => stored.clone(),
+        (None, None) => Value::Array(Vec::new()),
+    };
+    let mut dead = merge_tombstones(
+        blob.get("deleted_providers").cloned().unwrap_or(Value::Null),
+        legacy_dead.clone().unwrap_or(Value::Null),
+    );
+    let mut touched = legacy_rows.is_some() || legacy_dead.is_some();
+    if let Some(v) = incoming_rows {
+        rows = merge_providers([rows, v]);
+        touched = true;
+    }
+    if let Some(v) = incoming_dead {
+        dead = merge_tombstones(dead, v);
+        touched = true;
+    }
+    if !touched {
+        return Ok(false);
+    }
+    let rows = drop_deleted_providers(rows, &dead);
+    let mut personal = serde_json::Map::new();
+    personal.insert("providers".to_string(), rows);
+    if !dead.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        personal.insert("deleted_providers".to_string(), dead);
+    }
+    crate::db::merge_user_doc(data_root, user, &personal)?;
+    Ok(true)
 }
 
 /// Replace blank-string secret leaves in `incoming` with the value already
@@ -900,6 +1161,80 @@ fn bot_identity(b: &Value) -> String {
         })
         .unwrap_or_default();
     format!("{platform}:{name}")
+}
+
+/// Which desk a personal/social bot row belongs to.
+///
+/// Personal bots record `owner` (the desk whose sidebar their chats land in);
+/// support bots record `desk` (the business's desk). A row written before the
+/// multi-desk split has neither and belongs to the machine owner — the only
+/// desk such an install had.
+fn bot_owner_of(row: &Value) -> String {
+    ["owner", "desk"]
+        .iter()
+        .find_map(|key| row.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Whether `desk` owns this bot row (and may see/edit it).
+fn bot_belongs_to(row: &Value, desk: &str, machine_owner: &str) -> bool {
+    let owner = bot_owner_of(row);
+    if owner.is_empty() {
+        !machine_owner.is_empty() && desk == machine_owner
+    } else {
+        owner == desk
+    }
+}
+
+/// The `telegram`/`social` block as ONE desk may see it: machine-level fields
+/// (proxy, master switch) plus only that desk's own bots. Another desk's bot
+/// entry carries its token — a credential that desk never shared.
+fn desk_view_of_bot_block(block: Value, desk: &str, machine_owner: &str) -> Value {
+    let Some(obj) = block.as_object() else {
+        return block;
+    };
+    let bots: Vec<Value> = obj
+        .get("bots")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| bot_belongs_to(row, desk, machine_owner))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = obj.clone();
+    // The pre-multi-bot flat token is the machine owner's legacy credential;
+    // it is migrated into that desk's `bots` row, never shown to another.
+    if desk != machine_owner {
+        out.remove("token");
+        out.remove("botUsername");
+    }
+    out.insert("bots".into(), Value::Array(bots));
+    Value::Object(out)
+}
+
+/// Hide every other desk's bot rows from a merged settings view.
+///
+/// The machine document still holds ONE bot registry because the worker must
+/// poll every desk's bots, but the Settings reader gets its own rows only.
+fn scope_bot_blocks(
+    merged: &mut serde_json::Map<String, Value>,
+    data_root: &Path,
+    desk: &str,
+) {
+    if desk.trim().is_empty() {
+        return;
+    }
+    let owner = crate::db::owner_id(data_root).unwrap_or_default();
+    for key in ["telegram", "social"] {
+        if let Some(block) = merged.get(key).cloned() {
+            merged.insert(key.to_string(), desk_view_of_bot_block(block, desk, &owner));
+        }
+    }
 }
 
 fn bot_tombstones(block: Option<&Value>) -> Vec<String> {
@@ -949,16 +1284,11 @@ fn set_machine_setting(
     map: &mut serde_json::Map<String, Value>,
     key: String,
     mut incoming: Value,
+    desk: Option<&str>,
+    data_root: &Path,
 ) {
     let stored = map.get(&key).cloned().unwrap_or(Value::Null);
     keep_stored_blank_secrets(&mut incoming, &stored);
-    // A settings snapshot that does not MENTION the proxy must not silently
-    // strip it: the Bot panel saves the whole `telegram` block from its own
-    // state and has no proxy field of its own — one save from that panel
-    // wiped the bot proxy, and every bot fell back onto the dead direct path
-    // (the incident: `bot api proxy -> socks5…` at boot, then `-> direct` on
-    // the reconcile's first pass). An explicit `"proxy": ""` still clears it —
-    // the same absent-vs-empty contract the per-bot override uses.
     if key == "telegram" || key == "social" {
         let tombstones = {
             let mut t = bot_tombstones(Some(&stored));
@@ -969,27 +1299,95 @@ fn set_machine_setting(
             }
             t
         };
-        let stored_bots = stored.get("bots").cloned().unwrap_or(Value::Null);
+        // Bots are a machine registry because the worker polls every desk's
+        // bots in one process — but ONE DESK owns each row. Split the stored
+        // list so this snapshot only unions/tombstones the acting desk's own
+        // rows; every other desk's entry (and its token) survives verbatim.
+        let scoped = desk.map(str::trim).filter(|d| !d.is_empty());
+        let (own, others) = match scoped {
+            Some(acting) => {
+                let owner = crate::db::owner_id(data_root).unwrap_or_default();
+                let mut own = Vec::new();
+                let mut others = Vec::new();
+                for row in stored
+                    .get("bots")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                {
+                    if bot_belongs_to(&row, acting, &owner) {
+                        own.push(row);
+                    } else {
+                        others.push(row);
+                    }
+                }
+                (own, others)
+            }
+            // No desk context (a direct store write outside a request): old
+            // machine-wide behavior, used by the pure tests.
+            None => (
+                stored
+                    .get("bots")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default(),
+                Vec::new(),
+            ),
+        };
         if let Some(new) = incoming.as_object_mut() {
-            match new.get_mut("bots") {
-                // The union: stored bots the snapshot does not mention survive.
-                Some(incoming_bots) => {
-                    *incoming_bots = merge_bots(&stored_bots, incoming_bots.take(), &tombstones);
+            let tag = if key == "telegram" { "owner" } else { "desk" };
+            let incoming_bots = new.remove("bots");
+            // A row carrying ANOTHER desk's identity is theirs: drop it from
+            // this snapshot instead of minting a second entry on the same bot.
+            let other_ids: Vec<String> = others.iter().map(bot_identity).collect();
+            match incoming_bots {
+                Some(snapshot) => {
+                    let mut rows = match snapshot {
+                        Value::Array(rows) => rows,
+                        other => vec![other],
+                    };
+                    if let Some(acting) = scoped {
+                        // Never let a payload choose the owner: a signed-in
+                        // browser could name another desk and read its store.
+                        for row in rows.iter_mut() {
+                            if let Some(obj) = row.as_object_mut() {
+                                obj.insert(tag.into(), Value::String(acting.to_string()));
+                            }
+                        }
+                    }
+                    rows.retain(|row| !other_ids.contains(&bot_identity(row)));
+                    // The union: this desk's stored bots the snapshot does not
+                    // mention survive (a stale panel must not delete them).
+                    let merged = merge_bots(&Value::Array(own), Value::Array(rows), &tombstones);
+                    let mut all = match merged {
+                        Value::Array(rows) => rows,
+                        _ => Vec::new(),
+                    };
+                    all.extend(others);
+                    new.insert("bots".into(), Value::Array(all));
                 }
                 // A payload without the list must not drop it either.
                 None => {
-                    if !stored_bots.is_null() {
-                        new.insert("bots".into(), stored_bots);
+                    if stored.get("bots").is_some() {
+                        let mut all = own;
+                        all.extend(others);
+                        new.insert("bots".into(), Value::Array(all));
                     }
                 }
             }
         }
     }
-    if key == "telegram" {
+    // Per-bot proxies are GONE — `network.proxy` (default OFF) is the only
+    // transport switch. Strip the legacy keys so an old settings file cannot
+    // keep steering a bot down a stale exit node behind the user's back.
+    if key == "telegram" || key == "social" {
         if let Some(new) = incoming.as_object_mut() {
-            if !new.contains_key("proxy") {
-                if let Some(kept) = stored.as_object().and_then(|o| o.get("proxy")) {
-                    new.insert("proxy".into(), kept.clone());
+            new.remove("proxy");
+            if let Some(rows) = new.get_mut("bots").and_then(Value::as_array_mut) {
+                for row in rows.iter_mut() {
+                    if let Some(o) = row.as_object_mut() {
+                        o.remove("proxy");
+                    }
                 }
             }
         }

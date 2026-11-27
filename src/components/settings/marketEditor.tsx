@@ -894,7 +894,7 @@ export function PluginEditor() {
   // Drag-to-reorder replaces the up/down arrows: the top engine is the
   // primary, so a drop above row 1 promotes its target. Renumber `order`
   // after every move so the stored list never carries stale positions.
-  const { dragIndex, shiftStyle, handleProps, rowProps } = useDragReorder(
+  const { dragIndex, shiftStyle, handleProps } = useDragReorder(
     'web-engines',
     plugins.length,
     (from, insertAt) => {
@@ -945,7 +945,6 @@ export function PluginEditor() {
                 }${dragIndex === i ? ' dnd-dragging' : ''}`}
                 key={p.kind}
                 data-drag-row
-                {...rowProps(i)}
                 style={shiftStyle(i)}
               >
                 <div className="plugin-row-head">

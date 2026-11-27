@@ -197,6 +197,31 @@
         );
     }
 
+    /// rust-analyzer resolves NOTHING when `rootUri` has no `Cargo.toml`: it
+    /// loads an empty crate graph, so every hover/reference answers blank while
+    /// the server itself is healthy — which reads as "the Rust LSP is broken".
+    ///
+    /// MEASURED on this repo: same `textDocument/references` at
+    /// `src-tauri/src/agent/turn.rs`, `rootUri` = repo root → `[]` forever;
+    /// `rootUri` = `src-tauri` (the manifest's directory) → 8 hits once the
+    /// crate graph finished loading.
+    #[test]
+    fn a_rust_server_roots_at_the_manifest_not_the_workspace() {
+        let tmp = std::env::temp_dir().join(format!("codifa-lsp-root-{}", std::process::id()));
+        let crate_dir = tmp.join("src-tauri");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(crate_dir.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+
+        // The workspace root has no manifest: the crate's directory is the root.
+        assert_eq!(project_root(&tmp, "rust"), crate_dir);
+        // Already a crate root: never walk away from it.
+        assert_eq!(project_root(&crate_dir, "rust"), crate_dir);
+        // Other languages keep the workspace they were given.
+        assert_eq!(project_root(&tmp, "python"), tmp);
+
+        std::fs::remove_dir_all(&tmp).ok();
+    }
+
     #[test]
     fn definition_rejects_paths_outside_root() {
         let tmp = std::env::temp_dir().join(format!("codifa-lsp-test-{}", std::process::id()));

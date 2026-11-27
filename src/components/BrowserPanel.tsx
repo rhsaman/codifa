@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import { ensureSidecar, noteSidecarFailure } from "../lib/api";
+import { isWebMode } from "../lib/webBridge";
 import { DEFAULT_FIT_TO_PANE, browserFitKey, clearBrowserFit, loadBrowserFit, saveBrowserFit } from "../lib/browserPanelMemory";
 import {
   DEFAULT_VIEWPORT_SIZE,
@@ -1432,6 +1433,16 @@ export function BrowserPanel({
           </div>
         ) : loading ? (
           <div className="viewer-empty">Connecting to the virtual browser…</div>
+        ) : !image && !active ? (
+          // Around the browser the panel had NOTHING to render and fell through
+          // to an unstyled empty <div>: a black rectangle that looked like a
+          // broken build. In web mode there is no Chromium to start at all, so
+          // say so instead of pretending a session is coming.
+          <div className="viewer-empty">
+            The in-app browser is not running. {isWebMode()
+              ? "It needs the desktop app: the browser is a native Chromium the server cannot start."
+              : "Press Install browser to fetch it."}
+          </div>
         ) : image ? (
           <div className="browser-stage-inner" style={{ width: frameW, height: frameH }}>
             <img

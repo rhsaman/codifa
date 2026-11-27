@@ -582,6 +582,12 @@ export const TEXT_RESULT_TOOLS = new Set([
   // A delete answers with a plain confirmation line, not a note list; without
   // this the card showed nothing after a successful delete.
   "delete_memory",
+  // The knowledge-base management trio answers with a row list or one
+  // confirmation line; without them the card showed no body at all.
+  "save_knowledge",
+  "list_knowledge",
+  "edit_knowledge",
+  "delete_knowledge",
   "explore",
   "read",
   // A batch answers with one `=== [i/n] tool ===` section per op (the read
@@ -614,6 +620,10 @@ export const MEMORY_TOOLS = new Set([
   "search_memory",
   "save_memory",
   "delete_memory",
+  "save_knowledge",
+  "list_knowledge",
+  "edit_knowledge",
+  "delete_knowledge",
 ]);
 
 /** Tools whose result rows come from the BACKEND as structured JSON

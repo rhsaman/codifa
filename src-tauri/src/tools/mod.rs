@@ -124,7 +124,7 @@ use write::*;
 
 pub use diff::unified_diff;
 #[allow(unused_imports)] // original tools API surface, preserved verbatim
-pub use dispatch::{dispatch, dispatch_with_data_root, dispatch_bounded, dispatch_bounded_with};
+pub use dispatch::{dispatch, dispatch_with_data_root, dispatch_bounded, dispatch_bounded_with, dispatch_bounded_for_turn};
 /// The batch whitelist, shared with the agent's batching levers so a round is
 /// judged against the SAME set the executor accepts (one list, no drift).
 pub(crate) use dispatch::{BATCH_TOOL, BATCH_TOOLS, is_batch_tool};
@@ -132,6 +132,8 @@ pub(crate) use dispatch::{BATCH_TOOL, BATCH_TOOLS, is_batch_tool};
 pub(crate) use dispatch::batch_ops;
 /// The op-side alias resolution, so a gate and the executor agree on the name.
 pub(crate) use dispatch::batch_tool_name;
+#[allow(unused_imports)] // the tools API surface, preserved verbatim
+pub(crate) use dispatch::is_real_question;
 pub use outline::{find_symbol, find_symbol_in};
 #[allow(unused_imports)] // original tools API surface, preserved verbatim
 pub use paths::{absolute_target, resolve_safe, is_inside_root, PathAccess, path_access, lookup_paths, writer_gate_paths};

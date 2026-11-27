@@ -832,21 +832,20 @@ async fn stop_requested(flag: &std::sync::atomic::AtomicBool) {
 }
 
 /// Resolve the provider config for a task: task.providerId → settings
-/// providers match → first provider (mirror of _execute_schedule).
-fn resolve_provider(data_root: &Path, task: &Value) -> Option<Value> {
-    let mut settings = read_json(&data_root.join("settings.json")).unwrap_or(json!({}));
-    // settings.json stores provider keys as `enc:v1:` ciphertext (the renderer
-    // encrypts on write). A headless run reads the file directly, so without
-    // this the "key" sent upstream was the ciphertext itself — an opaque 401
-    // on every scheduled run, including every fallback rung.
-    crate::secrets::decrypt_provider_secrets(&mut settings);
-    let providers = settings.get("providers").and_then(Value::as_array)?.clone();
+/// providers match → first provider.
+///
+/// `settings` is the TASK OWNER's merged, decrypted desk view. Reading the
+/// machine-wide settings.json here was the reason every scheduled run answered
+/// "no provider configured": providers moved into the per-desk blob, so the
+/// file has no `providers` key at all.
+fn resolve_provider(settings: &Value, task: &Value) -> Option<Value> {
+    let providers = settings.get("providers").and_then(Value::as_array)?;
     let want_id = task
         .get("providerId")
         .and_then(Value::as_str)
         .unwrap_or_default();
     if !want_id.is_empty() {
-        for p in &providers {
+        for p in providers {
             if p.get("id").and_then(Value::as_str) == Some(want_id) {
                 return Some(p.clone());
             }
@@ -891,8 +890,22 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     // task owns — scripts are otherwise invisible), not only into the
     // connector map below.
     let task_plugins = string_list(&task, "plugins");
+    // ONE desk for the whole run: the task's owner when it names one, else the
+    // FIRST desk — the same rule `schedules_for_desk` applies when listing. A
+    // legacy task without an owner used to take its plugins from the first desk
+    // but its providers from whoever happened to be signed in to this process,
+    // so the two halves of one run could disagree about whose keys to spend.
+    let owner = task.get("owner").and_then(Value::as_str).unwrap_or("");
+    let owner_desk = match owner.trim() {
+        "" => crate::db::default_user_id(data_root)
+            .unwrap_or_else(|_| crate::webauth::acting_desk(data_root)),
+        desk => desk.to_string(),
+    };
+    // Plugins, skills and connectors live in that desk's own store — never at
+    // the app root, where an older build kept one library shared by everyone.
+    let store = crate::deskstore::ensure(data_root, &owner_desk);
     let prompt = {
-        let block = plugin_context_block(data_root, &task_plugins);
+        let block = plugin_context_block(&store, &task_plugins);
         if block.is_empty() {
             prompt
         } else {
@@ -947,58 +960,59 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         }),
     );
 
-    let Some(provider) = resolve_provider(data_root, &task) else {
-        save_run(
-            data_root,
-            &json!({
-                "id": run_id, "schedule_id": sid, "status": "error",
-                "error": "no provider configured", "output": "",
-                "started_at": started_at, "finished_at": now_secs(),
-            }),
-        );
-        return;
-    };
-    let base_model = task
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(String::from)
-        .or_else(|| provider.get("model").and_then(Value::as_str).map(String::from))
-        .unwrap_or_default();
-    let base_url = provider
-        .get("baseUrl")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let api_key = provider
-        .get("apiKey")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let base_kind = provider
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("custom")
-        .to_string();
-    let base_provider_id = provider
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
     // The per-slot model/reasoning choices live in settings.json, not in the
     // schedule file. A scheduled run is a headless `run_turn`, so without this
     // the Settings → Tools "Schedule" row was written by the UI and read by
     // nobody: every run silently took the task's provider defaults instead.
     // The per-slot model/reasoning choices are the SCHEDULE OWNER's personal
     // settings (multi-user), not the machine file's: merge the owner's blob
-    // over the machine keys. A legacy task without an owner resolves to the
-    // first desk.
-    let owner = task.get("owner").and_then(Value::as_str).unwrap_or("");
-    let mut settings = Value::Object(crate::store::merged_settings(data_root, Some(owner)));
+    // over the machine keys.
+    let mut settings =
+        Value::Object(crate::store::merged_settings(data_root, Some(&owner_desk)));
     // The renderer encrypts provider keys at rest; decrypt before any of them
     // can be used as a bearer token (a headless run reads this view directly).
     crate::secrets::decrypt_provider_secrets(&mut settings);
+    // Providers live in the OWNER's desk blob, so they come from this merged
+    // view. `base_provider` stays None when the desk has no provider at all —
+    // still not an error when the Schedule slot carries its own model.
+    let base_provider = resolve_provider(&settings, &task);
+    let base_model = task
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .or_else(|| {
+            base_provider
+                .as_ref()
+                .and_then(|p| p.get("model"))
+                .and_then(Value::as_str)
+                .map(String::from)
+        })
+        .unwrap_or_default();
+    let base_url = base_provider
+        .as_ref()
+        .and_then(|p| p.get("baseUrl"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let api_key = base_provider
+        .as_ref()
+        .and_then(|p| p.get("apiKey"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let base_kind = base_provider
+        .as_ref()
+        .and_then(|p| p.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("custom")
+        .to_string();
+    let base_provider_id = base_provider
+        .as_ref()
+        .and_then(|p| p.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let subagent_models = string_map(&settings, "subagentModels");
     let subagent_thinking = string_map(&settings, "subagentThinking");
     let tool_fallbacks = string_list_map(&settings, "toolFallbacks");
@@ -1031,6 +1045,20 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         .get("schedule")
         .map(String::as_str)
         .unwrap_or("");
+    // Only a run with NEITHER a provider NOR a Schedule slot has nowhere to go.
+    // Gating on the provider alone failed every desk that routes scheduled
+    // runs through the slot (Settings → Tools → Schedule).
+    if base_provider.is_none() && slot_entry.trim().is_empty() {
+        save_run(
+            data_root,
+            &json!({
+                "id": run_id, "schedule_id": sid, "status": "error",
+                "error": "no provider configured", "output": "",
+                "started_at": started_at, "finished_at": now_secs(),
+            }),
+        );
+        return;
+    }
     let (model, base_url, api_keys, provider_id, provider_kind) =
         if slot_entry.trim().is_empty() {
             (
@@ -1069,18 +1097,18 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     // are ATTACHED outright, mirroring the input path's resolvePluginTurn).
     let plugin_slugs = task_plugins;
     let mut task_skills: Vec<String> = string_list(&task, "skills");
-    for name in crate::plugins::bundle_skill_names(data_root, &plugin_slugs) {
+    for name in crate::plugins::bundle_skill_names(&store, &plugin_slugs) {
         // The task row wins on conflict: a skill named explicitly on the task
         // is never displaced by a bundle's copy of it.
         if !task_skills.iter().any(|s| s == &name) {
             task_skills.push(name);
         }
     }
-    let mut task_mcp = crate::plugins::mcp_of(data_root, &plugin_slugs);
+    let mut task_mcp = crate::plugins::mcp_of(&store, &plugin_slugs);
     // A named connector now lives in a bundle, so the lookup is by name across
     // every ENABLED bundle — the `plugins` list already carries what the task
     // needs, and a disabled bundle contributes nothing (it is the off switch).
-    let stored_mcp = crate::plugins::enabled_connectors(data_root);
+    let stored_mcp = crate::plugins::enabled_connectors(&store);
     for name in string_list(&task, "mcp_servers") {
         // A connector that disappeared from the store is skipped instead of
         // failing the whole run: the task keeps working with what still exists.
@@ -1146,6 +1174,8 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         skills: task_skills,
         // A scheduled run has no Social thread and never relays to a customer.
         private_mode: false,
+        // No owner is typing a scheduled run.
+        owner_is_typing: false,
         // The bundle's skills are already attached above; a scheduled run has
         // no interactive plugin session, so no active-plugin note is emitted.
         plugins: Vec::new(),
@@ -1167,6 +1197,8 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
         subagent_models,
         providers: providers_map,
         data_root: data_root.to_string_lossy().to_string(),
+        // The task owner's private plugin/skill store.
+        desk: owner_desk.clone(),
         // Headless scheduled runs never touch the desktop.
         allow_computer: false,
         // "Always in this chat" grants are renderer state keyed by the live

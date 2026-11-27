@@ -507,7 +507,7 @@ export function SubagentsTab() {
         </div>
         <p className="hint subagents-section-desc">
           Always installed. Explore handles broad research; Browser Navigator owns live pages;
-          Desktop Operator owns native apps.
+          Desktop Operator owns native apps; test-runner owns running the test suite.
         </p>
         <div className="settings-grid">
           {BUILTIN_SUBAGENTS.map((agent) => (

@@ -306,6 +306,10 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         "get_data_path" => Ok(json!(crate::commands::get_data_path(app.clone()))),
         "has_settings_file" => Ok(json!(crate::commands::has_settings_file(app.clone()))),
         "secrets_get_key" => Ok(json!(crate::commands::secrets_get_key(app.clone()))),
+        "secrets_encrypt" => {
+            crate::secrets::seal_at_rest(&app, &s("plain")).map(|v| json!(v))
+        }
+        "secrets_decrypt" => Ok(json!(crate::secrets::open_at_rest(&app, &s("value")))),
         "default_workspace_dir" => Ok(json!(crate::commands::default_workspace_dir(app.clone()))),
         "get_env" => Ok(json!(crate::commands::get_env(s("key")))),
         "import_file" => Ok(json!(crate::commands::import_file(app.clone(), s("abs_path")))),
@@ -409,6 +413,49 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         "social_business_delete" => {
             crate::social::social_business_delete(app.clone(), s("botId")).map(|n| json!(n))
         }
+        // --- in-app code editor: formatter + language servers ---
+        // The servers are processes on the SERVER, so serve mode can host them
+        // exactly like the desktop app; without these arms every language
+        // reported "unavailable" in the browser. Each arm forwards to the same
+        // function its Tauri command wraps, and `dispatch_sync` already runs on
+        // a blocking thread, so a cold index cannot stall the router.
+        "editor_format" => Ok(crate::editor_tools::format_text(&s("root"), &s("rel"), &s("text"))),
+        "editor_lsp_status" => Ok(crate::lsp::editor::editor_status(&s("root"), &s("rel"))),
+        "editor_lsp_install" => Ok(crate::lsp::editor::editor_install(&s("root"), &s("rel"))),
+        "editor_lsp_sync" => Ok(json!(crate::lsp::editor::editor_sync(
+            &s("root"),
+            &s("rel"),
+            &s("text"),
+            arg("allowCold").as_bool().unwrap_or(false),
+        )
+        .map(|_| true)?)),
+        "editor_lsp_completion" => Ok(crate::lsp::editor::editor_completion(
+            &s("root"),
+            &s("rel"),
+            arg("line").as_u64().unwrap_or(0) as u32,
+            arg("character").as_u64().unwrap_or(0) as u32,
+            arg("trigger").as_str().map(|t| t.to_string()),
+        )?),
+        "editor_lsp_hover" => Ok(crate::lsp::editor::editor_hover(
+            &s("root"),
+            &s("rel"),
+            arg("line").as_u64().unwrap_or(0) as u32,
+            arg("character").as_u64().unwrap_or(0) as u32,
+        )?),
+        "editor_lsp_locations" => Ok(crate::lsp::editor::editor_locations(
+            &s("root"),
+            &s("rel"),
+            &s("kind"),
+            arg("line").as_u64().unwrap_or(0) as u32,
+            arg("character").as_u64().unwrap_or(0) as u32,
+        )?),
+        "editor_lsp_diagnostics" => Ok(crate::lsp::editor::editor_diagnostics(
+            &s("root"),
+            &s("rel"),
+            arg("waitMs").as_u64().unwrap_or(0),
+        )?),
+        "editor_lsp_close" => Ok(json!(crate::lsp::editor::editor_close(&s("root"), &s("rel"))
+            .map(|_| true)?)),
         other => Err(format!("unknown web command: {other}")),
     }
 }
@@ -443,6 +490,7 @@ pub async fn web_plugin_upload(mut multipart: Multipart) -> axum::response::Resp
             Err(res) => return res,
         };
         let Some(root) = crate::state::current_data_root() else { return unavailable(); };
+        let root = crate::deskstore::acting_root(&root);
         let installed = tokio::task::spawn_blocking(move || crate::plugins::install_uploaded_bundle(&root, &bytes))
             .await;
         return match installed {
@@ -454,9 +502,24 @@ pub async fn web_plugin_upload(mut multipart: Multipart) -> axum::response::Resp
     (StatusCode::BAD_REQUEST, "no file field in upload").into_response()
 }
 
+/// Progress of the backup `create_backup` is doing, polled by the browser.
+///
+/// The desktop listens to `backup:progress` on the Tauri bus; a browser has no
+/// bus, so the numbers are mirrored and read from here instead. Without this the
+/// web button sat at 0% for the whole run.
+pub async fn web_backup_progress() -> axum::response::Response {
+    Json(crate::backup::last_progress()).into_response()
+}
+
+/// Browser polling for a weights download: `local-models:progress` is a Tauri
+/// bus event, so a web tab reads the same tick over HTTP.
+pub async fn web_local_models_progress() -> axum::response::Response {
+    Json(crate::local_models::last_progress()).into_response()
+}
+
 pub async fn web_backup_download() -> axum::response::Response {
     let Some(app) = webmode::app().map(|a| a.clone()) else { return unavailable(); };
-    let result = crate::backup::create_backup(app.clone(), String::new()).await;
+    let result = crate::backup::create_backup(app, String::new()).await;
     let result = match result { Ok(v) => v, Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response() };
     web_download(axum::extract::Query(DownloadQuery {
         root: crate::state::current_data_root().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -501,6 +564,7 @@ pub async fn web_restore_upload(mut multipart: Multipart) -> axum::response::Res
 pub async fn web_plugin_download(axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>) -> axum::response::Response {
     let Some(slug) = q.get("slug") else { return (StatusCode::BAD_REQUEST, "plugin slug is required").into_response(); };
     let Some(root) = crate::state::current_data_root() else { return unavailable(); };
+    let root = crate::deskstore::acting_root(&root);
     let slug = slug.clone();
     let download_name = format!("codifa-plugin-{}.zip", slug.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect::<String>());
     let result = tokio::task::spawn_blocking(move || crate::plugins::export_plugin_bundle(&root, &slug)).await;
@@ -749,9 +813,22 @@ async fn terminal_socket(mut socket: WebSocket) {
                 );
                 let handle = tokio::task::spawn_blocking(move || {
                     crate::pty::terminal_create(app2, &cwd, program, args, shell, requested_id)
-                })
-                .await;
-                let value = handle.unwrap_or_else(|e| Err(format!("create join failed: {e}")));
+                });
+                // The client gives up after 20s with a bare "terminal request
+                // timeout", so a pty that never answers looked identical to a
+                // dead socket and told nobody why. A bounded wait turns that into
+                // a real message the panel can show.
+                let value = match tokio::time::timeout(std::time::Duration::from_secs(15), handle)
+                    .await
+                {
+                    Ok(Ok(v)) => v,
+                    Ok(Err(e)) => Err(format!("create join failed: {e}")),
+                    Err(_) => Err(
+                        "the terminal did not start within 15s (the shell may be missing on \
+                         this host; set Settings → Terminal → shell)"
+                            .to_string(),
+                    ),
+                };
                 let payload = match value {
                     Ok(info) => json!({"req": req.req, "t": "created", "info": info}),
                     Err(e) => json!({"req": req.req, "t": "error", "message": e}),

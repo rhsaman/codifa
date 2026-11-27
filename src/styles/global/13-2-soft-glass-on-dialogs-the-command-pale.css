@@ -681,75 +681,27 @@ select:focus-visible {
   border-inline-start-color: var(--accent, #4c8dff);
 }
 
-/* The card is a DIV now (it carries its own answer input), so the hover lift
-   belongs to the clickable header only. */
+/* The card IS the button now: answering happens inside the customer's chat, so
+   a click here only opens that thread. */
 .owner-question-card {
-  cursor: default;
-}
-
-.owner-question-open {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  width: 100%;
-  padding: 0;
-  margin: 0;
-  text-align: start;
-  color: inherit;
-  background: none;
-  border: 0;
   cursor: pointer;
   font: inherit;
 }
 
-.owner-question-open:hover .owner-question-text {
+.owner-question-card:hover .owner-question-text {
   color: color-mix(in srgb, var(--accent, #4c8dff) 70%, var(--text, #e8eaed));
 }
 
-/* The ASK-CARD answer row: write the reply here — it flows to the agent
-   (Auto) or the customer (Manual) without ever entering the chat composer. */
-.owner-question-answer {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.owner-question-answer input {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 6px 9px;
-  font-size: 12.5px;
-  color: var(--text, #e8eaed);
-  background: var(--bg-panel, #1a1a1a);
-  border: 1px solid var(--hairline, rgba(255, 255, 255, 0.14));
-  border-radius: 8px;
-}
-
-.owner-question-answer input:focus {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent, #4c8dff) 60%, transparent);
-}
-
-.owner-question-send {
+.owner-question-open-hint {
   flex: 0 0 auto;
-  padding: 6px 11px;
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text, #e8eaed);
-  background: color-mix(in srgb, var(--accent, #4c8dff) 22%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent, #4c8dff) 45%, transparent);
-  border-radius: 8px;
-  cursor: pointer;
+  margin-inline-start: auto;
+  font-size: 11px;
+  color: color-mix(in srgb, var(--accent, #4c8dff) 70%, var(--text-dim));
 }
 
-.owner-question-send:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
-.owner-question-send:not(:disabled):hover {
-  background: color-mix(in srgb, var(--accent, #4c8dff) 34%, transparent);
-}
+/* The ASK-CARD answer row was removed: the owner answers in the chat's own
+   composer, which already relays through the same path the messaging bots use.
+   A second input box only split one answer across two places. */
 
 .owner-question-top {
   display: flex;

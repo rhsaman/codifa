@@ -301,15 +301,60 @@
    (header: avatar + name + platform + live thread count; actions right). */
 .social-biz {
   border: 1px solid color-mix(in srgb, var(--text-dim) 28%, transparent);
-  border-radius: 10px;
-  padding: 10px 12px;
-  margin: 0 0 10px;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin: 0 0 12px;
+  background: color-mix(in srgb, var(--text) 2%, transparent);
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.social-biz.live {
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
 }
 
 .social-biz-head {
   display: flex;
   align-items: center;
   gap: 10px;
+}
+
+/* The section switcher: ONE panel open at a time, so a card never turns into a
+   stack of textareas with every button reading "Close". */
+.social-biz-tabs {
+  display: flex;
+  gap: 2px;
+  margin-top: 10px;
+  padding: 3px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+}
+
+.social-biz-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: color-mix(in srgb, var(--text) 66%, transparent);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.social-biz-tab:hover {
+  color: var(--text);
+  background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.social-biz-tab.on {
+  color: var(--text);
+  background: var(--bg-panel, #17171d);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--text) 16%, transparent), 0 1px 3px rgba(0, 0, 0, 0.22);
 }
 
 .social-biz-avatar {
@@ -349,6 +394,7 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  flex: 0 0 auto;
 }
 
 .social-biz-prompt {
@@ -356,6 +402,8 @@
   flex-direction: column;
   gap: 8px;
   margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px dashed color-mix(in srgb, var(--text) 12%, transparent);
 }
 
 .social-biz-prompt textarea {

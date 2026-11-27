@@ -191,7 +191,7 @@ export function SettingsModal({
   const setDisableTextSuggestions = useStore((s) => s.setDisableTextSuggestions)
   const terminalShell = useStore((s) => s.settings.terminalShell ?? DEFAULT_TERMINAL_SHELL)
   const setTerminalShell = useStore((s) => s.setTerminalShell)
-  const networkProxyEnabled = useStore((s) => s.settings.network?.proxyEnabled ?? true)
+  const networkProxyEnabled = useStore((s) => s.settings.network?.proxyEnabled ?? false)
   const setNetworkProxy = useStore((s) => s.setNetworkProxy)
   const networkProxyStored = useStore((s) => s.settings.network?.proxy ?? '')
   // The proxy URL is buffered locally and persisted on blur/Enter: persist()
@@ -260,8 +260,8 @@ export function SettingsModal({
     for (const section of RUN_MODE_SECTIONS) {
       for (const m of allModes(settings)) {
         const key = promptKey(section.id, m.id)
-        // Only the composite key is written here; `readModePrompt` already falls
-        // back to a bare-id prompt saved before the run-mode split.
+        // Only the composite key is written here; legacy bare-id prompts are
+        // migrated to one persona on load and never name both.
         d[key] = readModePrompt(settings.systemPrompts, section.id, m.id)
       }
     }
@@ -406,6 +406,10 @@ export function SettingsModal({
     })
     try {
       if (isWebMode()) {
+        // The download endpoint only SERVES an archive that already exists; it
+        // never builds one. Web mode has to create it first, or the button sat
+        // at 0% forever and downloaded nothing.
+        await api.createBackup(dir)
         await downloadWebBackup()
         setBackupMsg('Backup downloaded to your device.')
         return
@@ -1729,7 +1733,6 @@ export function SettingsModal({
                         keyDnd.dragIndex !== null ? ' dnd-shifting' : ''
                       }${keyDnd.dragIndex === i ? ' dnd-dragging' : ''}`}
                       data-drag-row
-                      {...keyDnd.rowProps(i)}
                       style={keyDnd.shiftStyle(i)}
                     >
                       <span className="dnd-grip" title="Drag to reorder" {...keyDnd.handleProps(i)}>
@@ -2925,10 +2928,9 @@ export function SettingsModal({
                 </label>
               </div>
               <div className="hint">
-                Routes EVERY app request — model providers, speech, web search — through this proxy
-                when the switch is on. <code>socks5://127.0.0.1:1080</code> or <code>http://…</code>.
-                Applies immediately, no restart. Separate from the Bot tab's own proxy: the bots fall
-                back to this one only when they have none of their own.
+                Routes EVERY app request — model providers, speech, web search and the bot
+                pollers — through this proxy when the switch is on. <code>socks5://127.0.0.1:1080</code>
+                {' '}or <code>http://…</code>. Off by default. Applies immediately, no restart.
               </div>
               <input
                 value={proxyUrl}

@@ -7,11 +7,18 @@ services:
   codifa:
     image: codifa-server:2.2.0
     container_name: codifa
-    ports:
-      - "8787:8787"
+    # Host networking, so the address the server detects for its startup log is
+    # the HOST's LAN address instead of a private bridge IP nobody can open. A
+    # published port would put the process on 172.x.y.z, and the log would then
+    # name an address that is unreachable from outside the container.
+    network_mode: host
     volumes:
       # Chats, settings, the web token and downloaded model weights.
       - codifa-data:/data
+    environment:
+      # Only needed when the host sits behind NAT: the detected address is then
+      # the private one, and this is what makes the printed link usable.
+      - CODIFA_PUBLIC_HOST=${CODIFA_PUBLIC_HOST:-}
     restart: unless-stopped
 
 volumes:

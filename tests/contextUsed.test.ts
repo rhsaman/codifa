@@ -115,6 +115,43 @@ console.log('۴) no usage yet → returns a positive estimate (no 0% collapse):'
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+console.log('۶) settled tool activity IS re-sent (the recap), so the estimate must count it:')
+{
+  // Traced `mwvqj4fi-gxvihd9j`: one turn billed 68–106k tokens of fresh tool
+  // output; the NEXT turn re-sent 240K chars (~60K tokens) of recap rebuilt from
+  // those stored rows. The estimate counted cards for the LIVE turn only, so the
+  // moment a compact retired the last usage-bearing row the meter fell to a
+  // fraction of the real wire — the reported "context shrinks after a turn".
+  const cards = (n: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      tool: 'grep',
+      status: 'done',
+      resultText: 'r'.repeat(4_000),
+      results: [{ content: 'y'.repeat(1_000) }],
+    }))
+  const settledCards = mkChat([
+    { role: 'user', content: 'go' },
+    { role: 'assistant', content: 'worked', toolActivity: cards(5) },
+    { role: 'user', content: 'next' },
+  ])
+  const noCards = mkChat([
+    { role: 'user', content: 'go' },
+    { role: 'assistant', content: 'worked' },
+    { role: 'user', content: 'next' },
+  ])
+  const withCards = est(settledCards)
+  const without = est(noCards)
+  check('settled cards add to the estimate', withCards > without + 2_000, { withCards, without })
+  // Capped, not unbounded: `render_recap` slices resultText per tool.
+  const huge = mkChat([
+    { role: 'user', content: 'go' },
+    { role: 'assistant', content: 'w', toolActivity: cards(200) },
+  ])
+  const hugeEst = est(huge)
+  check('a message\'s recap stays within RECAP_TOTAL_CHARS', hugeEst < without + 6_000, { hugeEst, without })
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 console.log('۵) subset provider: backend sends real cache_read but total_tokens already folds it into input:')
 {
   // For subset-convention providers (OpenAI / OpenRouter / Google) cache_read is

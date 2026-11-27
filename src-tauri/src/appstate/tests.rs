@@ -58,14 +58,15 @@
     fn settings_roundtrip_and_skeleton_guard() {
         let root = tmp_root("settings");
         // A real settings write SPLITS: machine keys land in settings.json,
-        // personal keys ("theme") in the default user's blob.
-        let real = json!({"theme": "latte", "providers": []});
+        // personal keys ("theme", and now "providers") in the default user's
+        // blob.
+        let real = json!({"theme": "latte", "providers": [], "terminalShell": "/bin/zsh"});
         save_state(&root, StateSaveBody {
             settings: Some(real.clone()), chats: None, deleted_chats: None, deleted_workspaces: None,
         });
         assert_eq!(
             read_json(&root.join("settings.json")).unwrap(),
-            json!({"providers": []}),
+            json!({"terminalShell": "/bin/zsh"}),
             "personal keys stay out of settings.json"
         );
         let merged = get_state(&root);
@@ -78,7 +79,10 @@
         });
         // The skeleton was archived, not applied: machine keys unchanged and
         // the user's personal settings untouched.
-        assert_eq!(read_json(&root.join("settings.json")).unwrap(), json!({"providers": []}));
+        assert_eq!(
+            read_json(&root.join("settings.json")).unwrap(),
+            json!({"terminalShell": "/bin/zsh"})
+        );
         assert!(root.join("settings.json.bak").exists());
         assert_eq!(get_state(&root)["settings"]["theme"], "latte");
         let _ = fs::remove_dir_all(&root);

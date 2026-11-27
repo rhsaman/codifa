@@ -176,10 +176,11 @@ export interface CustomSubagent {
    *  A non-empty list is the EXACT set, so it can also add terminal/file tools
    *  a read-only research agent would not have by default. */
   tools?: string[]
-          /** Plugin slugs whose skills and connectors this sub-agent carries.
-           *  LEGACY: Settings no longer assigns plugins — every sub-agent has
-           *  `load_plugin` and the full catalog. Old rows keep their attached
-           *  bundles (inlined at startup) until edited. */
+  /** Plugin slugs whose skills and connectors this sub-agent carries.
+   *  These are the ONLY toolboxes it can load: its prompt catalog lists
+   *  exactly these and `load_plugin` refuses anything else. Attach them in
+   *  Settings → Sub-agents (enabled plugins only) or via `manage_subagent`'s
+   *  `plugins`. */
   plugins?: string[]
   /** Which tool set this sub-agent gets. Defaults to 'research'. */
   kind?: 'research' | 'browser' | 'computer'

@@ -130,6 +130,49 @@ fn clip_words(s: &str, max: usize) -> String {
     }
 }
 
+/// Bytes of CONNECTOR names one plugin line may carry, and the hard row cap.
+///
+/// Connectors ride the SAME line as their plugin (they are tools INSIDE it, not
+/// a separate catalogue), so the budget keeps a 40-connector bundle from
+/// out-shouting its own skills.
+const CATALOG_MCP_NAMES_MAX_CHARS: usize = 160;
+const CATALOG_MCP_NAMES_MAX: usize = 8;
+
+/// The ` [MCP: …]` tail of one catalog line. Empty when the bundle carries no
+/// connector — a plugin is skills + connectors in one unit, and both belong on
+/// the line the model matches against.
+fn catalog_mcp_tail(p: &Value) -> String {
+    let names: Vec<&str> = p["connectors"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut shown: Vec<&str> = Vec::new();
+    let mut used = 0usize;
+    for name in &names {
+        let cost = name.len() + 2; // ", " separator
+        if !shown.is_empty()
+            && (used + cost > CATALOG_MCP_NAMES_MAX_CHARS || shown.len() >= CATALOG_MCP_NAMES_MAX)
+        {
+            break;
+        }
+        used += cost;
+        shown.push(name);
+    }
+    let more = names.len().saturating_sub(shown.len());
+    format!(
+        " [MCP: {}{}]",
+        shown.join(", "),
+        if more > 0 {
+            format!(" +{more} more")
+        } else {
+            String::new()
+        }
+    )
+}
+
 /// The `: description` tail of one catalog line, fitted into `room` bytes. The
 /// DESCRIPTION absorbs the clipping.
 fn catalog_detail(desc: &str, room: usize) -> String {
@@ -184,35 +227,41 @@ fn render_plugin_catalog(rows: &[Value], max: usize) -> String {
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                 .unwrap_or_default();
-            if names.is_empty() {
-                return String::new();
-            }
-            // Show every name of a medium bundle; clip the tail of a huge one.
-            // Losing a NAME hides the only hint that a skill exists, so names
-            // are kept whole and the DESCRIPTION absorbs the clipping above.
-            let mut shown: Vec<&str> = Vec::new();
-            let mut used = 0usize;
-            for name in &names {
-                let cost = name.len() + 2; // ", " separator
-                if !shown.is_empty()
-                    && (used + cost > CATALOG_SKILL_NAMES_MAX_CHARS
-                        || shown.len() >= CATALOG_SKILL_NAMES_MAX)
-                {
-                    break;
+            let mut tail = String::new();
+            if !names.is_empty() {
+                // Show every name of a medium bundle; clip the tail of a huge one.
+                // Losing a NAME hides the only hint that a skill exists, so names
+                // are kept whole and the DESCRIPTION absorbs the clipping above.
+                let mut shown: Vec<&str> = Vec::new();
+                let mut used = 0usize;
+                for name in &names {
+                    let cost = name.len() + 2; // ", " separator
+                    if !shown.is_empty()
+                        && (used + cost > CATALOG_SKILL_NAMES_MAX_CHARS
+                            || shown.len() >= CATALOG_SKILL_NAMES_MAX)
+                    {
+                        break;
+                    }
+                    used += cost;
+                    shown.push(name);
                 }
-                used += cost;
-                shown.push(name);
+                let more = names.len().saturating_sub(shown.len());
+                tail.push_str(&format!(
+                    " [skills: {}{}]",
+                    shown.join(", "),
+                    if more > 0 {
+                        format!(" +{more} more")
+                    } else {
+                        String::new()
+                    }
+                ));
             }
-            let more = names.len().saturating_sub(shown.len());
-            format!(
-                " [skills: {}{}]",
-                shown.join(", "),
-                if more > 0 {
-                    format!(" +{more} more")
-                } else {
-                    String::new()
-                }
-            )
+            // The bundle's MCP connectors ride the SAME line: they are tools
+            // inside the plugin, activated by loading it, so the model sees the
+            // whole toolbox in one place and no separate connector catalogue is
+            // needed for plugin-owned servers.
+            tail.push_str(&catalog_mcp_tail(p));
+            tail
         })
         .collect();
     let bare: usize = heads
@@ -543,22 +592,64 @@ pub fn build_attached_section(root: &str, manual_names: &[String], focus: &str) 
 
 /// Build the skill/plugin section for a SUB-AGENT.
 ///
-/// A sub-agent now has `load_plugin` (see `research_schemas`), so it gets the
-/// same plugin CATALOG as the main agent: that is the only way it can discover
-/// and load a toolbox the user installed without the user naming plugins in
-/// Settings → Sub-agents. [`build_attached_section`] supplies the bodies of the
-/// skills the sub-agent already carries (its bundle / @mentions), budgeted so a
-/// library-sized pack cannot eat the child's context.
+/// A sub-agent's plugin catalog is restricted to the plugins CONNECTED to it
+/// (Settings → Sub-agents, or `manage_subagent`'s `plugins`) — its own bundles
+/// first (`plugin_slug` of a bundle profile), plus any the user attached. The
+/// whole installed catalogue is NOT shown: a sub-agent is a role with a
+/// toolbox, not a second main agent, and a catalog it cannot load is
+/// wallpaper. `plugins` empty ⇒ no catalog at all: the sub-agent then works
+/// from its prompt and its attached skills alone.
+///
+/// [`build_attached_section`] supplies the bodies of the skills the sub-agent
+/// already carries, budgeted so a library-sized pack cannot eat the child's
+/// context.
 pub fn build_subagent_section(
     root: &str,
     manual_names: &[String],
     focus: &str,
+    plugins: &[String],
 ) -> SkillSection {
-    let mut section = build_section_with_cap(root, &[], configured_catalog_max(root));
+    let mut section = if plugins.is_empty() {
+        SkillSection::default()
+    } else {
+        attached_plugin_catalog_section(root, plugins, configured_catalog_max(root))
+    };
     let attached = build_attached_section(root, manual_names, focus);
     section.text.push_str(&attached.text);
     section.missing.extend(attached.missing);
     section
+}
+
+/// The catalog of ONE sub-agent: only the plugins connected to it.
+///
+/// Rows resolve from the same enabled-plugin read the main catalog uses, so a
+/// switched-off bundle drops out (a disconnected plugin must not be
+/// advertised). Slugs that no longer exist are skipped quietly — a deleted
+/// bundle must not leave a ghost line.
+fn attached_plugin_catalog_section(root: &str, plugins: &[String], max: usize) -> SkillSection {
+    let wanted: Vec<String> = plugins.iter().map(|s| s.trim().to_lowercase()).collect();
+    let rows: Vec<Value> = crate::plugins::enabled_plugin_catalog(std::path::Path::new(root))
+        .into_iter()
+        .filter(|p| {
+            let slug = p["slug"].as_str().unwrap_or_default().trim().to_lowercase();
+            wanted.iter().any(|w| w == &slug)
+        })
+        .collect();
+    if rows.is_empty() {
+        // Every named slug is gone or disabled: no catalog, no ghost entries.
+        return SkillSection::default();
+    }
+    let listed = render_plugin_catalog(&rows, max);
+    let mut text = String::from(
+        "\n\n=== PLUGINS ATTACHED TO THIS SUB-AGENT ===\n\
+         These are the ONLY plugins this sub-agent can load — each is one toolbox: its \
+         skills, MCP connectors, scripts and commands. A connector is used from inside \
+         its plugin: call load_plugin with the plugin's `slug` to load the toolbox, and \
+         the connector's tools become callable from your next step. Nothing outside this \
+         list is loadable from here.\n",
+    );
+    text.push_str(&listed);
+    SkillSection { text, missing: Vec::new() }
 }
 
 /// Leading line of the automatic skill-match context message. Kept byte-stable
@@ -1612,26 +1703,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A sub-agent can load ANY installed plugin (`load_plugin` is in its tool
-    /// set), so its section must carry the same catalog the main agent uses —
-    /// that is what makes Settings → Sub-agents plugin-free — plus its own
-    /// bundle bodies on top.
+    /// A sub-agent's plugin catalog is RESTRICTED to the plugins connected to
+    /// it: the rows it can load are the rows its prompt names, so a bundle the
+    /// agent does not carry must not be advertised (and nothing attached means
+    /// no catalog at all). Its own bundle bodies stay inlined on top.
     #[test]
-    fn a_subagent_section_carries_the_plugin_catalog_and_its_own_bodies() {
+    fn a_subagent_section_carries_only_its_attached_plugin_catalog() {
         let dir =
             std::env::temp_dir().join(format!("codifa-skill-subagent-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         write_bundle(&dir, "Movie Finder", "find movies", "فیلم", "BODY HERE");
+        write_bundle(&dir, "Other Pack", "an unrelated toolbox", "", "OTHER BODY");
         let root = dir.to_str().unwrap();
 
-        let section = build_subagent_section(root, &["Movie Finder".into()], "movie finder");
-        // The catalog is the door to every OTHER installed plugin.
+        // Attached to movie-finder only: the catalog names exactly that plugin.
+        let section = build_subagent_section(
+            root,
+            &["Movie Finder".into()],
+            "movie finder",
+            &["movie-finder".into()],
+        );
         assert!(
-            section.text.contains("=== AVAILABLE PLUGINS ==="),
+            section
+                .text
+                .contains("=== PLUGINS ATTACHED TO THIS SUB-AGENT ==="),
             "{}",
             section.text
         );
         assert!(section.text.contains("- movie-finder"), "{}", section.text);
+        assert!(
+            !section.text.contains("- other-pack"),
+            "an unattached plugin leaked into the sub-agent catalog: {}",
+            section.text
+        );
         // The owns-bundle bodies are still inlined.
         assert!(section.text.contains("BODY HERE"), "{}", section.text);
         assert!(
@@ -1640,12 +1744,15 @@ mod tests {
             section.text
         );
 
-        // With nothing attached it is still the catalog (unlike the attached-only
-        // builder), because the sub-agent must be able to discover a toolbox.
-        let bare = build_subagent_section(root, &[], "");
-        assert!(!bare.text.is_empty(), "a sub-agent must see the catalog");
-        assert!(bare.text.contains("=== AVAILABLE PLUGINS ==="), "{}", bare.text);
-        assert!(!bare.text.contains("=== ATTACHED BUNDLE SKILLS ==="));
+        // Nothing attached = NO catalog: the sub-agent works from its prompt
+        // and skills alone, and `load_plugin` refuses everything anyway.
+        let bare = build_subagent_section(root, &[], "", &[]);
+        assert!(bare.text.is_empty(), "no attachments, no catalog: {}", bare.text);
+
+        // A slug that does not exist (disabled or deleted) contributes no ghost
+        // line and no catalog.
+        let ghost = build_subagent_section(root, &[], "", &["gone-pack".into()]);
+        assert!(ghost.text.is_empty(), "{}", ghost.text);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

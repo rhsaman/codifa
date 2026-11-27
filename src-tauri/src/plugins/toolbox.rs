@@ -292,7 +292,14 @@ pub fn plugin_skill_file(
 /// exact `slug`, or `slug` + `skill` when only that one body is needed. It never
 /// returns a bare skill body — a hidden name (e.g. the 20th of a 24-skill
 /// library) still has to be reached through the plugin that carries it.
-pub fn search_plugins(root: &Path, query: &str) -> Result<String, String> {
+///
+/// `allowed` narrows the searched rows to a fixed slug set (a sub-agent searches
+/// only the plugins connected to it); `None` searches every enabled plugin.
+pub fn search_plugins(
+    root: &Path,
+    query: &str,
+    allowed: Option<&[String]>,
+) -> Result<String, String> {
     let terms: Vec<String> = query
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
@@ -305,11 +312,30 @@ pub fn search_plugins(root: &Path, query: &str) -> Result<String, String> {
             "load_plugin query {query:?} has no word to search for"
         ));
     }
-    let rows = enabled_plugin_catalog(root);
+    let rows: Vec<Value> = match allowed {
+        Some(list) => {
+            let wanted: Vec<String> = list.iter().map(|s| s.trim().to_lowercase()).collect();
+            enabled_plugin_catalog(root)
+                .into_iter()
+                .filter(|p| {
+                    let slug = p["slug"].as_str().unwrap_or_default().trim().to_lowercase();
+                    wanted.iter().any(|w| w == &slug)
+                })
+                .collect()
+        }
+        None => enabled_plugin_catalog(root),
+    };
     if rows.is_empty() {
-        return Err(format!(
-            "no plugins are enabled — nothing matches {query:?}"
-        ));
+        return Err(match allowed {
+            Some(list) if list.is_empty() => format!(
+                "no plugins are attached to this sub-agent — there is nothing to search for \
+                 {query:?}"
+            ),
+            Some(_) => format!(
+                "none of the plugins attached to this sub-agent matches {query:?}"
+            ),
+            None => format!("no plugins are enabled — nothing matches {query:?}"),
+        });
     }
     struct Hit<'a> {
         score: f64,
@@ -379,7 +405,7 @@ pub fn search_plugins(root: &Path, query: &str) -> Result<String, String> {
             .filter_map(|p| p["slug"].as_str())
             .collect();
         return Err(format!(
-            "no plugin matches {query:?} — no skill does either. Enabled plugins: {}",
+            "no plugin matches {query:?} — no skill does either. Searchable plugins: {}",
             slugs.join(", ")
         ));
     }

@@ -257,7 +257,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // short: create/update/toggle/delete/list instead of four tools.
         (
             "manage_subagent",
-            "List, create, edit or delete the user's own sub-agents (Settings → Sub-agents). `list` is always allowed; `create`/`update`/`delete` work ONLY in a turn started by the `/subagent` command. An id is derived from the name (`Code Reviewer` → `code_reviewer`) and becomes the tool `agent__<id>` from the next message on. Never touch the settings store directly.",
+            "List, create, edit or delete the user's own sub-agents (Settings → Sub-agents). `list` is always allowed; `create`/`update`/`delete` work ONLY in a turn started by the `/subagent` command. An id is derived from the name (`Code Reviewer` → `code_reviewer`) and becomes the tool `agent__<id>` from the next message on. A sub-agent can ONLY load the plugins connected to it (`plugins`), so when the task needs a toolbox, attach it at create time. Never touch the settings store directly.",
             json!({
                 "action": {"type": "string", "enum": ["list", "create", "update", "delete"], "description": "list | create | update | delete"},
                 "id": {"type": "string", "description": "Target id for update/delete; for create it overrides the id derived from `name`"},
@@ -265,6 +265,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                 "description": {"type": "string", "description": "ONE short English line saying when to delegate to this sub-agent"},
                 "prompt": {"type": "string", "description": "The standing role the sub-agent plays on every round of its work"},
                 "tools": {"type": "array", "items": {"type": "string"}, "description": "Optional narrowing of the tools it may use; omit for the full research set"},
+                "plugins": {"type": "array", "items": {"type": "string"}, "description": "Plugin slugs (from the AVAILABLE PLUGINS catalog) this sub-agent carries — the ONLY toolboxes it can load. Its skills and connectors come with it. Attach the plugin the task needs at create time; omit for none."},
                 "kind": {"type": "string", "enum": ["research", "browser", "computer"], "description": "Tool-set kind; `research` unless it must drive a page or the desktop"}
             }),
         ),

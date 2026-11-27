@@ -6332,7 +6332,7 @@
         )
         .unwrap_err();
         assert!(miss.contains("no plugin matches"), "{miss}");
-        assert!(miss.contains("Enabled plugins:"), "{miss}");
+        assert!(miss.contains("Searchable plugins:"), "{miss}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

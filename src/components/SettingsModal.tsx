@@ -2675,7 +2675,7 @@ export function SettingsModal({
             <ToolSlotRow
               agent="explore"
               label="Sub-agent"
-              desc="The model EVERY sub-agent runs on: the built-in Explore research agent (file reading, searching, LSP lookups, plus web_search / fetch_url), the default Browser Navigator and Desktop Operator, every plugin sub-agent (agents/*.md inside a bundle) and every custom sub-agent from Settings → Sub-agents. Every sub-agent can also load any installed plugin on its own with load_plugin — nothing is assigned per agent. One model, one fallback list for all of them. Falls back to the main model."
+              desc="The model EVERY sub-agent runs on: the built-in Explore research agent (file reading, searching, LSP lookups, plus web_search / fetch_url), the default Browser Navigator and Desktop Operator, every plugin sub-agent (agents/*.md inside a bundle) and every custom sub-agent from Settings → Sub-agents. A sub-agent loads only the plugins attached to it (Settings → Sub-agents), and its skills/connectors come with those plugins. One model, one fallback list for all of them. Falls back to the main model."
               model={subagentModels.explore || ''}
               level={subagentThinking.explore || 'low'}
               onSelectModel={setSubagentModel}

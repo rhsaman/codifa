@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import type { CSSProperties, ReactNode } from 'react'
 import type { CustomSubagent } from '../../types'
-import { listPluginAgents, type PluginAgentRow } from '../../lib/plugins'
+import { listPluginAgents, listPlugins, type PluginAgentRow } from '../../lib/plugins'
+import type { PluginInfo } from '../../types'
 import {
   defaultCustomSubagents,
   isBuiltinSubagent,
@@ -131,6 +132,7 @@ function AgentCard({
   name,
   description,
   tools,
+  plugins,
   kind,
   origin,
   footer,
@@ -138,6 +140,8 @@ function AgentCard({
   name: string
   description: string
   tools: string[]
+  /** Plugin slugs connected to this agent — the only toolboxes it can load. */
+  plugins?: string[]
   kind?: string
   origin: string
   footer: ReactNode
@@ -147,6 +151,7 @@ function AgentCard({
   const names = effectiveTools(tools, resolvedKind)
   const shown = names.slice(0, 6)
   const extra = names.length - shown.length
+  const attached = plugins ?? []
   return (
     <div className="pm-card subagent-card">
       <div className="pm-card-head">
@@ -181,6 +186,14 @@ function AgentCard({
         ))}
         {extra > 0 ? <span className="subagent-tool-more">+{extra}</span> : null}
       </div>
+      {attached.length > 0 ? (
+        <div className="subagent-tool-line" title={`Plugins: ${attached.join(', ')}`}>
+          <span className="subagent-plugin-label">Plugins:</span>
+          {attached.map((slug) => (
+            <code key={slug}>{slug}</code>
+          ))}
+        </div>
+      ) : null}
       <div className="subagent-card-footer">{footer}</div>
     </div>
   )
@@ -200,9 +213,10 @@ function AgentCard({
  *  NONE of them carries a model. Every one runs on the Tools → "Sub-agent"
  *  row, which is the single model (and fallback list) for all delegation.
  *
- *  NONE of them gets a plugin assignment either: every sub-agent has
- *  `load_plugin` and the full plugin catalog, so it loads whatever toolbox a
- *  task needs on its own — exactly like the main agent.
+ *  A custom row can carry PLUGINS: the bundles connected to it are the only
+ *  toolboxes it can load (`load_plugin` reaches nothing else, and its prompt
+ *  catalog lists exactly these). A bundle sub-agent always carries its own
+ *  bundle. An agent with no plugins works from its prompt and skills alone.
  *
  *  A bundle can ship dozens of agents (the trading pack has ~30), so plugin
  *  agents stay grouped per bundle and collapsed; a page of raw rows buried the
@@ -213,6 +227,9 @@ export function SubagentsTab() {
 
   const [pluginAgents, setPluginAgents] = useState<PluginAgentRow[]>([])
   const [pluginError, setPluginError] = useState('')
+  /** Every installed bundle; the picker below only offers the ENABLED ones —
+   *  a plugin that is off cannot ride a sub-agent's catalog. */
+  const [plugins, setPlugins] = useState<PluginInfo[] | null>(null)
   /** Narrows the plugin list; a bundle library is long enough that scrolling
    *  alone is not a way to find one agent. */
   const [agentQuery, setAgentQuery] = useState('')
@@ -235,6 +252,10 @@ export function SubagentsTab() {
         setPluginAgents([])
         setPluginError(res.error)
       }
+    })
+    void listPlugins().then((res) => {
+      if (!live) return
+      setPlugins(Array.isArray(res) ? res : null)
     })
     return () => {
       live = false
@@ -274,16 +295,18 @@ export function SubagentsTab() {
       while (rows.some((r) => r.id === id)) id = `${base}_${n++}`
     }
     const tools = (draft.tools ?? []).map((t) => t.trim()).filter(Boolean)
+    // Only CONNECTED bundles ride a row: a slug the user attached while the
+    // plugin was on but that has since been disabled would silently load
+    // nothing, so the picker offers enabled plugins only and the save keeps
+    // whatever legacy slugs an old row already carried.
+    const plugins = (draft.plugins ?? []).map((p) => p.trim()).filter(Boolean)
     const clean: CustomSubagent = {
       id,
       name,
       description: (draft.description ?? '').trim(),
       prompt,
       tools,
-      // Legacy rows may still carry plugin slugs; an edit preserves them so an
-      // old row keeps working. New rows start with none — every sub-agent has
-      // `load_plugin` and the catalog, so there is nothing to assign.
-      plugins: isNew ? [] : (draft.plugins ?? []).map((p) => p.trim()).filter(Boolean),
+      plugins,
       // No separate Kind field: the tools decide. An untouched legacy row with
       // no tools keeps the kind it was saved with.
       kind: tools.length === 0 ? (draft.kind ?? 'research') : kindForTools(tools),
@@ -302,6 +325,10 @@ export function SubagentsTab() {
 
   if (draft) {
     const canSave = draft.name.trim().length > 0 && draft.prompt.trim().length > 0
+    // The picker offers CONNECTED (enabled) plugins only: a disabled bundle
+    // contributes nothing to a sub-agent's catalog, so offering it would
+    // produce an attachment that silently loads nothing.
+    const connectedPlugins = (plugins ?? []).filter((p) => p.enabled)
     return (
       <div className="subagent-editor">
         <button type="button" className="subagent-back" onClick={() => setDraft(null)}>
@@ -322,8 +349,8 @@ export function SubagentsTab() {
                 {isNew ? 'New sub-agent' : draft.name || 'Untitled sub-agent'}
               </div>
               <p className="panel-card-desc subagent-editor-desc">
-                Runs on <b>Tools → Sub-agent</b>. The tools below decide what it can do. Every
-                sub-agent can also load any installed plugin with <code>load_plugin</code>.
+                Runs on <b>Tools → Sub-agent</b>. The tools below decide what it can do, and the
+                plugins attached to it are the only toolboxes it can load.
               </p>
             </div>
           </div>
@@ -437,6 +464,48 @@ export function SubagentsTab() {
               </span>
             </div>
 
+            <div className="subagent-field">
+              <span className="subagent-label">Plugins</span>
+              {connectedPlugins.length === 0 ? (
+                <span className="subagent-hint">
+                  No plugin is enabled. Connect one in <b>Settings → Plugins</b> first — a
+                  sub-agent can only carry plugins that are switched on.
+                </span>
+              ) : (
+                <div className="subagent-tools">
+                  {connectedPlugins.map((p) => {
+                    const slug = p.slug.toLowerCase()
+                    const on = (draft.plugins ?? []).some((s) => s.toLowerCase() === slug)
+                    return (
+                      <button
+                        key={p.slug}
+                        type="button"
+                        className="btn tiny"
+                        aria-pressed={on}
+                        title={`${p.name} (${p.slug})${(p.mcp ?? []).length ? ` · MCP: ${(p.mcp ?? []).join(', ')}` : ''}`}
+                        onClick={() =>
+                          setDraft({
+                            ...draft,
+                            plugins: on
+                              ? (draft.plugins ?? []).filter((s) => s.toLowerCase() !== slug)
+                              : [...(draft.plugins ?? []), slug],
+                          })
+                        }
+                      >
+                        {on ? '✓ ' : ''}
+                        {p.name}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              <span className="subagent-hint">
+                Attached plugins are the ONLY toolboxes this sub-agent can load — their skills,
+                MCP connectors and scripts come with them. Leave empty and the sub-agent works
+                from its prompt and tools alone.
+              </span>
+            </div>
+
             <div className="subagent-form-actions">
               <button className="btn" onClick={save} disabled={!canSave}>
                 Save
@@ -494,8 +563,8 @@ export function SubagentsTab() {
           </button>
         </div>
         <div className="hint">
-          Everything here runs on <b>Tools → Sub-agent</b> and can load any installed plugin with{' '}
-          <code>load_plugin</code>.
+          Everything here runs on <b>Tools → Sub-agent</b>. A custom sub-agent loads ONLY the
+          plugins attached to it — attach them in its editor.
         </div>
       </div>
 
@@ -558,6 +627,7 @@ export function SubagentsTab() {
                 name={row.name}
                 description={row.description ?? ''}
                 tools={row.tools ?? []}
+                plugins={row.plugins ?? []}
                 kind={row.kind}
                 origin="Custom"
                 footer={
@@ -596,7 +666,7 @@ export function SubagentsTab() {
         </div>
         <p className="hint subagents-section-desc">
           Shipped by installed bundles (<code>agents/*.md</code>). Edit the bundle file to change
-          one. Each carries its own plugin; load any other with <code>load_plugin</code>.
+          one. Each carries its own bundle — the only plugin it can load.
         </p>
 
         {pluginAgents.length > 6 && (

@@ -1474,7 +1474,10 @@ the question yourself."
                 ));
             }
             if slug.is_empty() && !query.is_empty() {
-                return crate::plugins::search_plugins(store, &query);
+                // No `allowed` here: this arm serves callers with no attached
+                // plugin list (tests, the tools API), so the search stays
+                // store-wide.
+                return crate::plugins::search_plugins(store, &query, None);
             }
             if slug.is_empty() {
                 return Err(

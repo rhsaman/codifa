@@ -178,6 +178,32 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
   check('tool-role message is dropped', !isWireHistoryMessage(base({ role: 'tool' })))
 }
 
+{
+  console.log('── a folded summary still reaches the model ──')
+  // `compactChat` folds every older `system` row when it appends a newer
+  // summary, so a summary that is now superseded carries compacted:true. It is
+  // still the checkpoint standing in for the folded turns: dropping it handed
+  // the next turn only the unfolded tail, which is the reported "context
+  // shrinks after every turn".
+  const folded = base({ role: 'system', content: 'SUMMARY OF OLDER TURNS', compacted: true })
+  check('a compacted summary is kept', isWireHistoryMessage(folded))
+  check(
+    'a compacted mode-switch notice is still dropped',
+    !isWireHistoryMessage(base({ role: 'system', content: '[Mode switched to Ask]', modeSwitch: true, compacted: true })),
+  )
+
+  const stored: ChatMessage[] = [
+    folded,
+    base({ id: 'u1', role: 'user', content: 'first ask', compacted: true }),
+    base({ id: 'a1', role: 'assistant', content: 'first reply', compacted: true }),
+    base({ id: 'u2', role: 'user', content: 'second ask' }),
+    base({ id: 'a2', role: 'assistant', content: 'second reply' }),
+  ]
+  const wire = stored.filter(isWireHistoryMessage)
+  check('the folded turns stay off the wire', wire.length === 3, wire.length)
+  check('the summary is the head of that wire', wire[0]?.content === 'SUMMARY OF OLDER TURNS')
+}
+
 if (failed) {
   console.error(`FAILED (${failed})`)
   process.exit(1)

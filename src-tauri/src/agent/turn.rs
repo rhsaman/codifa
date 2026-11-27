@@ -808,6 +808,57 @@ pub(super) enum SubMsg {
     },
 }
 
+/// The refusal for a sub-agent `load_plugin` that reaches OUTSIDE the plugins
+/// connected to it — `None` when the call may proceed.
+///
+/// The catalog a sub-agent sees (`build_subagent_section`) names only its own
+/// plugins; this is the enforcement behind that promise, so a slug the model
+/// remembers from the MAIN agent's catalog is refused with the attached list
+/// instead of silently loading. A skill-only request resolves its OWNING
+/// plugin first: an attached owner falls through to the normal redirect, an
+/// unattached one is refused. `None` (main agent, or nothing requested yet)
+/// never refuses.
+fn attached_load_refusal(
+    attached: Option<&[String]>,
+    store: &std::path::Path,
+    slug: &str,
+    skill: &str,
+) -> Option<(String, bool)> {
+    let list = attached?;
+    if !slug.is_empty() {
+        if list.iter().any(|s| s.eq_ignore_ascii_case(slug)) {
+            return None;
+        }
+        return Some((not_attached_message(list, slug), false));
+    }
+    if !skill.is_empty() {
+        if let Some(owner) = crate::plugins::plugin_of_skill(store, skill) {
+            if list.iter().any(|s| s.eq_ignore_ascii_case(&owner)) {
+                return None;
+            }
+            return Some((not_attached_message(list, &owner), false));
+        }
+        // Not a skill of any enabled plugin: the normal path's store-wide miss
+        // is still the whole truth here.
+        return None;
+    }
+    None
+}
+
+/// Why a slug is not loadable here, with the plugins that ARE attached.
+fn not_attached_message(list: &[String], wanted: &str) -> String {
+    let names = if list.is_empty() {
+        "(none — no plugin is attached to this sub-agent)".to_string()
+    } else {
+        list.join(", ")
+    };
+    format!(
+        "plugin {wanted:?} is not attached to this sub-agent — it can only load its own \
+         plugins: {names}. To use it here, attach it to the sub-agent first (Settings → \
+         Sub-agents, or manage_subagent action=update with `plugins`)."
+    )
+}
+
 /// Make ONE connector's deferred tools callable in this turn.
 ///
 /// THE ONE SANCTIONED MID-TURN MUTATION of the tool array. Everything else that
@@ -1102,10 +1153,10 @@ customer's language, short and polite.",
     }
     // Skills: the catalog ONLY. WHICH skill applies is the model's call through
     // `load_plugin` (the Codex/Claude pattern) — nothing is picked for it from
-    // the wording of the request. A sub-agent gets the same catalog: it has
-    // `load_plugin` too, so it can use any installed toolbox without anything
-    // being assigned to it in Settings. Its own bundle / @mentions are inlined
-    // on top, budgeted by the router.
+    // the wording of the request. A sub-agent gets the catalog RESTRICTED to
+    // the plugins connected to it: it loads its own toolboxes, and nothing
+    // outside them. Its own bundle / @mentions are inlined on top, budgeted by
+    // the router.
     // The catalog is the byte-stable part: it lives on the system prompt,
     // so it must not depend on the current message — the router builds it
     // from the plugin store alone, and which plugin applies is the model's
@@ -1124,12 +1175,12 @@ customer's language, short and polite.",
                 attached.push(name);
             }
         }
-        // A sub-agent gets the plugin CATALOG too: it has `load_plugin`, so it
-        // can discover and use ANY toolbox the user installed without anything
-        // being assigned to it in Settings → Sub-agents. Its own bundle /
-        // @mentions are inlined on top of that catalog, but budgeted — a bundle
-        // may carry dozens of skills, so the agent's own identity picks which
-        // ones are inlined and the rest are indexed by path.
+        // A sub-agent gets the plugin CATALOG restricted to the plugins
+        // CONNECTED to it (its bundle, plus what the user attached in
+        // Settings → Sub-agents or `manage_subagent`): the catalog it sees is
+        // the catalog it can load, so `load_plugin` cannot reach past it. An
+        // agent with nothing attached gets NO catalog — it works from its
+        // prompt and its attached skills.
         // A chat-only customer turn gets NO catalog: it has no `load_plugin`
         // (withheld with the plugin mechanism), so a catalog would only name
         // tools it can never call.
@@ -1141,7 +1192,12 @@ customer's language, short and polite.",
             } else {
                 req.subagent_focus.as_str()
             };
-            crate::skill_router::build_subagent_section(&skill_root, &attached, focus)
+            crate::skill_router::build_subagent_section(
+                &skill_root,
+                &attached,
+                focus,
+                &req.plugins,
+            )
         } else {
             crate::skill_router::build_section(&skill_root, &attached)
         };
@@ -1927,8 +1983,20 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // line instead of its whole catalogue. The model reaches it through
     // `load_plugin`'s `server` argument, which activates the connector for the
     // rest of the turn.
+    // A connector that belongs to an ENABLED plugin does NOT get its own line:
+    // it is a tool inside that plugin, and the AVAILABLE PLUGINS catalog now
+    // carries it on the plugin's own line (`[MCP: …]`), activated by loading
+    // the plugin. Only STANDALONE servers (Settings → MCP, owned by no bundle)
+    // keep a line here — MCP is not a category of its own, it is part of a
+    // plugin whenever a plugin owns it.
+    let plugin_owned = crate::plugins::enabled_connectors(std::path::Path::new(&skill_root));
     if req.mode != "subagent" && (!req.chat_only || req.private_mode) {
-        let index = crate::mcp_index::index_section(&connectors);
+        let standalone: Vec<crate::mcp_index::ConnectorEntry> = connectors
+            .iter()
+            .filter(|c| !plugin_owned.contains_key(&c.server))
+            .cloned()
+            .collect();
+        let index = crate::mcp_index::index_section(&standalone);
         if !index.is_empty() {
             system.push_str(&index);
         }
@@ -4774,6 +4842,9 @@ user to ask for it. Available this turn: `list` and `run`."
                     let desk = req.desk_id();
                     match crate::subagents::manage(
                         std::path::Path::new(&data_root),
+                        // The plugin store of the SAME desk: the plugins a
+                        // create/update names must be connected THERE.
+                        &req.store_root(),
                         Some(&desk),
                         action,
                         &args,
@@ -5060,6 +5131,11 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                 let query = args["query"].as_str().unwrap_or("").trim();
                 let skill = args["skill"].as_str().unwrap_or("").trim();
                 let file = args["file"].as_str().unwrap_or("").trim();
+                // A sub-agent loads ONLY the plugins connected to it — the same
+                // boundary its prompt's catalog draws. The main agent has no
+                // such limit.
+                let allowed_plugins: Option<&[String]> =
+                    (req.mode == "subagent").then_some(req.plugins.as_slice());
                 // An identical load is pure waste: the toolbox / skill body is
                 // already in the context above (a full `instagram-api-less`
                 // toolbox is ~9K chars, and traced runs loaded it again inside
@@ -5085,6 +5161,10 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                         ),
                         true,
                     )
+                } else if let Some(refusal) =
+                    attached_load_refusal(allowed_plugins, store, slug, skill)
+                {
+                    refusal
                 } else {
                     let outcome = if !file.is_empty() && skill.is_empty() {
                         (
@@ -5119,7 +5199,7 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                             ),
                         }
                     } else if slug.is_empty() && !query.is_empty() {
-                        match crate::plugins::search_plugins(store, query) {
+                        match crate::plugins::search_plugins(store, query, allowed_plugins) {
                             Ok(found) => (found, true),
                             Err(e) => (e, false),
                         }

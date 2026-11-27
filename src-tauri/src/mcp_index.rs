@@ -71,11 +71,12 @@ pub fn index_section(connectors: &[ConnectorEntry]) -> String {
     sorted.sort_by(|a, b| a.server.cmp(&b.server));
 
     let mut out = String::from(
-        "\n\n=== MCP CONNECTORS (available on demand) ===\n\
+        "\n\n=== MCP CONNECTORS (standalone, available on demand) ===\n\
          Switched on, but NOT loaded: a whole catalogue costs tens of thousands \
-         of tokens per round trip. Call `load_plugin` with the server name (no \
-         `slug`) and the tools appear on the NEXT call; a plugin's own connectors \
-         load with that plugin's `slug`.\n",
+         of tokens per round trip. These are the servers that belong to NO plugin — \
+         a plugin's own connectors are tools inside it and load with that plugin's \
+         `slug` (they ride its catalog line). Call `load_plugin` with the server \
+         name (no `slug`) and the tools appear on the NEXT call.\n",
     );
     for c in sorted {
         let sample: Vec<&str> = c.tools.iter().take(SAMPLE_TOOLS).map(String::as_str).collect();
@@ -204,9 +205,10 @@ mod tests {
         // Only the sample is printed — tool_4 is past the cut and must be absent.
         assert!(!section.contains("tool_4,"), "{section}");
         // For scale: the sample keeps the section tiny next to 300 schemas. The
-        // bound covers the fixed explanatory header (~370 chars) plus the sample;
-        // it is an ORDER-of-magnitude gate against re-inlining, not a tight fit.
-        assert!(section.len() < 420, "index must stay a line, got {}", section.len());
+        // bound covers the fixed explanatory header (~480 chars — it now also
+        // says WHERE a plugin's own connectors live) plus the sample; it is an
+        // ORDER-of-magnitude gate against re-inlining, not a tight fit.
+        assert!(section.len() < 560, "index must stay a line, got {}", section.len());
     }
 
     #[test]

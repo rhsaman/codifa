@@ -121,6 +121,68 @@ fn row_kind(args: &Value) -> &'static str {
     }
 }
 
+/// `plugins` arrives either as a real array or as the comma list the model
+/// wrote out of habit — both name the bundles this row carries. Slugs are
+/// folded to lowercase because the store's folder slugs already are (`plugin`
+/// tool, `pluginSlug` in the UI), and a case-mismatched slug would silently
+/// match nothing in the catalog filter.
+fn row_plugins(args: &Value) -> Vec<String> {
+    let split = |raw: &str| -> Vec<String> {
+        raw.split([',', '،'])
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect()
+    };
+    match args.get("plugins") {
+        Some(Value::Array(items)) => split(
+            &items
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<&str>>()
+                .join(","),
+        ),
+        Some(Value::String(raw)) => split(raw),
+        _ => Vec::new(),
+    }
+}
+
+/// Every slug a create/update NAMES must be a CONNECTED (enabled) plugin.
+///
+/// The sub-agent catalog is restricted to a row's own plugins, so a typo here
+/// would produce an agent whose toolbox is empty and whose catalog names
+/// nothing — better refused at the door. `store_root` is the desk-scoped
+/// plugin store (`AgentRequest::store_root`), the same root the catalog reads.
+fn validate_plugins(store_root: &Path, wanted: &[String]) -> Result<(), String> {
+    if wanted.is_empty() {
+        return Ok(());
+    }
+    let connected: Vec<String> = crate::plugins::enabled_plugins(store_root)
+        .into_iter()
+        .map(|(slug, _)| slug)
+        .collect();
+    let unknown: Vec<&String> = wanted
+        .iter()
+        .filter(|s| !connected.iter().any(|c| c.eq_ignore_ascii_case(s)))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let list = if connected.is_empty() {
+        "(none — no plugin is enabled)".to_string()
+    } else {
+        connected.join(", ")
+    };
+    Err(format!(
+        "plugin(s) {} are not connected — a sub-agent can only carry plugins that are \
+         installed AND enabled. Connected plugins: {list}.",
+        unknown
+            .iter()
+            .map(|s| format!("`{s}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
 /// Every rule a row must satisfy. `self_index` is the row being edited, so an
 /// update may keep its own id.
 fn validate_row(rows: &[Value], row: &Value, self_index: Option<usize>) -> Result<(), String> {
@@ -203,7 +265,7 @@ pub fn apply_admin(action: &str, args: &Value, mut rows: Vec<Value>) -> Result<V
                 "description": row_text(args, "description"),
                 "prompt": row_text(args, "prompt"),
                 "tools": row_tools(args),
-                "plugins": [],
+                "plugins": row_plugins(args),
                 "kind": row_kind(args),
             });
             validate_row(&rows, &row, None)?;
@@ -226,6 +288,7 @@ pub fn apply_admin(action: &str, args: &Value, mut rows: Vec<Value>) -> Result<V
                     // it, or a chat that already called `agent__<id>` breaks.
                     "id" | "action" => {}
                     "tools" => row["tools"] = json!(row_tools(args)),
+                    "plugins" => row["plugins"] = json!(row_plugins(args)),
                     "kind" => row["kind"] = json!(row_kind(args)),
                     "name" | "description" | "prompt" => {
                         if let Some(v) = value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
@@ -271,10 +334,22 @@ pub fn describe_rows(rows: &[Value]) -> String {
                 ""
             };
             let when = row_text(r, "description");
-            if when.is_empty() {
-                format!("- `{id}`{reserved} — {}", row_text(r, "name"))
+            let plugins: Vec<&str> = r["plugins"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let plugins = if plugins.is_empty() {
+                String::new()
             } else {
-                format!("- `{id}`{reserved} — {}: {when}", row_text(r, "name"))
+                format!(" [plugins: {}]", plugins.join(", "))
+            };
+            if when.is_empty() {
+                format!("- `{id}`{reserved} — {}{plugins}", row_text(r, "name"))
+            } else {
+                format!(
+                    "- `{id}`{reserved} — {}: {when}{plugins}",
+                    row_text(r, "name")
+                )
             }
         })
         .collect();
@@ -299,8 +374,13 @@ fn persist_rows(data_root: &Path, desk: Option<&str>, rows: &[Value]) -> Result<
 
 /// One `manage_subagent` call: read, validate, persist, and hand back the rows
 /// so the renderer can replace its list without a reload.
+///
+/// `store_root` is the desk-scoped PLUGIN store, used only to check that the
+/// plugins a create/update names are actually connected — the settings store
+/// (`data_root`) has no opinion about plugins.
 pub fn manage(
     data_root: &Path,
+    store_root: &Path,
     desk: Option<&str>,
     action: &str,
     args: &Value,
@@ -313,6 +393,9 @@ pub fn manage(
             describe_rows(&current),
         ));
     }
+    // The gate runs BEFORE the row is built: a refused slug never reaches the
+    // store, and the error names the plugins that ARE connected.
+    validate_plugins(store_root, &row_plugins(args))?;
     let id_text = row_text(args, "id");
     let name_text = row_text(args, "name");
     let target = agent_slug(if id_text.is_empty() { &name_text } else { &id_text });

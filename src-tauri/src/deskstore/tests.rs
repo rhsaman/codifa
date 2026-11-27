@@ -102,6 +102,9 @@ fn a_bundle_connector_and_custom_agent_belong_to_one_desk_only() {
     .unwrap();
     crate::subagents::manage(
         &dir,
+        // The desk's own plugin store: the plugins a create/update names must
+        // be connected THERE (this row names none, so the gate is a no-op).
+        &a_store,
         Some(&a),
         "create",
         &serde_json::json!({

@@ -6374,15 +6374,26 @@ export const useStore = create<State>((set, get) => ({
     if ((target.bodyStart ?? 0) > 0) return false
     const idx = target.messages.findIndex((m) => m.id === messageId)
     if (idx === -1) return false
+    // A summary is a CHECKPOINT, not exchange content, and it must outlive the
+    // turn that wrote it. `compactChat` appends the summary at the END of the
+    // list, so a retry that cuts back to the user prompt deleted it — every
+    // failed-then-retried turn lost its own checkpoint, leaving the next turn
+    // nothing but the unfolded tail (traced `mwp490e2-yh5oyvri`: two summaries
+    // on disk, both marked folded, none alive). Keeping it here is consistent:
+    // a tail cut never touches the folded HEAD the summary stands in for.
+    const surviving = target.messages
+      .slice(idx)
+      .filter((m) => m.role === 'system' && !m.modeSwitch)
+    const kept = [...target.messages.slice(0, idx), ...surviving]
     const targetId = target.id
     set((st) => ({
       chats: st.chats.map((c) =>
         c.id === targetId
           ? {
               ...c,
-              messages: c.messages.slice(0, idx),
-              bodyTotal: idx,
-              messageCount: idx,
+              messages: kept,
+              bodyTotal: kept.length,
+              messageCount: kept.length,
               updatedAt: Date.now(),
             }
           : c,

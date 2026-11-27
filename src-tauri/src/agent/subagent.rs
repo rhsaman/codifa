@@ -2299,10 +2299,11 @@ fn push_plugin_slug(out: &mut Vec<String>, raw: &str) {
 ///
 /// A bundle agent ALWAYS carries its owning bundle (`plugin_slug` is stamped by
 /// `find_plugin_agent`), because the pack's skills are what make it useful at
-/// all; a legacy custom row may still carry checked bundles. These are INLINED
-/// at startup — but they are no longer the only toolbox: every sub-agent has
-/// `load_plugin` and the full plugin catalog, so it can load anything the user
-/// installed on its own (Settings → Sub-agents no longer assigns plugins).
+/// all; a custom row carries the bundles connected to it (Settings →
+/// Sub-agents, or `manage_subagent`'s `plugins`). These are INLINED at startup
+/// and they are the whole door: the sub-agent's plugin catalog — and
+/// `load_plugin` itself — reach ONLY these plugins, so a row without plugins
+/// has no toolbox beyond its prompt and skills.
 pub(super) fn attached_plugin_slugs(profile: Option<&Value>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let Some(profile) = profile else {
@@ -2565,10 +2566,10 @@ pub(super) async fn run_subagent(
     let sub_provider_kind =
         crate::backend_light::resolve_slot_kind(&slot_entry, &parent.provider, &parent.providers);
     // Plugins this sub-agent carries. A bundle agent ALWAYS gets its own
-    // bundle (the pack's skills are what make it useful at all), and a legacy
-    // custom row may name additional bundles. These are inlined, but they are
-    // not the only door: `load_plugin` + the catalog let the sub-agent load any
-    // enabled toolbox on its own.
+    // bundle (the pack's skills are what make it useful at all), and a custom
+    // row gets the bundles connected to it. These are inlined, and they bound
+    // everything else: the child's plugin catalog lists only these, and
+    // `load_plugin` refuses anything outside the set.
     let attached_plugins = attached_plugin_slugs(profile.as_ref());
     // Identity for skill matching. A bundle may carry a LIBRARY of skills (82
     // in the trading pack, ~820 KB); a sub-agent gets only the ones that name
@@ -2656,10 +2657,9 @@ pub(super) async fn run_subagent(
         // child. The child's router budgets/inlines it like its own bundle.
         skills: inherited_skills(parent),
         // The profile's attached bundles: a bundle agent always carries its
-        // own plugin, a legacy custom row may carry the bundles it was saved
-        // with. Their skills are inlined and their connectors activated by
-        // `turn.rs`. This is NOT a limit: `load_plugin` + the catalog let the
-        // child load any other enabled toolbox on its own.
+        // own plugin, a custom row carries the plugins connected to it. Their
+        // skills are inlined and their connectors activated by `turn.rs` —
+        // and this set is also the child's ONLY reachable plugin catalog.
         plugins: attached_plugins,
         // The profile's declared tools. When present, `turn.rs` starts from the
         // full sub-agent universe so a pack's `Bash`/`Edit`/`Write` survive;

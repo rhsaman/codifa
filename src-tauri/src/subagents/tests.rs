@@ -53,6 +53,56 @@
     }
 
     #[test]
+    fn create_carries_the_connected_plugins() {
+        // `plugins` is what makes a sub-agent's toolbox: the row stores the
+        // slugs lowercased (the store's folder slugs already are), so a row
+        // written by the model and one written by the form filter the same.
+        let mut row = draft("Movie Scout");
+        row["plugins"] = json!(["Movie-Finder", "trading-pack"]);
+        let rows = apply_admin("create", &row, Vec::new()).unwrap();
+        assert_eq!(rows[0]["plugins"], json!(["movie-finder", "trading-pack"]));
+    }
+
+    #[test]
+    fn create_accepts_plugins_as_a_comma_list() {
+        let mut row = draft("scout");
+        row["plugins"] = json!("movie-finder, trading-pack، docker");
+        let rows = apply_admin("create", &row, Vec::new()).unwrap();
+        assert_eq!(
+            rows[0]["plugins"],
+            json!(["movie-finder", "trading-pack", "docker"])
+        );
+    }
+
+    #[test]
+    fn update_replaces_the_plugin_set() {
+        let mut row = draft("scout");
+        row["plugins"] = json!(["movie-finder"]);
+        let rows = apply_admin("create", &row, Vec::new()).unwrap();
+        let rows = apply_admin(
+            "update",
+            &json!({"id": "scout", "plugins": ["trading-pack"]}),
+            rows,
+        )
+        .unwrap();
+        assert_eq!(rows[0]["plugins"], json!(["trading-pack"]));
+        // An update that names NO plugins leaves the attached set alone — the
+        // patch is per-field, not a wipe.
+        let rows = apply_admin("update", &json!({"id": "scout", "prompt": "You scout."}), rows)
+            .unwrap();
+        assert_eq!(rows[0]["plugins"], json!(["trading-pack"]));
+    }
+
+    #[test]
+    fn describe_rows_names_the_attached_plugins() {
+        let mut row = draft("scout");
+        row["plugins"] = json!(["movie-finder"]);
+        let rows = apply_admin("create", &row, Vec::new()).unwrap();
+        let text = describe_rows(&rows);
+        assert!(text.contains("[plugins: movie-finder]"), "{text}");
+    }
+
+    #[test]
     fn a_nameless_row_is_refused() {
         let err = apply_admin("create", &draft("   "), Vec::new()).unwrap_err();
         assert!(err.contains("needs a name"), "{err}");

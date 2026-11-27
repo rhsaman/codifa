@@ -122,6 +122,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* The "Plugins:" prefix of a card's attached-plugin strip: a plain label so the
+   slugs after it read as one group, distinct from the tool chips above. */
+.subagent-plugin-label {
+  align-self: center;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
 /* One footer row for every card: a note on read-only agents, the two actions
    on a custom one. The hairline keeps rows aligned without another box. */
 .subagent-card-footer {

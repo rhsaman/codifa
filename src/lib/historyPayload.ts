@@ -99,6 +99,9 @@ function projectTool(a: ToolActivity): HistoryToolEntry {
  *  reasons to drop a message are not obvious from the call site.
  *
  *  - `compacted`: already folded into a summary that stands in for it.
+ *  - `system`: NEVER dropped. A summary is the checkpoint that stands in for
+ *    the turns it folded, so `compacted` describes those turns, not the
+ *    record that replaces them (see the guard below).
  *  - `modeSwitch`: a `[Mode switched to …]` notice is a UI affordance. The
  *    active mode already rides in the system prompt, and the notice carries no
  *    task content — but it is system-role, so the send path sorts it to the
@@ -107,8 +110,18 @@ function projectTool(a: ToolActivity): HistoryToolEntry {
  *    prefix (traced: 63 of 235 requests carried one).
  */
 export function isWireHistoryMessage(m: ChatMessage): boolean {
-  if (m.compacted || m.modeSwitch) return false
-  return m.role === 'user' || m.role === 'assistant' || m.role === 'system'
+  // A mode-switch notice is a UI affordance, never context (see below).
+  if (m.modeSwitch) return false
+  // The summary SURVIVES its own `compacted` flag. `compactChat` marks every
+  // older `system` row folded when it appends a newer summary, so the flat
+  // check this used to be dropped the checkpoint too — and with it the only
+  // record of the folded history. Traced `mwp490e2-yh5oyvri`: 50 of 59 stored
+  // messages folded, all 7 `system` rows folded with them, so every turn
+  // rebuilt a 9-message wire and restarted the model from scratch (~21.9K
+  // tokens against the ~108K the previous turn had already billed).
+  if (m.role === 'system') return true
+  if (m.compacted) return false
+  return m.role === 'user' || m.role === 'assistant'
 }
 
 /** Project one stored message into the shape the backend actually consumes.

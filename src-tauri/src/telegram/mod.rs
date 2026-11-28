@@ -1018,7 +1018,21 @@ async fn run_message(
                 .unwrap_or_default()
                 .to_string();
             if !prompt.is_empty() {
-                let _ = chat::append(data_root, "", &target, "user", &prompt, None);
+                // The owner's draft is NOT the customer speaking. Recording it
+                // as a plain `user` turn made it the last "customer question"
+                // (so knowledge was saved with the owner's own words as the
+                // question and could never be found again) AND put it into the
+                // customer-facing history (so the agent read the instruction as
+                // the customer's message and echoed it straight back — the
+                // reported «whatever I say is what the customer gets»).
+                let _ = chat::append(
+                    data_root,
+                    "",
+                    &target,
+                    "user",
+                    &prompt,
+                    Some(json!({ "ownerAnswer": true })),
+                );
                 if !draft.is_empty() {
                     draft.push('\n');
                 }

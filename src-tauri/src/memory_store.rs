@@ -64,11 +64,34 @@ fn has_order_reference(text: &str) -> bool {
     const KEYWORDS: [&str; 4] = ["order", "invoice", "\u{633}\u{641}\u{627}\u{631}\u{634}", "\u{641}\u{627}\u{6A9}\u{62A}\u{648}\u{631}"];
     KEYWORDS.iter().any(|key| {
         text.match_indices(key).any(|(at, _)| {
-            text[at + key.len()..]
+            let after = &text[at + key.len()..];
+            // A single digit glued to the keyword after punctuation is already
+            // an identifier: «Invoice #7».
+            if after
                 .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '#' | ':' | '.' | '-'))
                 .chars()
                 .next()
                 .is_some_and(is_digit_shape)
+            {
+                return true;
+            }
+            // The number is not always adjacent: «سفارش من ۱۲۳» and «سفارش شما با
+            // کد ۱۲۳» put words in between, and the adjacency-only rule read them
+            // as general knowledge — so a customer's order code was published to
+            // every other thread. Two digits inside a short window is an
+            // identifier, not a price.
+            let mut run = 0usize;
+            for c in after.chars().take(30) {
+                if is_digit_shape(c) {
+                    run += 1;
+                    if run >= 2 {
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            false
         })
     })
 }
@@ -141,13 +164,60 @@ pub fn search(r:&Path,q:&str,s:&Scope,limit:usize)->Result<Vec<Value>,String>{
     crate::db::with_conn(r,|c|{
         let mut st=c.prepare("SELECT id,memory_type,content,source,created_at FROM memories WHERE scope=?1 AND business_id=?2 AND owner_id=?3 AND (expires_at IS NULL OR expires_at > ?4)")?;
         let rows=st.query_map(params![scope,b,o,now()],|x|Ok(json!({"id":x.get::<_,String>(0)?,"kind":x.get::<_,String>(1)?,"content":x.get::<_,String>(2)?,"source":x.get::<_,String>(3)?,"created_at":x.get::<_,f64>(4)?})))?;
-        let mut all=Vec::new();for row in rows{let mut v=row?;let n=score(q,v["content"].as_str().unwrap_or(""));if n>0.0{v["score"]=json!(n);all.push(v)}}
+        let mut all=Vec::new();for row in rows{let mut v=row?;let n=score_plain(q,v["content"].as_str().unwrap_or(""));if n>0.0{v["score"]=json!(n);all.push(v)}}
         all.sort_by(|a,b|b["score"].as_f64().unwrap_or(0.0).total_cmp(&a["score"].as_f64().unwrap_or(0.0)));
         all.truncate(limit.max(1));Ok(all)
     })
 }
 pub fn delete(r:&Path,mid:&str,s:&Scope)->Result<bool,String>{
     let(sc,b,o)=s.parts();crate::db::with_conn(r,|c|Ok(c.execute("DELETE FROM memories WHERE id=?1 AND scope=?2 AND business_id=?3 AND owner_id=?4",params![mid,sc,b,o])?==1))
+}
+/// Auto-recall: the notes of `scope` that the REQUEST ITSELF matches.
+///
+/// Reading memory used to depend on the model choosing `search_memory` — a
+/// round trip it almost never spent (traced: six saves, one search in owner
+/// chats). This ranks the scope's notes against the user's own words so the
+/// caller can inject the hits BEFORE the first model call: no round trip, and
+/// a prompt that shares nothing with a note surfaces nothing. Terms are
+/// Unicode word runs of 4+ characters — long enough to skip the glue words of
+/// English and Persian, wide enough for both — matched as substrings, the same
+/// rule [`search`] ranks by.
+pub fn auto_recall(r:&Path,q:&str,s:&Scope,limit:usize)->Result<Vec<Value>,String>{
+    /// A note must share this many DISTINCT terms with the prompt to surface.
+    /// One shared word is noise (every note naming "docker" would ride along
+    /// on any docker question); two is the smallest set that says "about the
+    /// same thing". A LONG prompt needs three: the more eligible terms a
+    /// message carries, the likelier two of them are coincidence, and a
+    /// false-positive block is token spend on memory the turn did not need.
+    const MIN_MATCH:usize=2;
+    /// Prompt length (in eligible terms) past which the bar rises to three.
+    const LONG_PROMPT_TERMS:usize=12;
+    let mut terms:Vec<String>=Vec::new();
+    for word in q.split(|c:char|!c.is_alphanumeric()){
+        let word=word.to_lowercase();
+        if word.chars().count()>=4&&!terms.contains(&word){terms.push(word.clone())}
+        if terms.len()>=48{break}
+    }
+    let min_match=if terms.len()>LONG_PROMPT_TERMS{MIN_MATCH+1}else{MIN_MATCH};
+    if terms.len()<min_match{return Ok(Vec::new())}
+    let (scope,b,o)=s.parts();
+    crate::db::with_conn(r,|c|{
+        let mut st=c.prepare("SELECT id,memory_type,content,source,created_at FROM memories WHERE scope=?1 AND business_id=?2 AND owner_id=?3 AND (expires_at IS NULL OR expires_at > ?4)")?;
+        let rows=st.query_map(params![scope,b,o,now()],|x|Ok(json!({"id":x.get::<_,String>(0)?,"kind":x.get::<_,String>(1)?,"content":x.get::<_,String>(2)?,"source":x.get::<_,String>(3)?,"created_at":x.get::<_,f64>(4)?})))?;
+        let mut all=Vec::new();
+        for row in rows{
+            let mut v=row?;
+            let text=v["content"].as_str().unwrap_or("").to_lowercase();
+            let hits=terms.iter().filter(|w|text.contains(w.as_str())).count();
+            if hits<min_match{continue}
+            v["score"]=json!(hits);
+            all.push(v);
+        }
+        // Most shared terms first; equally-matching notes break to the newer
+        // one, the same recency a human would reach for.
+        all.sort_by(|a,b|b["score"].as_f64().unwrap_or(0.0).total_cmp(&a["score"].as_f64().unwrap_or(0.0)).then(b["created_at"].as_f64().unwrap_or(0.0).total_cmp(&a["created_at"].as_f64().unwrap_or(0.0))));
+        all.truncate(limit.max(1));Ok(all)
+    })
 }
 #[cfg(test)]
 pub fn trim_for_test(r:&Path,s:&Scope,cap:usize)->Result<(),String>{
@@ -173,6 +243,25 @@ pub fn answer_has_customer_data(answer:&str,name:&str,username:&str,phone:&str,c
     }
     let phone_digits=fold_digits(phone);if phone_digits.len()>=7&&fold_digits(answer).contains(&phone_digits){return true}
     if has_second_person(&text){return true}
+    has_order_reference(&text)
+}
+
+/// Is this answer about ONE customer? Identifiers and numbered references only.
+///
+/// `answer_has_customer_data` also flags generic second person («شما», "you"),
+/// which is the right gate for a tool that writes shared knowledge on request,
+/// but the wrong one for the owner's teaching loop: every Persian answer
+/// addresses the reader as «شما», so the stricter rule filed ALL of them as
+/// private notes and the shared base stayed empty — the agent then re-asked the
+/// owner a question he had already answered.
+pub fn answer_names_one_customer(answer:&str,name:&str,username:&str,phone:&str,customer_id:Option<&str>)->bool{
+    let text=answer.to_lowercase();
+    let mut identifiers=vec![name,username,phone];if let Some(id)=customer_id{identifiers.push(id);}
+    for value in identifiers{
+        let value=value.trim().trim_start_matches('@').to_lowercase();
+        if value.len()>=3&&text.contains(&value){return true}
+    }
+    let phone_digits=fold_digits(phone);if phone_digits.len()>=7&&fold_digits(answer).contains(&phone_digits){return true}
     has_order_reference(&text)
 }
 pub fn edit_knowledge(r:&Path,b:&str,mid:&str,text:&str)->Result<bool,String>{
@@ -391,13 +480,34 @@ pub fn set_knowledge_vector(r:&Path,id:&str,vector:&[f32],model:&str)->Result<()
 /// Business knowledge ranked against a QUERY VECTOR of the same model; rows
 /// embedded by another model (or not embedded yet) fall back to keyword score.
 pub fn recall_knowledge(r:&Path,b:&str,q:&str,query_vector:Option<&(String,Vec<f32>)>,limit:usize)->Result<Vec<Value>,String>{
+    recall_knowledge_with_synonyms(r,b,q,query_vector,limit,&[])
+}
+
+/// `recall_knowledge` plus the shop's interchangeable-word groups. A second
+/// entry point rather than an extra argument everywhere, so the duplicate check
+/// and the existing tests keep calling the plain form.
+pub fn recall_knowledge_with_synonyms(
+    r:&Path,
+    b:&str,
+    q:&str,
+    query_vector:Option<&(String,Vec<f32>)>,
+    limit:usize,
+    synonyms:&[Vec<String>],
+)->Result<Vec<Value>,String>{
     let rows=crate::db::with_conn(r,|c|{
         let mut st=c.prepare("SELECT id,kind,content,source,created_at,vector,embed_model FROM business_knowledge WHERE business_id=?1 ORDER BY created_at DESC")?;
         let rows=st.query_map([b],|x|Ok(json!({"id":x.get::<_,String>(0)?,"kind":x.get::<_,String>(1)?,"content":x.get::<_,String>(2)?,"source":x.get::<_,String>(3)?,"created_at":x.get::<_,f64>(4)?,"vector":x.get::<_,String>(5)?,"embed_model":x.get::<_,String>(6)?})))?;
         let mut out=Vec::new();for row in rows{out.push(row?)}Ok(out)
     })?;
+    let groups=query_groups(q,synonyms);
+    // Folded ONCE: the token score, the document frequencies and the trigrams
+    // all read this same string, so a 200-row base folds 200 times, not 600.
+    let folded:Vec<String>=rows.iter().map(|row|fold_letters(row.get("content").and_then(Value::as_str).unwrap_or_default())).collect();
+    let total=rows.len();
+    let df=term_df(&groups,&folded);
+    let query_folded=fold_letters(q);
     let mut scored=Vec::new();
-    for mut row in rows{
+    for (i,mut row) in rows.into_iter().enumerate(){
         let model=row.get("embed_model").and_then(Value::as_str).unwrap_or_default().to_string();
         let raw=row.get("vector").and_then(Value::as_str).unwrap_or_default();
         let n=match(query_vector,raw.is_empty()){
@@ -405,7 +515,11 @@ pub fn recall_knowledge(r:&Path,b:&str,q:&str,query_vector:Option<&(String,Vec<f
             // An EMPTY query is "show me the base" (the whole knowledge section
             // of a prompt), not "match nothing": every row qualifies.
             _ if q.trim().is_empty() => 1.0,
-            _ => score(q,row.get("content").and_then(Value::as_str).unwrap_or_default()),
+            _ => {
+                let s=score(&groups,&query_folded,&folded[i],&df,total);
+                if s<MIN_KEYWORD_SCORE{continue}
+                s
+            }
         };
         if n<=0.0{continue}
         if let Some(obj)=row.as_object_mut(){obj.remove("vector");obj.remove("embed_model");obj.insert("score".into(),json!(n));obj.insert("source_type".into(),json!("knowledge"));}
@@ -424,4 +538,195 @@ fn decode_vector(s:&str)->Vec<f32>{
     s.split(',').filter_map(|p|p.parse::<u32>().ok()).map(f32::from_bits).collect()
 }
 
-fn score(q:&str,text:&str)->f64{let query=q.to_lowercase();let terms=query.split_whitespace().collect::<Vec<_>>();if terms.is_empty(){return 0.0}let t=text.to_lowercase();let hits=terms.iter().filter(|w|t.contains(**w)).count();hits as f64/terms.len() as f64}
+/// Fold the letter variants a Persian speaker types interchangeably, drop the
+/// zero-width marks, and turn punctuation into spaces.
+///
+/// `score` compared RAW lowercased text, so «چنده» and «چند‌ه» (ZWNJ) and
+/// «علي»/«علی» were different words: the row scored ZERO and `recall_knowledge`
+/// dropped it, so the agent escalated a question the base had already answered.
+fn fold_letters(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .filter_map(|c| match c {
+            '\u{200c}' | '\u{200e}' | '\u{200f}' | '\u{feff}' => None,
+            '\u{064a}' | '\u{0649}' => Some('\u{06cc}'),
+            '\u{0643}' => Some('\u{06a9}'),
+            '\u{0629}' => Some('\u{0647}'),
+            '\u{0622}' | '\u{0623}' | '\u{0625}' => Some('\u{0627}'),
+            c if c.is_alphanumeric() => Some(c),
+            _ => Some(' '),
+        })
+        .collect()
+}
+
+/// Rows below this are noise. The old guard was `n > 0.0`, so ONE shared common
+/// word kept a row that never answered the question, and the model answered
+/// from it anyway.
+const MIN_KEYWORD_SCORE: f64 = 0.25;
+
+/// The synonym table, relative to the app data root. Seeded from the shipped
+/// template on first use and then owned by the shop: its wording is DATA, so it
+/// changes without a rebuild.
+const SYNONYMS_FILE: &str = "knowledge-synonyms.json";
+
+/// Starting point for `SYNONYMS_FILE`, copied into the data root only when the
+/// file is missing. Never read again afterwards, so an app update cannot
+/// overwrite the shop's own wording.
+const SYNONYMS_TEMPLATE: &str = include_str!("../data/knowledge-synonyms.json");
+
+/// The folded form for a caller comparing two strings it did not write (the
+/// knowledge section's block ranking): a zero-width compound, an Arabic letter
+/// variant or a stray comma must not be what decides a match.
+pub fn fold_for_match(s:&str)->String{ fold_letters(s) }
+
+/// A word folded and squeezed to one token, so a zero-width compound matches
+/// the form the shop typed.
+fn fold_word(w:&str)->String{
+    fold_letters(w).split_whitespace().collect::<String>()
+}
+
+fn groups_from_json(raw:&str)->Vec<Vec<String>>{
+    let Ok(doc)=serde_json::from_str::<Value>(raw) else{return Vec::new()};
+    let Some(rows)=doc.get("groups").and_then(Value::as_array) else{return Vec::new()};
+    rows.iter().filter_map(group_from_value).collect()
+}
+
+fn group_from_value(row:&Value)->Option<Vec<String>>{
+    let words:Vec<String>=row.as_array()?.iter().filter_map(Value::as_str).map(fold_word).filter(|w|!w.is_empty()).collect();
+    (words.len()>=2).then_some(words)
+}
+
+/// The shop's interchangeable-word groups, read from `knowledge-synonyms.json` in
+/// the data root. The shipped template seeds that file once; after that the file
+/// IS the table, so the wording changes without a rebuild. No file and no
+/// groups simply means no bridging — plain keyword scoring still works.
+///
+/// Persian compounds do not stem, so «چنده» and «قیمت» share no root any scorer
+/// could derive. That is a LANGUAGE resource, not shop data and not a code
+/// constant: it belongs in data, where the shop owns it.
+pub fn synonym_groups(data_root:&Path)->Vec<Vec<String>>{
+    let path=data_root.join(SYNONYMS_FILE);
+    if !path.exists(){
+        let _=std::fs::create_dir_all(data_root);
+        let _=std::fs::write(&path,SYNONYMS_TEMPLATE);
+    }
+    std::fs::read_to_string(&path).map(|raw|groups_from_json(&raw)).unwrap_or_default()
+}
+
+/// One entry per query word, carrying every interchangeable form of it.
+///
+/// A group also answers to an INFLECTED form: Persian glues its suffixes on
+/// («تعرفه‌اش»), so an exact word match alone left the customer's word outside
+/// the group. Only forms of four characters or more may bridge, which keeps a
+/// short word from swallowing a longer one.
+fn query_groups(q:&str,synonyms:&[Vec<String>])->Vec<Vec<String>>{
+    fold_letters(q)
+        .split_whitespace()
+        .filter(|w|w.chars().count()>=2)
+        .map(|w|{
+            let mut alts=vec![w.to_string()];
+            for group in synonyms{
+                if group.iter().any(|g|bridges(g,w)){alts.extend(group.iter().cloned())}
+            }
+            alts.sort();
+            alts.dedup();
+            alts
+        })
+        .collect()
+}
+
+/// Whether a group word and a query word are the same word, allowing the
+/// suffix Persian attaches to it.
+fn bridges(group_word:&str,query_word:&str)->bool{
+    const MIN_BRIDGE:usize=4;
+    if group_word==query_word{return true}
+    if group_word.chars().count()<MIN_BRIDGE||query_word.chars().count()<MIN_BRIDGE{return false}
+    query_word.starts_with(group_word)||group_word.starts_with(query_word)
+}
+
+/// Match one term inside folded text. A SHORT word matches a whole word only —
+/// `contains` let the three-letter «است» hit «استان» and score a row that never
+/// mentioned it. A LONG word may match inside a compound («ارسالی» ⊃ «ارسال»),
+/// which is how Persian attaches its suffixes.
+fn term_hit(term:&str,text:&str)->bool{
+    if term.chars().count()>=4{return text.contains(term)}
+    text.split(|c:char|!c.is_alphanumeric()).any(|w|w==term)
+}
+
+fn term_df(groups:&[Vec<String>],folded:&[String])->std::collections::HashMap<String,usize>{
+    let mut df=std::collections::HashMap::new();
+    for group in groups{
+        for term in group{
+            let n=folded.iter().filter(|t|term_hit(term,t)).count();
+            df.insert(term.clone(),n);
+        }
+    }
+    df
+}
+
+/// Inverse document frequency: a word every row contains carries almost no
+/// signal, a word one row contains carries the answer.
+fn idf(df:usize,total:usize)->f64{
+    (1.0+total.max(1) as f64/(1.0+df as f64)).ln()
+}
+
+/// A word sitting in most of the base cannot identify a row. Measured from the
+/// corpus itself, so no hand-written stop-word list is needed; the `total>=8`
+/// floor keeps a small base from being gutted.
+fn too_common(df:usize,total:usize)->bool{
+    total>=8 && df*10>=total*7
+}
+
+/// How informative this query word is: the rarity of its rarest form the base
+/// actually contains. Zero when every form is common — such a word must not
+/// count as evidence in either the numerator or the denominator.
+fn group_idf(group:&[String],df:&std::collections::HashMap<String,usize>,total:usize)->f64{
+    let Some(rarest)=group.iter().filter_map(|t|df.get(t).copied()).filter(|n|*n>0).min() else{return 0.0};
+    if too_common(rarest,total){return 0.0}
+    idf(rarest,total)
+}
+
+fn trigrams(text:&str)->std::collections::HashSet<[char;3]>{
+    let chars:Vec<char>=text.chars().filter(|c|c.is_alphanumeric()).collect();
+    chars.windows(3).map(|w|[w[0],w[1],w[2]]).collect()
+}
+
+/// How much of the QUERY's character shape is present in the row. Catches the
+/// suffix and spelling drift a whole-word match misses, without a stemmer.
+fn trigram_recall(query:&str,text:&str)->f64{
+    let a=trigrams(query);
+    // Two shared trigrams is the floor: one is coincidence in Persian, where
+    // «است» and «انه» end half the words in the language.
+    if a.len()<4{return 0.0}
+    let b=trigrams(text);
+    let shared=a.intersection(&b).count();
+    if shared<2{return 0.0}
+    shared as f64/a.len() as f64
+}
+
+/// IDF-weighted coverage of the query's concepts, with a capped trigram rescue
+/// for wording the shop never used verbatim.
+/// Score one text against a query with NO corpus and NO synonyms — the plain
+/// relative-overlap form `search` needs, where the caller ranks rows one by one.
+fn score_plain(q:&str,text:&str)->f64{
+    let groups=query_groups(q,&[]);
+    let folded=fold_letters(text);
+    let df=term_df(&groups,std::slice::from_ref(&folded));
+    score(&groups,&fold_letters(q),&folded,&df,1)
+}
+
+fn score(groups:&[Vec<String>],query:&str,text:&str,df:&std::collections::HashMap<String,usize>,total:usize)->f64{
+    if groups.is_empty(){return 0.0}
+    let mut got=0.0;
+    let mut all=0.0;
+    for group in groups{
+        let weight=group_idf(group,df,total);
+        if weight<=0.0{continue}
+        all+=weight;
+        if group.iter().any(|t|term_hit(t,text)){got+=weight}
+    }
+    let coverage=if all>0.0{got/all}else{0.0};
+    // The trigram signal is capped so it can never outrank a genuine whole-word
+    // hit on its own, and it never lifts an unrelated question over the bar.
+    coverage.max(0.6*trigram_recall(query,text)).min(1.0)
+}

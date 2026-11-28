@@ -347,7 +347,7 @@ OMNIVOICE_DEVICE = os.environ.get("OMNIVOICE_DEVICE", "mps")
 # flap to a quota-dead fallback. 12 steps = RTF ~1.1 and fits the budget;
 # A/B by ear found the quality difference minor. Env override if ears
 # disagree (e.g. OMNIVOICE_NUM_STEP=32 uv run stt-server.py).
-OMNIVOICE_NUM_STEP = int(os.environ.get("OMNIVOICE_NUM_STEP", "16"))
+OMNIVOICE_NUM_STEP = int(os.environ.get("OMNIVOICE_NUM_STEP", "24"))
 # Language per request. Forcing "fa" on a sentence that contains English makes
 # the model read Latin words with Persian phonetics. Pure Persian -> fa; pure
 # Latin -> en; MIXED text -> this value (empty = let the model detect the
@@ -364,12 +364,7 @@ TTS_FADE_MS = int(os.environ.get("TTS_FADE_MS", "60"))
 # out in a different voice. The fix: synthesize ONE reference clip per design
 # instruction (fixed seed), cache it on disk, and clone it for every later
 # request - same speaker for the whole answer, and across restarts.
-# OMNIVOICE_DESIGN_VOICE replaces whatever design text the app sends (empty =
-# use the app's text). OmniVoice design items are English attributes: gender,
-# age, pitch, style - e.g. "female, young adult, moderate pitch".
-OMNIVOICE_DESIGN_VOICE = os.environ.get(
-    "OMNIVOICE_DESIGN_VOICE", "female, young adult, moderate pitch"
-).strip()
+# OmniVoice design instructions are passed through from the app's voice field.
 OMNIVOICE_SEED = 7
 DESIGN_CACHE_DIR = os.environ.get(
     "OMNIVOICE_DESIGN_CACHE", os.path.expanduser("~/.cache/codifa-tts-voices")
@@ -542,9 +537,7 @@ def _resolve_voice(voice: str):
 
 
 def _design_reference(model, instruct: str, sample_rate: int):
-    """Return (wav_path, transcript) of the cached reference voice for this
-    design instruction, creating it once. None when creation fails (the caller
-    then falls back to plain design)."""
+    """Return the cached reference voice for this design instruction, creating it once."""
     import hashlib
 
     key = hashlib.sha1(
@@ -570,7 +563,7 @@ def _design_reference(model, instruct: str, sample_rate: int):
                 )[0]
             )
         if _degenerate(audio):
-            return None
+            raise ValueError("voice reference generation produced degenerate audio")
         pcm = (np.clip(audio, -1.0, 1.0) * 32767.0).astype(np.int16)
         tmp = wav_path + ".tmp"
         with wave.open(tmp, "wb") as f:
@@ -582,8 +575,8 @@ def _design_reference(model, instruct: str, sample_rate: int):
         print(f"[tts] created reference voice «{instruct}» -> {wav_path}")
         return wav_path, DESIGN_REF_TEXT
     except Exception as err:
-        print(f"[tts] reference voice failed ({err}); using plain design")
-        return None
+        print(f"[tts] stable reference voice failed ({err})")
+        raise RuntimeError("could not create a stable voice reference") from err
 
 
 _design_prompts: dict = {}
@@ -848,7 +841,11 @@ def _pocket_voice_path(voice: str) -> str:
     """
     root = Path(POCKET_MODEL_DIR) if POCKET_MODEL_DIR else None
     prompts = root / "prompts" if root is not None else None
-    clips = sorted(prompts.glob("*.wav")) if prompts is not None and prompts.is_dir() else []
+    clips = (
+        sorted(prompts.glob("*.wav"))
+        if prompts is not None and prompts.is_dir()
+        else []
+    )
     key = voice.strip() or POCKET_VOICE
     if key:
         direct = Path(key)
@@ -877,7 +874,10 @@ def _pocket_voice_path(voice: str) -> str:
 
 def _pocket_uses_custom_config() -> bool:
     """True when a downloaded pocket export is configured for the engine."""
-    return bool(POCKET_MODEL_DIR) and (Path(POCKET_MODEL_DIR) / POCKET_CONFIG_FILE).is_file()
+    return (
+        bool(POCKET_MODEL_DIR)
+        and (Path(POCKET_MODEL_DIR) / POCKET_CONFIG_FILE).is_file()
+    )
 
 
 def _pocket_is_preset(name: str) -> bool:
@@ -970,7 +970,9 @@ def _pocket_speech(text: str, speed: float, voice: str) -> tuple[bytes, int]:
     # model alphabet. Pure Persian prose passes through folded but unchanged.
     spoken = _pocket_spoken_form(text)
     if not spoken.strip():
-        raise HTTPException(status_code=400, detail="no speakable text after normalization")
+        raise HTTPException(
+            status_code=400, detail="no speakable text after normalization"
+        )
     if spoken != text:
         print(f"[tts:pocket] spoken form: «{text[:60]}» -> «{spoken[:80]}»")
     model = _pocket_model()
@@ -978,7 +980,9 @@ def _pocket_speech(text: str, speed: float, voice: str) -> tuple[bytes, int]:
     with _tts_lock:
         state = _pocket_state(model, voice)
         audio = model.generate_audio(state, spoken)
-    frames = audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio)
+    frames = (
+        audio.detach().cpu().numpy() if hasattr(audio, "detach") else np.asarray(audio)
+    )
     pcm = (np.clip(frames.astype(np.float32), -1.0, 1.0) * 32767.0).astype(np.int16)
     # `speed` is an OpenAI-shape field pocket-tts does not model: resample by
     # skipping/repeating frames so callers that ask for it still hear a change.
@@ -1062,9 +1066,9 @@ async def speech(body: SpeechBody):
         if lang:
             kwargs["language"] = lang
         if mode == "design":
-            instruct = OMNIVOICE_DESIGN_VOICE or payload
+            instruct = payload
             ref = _design_reference(model, instruct, sample_rate)
-            prompt = _design_prompt(model, ref) if ref else None
+            prompt = _design_prompt(model, ref)
             if prompt is not None:
                 # Pre-encoded once: re-tokenizing the reference wav on every
                 # sentence was a large part of the per-chunk latency.

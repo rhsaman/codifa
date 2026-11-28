@@ -64,30 +64,27 @@ async function main() {
     lm.localTtsRung({ ...cfg, ttsModelId: '' }) === null,
   )
 
-  console.log('4) زنجیرهٔ TTS: محلی اول، بعد primary و fallbackها:')
+  console.log('4) ترتیب TTS: primary و سپس fallbackها:')
   const providers = [
     { id: 'p1', kind: 'openai', baseUrl: 'https://a.example', apiKeys: ['k1'], name: 'A', model: 'm1' },
     { id: 'p2', kind: 'custom', baseUrl: 'https://b.example', apiKeys: [], name: 'B', model: 'm2' },
   ]
   const chain = buildTtsChain({
     settings: { providers },
-    localModels: cfg,
     ttsProviderId: 'p1',
     ttsModel: 'gpt-4o-mini-tts',
     ttsFallbacks: [{ providerId: 'p2', model: 'm2' }],
   })
-  check('سه رانگ (محلی + ۲ پروایدر)', chain.length === 3, chain.map((c) => c.baseUrl))
-  check('راس زنجیره سرور محلی است', chain[0]?.baseUrl === 'http://127.0.0.1:8123', chain[0])
-  check('primary دوم است', chain[1]?.baseUrl === 'https://a.example', chain[1])
-  check('fallback سوم است', chain[2]?.baseUrl === 'https://b.example', chain[2])
+  check('زنجیره فقط primary و fallback دارد', chain.length === 2, chain.map((c) => c.baseUrl))
+  check('primary اول است، حتی وقتی سرور محلی روشن است', chain[0]?.baseUrl === 'https://a.example', chain[0])
+  check('fallback دوم است', chain[1]?.baseUrl === 'https://b.example', chain[1])
 
   lm.noteLocalServerRunning(false)
   const noLocal = buildTtsChain({
     settings: { providers },
-    localModels: cfg,
     ttsProviderId: 'p1',
   })
-  check('سرور خواب → زنجیره فقط پروایدرها', noLocal.length === 1, noLocal.length)
+  check('خاموش یا روشن بودن سرور محلی ترتیب Media provider را تغییر نمی‌دهد', noLocal.length === 1, noLocal.length)
 
   if (failed > 0) {
     console.error(`\n${failed} تست شکست خورد`)

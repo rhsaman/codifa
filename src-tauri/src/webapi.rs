@@ -413,6 +413,12 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         "social_business_delete" => {
             crate::social::social_business_delete(app.clone(), s("botId")).map(|n| json!(n))
         }
+        "social_owner_code" => {
+            crate::social::social_owner_code(app.clone(), s("botId"))
+        }
+        "social_owner_reset" => {
+            crate::social::social_owner_reset(app.clone(), s("botId")).map(|n| json!(n))
+        }
         // --- in-app code editor: formatter + language servers ---
         // The servers are processes on the SERVER, so serve mode can host them
         // exactly like the desktop app; without these arms every language

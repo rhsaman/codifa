@@ -358,10 +358,27 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                         .trim()
                         .to_string();
                     if !business_prompt.is_empty() {
-                        // The support system prompt is the business's OWN text
-                        // and nothing else — the SUPPORT CONTRACT rides on
-                        // chat_only inside run_turn.
-                        req.system_prompt = business_prompt;
+                        // The LEARNED BASE rides with the prompt here exactly as
+                        // it does on the messenger path (`support_answer_text`).
+                        // The app turn used to get the bare prompt, so an owner
+                        // who answered inside the app taught a base the app could
+                        // never read: the agent re-asked questions the owner had
+                        // already answered, and the answers piled up unread.
+                        let root = std::path::Path::new(&req.data_root);
+                        // Recall must be scored against the CUSTOMER's question. In
+                        // the app the prompt IS the owner's instruction («tell them
+                        // X»), which shares no words with what the customer actually
+                        // asked — so scoring against it matched nothing and every
+                        // known answer stayed invisible to the agent.
+                        let query = crate::social::customer_words(root, &req.chat_id, &req.prompt);
+                        let kb = crate::social::business_knowledge(root, &bot, &query);
+                        req.system_prompt =
+                            match crate::social::knowledge_section(&kb, &query) {
+                                Some(section) => format!(
+                                    "{business_prompt}\n\n=== BUSINESS KNOWLEDGE ===\n{section}"
+                                ),
+                                None => business_prompt,
+                            };
                     }
                 }
                 // Same budget on the wire the renderer sent: old turns fold
@@ -552,9 +569,24 @@ just told you to convey."
                 let root = req.data_root.clone();
                 let chat = req.chat_id.clone();
                 let to_customer = relay_soc_answer;
+                // The owner's INSTRUCTION is not the customer's answer. The
+                // messenger path refuses a verbatim echo (social.rs
+                // `is_verbatim_echo`); the app path did not, so a model that
+                // copied the guidance had its copy relayed straight to the
+                // customer — the reported «whatever I say, that is what the
+                // customer gets».
+                let instruction = req
+                    .prompt
+                    .strip_prefix("[OWNER GUIDANCE — answer the customer with this in mind]: ")
+                    .unwrap_or(&req.prompt)
+                    .to_string();
                 tokio::spawn(async move {
                     let path = std::path::Path::new(&root);
                     if to_customer {
+                        if crate::social::is_verbatim_echo(&text, &instruction) {
+                            crate::social::auto_turn_failed(path, &chat).await;
+                            return;
+                        }
                         crate::social::relay_answer_to_customer(path, &chat, &text).await;
                         crate::social::finish_owner_answer(path, &chat, &text);
                     } else {

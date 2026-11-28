@@ -37,7 +37,6 @@ import { chatMessageViewPropsEqual } from "../lib/messageViewEqual";
 import { friendlyTtsError, speakableMessageText, useTtsPlayback } from "../lib/tts";
 import type { SpeakProviderOpts } from "../lib/api";
 import { providerDisplayName } from "../lib/provider-meta";
-import { localTtsRung } from "../lib/localModels";
 import { lspStatusLabel, useStore } from "../lib/store";
 import { getMode } from "../lib/modes";
 import { splitSections } from "../lib/sections";
@@ -619,10 +618,6 @@ export const ChatMessageView = memo(
       voice,
     });
     const chain: SpeakProviderOpts[] = [];
-    // The bundled local server goes first when it is up: same `custom` shape a
-    // hand-entered Media provider has, so nothing downstream needs to know.
-    const localRung = localTtsRung(st.localModels);
-    if (localRung) chain.push(localRung);
     const primary = providers.find((p) => p.id === st.ttsProviderId);
     if (primary) chain.push(toSpeakOpts(primary, st.ttsModel, st.ttsVoice));
     for (const fb of st.ttsFallbacks ?? []) {

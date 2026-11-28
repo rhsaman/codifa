@@ -76,6 +76,11 @@ export interface SocialBotEntry {
    *  COMMAND, so it is answered from the bot layer and never reaches the model;
    *  empty falls back to a welcome naming the business. */
   greeting?: string
+  /** The messaging account that OWNS this bot — claimed with a one-time code
+   *  from THAT messenger. Per bot on purpose: the Bale bot and the Telegram bot
+   *  can belong to two different people, and neither is the desktop user who
+   *  created the business. Absent = unclaimed, so no question is sent there. */
+  ownerChat?: { id: number; platform: string; linkedAt: number }
 }
 
 /** The machine-level `social` settings block. */
@@ -255,6 +260,11 @@ export interface CoderApi {
   /** Delete a whole business — its bot, its customer threads and its knowledge.
    *  Resolves with how many customer threads went with it. */
   socialBusinessDelete?(botId: string): Promise<number>
+  /** Mint a one-time activation code for ONE bot; the account that sends it to
+   *  that bot becomes its owner. Ownership is per bot and per messenger. */
+  socialOwnerCode?(botId: string): Promise<{ code: string; expiresAt: number }>
+  /** Detach a bot's owner so the next code decides who it belongs to. */
+  socialOwnerReset?(botId: string): Promise<boolean>
   /** Rewrite one learned row in place: nearly-right text is fixed, not retyped. */
   socialKnowledgeEdit?(botId: string, id: string, content: string): Promise<void>
   telegramUnlink(userId: string): Promise<{ ok: boolean; links: TelegramLinkInfo[] }>

@@ -15,7 +15,7 @@ export const BUILTIN_MODES: AgentModeDef[] = [
     id: 'plan',
     label: 'Plan',
     icon: 'list',
-    description: 'Plans the work: a short, scannable step list naming the files it touches, for Build mode to execute. Reads and inspects freely; never writes.',
+    description: 'Discusses the work with you: researches the code, answers your questions and asks its own, and writes the plan only when you ask ("write the plan"). Reads and inspects freely; never writes.',
     capabilities: { readFiles: true, writeFiles: false, runTerminal: true, web: true },
   },
   {

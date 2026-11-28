@@ -313,6 +313,8 @@ fn main() {
             social::social_knowledge_forget,
             social::social_knowledge_edit,
             social::social_business_delete,
+            social::social_owner_code,
+            social::social_owner_reset,
             // open external
             commands::open_external,
             commands::open_external_chrome,

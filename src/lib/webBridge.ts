@@ -328,6 +328,9 @@ const bridge: CoderApi = {
   socialKnowledgeEdit: (botId, id, content) =>
     call<void>('social_knowledge_edit', { botId, id, content }),
   socialBusinessDelete: (botId) => call<number>('social_business_delete', { botId }),
+  socialOwnerCode: (botId) =>
+    call<{ code: string; expiresAt: number }>('social_owner_code', { botId }),
+  socialOwnerReset: (botId) => call<boolean>('social_owner_reset', { botId }),
 
   // Settings → Local models. The sidecar is a process on the SERVER, so the
   // browser drives it through the same dispatcher the desktop IPC wraps.

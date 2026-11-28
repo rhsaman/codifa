@@ -6,7 +6,7 @@
 // panel belonged to which button, and the card grew into a stack of textareas.
 // The rule lives here, away from the component, so it has one name and a test.
 
-export type SocialSection = 'prompt' | 'knowledge' | 'greeting'
+export type SocialSection = 'prompt' | 'knowledge' | 'greeting' | 'owner'
 
 export interface OpenSection {
   botId: string

@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "note": "Interchangeable words for business-knowledge recall. Seeded into the app data root as knowledge-synonyms.json on first use and NEVER overwritten afterwards, so a shop edits its own copy without a rebuild. Replacing the file replaces the whole table. Words are folded before matching, so zero-width and Arabic letter variants need not be listed twice.",
+  "groups": [
+    ["قیمت", "قیمتش", "چنده", "چقدره", "هزینه", "تعرفه", "مبلغ"],
+    ["ارسال", "پست", "فرستادن", "حمل", "باربری"],
+    ["تحویل", "رسیدن", "چندروزه", "تحویلش"],
+    ["موجود", "موجودی", "دارید", "انبار"],
+    ["آدرس", "نشانی", "کجاست"],
+    ["گارانتی", "ضمانت", "تضمین"],
+    ["تخفیف", "تخفیفات", "کدتخفیف"]
+  ]
+}

@@ -23,6 +23,38 @@ const PROMPT_TEMPLATE = `You are the support agent of <business name>.
  *  Saves go through the same settings path as every other tab; the bridge's
  *  supervisor reconciles within seconds — no apply button needed. */
 import { nextOpenSection, type SocialSection } from '../../lib/socialSections'
+import { copyToClipboard } from '../../lib/clipboard'
+
+/** The activation command with a copy button, using the same three-tier
+ *  fallback as the personal-bot panel (native → Clipboard API → execCommand).
+ *  The whole `/owner …` command is copied: the code alone is not a command the
+ *  support bot understands, so pasting it sent the text to the agent instead. */
+function CopyOwnerCode({ command }: { command: string }) {
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const t = setTimeout(() => setCopied(false), 1500)
+    return () => clearTimeout(t)
+  }, [copied])
+  return (
+    <div className="social-biz-prompt-actions">
+      <pre className="social-owner-code" dir="ltr">
+        {command}
+      </pre>
+      <button
+        type="button"
+        className="btn secondary"
+        onClick={() => {
+          void copyToClipboard(command).then((ok) => {
+            if (ok) setCopied(true)
+          })
+        }}
+      >
+        {copied ? 'Copied ✓' : 'Copy code'}
+      </button>
+    </div>
+  )
+}
 
 export function SocialPanel() {
   const social = useStore((s) => s.social)
@@ -47,6 +79,9 @@ export function SocialPanel() {
   )
   const [promptDraft, setPromptDraft] = useState('')
   const [greetingDraft, setGreetingDraft] = useState('')
+  // Minted activation codes, per bot. Kept in memory only: the code is shown
+  // once, and the backend stores it on the bot row until it is claimed.
+  const [ownerCodes, setOwnerCodes] = useState<Record<string, string>>({})
 
   const refresh = useCallback(async () => {
     try {
@@ -227,6 +262,41 @@ export function SocialPanel() {
     const next = greetingDraft.trim()
     patchBots(bots.map((b) => (b.id === id ? { ...b, greeting: next } : b)))
     setOpenSection(null)
+  }
+
+  /** Mint a one-time code; the account that sends it to THIS bot becomes its
+   *  owner. Per bot, so the Bale and Telegram bots can have different owners. */
+  const mintOwnerCode = async (id: string) => {
+    setBusy(id)
+    setError('')
+    try {
+      const res = await window.coder?.socialOwnerCode?.(id)
+      if (res?.code) setOwnerCodes((prev) => ({ ...prev, [id]: res.code }))
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const resetOwner = async (id: string) => {
+    setBusy(id)
+    setError('')
+    try {
+      const ok = await window.coder?.socialOwnerReset?.(id)
+      if (ok) {
+        patchBots(bots.map((b) => (b.id === id ? { ...b, ownerChat: undefined } : b)))
+        setOwnerCodes((prev) => {
+          const next = { ...prev }
+          delete next[id]
+          return next
+        })
+      }
+    } catch (e) {
+      setError(String(e))
+    } finally {
+      setBusy('')
+    }
   }
 
   const connected = Boolean(status?.running)
@@ -423,6 +493,7 @@ export function SocialPanel() {
                   ['prompt', 'Prompt'],
                   ['knowledge', `Knowledge${b.knowledge ? ' ✓' : ''}`],
                   ['greeting', `Greeting${b.greeting ? ' ✓' : ''}`],
+                  ['owner', `Owner${b.ownerChat ? ' ✓' : ''}`],
                 ] as [SocialSection, string][]).map(([key, label]) => (
                   <button
                     key={key}
@@ -474,6 +545,49 @@ export function SocialPanel() {
                       Save prompt
                     </button>
                   </div>
+                </div>
+              )}
+              {isOpen(b.id, 'owner') && (
+                <div className="social-biz-prompt">
+                  {b.ownerChat ? (
+                    <>
+                      <p className="social-field-hint">
+                        این ربات به حساب {b.ownerChat.platform} با شناسه{' '}
+                        <span dir="ltr">{b.ownerChat.id}</span> وصل است. سؤال مشتری‌ها همان‌جا
+                        برایش می‌آید.
+                      </p>
+                      <div className="social-biz-prompt-actions">
+                        <button
+                          className="btn secondary"
+                          disabled={busy === b.id}
+                          onClick={() => void resetOwner(b.id)}
+                        >
+                          قطع اتصال
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p className="social-field-hint">
+                        هنوز به حسابی وصل نیست. کد را بگیر و در همین ربات بفرست تا مالکش شوی.
+                        ربات بله و ربات تلگرام هر کدام مالک جدا دارند.
+                      </p>
+                      {ownerCodes[b.id] ? (
+                        <CopyOwnerCode command={`/owner ${ownerCodes[b.id]}`} />
+                      ) : (
+                        <div className="social-biz-prompt-actions">
+                          <button
+                            className="btn"
+                            disabled={busy === b.id}
+                            onClick={() => void mintOwnerCode(b.id)}
+                          >
+                            دریافت کد اتصال
+                          </button>
+                        </div>
+                      )}
+                      <span className="social-field-hint">۱۰ دقیقه اعتبار · یک‌بار مصرف</span>
+                    </>
+                  )}
                 </div>
               )}
               {isOpen(b.id, 'greeting') && (

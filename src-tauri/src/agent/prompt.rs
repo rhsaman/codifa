@@ -190,8 +190,10 @@ fn inspection_list(claims: &schemas::TerminalClaims) -> String {
 /// and a real fork belongs in `ask_user`, not in a bulleted question.
 const ASK_TAIL: &str = "Rich output the app renders natively: numeric comparisons or data worth seeing at a glance -> a ```chart fenced block whose body is exactly this JSON: {\"type\":\"bar\"|\"line\"|\"pie\",\"title\":\"...\",\"unit\":\"...\",\"labels\":[\"...\"],\"series\":[{\"name\":\"...\",\"values\":[...]}]} (2-6 labels, numeric values, labels in the user's language) - it draws a real chart, better than an ASCII dump or a table. A genuine open choice that changes what you do next -> the ask_user tool with 2-5 SHORT options (the app shows a pick-one card), not a bulleted \"which one?\" question.";
 
-/// Plan-mode rule for a CHAT turn: a work plan for any task, not a code-diff
-/// plan — naming a file per step would be noise for research or writing work.
+/// Read-only clause of the plan-mode rule for a CHAT turn. It is also the
+/// WHOLE rule for an unknown non-code mode, which must stay a plain read-only
+/// ANSWER rule — the planning protocol (`PLAN_CONVERSATION_RULE`) is appended
+/// only for a real plan turn.
 ///
 /// Its inspection clause says the shell is for measures and git, because the
 /// in-loop gate refuses a workspace read through the shell in plan mode too —
@@ -201,15 +203,38 @@ anything that would change the workspace (writing into a file, sed -i, rm/mv/cp,
 commit, package installs), so describe the work instead of doing it — inspection is \
 otherwise wide open (du/df/ps/lsof, git status/diff/log); workspace contents and searches \
 come from `read`/`grep`/`glob`/`find_symbol` inside ONE `batch_search`, never from `cat` or \
-`rg`. The deliverable is a plan the USER \
-can understand, not a note to yourself: one '## Plan' heading, then one line per step, in \
-the user's language — say in plain words WHAT that step does and WHY it is needed, written \
-so that someone who did not read this chat understands what will happen. A bare jargon line \
-is a failed step. No essay, no restating the request, no code blocks, no prose between \
-steps; keep the whole plan under ~25 lines — a longer plan means the steps are too fine, so \
-merge them. END the plan with a short summary section (a '## ' heading in the user's \
-language): 2-4 plain sentences saying what will be done overall and what the user gets when \
-it is finished. Name the mode each out-of-scope item belongs to instead of expanding on it.";
+`rg`.";
+
+/// The conversational contract of plan mode, shared by both personas and
+/// appended after the read-only clause. Plan mode is a CONVERSATION that ends
+/// in a plan, not a plan per message: questions get answers, forks get asked,
+/// and the document is written — and persisted through the `save_plan` tool —
+/// only when the user explicitly asks for it. The turn loop enforces the same
+/// contract from the other side: an interactive plan turn has NO end-of-turn
+/// prose save, so a plan that never reaches `save_plan` never reaches disk.
+const PLAN_CONVERSATION_RULE: &str = "Plan mode is a CONVERSATION that ends in a plan, not a plan per message. The user's \
+message is usually a question, a constraint, feedback or an answer to one of your own \
+questions: REPLY to it in short, concrete prose (exact file:line where it matters), and \
+keep exploring with `batch_search` when the answer needs real code. Do NOT open with or \
+include a '## Plan' document, and do NOT call save_plan, on an ordinary turn — an answer \
+is not a plan. When the request is ambiguous or hits a genuine fork with no \
+clearly-correct default, ASK instead of guessing: the ask_user tool (2-5 short options, \
+WAIT) or, for a smaller gap, a plain question at the end of your reply. Write the plan \
+ONLY when the user explicitly asks for it — \"write the plan\", \"save the plan\", \
+\"finalize the plan\", «پلن رو بنویس» or an equally unambiguous request for the final \
+plan. THAT turn's deliverable IS the plan the USER can understand, not a note to \
+yourself: one '## Plan' heading, then one line per step in the user's language — say in \
+plain words WHAT that step does and WHY it is needed, written so that someone who did not \
+read this chat understands what will happen. No essay, no restating the request, no code \
+blocks, no prose between steps; keep the whole plan under ~25 lines — a longer plan means \
+the steps are too fine, so merge them. END the plan with a short summary section (a '## ' \
+heading in the user's language): 2-4 plain sentences saying what will be done overall and \
+what the user gets when it is finished. Name the mode each out-of-scope item belongs to \
+instead of expanding on it. Call save_plan IN THE SAME STEP with the full document \
+(title + body) and call update_plan with the steps as pending items; your visible reply \
+carries the same plan. If a SAVED PLAN block is in context, REVISE it — keep every bullet \
+that is still correct and change only what the discussion altered — instead of starting \
+over.";
 
 /// UI/UX rule for a CODE turn: the shipped `Test UI` skill carries the harness
 /// (dev-server reuse, `tests/ui/harness.html`, DOM asserts, screenshots), so a
@@ -248,22 +273,34 @@ pastes it into Build mode):\n{CODING_RULES}\n"
 }
 
 /// A custom prompt REPLACES the built-in one, so the rules that are mandatory
-/// for the engineering persona are re-appended here. A customer-support turn
-/// and a sub-agent carry their own contract and get nothing extra.
+/// are re-appended here: the coding rules for the engineering persona, and the
+/// conversational plan contract for plan mode (both personas). A
+/// customer-support turn and a sub-agent carry their own contract and get
+/// nothing extra.
 pub(super) fn custom_prompt_with_mandatory_rules(
     custom: &str,
     run_mode: &str,
     mode: &str,
     support_turn: bool,
 ) -> String {
-    if run_mode != "code"
-        || mode == "subagent"
-        || support_turn
-        || custom.contains("CODING RULES —")
-    {
+    if mode == "subagent" || support_turn {
         return custom.to_string();
     }
-    format!("{custom}\n\n{}", coding_rules_block(mode).trim_start())
+    let mut out = custom.to_string();
+    if run_mode == "code" && !custom.contains("CODING RULES —") {
+        out.push_str("\n\n");
+        out.push_str(coding_rules_block(mode).trim_start());
+    }
+    // The plan contract is mandatory because the turn loop holds up its end:
+    // an interactive plan turn saves the document ONLY through the explicit
+    // save_plan tool. A custom prompt that still demanded "a ## Plan every
+    // turn" would leave every ordinary answer written-but-unsaved — the exact
+    // behavior the mode exists to prevent.
+    if mode == "plan" && !custom.contains("save_plan") {
+        out.push_str("\n\n");
+        out.push_str(PLAN_CONVERSATION_RULE);
+    }
+    out
 }
 
 /// The main agent's system prompt.
@@ -357,10 +394,13 @@ Skip it only for a trivial single-step change.\n\
         };
         format!("{ask_rule}{ASK_TAIL}{coding_rules_ask}")
     } else if mode == "plan" {
-        // Plan's whole deliverable IS prose, so an unbounded plan sprawls exactly
-        // the way ask's answers did. Its shape rule belongs here, next to the
-        // read-only rule: the "SHORT, scannable IMPLEMENTATION PLAN" wording in
-        // `appstate::system_prompts` is display-only and never reaches the model.
+        // Plan mode is a conversation that ends in a plan (PLAN_CONVERSATION_
+        // RULE): the read-only clause still governs EVERY turn, the protocol
+        // decides when a plan is actually due — only on the user's explicit
+        // "write the plan", persisted through the save_plan tool (the
+        // end-of-turn prose save is headless-only now). The "SHORT, scannable
+        // IMPLEMENTATION PLAN" wording in `appstate::system_prompts` is
+        // display-only and never reaches the model.
         //
         // The coding rules ride here too: a plan names the change to make, and
         // writing that change against the house rules is the point of planning
@@ -371,7 +411,7 @@ Skip it only for a trivial single-step change.\n\
         // becomes the mode rule instead of returning early (an early return here
         // dropped the whole cached body, persona included).
         if !code {
-            CHAT_PLAN_RULE.to_string()
+            format!("{CHAT_PLAN_RULE}{PLAN_CONVERSATION_RULE}")
         } else {
             let list = inspection_list(claims);
             let claim_note = if claims.any() {
@@ -385,17 +425,11 @@ as well — delegate it to the owning `agent__*` tool."
 anything that would change the workspace (writing into a file, sed -i, rm/mv/cp, git \
 commit, package installs), so describe changes instead of applying them — inspection is \
 otherwise wide open ({list}); workspace contents and searches come from `read`/`grep`/`glob`/\
-`find_symbol` inside ONE `batch_search`, never from `cat` or `rg`.{claim_note} The \
-deliverable is a plan the USER can understand, not a note to yourself: one '## Plan' \
-heading, then one line per step, in the user's language — name the file it touches, then \
-say in plain words WHAT that step changes and WHY it is needed, written so that someone \
-who did not read this chat understands what will happen to their app. A bare jargon line \
-like 'types.ts: add types' is a failed step. No essay, no restating the request, no code \
-blocks, no prose between steps; keep the whole plan under ~25 lines — a longer plan means \
-the steps are too fine, so merge them. END the plan with a short summary section (a '## ' \
-heading in the user's language): 2-4 plain sentences saying what will be done overall and \
-what the user gets when it is finished. Name the mode each out-of-scope item belongs to \
-instead of expanding on it."
+`find_symbol` inside ONE `batch_search`, never from `cat` or `rg`.{claim_note} \
+{PLAN_CONVERSATION_RULE} In this engineering persona each step ALSO names the file it \
+touches — 'path: what changes and why'; a bare jargon line like 'types.ts: add types' is \
+a failed step, and a step that breaks the coding rules above is caught HERE, in the plan, \
+not after the edit."
             );
             if can_read {
                 rule.push_str(READ_DOOR_NOTE);

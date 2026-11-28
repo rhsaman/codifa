@@ -47,7 +47,7 @@ fn now_secs() -> u64 {
 
 /// Eight-character code from an unambiguous alphabet (no O/0, I/1) so it can be
 /// read out loud or typed from a phone keyboard.
-fn mint_code() -> String {
+pub(crate) fn mint_code() -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut seed = now_secs()
         .wrapping_mul(1_000_003)

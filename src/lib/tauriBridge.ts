@@ -108,6 +108,11 @@ const bridge: CoderApi = {
   /** Delete a whole business: bot entry, customer threads, knowledge, customers. */
   socialBusinessDelete: (botId: string) =>
     invoke<number>('social_business_delete', { botId }),
+  /** Mint a one-time code that makes an account the owner of ONE bot. */
+  socialOwnerCode: (botId: string) =>
+    invoke<{ code: string; expiresAt: number }>('social_owner_code', { botId }),
+  /** Detach a bot's owner so a new code can reassign it. */
+  socialOwnerReset: (botId: string) => invoke<boolean>('social_owner_reset', { botId }),
   /** Rewrite one learned row in place (the owner's own correction). */
   socialKnowledgeEdit: (botId: string, id: string, content: string) =>
     invoke<void>('social_knowledge_edit', { botId, id, content }),

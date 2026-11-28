@@ -12367,7 +12367,7 @@ done
             ]),
         );
 
-        let got = plan_section(&root, &ws, "chat-1");
+        let got = plan_section(&root, &ws, "chat-1", "build");
         assert!(got.contains("=== SAVED PLAN"), "{got}");
         assert!(got.contains("step one"), "{got}");
         assert!(got.contains("=== CHECKLIST"), "{got}");
@@ -12376,10 +12376,32 @@ done
         assert!(got.contains("- [~] second"), "{got}");
 
         // No chat id → no section (nothing to key the files by).
-        assert_eq!(plan_section(&root, &ws, ""), "");
-        assert_eq!(plan_section(&root, &ws, "   "), "");
+        assert_eq!(plan_section(&root, &ws, "", "build"), "");
+        assert_eq!(plan_section(&root, &ws, "   ", "build"), "");
         // Unknown chat → empty, not a panic.
-        assert_eq!(plan_section(&root, &ws, "chat-none"), "");
+        assert_eq!(plan_section(&root, &ws, "chat-none", "build"), "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_section_frames_the_plan_for_the_mode() {
+        // Plan mode is a conversation around a DRAFT: "do NOT re-plan" there
+        // would talk the model out of the very rewrite the user just asked
+        // for, so the same saved plan is framed as a draft to revise and to
+        // persist through save_plan. Every other mode executes the plan.
+        let (dir, root) = plan_test_root("frame");
+        let ws = crate::plans::workspace_slug_for_root("/tmp/workspace-plan-frame");
+        crate::plans::save_plan(&root, &ws, "Plan", "## Plan\nstep one", "chat-1").unwrap();
+
+        let planning = plan_section(&root, &ws, "chat-1", "plan");
+        assert!(planning.contains("draft from earlier turns"), "{planning}");
+        assert!(planning.contains("save_plan"), "{planning}");
+        assert!(!planning.contains("do NOT re-plan"), "{planning}");
+
+        let build = plan_section(&root, &ws, "chat-1", "build");
+        assert!(build.contains("do NOT re-plan"), "{build}");
+        assert!(!build.contains("save_plan"), "{build}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12394,7 +12416,7 @@ done
         let big = format!("HEAD-MARKER\n{}\nTAIL-MARKER", "x".repeat(40_000));
         crate::plans::save_plan(&root, &ws, "Big", &big, "chat-1").unwrap();
 
-        let got = plan_section(&root, &ws, "chat-1");
+        let got = plan_section(&root, &ws, "chat-1", "build");
         assert!(got.contains("HEAD-MARKER"), "the head must survive");
         assert!(got.contains("TAIL-MARKER"), "the tail must survive");
         assert!(got.contains("chars omitted from the middle"), "{got}");
@@ -12416,7 +12438,7 @@ done
         let ws = crate::plans::workspace_slug_for_root("/tmp/workspace-plan-utf8");
         let body = format!("{}\nپایان", "فارسی‌ ".repeat(4_000));
         crate::plans::save_plan(&root, &ws, "Persian", &body, "chat-1").unwrap();
-        let got = plan_section(&root, &ws, "chat-1");
+        let got = plan_section(&root, &ws, "chat-1", "build");
         assert!(!got.is_empty());
         assert!(got.contains("chars omitted from the middle"), "not capped");
 
@@ -13243,6 +13265,56 @@ done
         // sanctioned path.
         assert!(super::withheld_lookup_note("batch_search").is_none());
         assert!(super::withheld_lookup_note("edit_file").is_none());
+    }
+
+    #[test]
+    fn an_action_completed_in_an_earlier_turn_is_reminded_not_blocked() {
+        // Earlier turns sit in the history the model already has, so re-issuing
+        // the same call buys a result it can read for free — at the price of a
+        // whole round re-sending the conversation.
+        assert!(super::is_cross_turn_repeat(1, 1));
+        assert!(super::is_cross_turn_repeat(3, 1));
+        assert!(
+            !super::is_cross_turn_repeat(0, 1),
+            "an action no earlier turn completed is not a repeat"
+        );
+        assert!(
+            !super::is_cross_turn_repeat(1, 2),
+            "an intra-turn repeat belongs to the 6/12 ladder"
+        );
+
+        let note = super::cross_turn_repeat_note("read", r#"{"path":"src/lib.rs"}"#, 2);
+        assert!(note.contains("PREVIOUSLY COMPLETED ACTION"), "{note}");
+        assert!(note.contains("2 time(s)"), "{note}");
+        assert!(note.contains("src/lib.rs"), "{note}");
+        assert!(note.contains("reminder, not a block"), "{note}");
+
+        let long_args = "x".repeat(400);
+        let capped = super::cross_turn_repeat_note("read", &long_args, 1);
+        assert!(
+            capped.len() < long_args.len() + 200,
+            "long arguments are bounded: {} chars",
+            capped.len()
+        );
+    }
+
+    #[test]
+    fn completed_action_counts_only_include_successful_prior_calls() {
+        let history = vec![json!({
+            "toolActivity": [
+                {"tool": "read", "args": {"path": "src/lib.rs"}, "status": "done"},
+                {"tool": "read", "args": {"path": "src/lib.rs"}, "status": "error"},
+                {"tool": "read", "args": {"path": "src/lib.rs"}, "status": "denied"},
+                {"tool": "read", "args": {"path": "other.rs"}, "status": "done"},
+                {"tool": "read", "args": {"path": "incomplete.rs"}, "status": "running"}
+            ]
+        })];
+        let counts = super::completed_action_counts(&history);
+        let repeated = super::repeat_action_key("read", r#"{"path":"src/lib.rs"}"#);
+        let other = super::repeat_action_key("read", r#"{"path":"other.rs"}"#);
+        assert_eq!(counts.get(&repeated), Some(&1));
+        assert_eq!(counts.get(&other), Some(&1));
+        assert_eq!(counts.len(), 2);
     }
 
     #[test]

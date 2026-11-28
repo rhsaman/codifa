@@ -273,7 +273,7 @@ import { useViewerTabs } from "../lib/viewerTabs";
 // through verbatim as planner revision feedback.
 import { LocalLiveSession, isHallucinatedTranscript, liveEditDelta, releaseWarmLiveMic, sanitizeLocalTranscript } from "../lib/localLive";
 import { analyzeClip16k, normalizeTranscript, resolveSttLanguage, sttChainError } from "../lib/stt";
-import { localSttRung, localTtsRung } from "../lib/localModels";
+import { localSttRung } from "../lib/localModels";
 import { NOT_HEARD_NOTICE, NOT_HEARD_NOTICE_WITH_MODEL_HINT } from "../lib/voiceNotices";
 import { isHtmlTranscriptJunk, LiveVoiceSession, sanitizeTranscriptText } from "../lib/realtimeLive";
 import { buildRealtimeTarget, finalizeLiveTranscript, mergeLiveTranscript, resolveLiveMode } from "../lib/liveSession";
@@ -7712,7 +7712,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           s.addMessage(ch.id, {
             role: "assistant",
             content:
-              "Plan mode selected — describe what to plan. I will scout the code and lay out the steps without changing anything.",
+              "Plan mode selected — tell me what you want. I will scout the code, ask and answer questions, and refine as we talk; say \"write the plan\" when you want the final plan saved.",
           });
           break;
         }
@@ -9941,14 +9941,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     }
 
     try {
-  // Provider chain + local voice config for live speech (shared by
-      // progressive streaming speech and the full-text fallback).
+      // Media provider chain shared by progressive streaming and full-text fallback.
       const buildLiveTtsChain = () => {
         const st = useStore.getState();
         const providers = st.settings.providers ?? [];
         const chain: Array<{ kind: string; baseUrl: string; apiKeys?: string[]; model?: string; voice?: string }> = [];
-        const localRung = localTtsRung(st.localModels);
-        if (localRung) chain.push(localRung);
         const primary = providers.find((p) => p.id === st.ttsProviderId);
         if (primary) {
           chain.push({ kind: primary.kind, baseUrl: primary.baseUrl ?? '', apiKeys: [...(primary.apiKeys ?? (primary.apiKey ? [primary.apiKey] : []))], model: st.ttsModel, voice: st.ttsVoice });

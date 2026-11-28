@@ -5,7 +5,7 @@ export const COMMANDS: Array<{ name: string; hint: string }> = [
   { name: "compact", hint: "Summarize & compact the chat context" },
   { name: "clear", hint: "Clear all messages in this chat (stops a running turn)" },
   { name: "new", hint: "Start a new chat" },
-  { name: "plan", hint: "Switch this chat to Plan mode (describe the work after the command to plan it)" },
+  { name: "plan", hint: "Switch this chat to Plan mode — discuss the work; say \"write the plan\" when you want the final plan saved" },
   { name: "undo", hint: "Undo the last exchange (stops a running turn first)" },
   { name: "redo", hint: "Redo the last undone exchange" },
   {

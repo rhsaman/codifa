@@ -27,6 +27,10 @@ const CUSTOMER_ID: i64 = 555_000_1;
 /// id was stored as a Telegram binding and every Telegram send came back
 /// "chat not found" while the same number answered fine on Bale.
 const BALE_OWNER_ID: i64 = 555_000_2;
+/// The TELEGRAM owner. Distinct from `CUSTOMER_ID` on purpose: a thread's own
+/// customer is never a valid owner target, so reusing the id would make the
+/// guard (correctly) skip every send and prove nothing.
+const TG_OWNER_ID: i64 = 555_000_3;
 const ANSWER_ONE: &str = "موز ۴ تومنه.";
 const MANUAL_TEXT: &str = "موز ۸ تومنه، همین‌جا نوشتم.";
 
@@ -336,7 +340,7 @@ async fn main() {
     let (llm_base, llm_calls, llm_bodies) = mock_llm(ANSWER_ONE);
     let (dead_base, dead_calls) = mock_dead_llm();
 
-    let (bot_base, sent, updates) = mock_bot_api(&[CUSTOMER_ID]);
+    let (bot_base, sent, updates) = mock_bot_api(&[CUSTOMER_ID, TG_OWNER_ID]);
     // The SECOND messenger. An owner with Bale AND Telegram must get the
     // question on both, so each gets its own recorder and its own counters —
     // a shared one could not prove the question reached either.
@@ -373,16 +377,33 @@ async fn main() {
         "activeProviderId": "dead-live",
         "social": {
             "enabled": true,
-            "bots": [{
-                "id": "sb-1",
-                "name": "Test Shop",
-                "platform": "telegram",
-                "token": "TEST-TOKEN",
-                "apiBase": bot_base,
-                "desk": desk,
-                "enabled": true,
-                "systemPrompt": "You are the shop's support assistant. Answer prices briefly.",
-            }]
+            // Ownership is PER BOT and per messenger: each bot dials the account
+            // that CLAIMED it, with its own token. The Bale owner and the
+            // Telegram owner are different people here, which is the whole point.
+            "bots": [
+                {
+                    "id": "sb-1",
+                    "name": "Test Shop",
+                    "platform": "telegram",
+                    "token": "TEST-TOKEN",
+                    "apiBase": bot_base,
+                    "desk": desk,
+                    "enabled": true,
+                    "systemPrompt": "You are the shop's support assistant. Answer prices briefly.",
+                    "ownerChat": { "id": TG_OWNER_ID, "platform": "telegram", "linkedAt": 1 },
+                },
+                {
+                    "id": "sb-2",
+                    "name": "Test Shop (Bale)",
+                    "platform": "bale",
+                    "token": "TEST-TOKEN-BALE",
+                    "apiBase": bale_base,
+                    "desk": desk,
+                    "enabled": true,
+                    "systemPrompt": "You are the shop's support assistant. Answer prices briefly.",
+                    "ownerChat": { "id": BALE_OWNER_ID, "platform": "bale", "linkedAt": 1 },
+                }
+            ]
         },
         "telegram": {
             "enabled": true,
@@ -650,21 +671,11 @@ async fn main() {
             handle.join().expect("notify_owner ran")
         };
 
-        // ---- 5a. An account on EACH messenger: both must be reached ----
-        codifa::telegram::links::update(
-            &root,
-            CUSTOMER_ID,
-            json!({ "chat_id": CUSTOMER_ID, "platform": "telegram", "user": desk }),
-        )
-        .unwrap();
-        codifa::telegram::links::update(
-            &root,
-            BALE_OWNER_ID,
-            json!({ "chat_id": BALE_OWNER_ID, "platform": "bale", "user": desk }),
-        )
-        .unwrap();
-        // No binding in the users row: this pass is purely about the links cache.
-        codifa::db::set_user_telegram(&root, &desk, None).unwrap();
+        // ---- 5a. Each messenger's CLAIMED owner is reached ----
+        // The bots above already carry their own `ownerChat`, so nothing is
+        // borrowed from the links cache or the users table.
+        std::fs::write(root.join("telegram/links.json"), b"{\"codes\":{},\"links\":{}}")
+            .unwrap();
 
         sent.lock().unwrap().clear();
         bale_sent.lock().unwrap().clear();
@@ -676,63 +687,93 @@ async fn main() {
             &format!("EVERY#1 BOTH messengers carried it (delivered={delivered})"),
         );
         check(
-            on_tg.iter().any(|s| s
-                .body
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .contains("قیمت چسب")),
+            on_tg.iter().any(|s| {
+                s.body.get("chat_id").and_then(Value::as_i64) == Some(TG_OWNER_ID)
+                    && s.body
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .contains("سوال جدید")
+            }),
             "EVERY#1 the question reached the TELEGRAM account",
         );
         check(
-            on_bale.iter().any(|s| s
-                .body
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .contains("قیمت چسب")),
+            on_bale.iter().any(|s| {
+                s.body.get("chat_id").and_then(Value::as_i64) == Some(BALE_OWNER_ID)
+                    && s.body
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .contains("سوال جدید")
+            }),
             "EVERY#1 the question ALSO reached the BALE account (not first-wins)",
         );
         check(
-            links_probe(&root, CUSTOMER_ID) && links_probe(&root, BALE_OWNER_ID),
+            links_probe(&root, TG_OWNER_ID) && links_probe(&root, BALE_OWNER_ID),
             "EVERY#2 each delivered message left a claimeable pending answer",
         );
 
-        // ---- 5b. ONE id, recorded on the messenger that really owns it ----
-        // The live shape: the id was stored as a Telegram binding, every send to
-        // api.telegram.org 400'd, and the customer was told the owner was
-        // unreachable. The fix must dial the RECORDED messenger and repair the
-        // record instead of trusting the guess forever.
+        // ---- 5b. An UNCLAIMED bot reaches nobody, and the customer is never a target ----
+        // Ownership is the code the owner typed into THAT bot. Without it there
+        // is no account to dial — the old link/users fallback is what handed a
+        // customer the owner's card.
         std::fs::write(root.join("telegram/links.json"), b"{\"codes\":{},\"links\":{}}")
             .unwrap();
-        codifa::db::set_user_telegram(&root, &desk, Some(BALE_OWNER_ID)).unwrap();
-        codifa::db::set_user_chat_platform(&root, &desk, "bale").unwrap();
+        let mut unclaimed = serde_json::from_str::<Value>(
+            &std::fs::read_to_string(root.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        unclaimed["social"]["bots"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("ownerChat");
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::to_vec_pretty(&unclaimed).unwrap(),
+        )
+        .unwrap();
         sent.lock().unwrap().clear();
         bale_sent.lock().unwrap().clear();
         let single = notify("قیمت نون چنده؟");
         check(
-            single >= 1,
-            &format!("EVERY#3 a Bale-bound id was actually delivered (delivered={single})"),
+            single == 1,
+            &format!("EVERY#3 only the CLAIMED messenger was dialled (delivered={single})"),
         );
         check(
-            bale_sent.lock().unwrap().iter().any(|s| s
+            bale_sent.lock().unwrap().is_empty(),
+            "EVERY#3 an unclaimed bot contributed no target",
+        );
+        check(
+            sent.lock().unwrap().iter().all(|s| s
                 .body
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .contains("قیمت نون")),
-            "EVERY#3 the question arrived on the messenger the id belongs to",
+                .get("chat_id")
+                .and_then(Value::as_i64)
+                != Some(CUSTOMER_ID)),
+            "EVERY#3 the owner card NEVER landed in the customer's own chat",
         );
         check(
-            sent.lock().unwrap().is_empty(),
-            "EVERY#3 it was NOT thrown at the wrong messenger (no 400 spent)",
-        );
-        check(
-            links_probe(&root, BALE_OWNER_ID),
-            "EVERY#3 the reply path got its link even though the cache was empty",
+            links_probe(&root, TG_OWNER_ID),
+            "EVERY#3 the reply path got a claimeable link",
         );
 
         // ---- 5c. The same platform is never hit twice ----
+        // Restore Bale's claim first: 5b deliberately stripped it to prove an
+        // unclaimed bot reaches nobody, and leaving it off would make the
+        // duplicate check below count zero for the wrong reason.
+        std::fs::write(
+            root.join("settings.json"),
+            serde_json::to_vec_pretty(&{
+                let mut restored = serde_json::from_str::<Value>(
+                    &std::fs::read_to_string(root.join("settings.json")).unwrap(),
+                )
+                .unwrap();
+                restored["social"]["bots"][1]["ownerChat"] =
+                    json!({ "id": BALE_OWNER_ID, "platform": "bale", "linkedAt": 1 });
+                restored
+            })
+            .unwrap(),
+        )
+        .unwrap();
         // Bounded on purpose: a scenario that blocks must read as a FAIL, not
         // hang the harness until it is killed without ever printing a verdict.
         sent.lock().unwrap().clear();
@@ -754,6 +795,322 @@ async fn main() {
         check(
             bale_count == 1,
             &format!("EVERY#4 Bale got exactly ONE message, not one per bot: {bale_count}"),
+        );
+
+        // ---- 6. KNOWLEDGE: every owner answer is learned, and it comes back ----
+        // The reported bug: only the FIRST answer after an escalation was saved
+        // (the card is cleared when answered), and the app turn never received
+        // the base at all — so the agent re-asked questions the owner had
+        // already answered, and old rows were all it could ever serve.
+        codifa::social::set_thread_mode(&root, chat_id, "auto");
+        // Two answers with NO escalation card in between: the old gate returned
+        // on the first one already.
+        codifa::social::finish_owner_answer(&root, chat_id, "ژل رویال ۲ میلیونه");
+        codifa::social::finish_owner_answer(&root, chat_id, "چسب ۱۵ تومنه");
+        let business = codifa::memory_store::business_id_for_bot(&root, "sb-1")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let learned = codifa::memory_store::list_knowledge(&root, &business).unwrap_or_default();
+        let learned_text: String = learned
+            .iter()
+            .filter_map(|r| r.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(
+            learned_text.contains("ژل رویال ۲ میلیونه"),
+            "KNOW#1 the FIRST owner answer was learned",
+        );
+        check(
+            learned_text.contains("چسب ۱۵ تومنه"),
+            "KNOW#2 a LATER owner answer was learned too (not first-only)",
+        );
+        // Retrieval: the customer's own words must find it.
+        let bot_row = codifa::social::support_bots(&root)
+            .into_iter()
+            .find(|b| b.get("id").and_then(Value::as_str) == Some("sb-1"))
+            .expect("bot row");
+        let kb = codifa::social::business_knowledge(&root, &bot_row, "ژل رویال چنده؟");
+        check(
+            kb.contains("ژل رویال ۲ میلیونه"),
+            &format!("KNOW#3 a repeated question RECALLS the learned answer: {kb:?}"),
+        );
+        check(
+            codifa::social::knowledge_section(&kb, "ژل رویال چنده؟").is_some(),
+            "KNOW#4 the base becomes an injectable system-prompt section",
+        );
+
+        // ---- 7. AUTO never relays the owner's own instruction ----
+        // A model that echoes the instruction back must NOT reach the customer.
+        check(
+            codifa::social::is_verbatim_echo("موز ۸ تومنه", "موز ۸ تومنه"),
+            "ECHO#1 a verbatim echo is detected as NOT an answer",
+        );
+        check(
+            !codifa::social::is_verbatim_echo("موز ۸ تومنه، موجوده", "موز ۸ تومنه"),
+            "ECHO#2 a genuine rewrite still reaches the customer",
+        );
+        // ---- 8. SHARED vs PRIVATE: general knowledge is shared, a customer's
+        // own details never leave their thread ----
+        // The rule the owner asked for: a general answer (a price, a policy,
+        // anything reusable) is ONE base shared by every chat, so the second
+        // customer's question is answered instead of escalated. But anything
+        // that identifies ONE customer — their order, phone, handle — must
+        // never be readable by another customer's agent.
+        let business_id = codifa::memory_store::business_id_for_bot(&root, "sb-1")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        // A customer thread whose words name THEM, to prove the gate sees the
+        // question too (not only the answer).
+        let (priv_chat, _) = codifa::social::find_or_create_customer_chat(
+            &root,
+            &bot_row,
+            CUSTOMER_ID,
+            "devnull_u",
+        )
+        .expect("private thread");
+        codifa::social::finish_owner_answer(
+            &root,
+            &priv_chat,
+            "سفارش ۱۲۳ شما فردا می‌رسد",
+        );
+        let shared_rows = codifa::memory_store::list_knowledge(&root, &business_id)
+            .unwrap_or_default();
+        let shared_text: String = shared_rows
+            .iter()
+            .filter_map(|r| r.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(
+            !shared_text.contains("۱۲۳"),
+            &format!("PRIVACY#1 a customer's order number never entered the SHARED base: {shared_text:?}"),
+        );
+        // And the general rows ARE shared: a DIFFERENT customer's thread recalls
+        // them, which is the whole point of one business-wide base.
+        let other = codifa::social::business_knowledge(&root, &bot_row, "چسب چنده؟");
+        check(
+            other.contains("چسب ۱۵ تومنه"),
+            &format!("SHARED#1 another customer's question finds the general answer: {other:?}"),
+        );
+        // A PRIVATE row is reachable from ITS OWN thread's scope only.
+        let soc_tag = codifa::db::chat_body(&root, &priv_chat, None, None)
+            .ok()
+            .flatten()
+            .and_then(|b| b.get("social").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
+        let own_key = codifa::memory_store::customer_key(&soc_tag);
+        let mine = codifa::memory_store::recall(
+            &root,
+            "سفارش ۱۲۳",
+            Some(&business_id),
+            own_key.as_deref(),
+            None,
+            10,
+        )
+        .unwrap_or_default();
+        check(
+            !mine.is_empty(),
+            "PRIVACY#2 the answer is still kept for the customer it was about",
+        );
+        // ...and a DIFFERENT customer's scope cannot see it.
+        let stranger = codifa::memory_store::recall(
+            &root,
+            "سفارش ۱۲۳",
+            Some(&business_id),
+            Some("someone-else"),
+            None,
+            10,
+        )
+        .unwrap_or_default();
+        check(
+            stranger.is_empty(),
+            "PRIVACY#3 another customer's scope cannot read it",
+        );
+        // ---- 9. THE REPORTED INCIDENT, end to end ----------------
+        // «یک بار قیمت را پرسید، مالک جواب داد، مشتری بعدی همان را پرسید و
+        // ایجنت باز از مالک پرسید.» The chain has three links; each one is
+        // checked here on the REAL code path, not on a shortcut.
+
+        // 9a. The owner's reply is recorded as role `user` — it must NEVER be
+        // read back as "the customer's question", or the learned row is keyed
+        // on the owner's own words and can never be found again.
+        let thread = "soc-live-know";
+        codifa::db::upsert_chat(
+            &root,
+            &json!({
+                "id": thread,
+                "title": "sara",
+                "updated": 2,
+                "social": {
+                    "botId": "sb-1",
+                    "customerId": 555_000_9,
+                    "customerName": "sara",
+                    "customerPhone": "09121111111",
+                    "mode": "auto",
+                }
+            }),
+            &desk,
+        )
+        .expect("second customer thread");
+        codifa::telegram::chat::append(&root, "", thread, "user", "دراژه چنده؟", None).unwrap();
+        codifa::telegram::chat::append(
+            &root,
+            "",
+            thread,
+            "user",
+            "بگو ۳ میلیون",
+            Some(json!({ "ownerAnswer": true })),
+        )
+        .unwrap();
+        codifa::social::finish_owner_answer(&root, thread, "دراژه ۳ میلیونه");
+        let rows = codifa::memory_store::list_knowledge(&root, &business_id).unwrap_or_default();
+        let all_text: String = rows
+            .iter()
+            .filter_map(|r| r.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(
+            all_text.contains("دراژه چنده؟"),
+            &format!("LEARN#1 the CUSTOMER's question keys the row: {all_text:?}"),
+        );
+        check(
+            !all_text.contains("بگو ۳ میلیون"),
+            &format!("LEARN#2 the owner's INSTRUCTION never becomes the question: {all_text:?}"),
+        );
+
+        // 9b. A DIFFERENT customer asking the same thing gets the learned answer
+        // in the prompt — the agent no longer has to escalate it.
+        let kb_again = codifa::social::business_knowledge(&root, &bot_row, "دراژه چنده؟");
+        check(
+            kb_again.contains("دراژه ۳ میلیونه"),
+            &format!("LEARN#3 a second customer's identical question recalls it: {kb_again:?}"),
+        );
+
+        // 9c. The learned row must survive the budget path. It is the FIRST
+        // block when the owner typed no base of their own, and it used to be
+        // dropped outright for being longer than a third of the budget.
+        let long = format!("دراژه چنده؟\n{}", "۳ میلیون تومان است. ".repeat(150));
+        let section = codifa::social::knowledge_section(&long, "دراژه چنده؟")
+            .unwrap_or_default();
+        check(
+            section.contains("دراژه چنده؟") && section.contains("۳ میلیون"),
+            "LEARN#4 a long learned answer is NOT dropped as the first block",
+        );
+
+        // 9d. An echo padded with an emoji is still an echo; a real sentence
+        // that merely starts the same way still reaches the customer.
+        check(
+            codifa::social::is_verbatim_echo("بگو ۳ تومنه 🙏", "بگو ۳ تومنه"),
+            "ECHO#3 an instruction padded with an emoji is still refused",
+        );
+        check(
+            !codifa::social::is_verbatim_echo("موز ۸ تومنه، همین حالا موجوده", "موز ۸ تومنه"),
+            "ECHO#4 a genuine answer that starts the same way is delivered",
+        );
+
+        // ---- 10. THE OTHER HALF OF THE REPORTED INCIDENT ----
+        // «اصلا از نالج بیس استفاده هم نکرد دوباره گفت بزار از مدیر بپرسیم.»
+        // A second customer almost never repeats the first one's words, so the
+        // question here is asked DIFFERENTLY on purpose. The learned answer must
+        // still reach the prompt, or the agent escalates what it already knows.
+        //
+        // 10a. A reworded question still finds the row.
+        let reworded = codifa::social::business_knowledge(&root, &bot_row, "قیمت دراژه چقدره؟");
+        check(
+            reworded.contains("دراژه ۳ میلیونه"),
+            &format!("RECALL#1 a REWORDED question still recalls the answer: {reworded:?}"),
+        );
+        // 10b. A question with no trace in the base gets an EMPTY base. It used to
+        // be padded with the newest rows, which shipped unrelated knowledge to the
+        // model — and a confident wrong answer is worse than the escalation the
+        // padding was trying to avoid.
+        let unrelated = codifa::social::business_knowledge(&root, &bot_row, "شماره حساب چیه؟");
+        check(
+            !unrelated.contains("دراژه ۳ میلیونه"),
+            &format!("RECALL#2 an unrelated question does NOT drag in the shop's rows: {unrelated:?}"),
+        );
+        // 10c. Persian letter variants and the zero-width non-joiner are the
+        // same word: «چنده» typed with a ZWNJ must still match.
+        let kb_zwnj = codifa::social::business_knowledge(&root, &bot_row, "دراژه\u{200c}چنده؟");
+        check(
+            kb_zwnj.contains("دراژه ۳ میلیونه"),
+            &format!("RECALL#3 a ZWNJ spelling still matches: {kb_zwnj:?}"),
+        );
+        // 10e. The shop's synonym table is what bridges the customer's word to
+        // the owner's word. «تعرفه» and «چنده» share no root, so without the table
+        // the row scores zero and the agent asks the owner what it already knows.
+        let bridged = codifa::social::business_knowledge(&root, &bot_row, "تعرفه‌اش چیه؟");
+        check(
+            bridged.contains("دراژه ۳ میلیونه"),
+            &format!("RECALL#4 «تعرفه» bridges to «چنده» through the shop's table: {bridged:?}"),
+        );
+
+        // 10f. The BLOCK ranking must fold too. `business_knowledge` returning the
+        // right row is not enough: once the base outgrows the char budget,
+        // `knowledge_section` ranks blocks and DROPS the zero-hit ones. Ranked on
+        // raw text, a ZWNJ spelling scored zero and the answer vanished.
+        let mut big = String::new();
+        for _ in 0..8 {
+            big.push_str(&"ی".repeat(900));
+            big.push_str("\n\n");
+        }
+        big.push_str("سفارش\u{200c}ها شنبه می\u{200c}رسه\n\n");
+        let section = codifa::social::knowledge_section(&big, "سفارش کِی میرسه؟")
+            .unwrap_or_default();
+        check(
+            section.contains("می\u{200c}رسه"),
+            &format!("RECALL#5 a ZWNJ block survives the budget cut: {section:?}"),
+        );
+
+        // 10d. PRIVATE stays private while GENERAL is shared: the exact rule the
+        // owner spelled out. A price is business knowledge; an order number is
+        // one customer's own detail and must never cross into another thread.
+        let private_thread = "soc-live-private";
+        codifa::db::upsert_chat(
+            &root,
+            &json!({
+                "id": private_thread,
+                "title": "hasan",
+                "updated": 3,
+                "social": {
+                    "botId": "sb-1",
+                    "customerId": 555_000_8,
+                    "customerName": "hasan",
+                    "customerPhone": "09129999999",
+                    "mode": "auto",
+                }
+            }),
+            &desk,
+        )
+        .expect("third customer thread");
+        codifa::telegram::chat::append(
+            &root,
+            "",
+            private_thread,
+            "user",
+            "سفارش من ۱۲۳ چنده؟",
+            None,
+        )
+        .unwrap();
+        codifa::social::finish_owner_answer(
+            &root,
+            private_thread,
+            "سفارش شما با کد ۱۲۳ فردا می‌رسد",
+        );
+        let shared_now: String = codifa::memory_store::list_knowledge(&root, &business_id)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(
+            !shared_now.contains("۱۲۳"),
+            &format!("PRIVATE#4 the order number never entered the SHARED base: {shared_now:?}"),
+        );
+        check(
+            shared_now.contains("دراژه ۳ میلیونه"),
+            "PRIVATE#4 the GENERAL price stayed shared while the personal row stayed out",
         );
     }
 

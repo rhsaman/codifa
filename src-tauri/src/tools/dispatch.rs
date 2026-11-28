@@ -148,7 +148,11 @@ fn customer_scope(data_root: &str, chat_id: &str) -> Option<(String, String)> {
 
 /// The memory scope one chat writes to: a support thread belongs to a CUSTOMER
 /// (one phone number, both channels), everything else to its workspace.
-fn chat_memory_scope(data_root: Option<&str>, chat_id: Option<&str>, memory_project: &str) -> crate::memory_store::Scope {
+///
+/// `pub(crate)` because the turn's auto-recall must rank over the SAME scope
+/// the memory tools read — a scope mismatch there would surface notes the
+/// model cannot find again with `search_memory`, or miss the ones it can.
+pub(crate) fn chat_memory_scope(data_root: Option<&str>, chat_id: Option<&str>, memory_project: &str) -> crate::memory_store::Scope {
     if let (Some(dr), Some(id)) = (data_root, chat_id) {
         if id.starts_with("soc-") {
             if let Some((business_id, customer_id)) = customer_scope(dr, id) {
@@ -1331,7 +1335,11 @@ using their own bot), not a customer. Do not escalate: answer them directly and 
             // remote send is what left the owner with no question anywhere —
             // the customer was told "forwarded to management" while a dead
             // transport silently swallowed the only copy.
-            social.insert("ownerQuestion".into(), json!({ "question": question, "at": at }));
+            // The banner reads the CUSTOMER's own words: the model's `question`
+            // is its paraphrase, in its own language, and quoting that back to
+            // the owner made the thread's real message unrecognisable.
+            let words = crate::social::customer_words(path, id, &question);
+            social.insert("ownerQuestion".into(), json!({ "question": words, "at": at }));
             crate::db::patch_chat(path, id, &json!({ "social": Value::Object(social) }))?;
             crate::social::emit_chat_changed(id);
             if delivered == 0 {

@@ -134,6 +134,9 @@ pub(crate) use dispatch::batch_ops;
 pub(crate) use dispatch::batch_tool_name;
 #[allow(unused_imports)] // the tools API surface, preserved verbatim
 pub(crate) use dispatch::is_real_question;
+/// The memory scope one chat writes to, re-exported for the turn's
+/// auto-recall: it must rank over the SAME scope the memory tools read.
+pub(crate) use dispatch::chat_memory_scope;
 pub use outline::{find_symbol, find_symbol_in};
 #[allow(unused_imports)] // original tools API surface, preserved verbatim
 pub use paths::{absolute_target, resolve_safe, is_inside_root, PathAccess, path_access, lookup_paths, writer_gate_paths};

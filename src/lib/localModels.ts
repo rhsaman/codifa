@@ -155,13 +155,7 @@ export function noteLocalServerRunning(running: boolean): void {
   serverRunning = running
 }
 
-/**
- * The local server as the FIRST rung of a TTS chain, or null when no TTS model
- * is selected or the sidecar is down.
- *
- * `kind: 'custom'` with a `baseUrl` is exactly the shape a hand-entered Media
- * provider has, so the speech path needs no special case for it.
- */
+/** The local server as an explicit TTS provider target, or null when unavailable. */
 export function localTtsRung(
   settings: LocalModelsSettings,
 ): { kind: string; baseUrl: string; model?: string; voice?: string } | null {

@@ -222,6 +222,49 @@ pub(super) fn repeat_action_key(name: &str, raw_args: &str) -> String {
     key
 }
 
+/// Whether this call re-runs work an EARLIER turn already completed.
+///
+/// Judged on the first call of the turn only: after that the intra-turn 6/12
+/// ladder owns the action, and warning twice about one call is noise. A repeat
+/// is not blocked — re-reading a file the model itself has since changed is
+/// intentional — but the model is told the earlier result is already in view.
+pub(super) fn is_cross_turn_repeat(prior_count: usize, turn_count: usize) -> bool {
+    prior_count > 0 && turn_count == 1
+}
+
+/// The reminder for the action above, bounded like the intra-turn one so a long
+/// argument dump cannot crowd out the rest of the round.
+pub(super) fn cross_turn_repeat_note(name: &str, args: &str, prior_count: usize) -> String {
+    let shown: String = args.chars().take(180).collect();
+    format!(
+        "=== PREVIOUSLY COMPLETED ACTION ===\n`{name}` with the same arguments appears \
+{prior_count} time(s) as completed in earlier turns ({shown}). Check the earlier result before \
+repeating it; this is a reminder, not a block, because repeating an action can be intentional."
+    )
+}
+
+pub(super) fn completed_action_counts(history: &[Value]) -> std::collections::HashMap<String, usize> {
+    let mut counts = std::collections::HashMap::new();
+    for activity in history
+        .iter()
+        .filter_map(|message| message.get("toolActivity").and_then(Value::as_array))
+        .flatten()
+    {
+        if activity.get("status").and_then(Value::as_str) != Some("done") {
+            continue;
+        }
+        let Some(tool) = activity.get("tool").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(args) = activity.get("args") else {
+            continue;
+        };
+        let key = repeat_action_key(tool, &args.to_string());
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    counts
+}
+
 pub(super) fn shot_summary(shots: &[crate::computer::Shot]) -> String {
     let mut out = String::from("Screenshot taken:");
     for (i, s) in shots.iter().enumerate() {
@@ -1110,7 +1153,9 @@ request approval — those tools are unavailable and return without an answer. D
 fork yourself with the most reasonable default and state the assumption in your final \
 output. Paths outside the workspace, the OS temp folder and ~/.codifa are REFUSED (never \
 asked about): keep all reads and writes inside those roots or inside a folder the user has \
-already approved with \"Always allow\".",
+already approved with \"Always allow\". If this run's job is to plan work, do not hold a \
+conversation — nobody can answer: research, then write the final plan (one '## Plan' \
+heading, one line per step, short summary) and save it with save_plan.",
         );
     }
     // The support contract, stated every turn: a customer-facing agent must
@@ -1275,6 +1320,7 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
             &skill_root,
             &crate::plans::workspace_slug_for_root(&root),
             &req.chat_id,
+            &req.mode,
         )
     };
     if !missing_skills.is_empty() {
@@ -1629,6 +1675,42 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
             messages.push(json!({"role": "user", "content": blocks}));
         }
     }
+    // Auto-recalled memory, pushed as trailing context like the plan and
+    // plugin blocks. The model used to save notes it never read back — reading
+    // depended on it CHOOSING `search_memory`, a round trip owner chats spent
+    // once in all traced turns — so the recall runs here, against the SAME
+    // scope the memory tools read, BEFORE the first model call: a request
+    // whose words match a saved note starts with that note in context, and a
+    // request that matches nothing recalls nothing. No sub-agent child: it has
+    // no memory tools and a report-shaped job.
+    if req.mode != "subagent" && !final_prompt.trim().is_empty() {
+        let memory_project = if req.chat_id.starts_with("soc-") {
+            format!("soc::{}", req.chat_id)
+        } else {
+            root.clone()
+        };
+        let store = req.store_root();
+        let store_str = store.to_string_lossy().to_string();
+        let scope = tools::chat_memory_scope(Some(&store_str), Some(&req.chat_id), &memory_project);
+        let recalled = crate::memory_store::auto_recall(
+            &store,
+            &final_prompt,
+            &scope,
+            super::subagent::MEMORY_RECALL_LIMIT,
+        )
+        .unwrap_or_default();
+        if let Some(m) = super::subagent::memory_recall_context_message(&recalled) {
+            messages.push(m);
+            trace.record(crate::trace::TraceEntry {
+                kind: "memory".into(),
+                summary: format!(
+                    "auto-recalled {} saved note(s) into the turn context",
+                    recalled.len()
+                ),
+                ..Default::default()
+            });
+        }
+    }
     // The main agent's plan/checklist rides at the TAIL of the request (see the
     // comment at the assembly head). Pushed AFTER the user prompt so it never
     // sits between two byte-stable messages: the volatile part stays as far
@@ -1903,6 +1985,14 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // Gate the native set BEFORE the MCP merge below: a connector must not be
     // able to re-introduce a tool the mode forbids (`write_file` through MCP).
     retain_allowed_tools(&mut schemas, &caps, &req.mode);
+    // The explicit plan save is a Plan-mode tool: its prompt is the only place
+    // that explains when calling it is allowed, and a stray save from an
+    // ask/build turn would overwrite plan.md outside any planning
+    // conversation. Sub-agents (mode "subagent") are excluded by the same
+    // filter — the plan belongs to the main agent.
+    if req.mode != "plan" {
+        schemas.retain(|s| s["function"]["name"].as_str() != Some("save_plan"));
+    }
     // The schedule contract at the SCHEMA level: a headless run has nobody to
     // answer a question or approve an action, so the ask/confirm tools are not
     // even advertised. The in-loop backstop below still auto-answers a stale
@@ -2265,6 +2355,13 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // this the end-of-turn save kept only the closing summary as plan.md.
     // Only a plan-named artifact qualifies (see plan_document_from_artifact).
     let mut plan_artifact: Option<(String, String)> = None;
+    // An interactive plan turn saves plan.md ONLY through the explicit
+    // `save_plan` tool (the conversational contract: a question or a plain
+    // answer must never overwrite the saved plan). The handler writes the
+    // file at once — durable even if the turn is aborted later — and records
+    // the document here; the PlanCard event is emitted at turn end, so the
+    // card still lands when the bubble closes.
+    let mut plan_saved: Option<(String, String)> = None;
     // The main-agent wrap-up nudge is delivered once per turn (see
     // `main_wrapup_message`); the flag keeps a later step from re-sending it.
     let mut wrapup_delivered = false;
@@ -2308,7 +2405,8 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // The round digest only catches a loop whose RESULT also repeats; a desktop
     // loop like `command+tab` changes the screen every round, so it looked like
     // progress. A per-action ceiling catches it regardless of the result.
-    let mut action_counts: std::collections::HashMap<String, usize> =
+    let mut action_counts = completed_action_counts(&req.history);
+    let mut turn_action_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     let mut repeated_action_nudged: std::collections::HashSet<String> =
         std::collections::HashSet::new();
@@ -3555,72 +3653,81 @@ the Vision model's description instead.\n"
             });
 
         if tool_calls.is_empty() {
-            // Plan mode: persist the plan document to disk (native plans.rs,
-            // same layout the Python sidecar used) and emit plan_card so the
-            // frontend collapses the streamed plan into its Plan card.
+            // Plan mode: the Plan card lands HERE, when the bubble closes —
+            // the same turn-end moment the old prose save used. The document
+            // itself was already written to disk by the `save_plan` tool (or
+            // captured as a plan-named artifact); a plain conversational
+            // answer — a question the user asked, a clarification, feedback —
+            // saves nothing and emits no card. A HEADLESS run keeps the old
+            // deterministic end-of-turn save: a scheduled Plan run has nobody
+            // to say "write the plan", so its prose must still deliver the
+            // document.
             if req.mode == "plan" {
-                // `text` is only THIS round's reply, and the plan is written in
-                // an early round (read → plan text → update_plan) while the last
-                // round usually carries only a closing note. Save the whole
-                // turn's prose in order, or plan.md becomes just that note:
-                // `plan_text` joins the plan-carrying rounds and drops the
-                // narration the model wrote next to the reads.
-                let mut parts: Vec<&str> = prior_text.iter().map(String::as_str).collect();
-                if !text.trim().is_empty() {
-                    parts.push(text.as_str());
-                }
-                let full = crate::plans::plan_text(&parts);
-                let data_root = native_data_root();
-                let ws = crate::plans::workspace_slug_for_root(&root);
-                // The artifact IS the plan when the turn saved one: the prose
-                // rounds then only carry the closing summary, which must not
-                // win over the document the planner actually wrote.
-                let from_artifact = plan_artifact.is_some();
-                let doc = plan_artifact.clone().or_else(|| extract_plan_body(&full));
-                let has_plan = crate::plans::get_plan(&data_root, &ws, &req.chat_id).is_some();
-                let wrote_document = from_artifact
-                    || doc
-                        .as_ref()
-                        .map(|(_, body)| crate::plans::has_heading(body))
-                        .unwrap_or(false);
-                // A plan-mode turn is not always a plan: the user asks a
-                // question, answers the planner's clarification, or says "keep
-                // the saved plan", and the turn then ends with a conversational
-                // reply. Saving that reply as the plan overwrote the real
-                // plan.md, which is why the Plan panel showed the answer instead
-                // of the plan (and the answer left its own bubble for a card).
-                // So only a document — a turn whose prose carries a heading —
-                // replaces a saved plan; a chat with no plan yet still saves (a
-                // first plan written as a bare list has no heading).
-                if let Some((title, body)) = doc {
-                    if wrote_document || !has_plan {
-                        // Never swallow this: a failed write used to be silent,
-                        // so the plan looked saved in the chat but was missing
-                        // from disk after a restart. Surface it as a warn the
-                        // renderer shows, and name the target path in the log.
-                        if let Err(e) =
-                            crate::plans::save_plan(&data_root, &ws, &title, &body, &req.chat_id)
-                        {
-                            eprintln!(
-                                "[plan] save failed (root={data_root} ws={ws} chat={}): {e}",
-                                req.chat_id
-                            );
-                            emit(&AgentEvent::Warn {
-                                content: format!(
-                                    "The plan was not saved to disk ({e}). It is still in this \
-                                     chat, but a restart will not restore it."
-                                ),
-                            });
-                        }
-                        emit(&AgentEvent::PlanCard { title, body });
+                if let Some((title, body)) = plan_saved.take().or_else(|| plan_artifact.clone()) {
+                    emit(&AgentEvent::PlanCard { title, body });
+                } else if req.headless {
+                    // `text` is only THIS round's reply, and the plan is written in
+                    // an early round (read → plan text → update_plan) while the last
+                    // round usually carries only a closing note. Save the whole
+                    // turn's prose in order, or plan.md becomes just that note:
+                    // `plan_text` joins the plan-carrying rounds and drops the
+                    // narration the model wrote next to the reads.
+                    let mut parts: Vec<&str> = prior_text.iter().map(String::as_str).collect();
+                    if !text.trim().is_empty() {
+                        parts.push(text.as_str());
                     }
-                } else if !has_plan {
-                    // Plan mode with an empty reply and nothing on disk: say so
-                    // instead of ending the turn with no card and no plan file.
-                    emit(&AgentEvent::Warn {
-                        content: "Plan mode produced no plan text — nothing was saved to disk."
-                            .into(),
-                    });
+                    let full = crate::plans::plan_text(&parts);
+                    let data_root = native_data_root();
+                    let ws = crate::plans::workspace_slug_for_root(&root);
+                    // The artifact IS the plan when the turn saved one: the prose
+                    // rounds then only carry the closing summary, which must not
+                    // win over the document the planner actually wrote.
+                    let from_artifact = plan_artifact.is_some();
+                    let doc = plan_artifact.clone().or_else(|| extract_plan_body(&full));
+                    let has_plan = crate::plans::get_plan(&data_root, &ws, &req.chat_id).is_some();
+                    let wrote_document = from_artifact
+                        || doc
+                            .as_ref()
+                            .map(|(_, body)| crate::plans::has_heading(body))
+                            .unwrap_or(false);
+                    // Only a document — prose carrying a heading — replaces a
+                    // saved plan; a chat with no plan yet still saves (a first
+                    // plan written as a bare list has no heading).
+                    if let Some((title, body)) = doc {
+                        if wrote_document || !has_plan {
+                            // Never swallow this: a failed write used to be silent,
+                            // so the plan looked saved in the chat but was missing
+                            // from disk after a restart. Surface it as a warn the
+                            // renderer shows, and name the target path in the log.
+                            if let Err(e) = crate::plans::save_plan(
+                                &data_root,
+                                &ws,
+                                &title,
+                                &body,
+                                &req.chat_id,
+                            ) {
+                                eprintln!(
+                                    "[plan] save failed (root={data_root} ws={ws} chat={}): {e}",
+                                    req.chat_id
+                                );
+                                emit(&AgentEvent::Warn {
+                                    content: format!(
+                                        "The plan was not saved to disk ({e}). It is still in \
+                                         this chat, but a restart will not restore it."
+                                    ),
+                                });
+                            }
+                            emit(&AgentEvent::PlanCard { title, body });
+                        }
+                    } else if !has_plan {
+                        // Plan mode with an empty reply and nothing on disk: say so
+                        // instead of ending the turn with no card and no plan file.
+                        emit(&AgentEvent::Warn {
+                            content: "Plan mode produced no plan text — nothing was saved to \
+                                      disk."
+                                .into(),
+                        });
+                    }
                 }
             }
             // The model answered without tool calls, but the user steered while
@@ -5400,6 +5507,39 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                 // and the file survives a restart (read back into the prompt by
                 // the SAVED PLAN / CHECKLIST blocks above).
                 save_checklist_and_emit(req, emit, &root, &args["items"])
+            } else if name == "save_plan" {
+                // The ONLY save path an interactive plan turn has (the schema
+                // is advertised in plan mode alone). Plan mode is a
+                // conversation: a question or a plain answer must never
+                // overwrite plan.md, so the old end-of-turn prose save is gone
+                // here — the plan lands on disk when, and only when, the user
+                // explicitly asked for it and the model called this tool.
+                let title = args["title"].as_str().unwrap_or("Plan").trim();
+                let body = args["body"].as_str().unwrap_or("").trim();
+                if body.is_empty() {
+                    (
+                        "save_plan refused: `body` is empty — pass the FULL plan markdown \
+                         (the '## Plan' document), not a confirmation."
+                            .to_string(),
+                        false,
+                    )
+                } else {
+                    let data_root = native_data_root();
+                    let ws = crate::plans::workspace_slug_for_root(&root);
+                    match crate::plans::save_plan(&data_root, &ws, title, body, &req.chat_id) {
+                        Ok(()) => {
+                            plan_saved = Some((title.to_string(), body.to_string()));
+                            (
+                                "Plan saved to disk (plan.md). The Plan card lands when the \
+                                 turn ends. Do not write or save the plan again unless the \
+                                 user asks for a change."
+                                    .to_string(),
+                                true,
+                            )
+                        }
+                        Err(e) => (format!("save_plan failed: {e}"), false),
+                    }
+                }
             } else if name == "ask_user" {
                 // A scheduled run has NO renderer and NO user: the Ask event is
                 // dropped and `await_answer` (deliberately deadline-free) parks
@@ -6722,8 +6862,12 @@ what you already have.",
         let mut too_many_repeats = false;
         for (_, n, a) in &tool_calls {
             let key = repeat_action_key(n, a);
+            let prior_count = action_counts.get(&key).copied().unwrap_or_default();
             let count = action_counts.entry(key.clone()).or_insert(0);
             *count += 1;
+            let turn_count = turn_action_counts.entry(key.clone()).or_insert(0);
+            *turn_count += 1;
+            let cross_turn_repeat = is_cross_turn_repeat(prior_count, *turn_count);
             // The CEILING is checked apart from the nudge: a sub-agent that keeps
             // repeating a call the ordinary way must stop at 12 exactly, and the
             // nudge fires AT 12 too — an `else if` put the break one round later.
@@ -6732,25 +6876,27 @@ what you already have.",
             }
             // The nudge key carries the COUNT, so one action can be nudged at 6
             // AND at 12 while the action key itself stays stable.
-            if (*count == 6 || *count == 12)
+            if (cross_turn_repeat || *count == 6 || *count == 12)
                 && repeated_action_nudged.insert(format!("{key}\x1f{count}"))
             {
-                let shown: String = a.chars().take(180).collect();
-                let tail = if req.mode == "subagent" {
-                    "Stop repeating it: use a different action or a different target, or write \
-the final report with what you already have."
+                let message = if cross_turn_repeat {
+                    cross_turn_repeat_note(n, a, prior_count)
                 } else {
-                    "Do not send these arguments again: fix them, or pick a different tool; if \
+                    let shown: String = a.chars().take(180).collect();
+                    let tail = if req.mode == "subagent" {
+                        "Stop repeating it: use a different action or a different target, or write \
+the final report with what you already have."
+                    } else {
+                        "Do not send these arguments again: fix them, or pick a different tool; if \
 the act genuinely cannot be done, say so in your reply instead of retrying."
-                };
-                messages.push(json!({
-                    "role": "user",
-                    "content": format!(
+                    };
+                    format!(
                         "=== REPEATED ACTION ===\n`{n}` has now been called {count} times \
 with the exact same arguments ({shown}). Even if its result keeps changing, the task is not \
 progressing. {tail}"
-                    ),
-                }));
+                    )
+                };
+                messages.push(json!({"role":"user","content":message}));
             }
         }
         if too_many_repeats {

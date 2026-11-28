@@ -195,6 +195,14 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             }),
         ),
         (
+            "save_plan",
+            "Save the FINAL plan document to disk (the Plan panel reads it; Build executes it). Call it ONLY when the user EXPLICITLY asks you to write/save/finalize the plan (\"write the plan\", «پلن رو بنویس», \"save the plan\") — NEVER on an ordinary conversation turn, and never while still discussing. Write the plan in your visible reply AND pass the same document here, IN THE SAME STEP as the matching update_plan call.",
+            json!({
+                "title": {"type": "string", "description": "Short plan title in the user's language"},
+                "body": {"type": "string", "description": "The FULL plan markdown: one '## Plan' heading (or its localized equivalent), one line per step, then a short summary section"}
+            }),
+        ),
+        (
             "ask_user",
             "Ask the user and WAIT for the answer. Use on ambiguity or a genuine fork with no clearly-correct default. ONE decision: `question` + `options` (2-5 short choices; free text allowed too). Related sub-questions feeding the SAME decision: `sections` — one card, submitted together. Fill either form, never both. Issue it IN THE SAME STEP as your other tool calls (the lookups run first, then the question waits).",
             json!({
@@ -388,7 +396,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "search_memory",
-            "Search previously saved project notes. Every hit carries an `id` — pass it to delete_memory to remove a note that is stale or wrong.",
+            "Search previously saved project notes when the auto-recalled block does not cover you. Every hit carries an `id` — pass it to delete_memory to remove a note that is stale or wrong.",
             json!({"query": {"type": "string"}}),
         ),
         (
@@ -1523,7 +1531,7 @@ pub(super) fn research_schemas() -> Vec<Value> {
         ),
         (
             "search_memory",
-            "Search previously saved project notes. Every hit carries an `id` — pass it to delete_memory to remove a note that is stale or wrong.",
+            "Search previously saved project notes when the auto-recalled block does not cover you. Every hit carries an `id` — pass it to delete_memory to remove a note that is stale or wrong.",
             json!({"query": {"type": "string"}}),
         ),
         (

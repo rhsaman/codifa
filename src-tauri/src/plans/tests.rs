@@ -178,6 +178,47 @@
     }
 
     #[test]
+    fn a_completed_row_stays_ticked_when_the_model_repeats_it_as_pending() {
+        let root = tmp_root("completed-repeated-pending");
+        let initial = json!([
+            {"content": "inspect the retry path", "status": "pending"},
+            {"content": "fix the checkpoint", "status": "in_progress"}
+        ]);
+        merge_checklist(&root, "ws-x", "chat-tick-override", &initial);
+        merge_checklist(&root, "ws-x", "chat-tick-override", &initial);
+
+        let repeated = json!([
+            {"content": "inspect the retry path", "status": "pending"},
+            {"content": "fix the checkpoint", "status": "in_progress"}
+        ]);
+        merge_checklist(&root, "ws-x", "chat-tick-override", &repeated);
+        let saved = get_checklist(&root, "ws-x", "chat-tick-override");
+        assert_eq!(saved[0]["status"], "completed", "{saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn completed_rows_survive_when_fresh_rows_exceed_the_normal_cap() {
+        let root = tmp_root("completed-over-cap");
+        save_checklist(
+            &root,
+            "ws-x",
+            "chat-completed-over-cap",
+            &json!([{"content":"finished setup","status":"completed"}]),
+        );
+        let fresh: Vec<Value> = (0..CHECKLIST_MAX_ITEMS + 5)
+            .map(|n| json!({"content": format!("new step {n}"), "status":"pending"}))
+            .collect();
+        merge_checklist(&root, "ws-x", "chat-completed-over-cap", &json!(fresh));
+        let saved = get_checklist(&root, "ws-x", "chat-completed-over-cap");
+        assert_eq!(saved.as_array().unwrap().len(), CHECKLIST_MAX_ITEMS + 6);
+        assert!(saved.as_array().unwrap().iter().any(|row| {
+            row["content"] == "finished setup" && row["status"] == "completed"
+        }), "{saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_cap_never_drops_a_row_the_model_just_wrote() {
         // The carried history is truncated to CHECKLIST_MAX_ITEMS, but the rows
         // the MODEL sent must survive: it can always name more steps than the cap

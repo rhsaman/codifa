@@ -318,6 +318,19 @@ fn append_replace_delete_round_trip() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn customer_delivery_claims_are_once_per_turn_not_per_answer() {
+    let root = scratch("customer-delivery");
+    let uid = default_user_id(&root).unwrap();
+    upsert_chat(&root, &body("soc-customer", 1.0, msgs(&[])), &uid).unwrap();
+
+    assert!(claim_customer_delivery(&root, "soc-customer", "turn-1").unwrap());
+    assert!(!claim_customer_delivery(&root, "soc-customer", "turn-1").unwrap());
+    assert!(claim_customer_delivery(&root, "soc-customer", "turn-2").unwrap());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Meta keys beyond id/role/content/createdAt survive in the message row.
 #[test]
 fn message_meta_round_trips() {

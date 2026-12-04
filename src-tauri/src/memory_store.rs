@@ -226,7 +226,10 @@ pub fn trim_for_test(r:&Path,s:&Scope,cap:usize)->Result<(),String>{
 pub fn save_knowledge(r:&Path,b:&str,k:&str,text:&str,source:&str)->Result<String,String>{
     let t=trim_content(text);if t.is_empty(){return Err("knowledge text is empty".into())}
     let k=if ["policy","qa","fact"].contains(&k){k}else{"fact"};let mid=id();let ts=now();
-    crate::db::with_conn(r,|c|{c.execute("INSERT INTO business_knowledge(id,business_id,kind,content,source,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",params![mid,b,k,t,source,ts])?;Ok(())})?;Ok(mid)
+    // Same answer, one row. The caller's duplicate check was a SELECT before an
+    // INSERT, so two turns finishing the same answer at once both passed it and
+    // the base grew a second identical row — the reported «چیزای تکراری».
+    crate::db::with_conn(r,|c|{c.execute("INSERT INTO business_knowledge(id,business_id,kind,content,source,created_at,updated_at) SELECT ?1,?2,?3,?4,?5,?6,?6 WHERE NOT EXISTS (SELECT 1 FROM business_knowledge WHERE business_id=?2 AND content=?4)",params![mid,b,k,t,source,ts])?;Ok(())})?;Ok(mid)
 }
 /// Reject shared knowledge that may contain customer-specific details.
 ///
@@ -500,14 +503,29 @@ pub fn recall_knowledge_with_synonyms(
         let mut out=Vec::new();for row in rows{out.push(row?)}Ok(out)
     })?;
     let groups=query_groups(q,synonyms);
+    // A POLLUTED base is not repaired by fixing the writer alone: rows our own
+    // deferral notices and owner instructions already wrote still ship to the
+    // next customer's model unless they are dropped here too.
+    let kept:Vec<usize>=(0..rows.len())
+        .filter(|i|{
+            let text=rows[*i].get("content").and_then(Value::as_str).unwrap_or_default();
+            !is_our_notice(r,text)&&!is_owner_instruction(r,text)
+        })
+        .collect();
     // Folded ONCE: the token score, the document frequencies and the trigrams
     // all read this same string, so a 200-row base folds 200 times, not 600.
-    let folded:Vec<String>=rows.iter().map(|row|fold_letters(row.get("content").and_then(Value::as_str).unwrap_or_default())).collect();
+    let folded_all:Vec<String>=rows.iter().map(|row|fold_letters(row.get("content").and_then(Value::as_str).unwrap_or_default())).collect();
+    let folded:Vec<String>=kept.iter().map(|i|folded_all[*i].clone()).collect();
+    let rows:Vec<Value>=kept.iter().map(|i|rows[*i].clone()).collect();
     let total=rows.len();
     let df=term_df(&groups,&folded);
     let query_folded=fold_letters(q);
+    let mut seen=std::collections::HashSet::new();
     let mut scored=Vec::new();
     for (i,mut row) in rows.into_iter().enumerate(){
+        // Two rows with the same folded text are one fact: the base grew
+        // duplicates because the duplicate check ran before the insert.
+        if !seen.insert(folded[i].clone()){continue}
         let model=row.get("embed_model").and_then(Value::as_str).unwrap_or_default().to_string();
         let raw=row.get("vector").and_then(Value::as_str).unwrap_or_default();
         let n=match(query_vector,raw.is_empty()){
@@ -614,6 +632,74 @@ pub fn synonym_groups(data_root:&Path)->Vec<Vec<String>>{
         let _=std::fs::write(&path,SYNONYMS_TEMPLATE);
     }
     std::fs::read_to_string(&path).map(|raw|groups_from_json(&raw)).unwrap_or_default()
+}
+
+/// Phrases that mark a message as ONE OF OUR OWN deferral notices instead of an
+/// answer the shop taught. Seeded once into the data root, then owned by the
+/// shop — same rule as the synonym table.
+const NOTICES_FILE: &str = "knowledge-notices.json";
+const NOTICES_TEMPLATE: &str = include_str!("../data/knowledge-notices.json");
+
+fn notice_markers(data_root: &Path, key: &str) -> Vec<String> {
+    let path = data_root.join(NOTICES_FILE);
+    if !path.exists() {
+        let _ = std::fs::create_dir_all(data_root);
+        let _ = std::fs::write(&path, NOTICES_TEMPLATE);
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    doc.get(key)
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(Value::as_str)
+                .map(squeeze)
+                .filter(|m| !m.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Folded and whitespace-free: our notices are re-wrapped and re-spelled by the
+/// model, so `contains` on raw text missed every paraphrase.
+fn squeeze(s: &str) -> String {
+    fold_letters(s).split_whitespace().collect()
+}
+
+/// Is `text` one of our own deferral notices, in ANY wording?
+///
+/// The constants are compared exactly elsewhere; this catches the model
+/// PARAPHRASING them, which is what actually reached the base:
+/// «قیمت مداد را یادداشت کردم و به صاحب کسب‌وکار فرستادم…» was stored as the
+/// shop's answer to a price question and recited to the next customer.
+pub fn is_our_notice(data_root: &Path, text: &str) -> bool {
+    let folded = squeeze(text);
+    if folded.is_empty() {
+        return false;
+    }
+    notice_markers(data_root, "deferral_markers")
+        .iter()
+        .any(|marker| folded.contains(marker.as_str()))
+}
+
+/// Is `text` the OWNER talking TO the agent — «بهش بگو قیمتو» — rather than the
+/// customer asking something?
+///
+/// The app records the owner's reply with role `user`, so `last_customer_question`
+/// read «بهش بگو» as the customer's question and taught it to the base as the
+/// KEY of a learned pair. Every later recall then matched that instruction.
+pub fn is_owner_instruction(data_root: &Path, text: &str) -> bool {
+    let folded = squeeze(text);
+    if folded.is_empty() {
+        return false;
+    }
+    notice_markers(data_root, "owner_instruction_markers")
+        .iter()
+        .any(|marker| folded.contains(marker.as_str()))
 }
 
 /// One entry per query word, carrying every interchangeable form of it.

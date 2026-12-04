@@ -1502,6 +1502,22 @@ pub(crate) const WAITING_FOR_OWNER: &str =
 pub(crate) const SUPPORT_BUSY_NOTE: &str =
     "الان نمی‌توانم پاسخ بدهم — یک مشکل موقت در سرویس پاسخ‌گویی پیش آمده 🙏 کمی بعد دوباره بنویسید.";
 
+/// How the owner's words are handed to the agent in AUTO: an INSTRUCTION to
+/// rewrite, never the answer itself.
+///
+/// One constant because THREE places depend on the exact text: the app path
+/// prefixes it, the echo guard strips it back off, and the messenger path builds
+/// it. A divergence here silently disabled the echo guard.
+pub(crate) const OWNER_GUIDANCE_PREFIX: &str = "[OWNER GUIDANCE — this is an INSTRUCTION for \
+you, NOT the customer's answer. Write the customer-facing reply in the customer's language and \
+answer only what they asked. Rewrite the TONE, never the SUBSTANCE: every price, number, date, \
+product name and condition I wrote must appear EXACTLY as I wrote it — do not recalculate, round, \
+translate or «improve» it. Do NOT copy my wording verbatim.]: ";
+
+pub(crate) fn owner_guidance_prompt(text: &str) -> String {
+    format!("{OWNER_GUIDANCE_PREFIX}{text}")
+}
+
 /// Is an escalated question still waiting on the OWNER for this thread?
 ///
 /// `ask_owner` writes `social.ownerQuestion` and `finish_owner_answer` clears it
@@ -1540,7 +1556,6 @@ pub(crate) fn has_pending_owner_question(data_root: &Path, chat_id: &str) -> boo
 }
 
 /// The escalated question itself — what an owner ping carries.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn pending_question_text(data_root: &Path, chat_id: &str) -> Option<String> {
     crate::db::chat_body(data_root, chat_id, None, None)
         .ok()
@@ -1578,7 +1593,7 @@ pub(crate) fn is_owner_note(m: &Value) -> bool {
 /// customer's question. The next customer's agent then answered from that
 /// garbage. A saved row must be an ANSWER: real content, not one of our own
 /// notices, and not an echo of what was asked.
-pub(crate) fn teachable_owner_answer(answer: &str, asked: Option<&str>) -> bool {
+pub(crate) fn teachable_owner_answer(data_root: &Path, answer: &str, asked: Option<&str>) -> bool {
     let answer = answer.trim();
     if answer.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
         return false;
@@ -1593,9 +1608,29 @@ pub(crate) fn teachable_owner_answer(answer: &str, asked: Option<&str>) -> bool 
             return false;
         }
     }
-    // Repeating the question back is not an answer.
-    match asked.map(|q| crate::memory_store::fold_for_match(q)) {
-        Some(question) if question.trim() == folded => false,
+    // The exact-constant check above only catches a VERBATIM notice. The model
+    // paraphrases it when it escalates, and the paraphrase was stored as the
+    // shop's answer: «قیمت مداد را یادداشت کردم و به صاحب کسب‌وکار فرستادم؛ به
+    // زودی پاسخ…» became the learned answer to a price question and was recited
+    // to the next customer.
+    if crate::memory_store::is_our_notice(data_root, answer) {
+        return false;
+    }
+    // Neither is the OWNER's instruction to the agent («بهش بگو قیمتو»): the app
+    // records it with role `user`, so it also became the stored QUESTION.
+    if crate::memory_store::is_owner_instruction(data_root, answer) {
+        return false;
+    }
+    match asked {
+        Some(q) if crate::memory_store::is_owner_instruction(data_root, q) => false,
+        // A GREETING or a thank-you is not a question and its answer is not
+        // knowledge. The traced base held «سلام → سلام فرهاد عزیز» and
+        // «مرسی → قیمت موز ۶ تومنه»: the first taught the next customer's agent to
+        // greet, the second filed a price under a word that has nothing to do
+        // with prices.
+        Some(q) if !crate::tools::is_real_question(q) => false,
+        // Repeating the question back is not an answer.
+        Some(q) if crate::memory_store::fold_for_match(q).trim() == folded => false,
         _ => true,
     }
 }
@@ -1621,6 +1656,14 @@ fn last_customer_question(data_root: &Path, chat_id: &str) -> Option<String> {
             .trim()
             .to_string();
         if c.is_empty() || c.starts_with('[') {
+            continue;
+        }
+        // The app records the OWNER's reply with role `user` too, so an
+        // instruction and one of our own notices both looked like the customer's
+        // question — and «بهش بگو» was taught as the KEY of a learned pair.
+        if crate::memory_store::is_owner_instruction(data_root, &c)
+            || crate::memory_store::is_our_notice(data_root, &c)
+        {
             continue;
         }
         return Some(c);
@@ -1723,7 +1766,8 @@ async fn support_turn_and_reply(
     // The customer gets what the answer PRODUCED, not only its prose: a file the
     // agent built stayed on the owner's disk while the customer read a path they
     // cannot open. Both helpers are shared with the app's Auto path.
-    relay_answer_to_customer(data_root, chat_id, &answer).await;
+    let delivery_turn_id = format!("social-answer:{}", uuid::Uuid::new_v4());
+    relay_answer_to_customer(data_root, chat_id, &delivery_turn_id, &answer).await;
     // Answer in kind: a customer who spoke gets a voice note back. A failed
     // synthesis (no TTS provider configured) is NOT reported — the text above
     // IS the answer, and an extra bubble would make the shop look broken.
@@ -2123,21 +2167,21 @@ pub async fn owner_support_answer_with(
     // the agent turns it into the customer-facing reply. Media goes with the
     // instruction — an owner answering "this one" with a photo is unusable
     // without the photo, and asking them to re-send it in the app was a dead end.
+    let delivery_turn_id = format!("owner-answer:{}", uuid::Uuid::new_v4());
     let note = if text.is_empty() {
         format!(
             "[BUSINESS OWNER sent the attached file(s) for the customer]: {}",
             images.iter().chain(attachments.iter()).cloned().collect::<Vec<_>>().join(", ")
         )
     } else {
-        // The framing has to DEMAND a rewrite. With only "with this in mind" a
-        // weak model answered by repeating the instruction, and AUTO then
-        // relayed that echo to the customer — AUTO silently behaving like
-        // MANUAL and leaking an internal note.
-        format!(
-            "[OWNER GUIDANCE — this is an INSTRUCTION for you, NOT the customer's answer. \
-             Write the customer-facing reply in YOUR OWN words, in the customer's language, \
-             and answer only what they asked. Do NOT copy, quote or repeat my wording.]: {text}"
-        )
+        // The framing has to DEMAND a rewrite of the TONE without letting the
+        // model touch the SUBSTANCE. With only "with this in mind" a weak model
+        // answered by repeating the instruction, and AUTO then relayed that echo
+        // to the customer. The opposite failure was worse and is what the shop
+        // reported: told «بگو قیمت ۶ تومنه», the model wrote its own sentence
+        // with its own number, so the customer read a different price than the
+        // owner had just typed. One shared prefix keeps both demands together.
+        owner_guidance_prompt(text)
     };
     if record_guidance {
         let _ = chat::append(data_root, "", chat_id, "user", &note, None);
@@ -2180,7 +2224,7 @@ pub async fn owner_support_answer_with(
     // The agent's answer is the customer's reply in AUTO, so it is always
     // relayed. Its answer may NAME a file it produced: the customer gets the
     // bytes, not a path on the owner's machine.
-    relay_answer_to_customer(data_root, chat_id, &answer).await;
+    relay_answer_to_customer(data_root, chat_id, &delivery_turn_id, &answer).await;
     // Answer in kind: an owner who SPOKE their instruction gets the customer's
     // answer back as a voice note, so they can check it without reading it.
     if spoken {
@@ -3476,15 +3520,28 @@ pub fn is_verbatim_echo(answer: &str, instruction: &str) -> bool {
     hit * 100 / words.len() >= 80
 }
 
-pub async fn relay_answer_to_customer(data_root: &Path, app_chat_id: &str, answer: &str) {
+pub async fn relay_answer_to_customer(
+    data_root: &Path,
+    app_chat_id: &str,
+    turn_id: &str,
+    answer: &str,
+) {
     let answer = answer.trim();
-    if answer.is_empty() {
+    if answer.is_empty() || turn_id.trim().is_empty() {
         return;
     }
     let Some((api, bot, customer_id)) = customer_channel(data_root, app_chat_id) else {
         eprintln!("[social] relay answer: no channel for {app_chat_id} — bot missing, disabled, or tokenless");
         return;
     };
+    match crate::db::claim_customer_delivery(data_root, app_chat_id, turn_id) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            eprintln!("[social] delivery claim failed for {app_chat_id}: {error}");
+            return;
+        }
+    }
     // `answer_files` clamps every path to the desk's own workspaces and uploads,
     // so an answer naming an arbitrary file on the machine cannot leak it.
     let desk = desk_of(&bot);
@@ -3612,6 +3669,14 @@ pub async fn auto_turn_failed(data_root: &Path, app_chat_id: &str) {
     let question = last_unanswered_user_message(data_root, app_chat_id)
         .filter(|q| crate::tools::is_real_question(q));
     if let Some(question) = question {
+        // ALREADY ASKED — say nothing more for the SAME question. Every failed
+        // retry re-ran this path and pushed the wait line to the customer again:
+        // the traced thread carried SIX identical «سؤال‌تان را به مدیر فروشگاه
+        // رساندم» bubbles for one price question, which reads as a bot stuck in
+        // a loop. A DIFFERENT question is a new card and a new line.
+        if pending_question_text(data_root, app_chat_id).as_deref() == Some(question.as_str()) {
+            return;
+        }
         if let Some(body) = crate::db::chat_body(data_root, app_chat_id, None, None)
             .ok()
             .flatten()
@@ -3730,7 +3795,7 @@ pub fn finish_owner_answer(data_root: &Path, soc_chat_id: &str, answer: &str) {
     // The customer's question is deliberately discarded. If the closed-world
     // filter is uncertain, retain the answer privately rather than publishing it.
     let answer = answer.trim();
-    if teachable_owner_answer(answer, asked.as_deref()) {
+    if teachable_owner_answer(data_root, answer, asked.as_deref()) {
         if let Some(bot_id) = social_obj.get("botId").and_then(Value::as_str) {
             let business = format!("business:{bot_id}");
             let _ = crate::memory_store::bind_bot(data_root, &business, bot_id);
@@ -5378,6 +5443,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The traced incident: one price question, SIX identical wait lines in the
+    /// customer's chat.
+    ///
+    /// Every failed retry re-entered `auto_turn_failed` for the same still-open
+    /// question and re-sent the notice, so the customer read a bot repeating
+    /// itself while nothing changed on the owner's side. One question = one
+    /// notice; a NEW question earns its own.
+    #[tokio::test]
+    async fn the_wait_line_is_sent_once_per_question_not_once_per_failure() {
+        let dir = scratch("auto-fail-once");
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "ali").unwrap();
+        let _ = chat::append(&dir, "", &id, "user", "خیار چنده؟", None);
+        for _ in 0..6 {
+            auto_turn_failed(&dir, &id).await;
+        }
+        let body = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+        let notices = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| {
+                        m.get("content").and_then(Value::as_str) == Some(WAITING_FOR_OWNER)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(notices, 1, "six failed retries must not repeat the wait line");
+        // A different question IS a new escalation and says so.
+        let _ = chat::append(&dir, "", &id, "user", "موز چنده؟", None);
+        auto_turn_failed(&dir, &id).await;
+        let body = crate::db::chat_body(&dir, &id, None, None).unwrap().unwrap();
+        let notices = body
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| {
+                        m.get("content").and_then(Value::as_str) == Some(WAITING_FOR_OWNER)
+                    })
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(notices, 2, "a new question is a new notice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The reported «هر چی می‌گم به مشتری نمی‌رسه»: the owner typed a price and the
+    /// customer kept asking it again.
+    ///
+    /// The AUTO guidance is ONE prompt for both paths, and it must demand the
+    /// rewrite of the TONE while pinning the SUBSTANCE — a model told only «in
+    /// your own words» produced its own price.
+    #[test]
+    fn the_owner_guidance_keeps_the_price_and_forbids_a_verbatim_copy() {
+        let prompt = owner_guidance_prompt("قیمت موز ۶ تومنه");
+        assert!(prompt.starts_with(OWNER_GUIDANCE_PREFIX));
+        assert!(prompt.ends_with("قیمت موز ۶ تومنه"));
+        for demand in ["EXACTLY", "never the SUBSTANCE", "NOT the customer's answer"] {
+            assert!(prompt.contains(demand), "the guidance must state {demand:?}: {prompt}");
+        }
+        // The echo guard strips this exact prefix; a drift between them silently
+        // disabled it and relayed the owner's own words to the customer.
+        assert_eq!(
+            prompt.strip_prefix(OWNER_GUIDANCE_PREFIX),
+            Some("قیمت موز ۶ تومنه")
+        );
+    }
+
     /// One question, EVERY messenger: an owner with Telegram and Bale both open
     /// used to get it on whichever channel answered first, and had to reply
     /// there. Coverage now is one message per PLATFORM — a second bot on the
@@ -5566,21 +5701,60 @@ mod tests {
     /// question: those rows were saved and then fed to the next customer.
     #[test]
     fn only_a_real_owner_answer_is_taught_to_the_shared_base() {
-        assert!(teachable_owner_answer("دراژه ۳ میلیون تومان است", Some("دراژه چنده؟")));
-        assert!(!teachable_owner_answer("؟", None));
-        assert!(!teachable_owner_answer("", None));
+        let dir = scratch("teachable");
+        assert!(teachable_owner_answer(&dir, "دراژه ۳ میلیون تومان است", Some("دراژه چنده؟")));
+        assert!(!teachable_owner_answer(&dir, "؟", None));
+        assert!(!teachable_owner_answer(&dir, "", None));
         assert!(
-            !teachable_owner_answer(WAITING_FOR_OWNER, None),
+            !teachable_owner_answer(&dir, WAITING_FOR_OWNER, None),
             "our own wait line is not knowledge"
         );
         assert!(
-            !teachable_owner_answer(SUPPORT_BUSY_NOTE, None),
+            !teachable_owner_answer(&dir, SUPPORT_BUSY_NOTE, None),
             "the busy notice is not knowledge"
         );
         assert!(
-            !teachable_owner_answer("دراژه چنده؟", Some("دراژه چنده؟")),
+            !teachable_owner_answer(&dir, "دراژه چنده؟", Some("دراژه چنده؟")),
             "repeating the question back answers nothing"
         );
+        // The traced base held «سلام → سلام فرهاد عزیز» and «مرسی → قیمت موز ۶
+        // تومنه»: a greeting is not a question, and filing a price under «مرسی»
+        // makes it unreachable by the next customer who asks about the price.
+        assert!(
+            !teachable_owner_answer(&dir, "سلام فرهاد عزیز", Some("سلام")),
+            "a greeting is not a knowledge question"
+        );
+        assert!(
+            !teachable_owner_answer(&dir, "قیمت موز ۶ تومنه", Some("مرسی")),
+            "a thank-you is not a knowledge question"
+        );
+        // Knowledge the owner volunteers with no question attached still counts.
+        assert!(teachable_owner_answer(&dir, "ارسال به شیراز دو روزه است", None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The row the live base actually held: the model PARAPHRASED our deferral
+    /// notice and the paraphrase was taught as the shop's price answer.
+    #[test]
+    fn a_paraphrased_deferral_notice_is_never_taught() {
+        let dir = scratch("teachable-notice");
+        let paraphrase = "قیمت مداد را یادداشت کردم و به صاحب کسب‌وکار فرستادم؛ به زودی پاسخ را همین‌جا برایتان می‌نویسند. 🙏";
+        assert!(!teachable_owner_answer(&dir, paraphrase, Some("قیمت مداد چنده؟")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The owner's instruction was recorded with role `user`, so it became the
+    /// stored QUESTION: «بهش بگو | بهش بگو | قیمت مداد را یادداشت کردم…».
+    #[test]
+    fn an_owner_instruction_is_never_a_customer_question() {
+        let dir = scratch("teachable-instruction");
+        assert!(!teachable_owner_answer(
+            &dir,
+            "قیمت مداد ۶ تومنه",
+            Some("بهش بگو قیمت مداد چنده")
+        ));
+        assert!(!teachable_owner_answer(&dir, "بهش بگو", Some("قیمت مداد چنده؟")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A reply that names the real customer must stay private even though the

@@ -443,13 +443,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // The panel now stays mounted across chat switches (no key={activeChatId}),
   // so per-chat UI state must reset explicitly when the active chat changes.
   //
-  // In AUTO the owner's message is an INSTRUCTION to the agent, and delivery is
-  // their explicit decision: without the "send to customer" pill the turn is
-  // private coaching, so nothing the owner types reaches a customer by accident.
-  // MANUAL is the opposite — their words ARE the customer's answer.
-  const [deliverToCustomer, setDeliverToCustomer] = useState(false);
+  // In AUTO the owner's message is an INSTRUCTION to the agent and the agent's
+  // answer IS the customer's reply — that is what "Auto" means. The pill used to
+  // start OFF, so the default behaviour of an Auto thread was that nothing the
+  // owner typed ever reached the customer: they answered a price question and the
+  // customer kept repeating it. Delivery is now the default and privacy is the
+  // explicit choice; MANUAL has no pill because there the owner's own words ARE
+  // the answer.
+  const [deliverToCustomer, setDeliverToCustomer] = useState(true);
   useEffect(() => {
-    setDeliverToCustomer(false);
+    setDeliverToCustomer(true);
   }, [chat?.id]);
   const privateMode =
     !!chat &&

@@ -468,10 +468,7 @@ just told you to convey."
                         ""
                     }
                 );
-                req.prompt = format!(
-                    "[OWNER GUIDANCE — answer the customer with this in mind]: {}",
-                    req.prompt
-                );
+                req.prompt = crate::social::owner_guidance_prompt(&req.prompt);
             }
         }
         // A turn on a Telegram-originated (`tg-…`) chat must reach the phone
@@ -593,6 +590,7 @@ just told you to convey."
             } else if !text.is_empty() {
                 let root = req.data_root.clone();
                 let chat = req.chat_id.clone();
+                let turn_id = req.turn_id.clone();
                 let to_customer = relay_soc_answer;
                 // The owner's INSTRUCTION is not the customer's answer. The
                 // messenger path refuses a verbatim echo (social.rs
@@ -602,7 +600,7 @@ just told you to convey."
                 // customer gets».
                 let instruction = req
                     .prompt
-                    .strip_prefix("[OWNER GUIDANCE — answer the customer with this in mind]: ")
+                    .strip_prefix(crate::social::OWNER_GUIDANCE_PREFIX)
                     .unwrap_or(&req.prompt)
                     .to_string();
                 tokio::spawn(async move {
@@ -612,7 +610,7 @@ just told you to convey."
                             crate::social::auto_turn_failed(path, &chat).await;
                             return;
                         }
-                        crate::social::relay_answer_to_customer(path, &chat, &text).await;
+                        crate::social::relay_answer_to_customer(path, &chat, &turn_id, &text).await;
                         crate::social::finish_owner_answer(path, &chat, &text);
                     } else {
                         crate::telegram::relay_app_answer(path, &chat, &text).await;

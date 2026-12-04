@@ -423,7 +423,8 @@ fn screenshot(args: &Value) -> Result<Outcome, String> {
         let shot = save_shot(&img, label.clone(), hit.x, hit.y, hit.width)?;
         let text = format!(
             "captured window {label:?} ({}{}) — {}x{} image covering screen ({}, {}) to ({}, {}). \
-             Click coordinates: x = {} + image_x × {:.4}, y = {} + image_y × {:.4}.",
+             The mapping from image pixels to screen points is stated on the attached \
+             screenshot note; use that, never this image's own size.",
             hit.width.round(),
             hit.height.round(),
             shot.width,
@@ -432,10 +433,6 @@ fn screenshot(args: &Value) -> Result<Outcome, String> {
             hit.y.round(),
             (hit.x + hit.width).round(),
             (hit.y + hit.height).round(),
-            shot.origin_x.round(),
-            shot.points_per_pixel,
-            shot.origin_y.round(),
-            shot.points_per_pixel,
         );
         let text = if raised {
             text
@@ -465,7 +462,8 @@ fn screenshot(args: &Value) -> Result<Outcome, String> {
     )?;
     let text = format!(
         "captured display {} ({}x{} points at ({}, {})) — {}x{} image. \
-         Click coordinates: x = {} + image_x × {:.4}, y = {} + image_y × {:.4}.",
+         The mapping from image pixels to screen points is stated on the attached \
+         screenshot note; use that, never this image's own size.",
         index + 1,
         display.width,
         display.height,
@@ -473,10 +471,6 @@ fn screenshot(args: &Value) -> Result<Outcome, String> {
         display.y,
         shot.width,
         shot.height,
-        shot.origin_x.round(),
-        shot.points_per_pixel,
-        shot.origin_y.round(),
-        shot.points_per_pixel,
     );
     Ok(Outcome { text, shots: vec![shot] })
 }

@@ -245,7 +245,7 @@ pub(super) const IMAGE_LOSSY_QUALITY: u8 = 82;
 /// the long edge before it even patches, so anything past that is paid for on
 /// the wire and thrown away on arrival. OpenAI and Gemini take the larger size,
 /// so the table is per-provider rather than one global cap.
-pub(super) fn image_max_dim(provider: &str) -> u32 {
+pub fn image_max_dim(provider: &str) -> u32 {
     match provider {
         "anthropic" => 1568,
         _ => IMAGE_MAX_DIM,
@@ -262,14 +262,30 @@ pub(super) fn image_max_dim(provider: &str) -> u32 {
 /// rounding. Screen captures are exactly this shape (a wide, short menu bar or
 /// banner), so the loss was systematic, not a corner case.
 pub(super) fn fit_within(img: image::DynamicImage, max_dim: u32) -> image::DynamicImage {
-    let longest = img.width().max(img.height());
-    if longest <= max_dim {
+    let (nw, nh) = fitted_dims(img.width(), img.height(), max_dim);
+    if nw == img.width() && nh == img.height() {
         return img;
     }
-    let scale = max_dim as f64 / longest as f64;
-    let nw = ((img.width() as f64) * scale).round().max(1.0) as u32;
-    let nh = ((img.height() as f64) * scale).round().max(1.0) as u32;
     img.resize_exact(nw, nh, image::imageops::FilterType::Lanczos3)
+}
+
+/// Pixel size an image of `width`x`height` is DELIVERED at once capped to `max_dim`.
+///
+/// A caller that maps image pixels back to something in the real world (the
+/// desktop driver turning a click in a screenshot into screen points) must use
+/// this size, not the size of the file on disk: a 2560-point capture delivered
+/// at 2048 makes every image pixel 1.25 screen points, and a ratio taken from
+/// the file put every click 20% toward the top-left corner.
+pub fn fitted_dims(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest == 0 || longest <= max_dim {
+        return (width, height);
+    }
+    let scale = max_dim as f64 / longest as f64;
+    (
+        ((width as f64) * scale).round().max(1.0) as u32,
+        ((height as f64) * scale).round().max(1.0) as u32,
+    )
 }
 
 /// `data:<mime>;base64,…` for bytes that are already encoded.

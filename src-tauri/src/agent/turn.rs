@@ -265,16 +265,31 @@ pub(super) fn completed_action_counts(history: &[Value]) -> std::collections::Ha
     counts
 }
 
-pub(super) fn shot_summary(shots: &[crate::computer::Shot]) -> String {
+/// A capture's label plus the mapping from IMAGE pixels to SCREEN points.
+///
+/// The image the model receives is not the file this wrote: a capture wider
+/// than the provider's vision cap is downscaled on the way out (`max_dim`), and
+/// a 2560-point display delivered at 2048 makes every image pixel 1.25 screen
+/// points. Announcing the FILE's ratio made every click built from such a
+/// capture land 20% toward the top-left corner — the traced desktop agent aimed
+/// at a control and hit a different app. The ratio and the size in the label are
+/// therefore both taken from what actually travels.
+pub(super) fn shot_summary(shots: &[crate::computer::Shot], max_dim: u32) -> String {
     let mut out = String::from("Screenshot taken:");
     for (i, s) in shots.iter().enumerate() {
         if shots.len() > 1 {
             out.push_str(&format!("\n[{}]", i + 1));
         }
-        out.push_str(&format!("\n  {} — {}x{} px.", s.label, s.width, s.height));
+        let (width, height) = crate::commands::fitted_dims(s.width, s.height, max_dim);
+        out.push_str(&format!("\n  {} — {width}x{height} px.", s.label));
+        let points_per_pixel = if width > 0 {
+            s.points_per_pixel * (s.width as f64 / width as f64)
+        } else {
+            s.points_per_pixel
+        };
         out.push_str(&format!(
             "\n  Screen point = ({:.0} + image_x × {:.4}, {:.0} + image_y × {:.4}).",
-            s.origin_x, s.points_per_pixel, s.origin_y, s.points_per_pixel
+            s.origin_x, points_per_pixel, s.origin_y, points_per_pixel
         ));
     }
     out
@@ -6690,13 +6705,17 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
             //
             // `Some(true)` = the model reads images: send them inline.
             // `Some(false)` = text-only: the Vision slot is mandatory.
-            // `None` = unknown. A MAIN turn keeps the historical "try the model
-            // first" behavior (a configured slot must not preempt a flagship
-            // model), but a SUB-AGENT runs unattended: sending raw bytes to a
-            // gateway that silently drops them left the traced desktop agent
-            // blind for 30 minutes. So an unknown sub-agent capability asks the
-            // configured Vision slot first; when the slot is not configured the
-            // raw blocks still go through (the model may see them after all).
+            // `None` = unknown: try the model FIRST, exactly like a main turn.
+            //
+            // A sub-agent used to ask the slot on an unknown capability, on the
+            // theory that an unattended run must not gamble on a gateway that
+            // drops bytes. Traced 4 Dec (`mx3b432h`): the desktop agent ran on a
+            // vision model the maps were silent about, so every screenshot
+            // arrived as prose — and prose cannot carry the pixel coordinates a
+            // desktop click needs, so it aimed blind and hit the wrong window.
+            // The gamble is unnecessary: when the provider really cannot read
+            // the image it REJECTS the request, and the loop below retries the
+            // same call through the Vision slot (`looks_like_image_error`).
             let mut urls = urls;
             let mut described = false;
             // How the vision pass resolved, for the trace row below: raw images
@@ -6704,14 +6723,17 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
             // `urls.len()` used to log "0 image(s) sent" on the very turns a
             // screenshot WAS seen — by the Vision slot.
             let raw_count = urls.len();
+            // The cap the encoder applies on the way out. The click mapping has
+            // to describe the image the model RECEIVES, never the file.
+            let shot_cap = crate::commands::image_max_dim(&cfg.provider);
             let mut vision_note = String::new();
             let vision = model_supports_vision(&req.providers, &req.provider_id, &cfg.model);
-            let try_slot = vision == Some(false) || (vision.is_none() && req.mode == "subagent");
+            let try_slot = vision == Some(false);
             if !urls.is_empty() && try_slot {
                 let summary = if step_shots.is_empty() {
                     "Image(s) read by the agent.".to_string()
                 } else {
-                    shot_summary(&step_shots)
+                    shot_summary(&step_shots, shot_cap)
                 };
                 let vclient = crate::llm::http_client();
                 match run_vision_slot(
@@ -6775,7 +6797,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 }));
             } else {
                 if !step_shots.is_empty() {
-                    blocks.push(json!({"type": "text", "text": shot_summary(&step_shots)}));
+                    blocks.push(json!({"type": "text", "text": shot_summary(&step_shots, shot_cap)}));
                 }
                 for url in &urls {
                     blocks.push(json!({"type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": url}));

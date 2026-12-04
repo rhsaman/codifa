@@ -317,33 +317,34 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
 /// `completed` row may disappear from it.
 pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
     let mut merged = clean_checklist(items);
-    // The model's OWN rows are never dropped by the cap below: it can always
-    // name more steps than the carried history may add to.
     let fresh_len = merged.len();
     let mut seen: std::collections::HashSet<String> = merged.iter().map(checklist_key).collect();
+    let mut completed_count = 0;
     if let Some(prev) = get_checklist(data_root, workspace, chat_id).as_array() {
+        let completed_keys: std::collections::HashSet<String> = prev
+            .iter()
+            .filter(|it| it["status"] == "completed")
+            .map(checklist_key)
+            .filter(|key| !key.is_empty())
+            .collect();
+        for it in &mut merged {
+            if completed_keys.contains(&checklist_key(it)) {
+                it["status"] = Value::String("completed".to_string());
+            }
+        }
         for it in prev {
-            // A COMPLETED row is carried like any other. Skipping it kept a tick
-            // only for as long as the model restated that row verbatim, and it
-            // does not: it rewrites its list every turn with slightly different
-            // wording, so the finished row matched nothing and was dropped.
-            //
-            // Traced `mx3b432h-qoj8p5qx`: `Checklist saved: 4/40` fell to
-            // `0/40` one call later with NO row ever returning to pending — the
-            // ticks silently disappeared, the work they recorded came back as
-            // pending, and the model redid it. Replaying that trace's 41
-            // `update_plan` calls reproduces the loss exactly: 5 -> 2, then
-            // 3 -> 0.
             let key = checklist_key(it);
             if key.is_empty() || !seen.insert(key) {
                 continue;
+            }
+            if it["status"] == "completed" {
+                completed_count += 1;
             }
             merged.push(it.clone());
         }
     }
     tick_rows_the_model_moved_past(&mut merged);
-    // Fresh rows sit first, so the cap only ever drops the oldest carried ones.
-    let cap = CHECKLIST_MAX_ITEMS.max(fresh_len);
+    let cap = CHECKLIST_MAX_ITEMS.max(fresh_len) + completed_count;
     merged.truncate(cap);
     write_checklist(data_root, workspace, chat_id, merged);
 }

@@ -11594,11 +11594,37 @@ done
         );
     }
 
+    /// A capture's click mapping must describe the image the model RECEIVES, not
+    /// the file on disk. Traced 4 Dec: a 2560-point display was captured, the
+    /// encoder delivered it at 2048 (the vision cap), and the note still claimed
+    /// `image_x × 1.0` — so the desktop agent aimed at a control and hit the
+    /// window behind it, repeatedly. The ratio has to absorb the downscale.
+    #[test]
+    fn a_shot_note_maps_the_delivered_image_not_the_file() {
+        let shot = crate::computer::Shot {
+            path: "/tmp/shot.png".into(),
+            label: "Display 1".into(),
+            width: 2560,
+            height: 1440,
+            points_per_pixel: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        };
+        // No downscale: the file IS what the model sees.
+        let plain = shot_summary(std::slice::from_ref(&shot), 2560);
+        assert!(plain.contains("2560x1440 px"), "{plain}");
+        assert!(plain.contains("image_x × 1.0000"), "{plain}");
+
+        // Delivered at 2048: one image pixel is 1.25 screen points.
+        let capped = shot_summary(std::slice::from_ref(&shot), 2048);
+        assert!(capped.contains("2048x1152 px"), "{capped}");
+        assert!(capped.contains("image_x × 1.2500"), "{capped}");
+    }
+
     /// The sub-agent counterpart: when the capability map KNOWS the sub-agent's
-    /// model reads images, the capture goes inline. Unknown sub-agent capability
-    /// routes to the Vision slot (the test below), but a known `true` must not —
-    /// otherwise every screenshot of every sub-agent pays a second round-trip,
-    /// which is exactly the slow path the capability map exists to avoid.
+    /// model reads images, the capture goes inline. A known `true` must not pay
+    /// the Vision slot — that is exactly the slow path the capability map exists
+    /// to avoid.
     #[tokio::test]
     async fn a_vision_capable_subagent_model_receives_the_capture_inline() {
         let (vision_base, vision_rx) =
@@ -11909,12 +11935,17 @@ done
     }
 
     #[tokio::test]
-    async fn a_subagent_with_unknown_vision_uses_the_configured_slot() {
+    async fn a_subagent_with_unknown_vision_tries_its_own_model_first() {
         // The provider payload and models.dev both stayed silent about this
-        // model. A MAIN turn keeps sending the image to the model first, but a
-        // SUB-AGENT runs unattended: it must not gamble on a gateway that may
-        // silently drop the bytes (the traced desktop run spent 30 minutes
-        // blind). With a Vision slot configured, the capture is described.
+        // model, so nobody knows whether it reads images. A sub-agent follows the
+        // MAIN turn's rule: the image travels inline, and only a provider that
+        // actually REJECTS it pays for the Vision slot.
+        //
+        // It used to ask the slot up front, to spare an unattended run a gateway
+        // that drops bytes. Traced 4 Dec (`mx3b432h`): the desktop agent ran on a
+        // vision model the maps were silent about, so every screenshot arrived as
+        // prose — and prose carries no pixel coordinates, so it clicked blind and
+        // hit the wrong window. The rejection path below covers the real gamble.
         let dir = std::env::temp_dir().join(format!(
             "codifa-unknown-vision-{}",
             uuid::Uuid::new_v4().simple()
@@ -11966,52 +11997,26 @@ done
         let mut emit = |_e: &AgentEvent| {};
         let _ = run_turn(&req, &mut emit, &cancel).await;
 
-        let vbody = vision_bodies
-            .lock()
-            .unwrap()
-            .first()
-            .cloned()
-            .unwrap_or_else(|| panic!("an unknown sub-agent capability must ask the slot"));
-        assert_eq!(vbody["model"], "vision-unknown-model");
-        assert!(
-            vbody["messages"][1]["content"]
-                .as_array()
-                .is_some_and(|blocks| blocks.iter().any(|b| b["type"] == "image_url")),
-            "the capture's bytes must reach the vision model: {vbody}"
-        );
-
+        // The unknown-capability model got the bytes inline: it never rejected
+        // them, so the Vision slot was never paid for.
         let bodies = main_bodies.lock().unwrap().clone();
         let second = bodies
             .get(1)
             .cloned()
             .unwrap_or_else(|| panic!("the answer round must run: {bodies:#?}"));
-        let text = second["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|m| match &m["content"] {
-                Value::String(s) => vec![s.clone()],
-                Value::Array(blocks) => blocks
-                    .iter()
-                    .filter_map(|b| b["text"].as_str().map(str::to_string))
-                    .collect(),
-                _ => Vec::new(),
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            text.contains("IMAGE ANALYSIS") && text.contains("a blue square"),
-            "the description must reach the sub-agent: {second}"
-        );
         assert!(
             second["messages"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .all(|m| m["content"].as_array().is_none_or(|blocks| blocks
+                .any(|m| m["content"].as_array().is_some_and(|blocks| blocks
                     .iter()
-                    .all(|b| b["type"] != "image_url"))),
-            "the sub-agent model must not receive the raw bytes: {second}"
+                    .any(|b| b["type"] == "image_url"))),
+            "an unknown-capability sub-agent must receive the capture inline: {second}"
+        );
+        assert!(
+            vision_bodies.lock().unwrap().is_empty(),
+            "the Vision slot must not preempt a sub-agent model whose capability is unknown"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

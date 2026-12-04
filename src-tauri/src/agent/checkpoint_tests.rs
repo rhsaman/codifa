@@ -190,15 +190,16 @@ fn chats_are_isolated() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// An oversized snapshot is not written; the turn falls back to rebuilding
-/// from history instead of rewriting tens of megabytes on every round.
+/// A large tool result stays resumable even when image elision cannot bring it
+/// below the snapshot target.
 #[test]
-fn oversized_snapshots_are_refused() {
+fn oversized_tool_results_are_preserved_for_retry() {
     let root = scratch("big");
     let cp = TurnCheckpoint::new(&root, "chat-big", "p");
     let huge = vec![wire("tool", &"x".repeat(MAX_SNAPSHOT_BYTES + 1024))];
     cp.save(&huge);
-    assert!(cp.load().is_none());
+    let restored = cp.load().expect("large tool output must not force history rebuild");
+    assert_eq!(restored[0]["content"].as_str().unwrap().len(), MAX_SNAPSHOT_BYTES + 1024);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -275,19 +276,18 @@ fn a_snapshot_over_the_cap_gives_up_pictures_not_messages() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// When neither list fits, the OLD file must go too. Resuming it would replay a
-/// wire that ends many rounds before the failure.
+/// A large current round replaces the previous snapshot instead of deleting
+/// continuation state and forcing a smaller history rebuild.
 #[test]
-fn a_round_too_big_to_snapshot_drops_the_old_file() {
+fn a_large_round_replaces_the_checkpoint_without_losing_continuation() {
     let root = scratch("cap-drop");
     let cp = TurnCheckpoint::new(&root, "chat-drop", "p");
     cp.save(&[wire("user", "p")]);
     assert!(cp.load().is_some());
-    cp.save(&[wire("tool", &"x".repeat(MAX_SNAPSHOT_BYTES + 1024))]);
-    assert!(
-        cp.load().is_none(),
-        "a stale round must never be what a retry resumes"
-    );
+    let current = vec![wire("tool", &"x".repeat(MAX_SNAPSHOT_BYTES + 1024))];
+    cp.save(&current);
+    let restored = cp.load().expect("the retry must resume the latest full round");
+    assert_eq!(restored[0]["content"], current[0]["content"]);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -327,7 +327,7 @@ fn load_outcome_names_why_a_resume_did_not_happen() {
 
     cp.save(&[wire("user", "p")]);
     let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    doc["updated_at"] = json!(now_secs().saturating_sub(CHECKPOINT_TTL_SECS + 60));
+    doc["updated_at"] = json!(0);
     std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
     let expired = cp.load_outcome();
     assert_eq!(expired.label(), "expired");
@@ -350,17 +350,22 @@ fn a_corrupt_snapshot_is_ignored() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// An expired snapshot is stale: the chat moved on in those two hours.
+/// A matching turn keeps its checkpoint through long provider outages.
 #[test]
-fn an_expired_snapshot_is_ignored() {
-    let root = scratch("expired");
-    let cp = TurnCheckpoint::new(&root, "chat-e", "p");
-    cp.save(&[wire("user", "p")]);
+fn a_matching_checkpoint_resumes_after_a_long_retry_gap() {
+    let root = scratch("long-retry-gap");
+    let cp = TurnCheckpoint::new(&root, "chat-e", "turn-1");
+    let messages = vec![
+        wire("user", "p"),
+        json!({"role":"assistant","tool_calls":[{"id":"call-1"}]}),
+        json!({"role":"tool","tool_call_id":"call-1","content":"finished work"}),
+    ];
+    cp.save(&messages);
     let path = root.join(CHECKPOINT_DIR).join("chat-e.json");
     let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    doc["updated_at"] = json!(now_secs().saturating_sub(CHECKPOINT_TTL_SECS + 60));
+    doc["updated_at"] = json!(now_secs().saturating_sub(3 * 24 * 60 * 60));
     std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
-    assert!(cp.load().is_none());
+    assert_eq!(cp.load().unwrap(), messages);
     let _ = std::fs::remove_dir_all(&root);
 }
 

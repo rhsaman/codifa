@@ -1,16 +1,18 @@
-// In AUTO the owner's message is an INSTRUCTION for the agent, and delivery to
-// the customer must be an EXPLICIT choice.
+// In AUTO the owner's message is an INSTRUCTION for the agent, and the agent's
+// answer IS the customer's reply.
 //
 // Why it matters: delivery used to be inferred from the thread's mode alone
 // (`owner_turn_reaches_customer(mode)` = `mode != "manual"`), so every message
 // the owner typed in an Auto thread reached the customer — private notes,
-// half-formed thoughts, answers to their own questions. The owner has no way to
-// type a private note in an Auto thread without switching the whole thread to
-// Manual (which stops the agent answering everyone).
+// half-formed thoughts, answers to their own questions. The answer was a second
+// composer pill in AUTO: off = the turn is private coaching (`private_mode`), on
+// = the agent's answer is delivered. MANUAL keeps no pill — there the owner's own
+// words ARE the customer's answer.
 //
-// The fix is a second composer pill in AUTO: off = the turn is private coaching
-// (`private_mode`), on = the agent's answer is delivered. MANUAL keeps no pill —
-// there the owner's own words ARE the customer's answer.
+// The pill then shipped OFF by default, and that is the opposite failure the shop
+// reported: an owner answered a price question in AUTO and the customer never
+// received anything, so they kept asking it. AUTO means the agent answers, so
+// delivering is the default and a private note is the explicit choice.
 
 import fs from 'node:fs'
 
@@ -30,18 +32,18 @@ const css = fs.readFileSync('src/styles/global/18-chat-polish.css', 'utf8')
 console.log('1) private mode is derived, not a standalone toggle:')
 {
   check(
-    'delivery is the explicit state',
-    chatSrc.includes('const [deliverToCustomer, setDeliverToCustomer] = useState(false)'),
+    'delivery is the explicit state and starts ON',
+    chatSrc.includes('const [deliverToCustomer, setDeliverToCustomer] = useState(true)'),
   )
   check(
-    'a private turn is: soc- thread AND auto AND not delivered',
+    'a private turn is: soc- thread AND auto AND the owner chose privacy',
     /const privateMode =\s*!!chat &&\s*chat\.id\.startsWith\("soc-"\) &&\s*chat\.social\?\.mode !== "manual" &&\s*!deliverToCustomer/.test(
       chatSrc,
     ),
   )
   check(
-    'the delivery choice resets when the chat changes',
-    /useEffect\(\(\) => \{\s*setDeliverToCustomer\(false\)/.test(chatSrc),
+    'the delivery choice resets to DELIVERING when the chat changes',
+    /useEffect\(\(\) => \{\s*setDeliverToCustomer\(true\)/.test(chatSrc),
   )
 }
 

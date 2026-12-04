@@ -142,6 +142,12 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
             PRIMARY KEY (chat_id, seq)
         );
 
+        CREATE TABLE IF NOT EXISTS customer_deliveries (
+            chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+            turn_id TEXT NOT NULL,
+            PRIMARY KEY (chat_id, turn_id)
+        );
+
         -- A BUSINESS outlives its bot: replacing a token, adding a second
         -- channel or renaming the shop must never orphan its knowledge or its
         -- customers. The bots in settings.json point at it; the rows here own
@@ -1554,6 +1560,25 @@ pub fn chat_belongs_to(data_root: &Path, chat_id: &str, user_id: &str) -> bool {
         Ok(n > 0)
     })
     .unwrap_or(false)
+}
+
+/// Claim a customer delivery once per app turn. A retry of the same turn must
+/// not send a second copy, while a later identical answer has a different turn id.
+pub fn claim_customer_delivery(
+    data_root: &Path,
+    chat_id: &str,
+    turn_id: &str,
+) -> Result<bool, String> {
+    if chat_id.trim().is_empty() || turn_id.trim().is_empty() {
+        return Ok(false);
+    }
+    with_conn(data_root, |conn| {
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO customer_deliveries (chat_id, turn_id) VALUES (?1, ?2)",
+            rusqlite::params![chat_id, turn_id],
+        )?;
+        Ok(changed == 1)
+    })
 }
 
 /// `bodyStart`/`bodyTotal`, matching the old file-backed contract exactly.

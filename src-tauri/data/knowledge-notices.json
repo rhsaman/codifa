@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "note": "Phrases that identify a message as one of the app's OWN deferral notices or as the OWNER talking TO the agent, rather than an answer the shop taught. Seeded into the app data root as knowledge-notices.json on first use and NEVER overwritten afterwards, so a shop adds its own wording without a rebuild. Matching folds letters and drops whitespace, so list phrases the way they are SPOKEN — no punctuation needed, and Persian/Arabic letter or zero-width variants need not be listed twice.",
+  "deferral_markers": [
+    "به مدیر فروشگاه رساندم",
+    "به صاحب کسب‌وکار فرستادم",
+    "به مدیر ارسال کردم",
+    "به زودی پاسخ",
+    "پاسخش را همین‌جا",
+    "همین‌جا برایتان می‌نویسیم",
+    "یادداشت کردم",
+    "مشکل موقت در سرویس",
+    "forwarded to the owner",
+    "will get back to you",
+    "temporary problem with the answering service"
+  ],
+  "owner_instruction_markers": [
+    "بهش بگو",
+    "به او بگو",
+    "بهم بگو",
+    "بگو بهش",
+    "به مشتری بگو",
+    "بهش بگید",
+    "بگو که",
+    "tell them",
+    "tell the customer",
+    "reply to the customer",
+    "say that"
+  ]
+}

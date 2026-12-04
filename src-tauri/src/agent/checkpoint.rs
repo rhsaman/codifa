@@ -137,15 +137,9 @@ pub(crate) fn rebase_after_compact(pre: &mut Vec<Value>, summary: &Value, kept_t
 /// Folder under the data root holding one snapshot per chat.
 const CHECKPOINT_DIR: &str = "turn-checkpoint";
 
-/// How long a snapshot stays resumable. A turn that failed hours ago is no
-/// longer the turn being retried, and resuming it would inject a stale
-/// conversation into a chat that has moved on.
-const CHECKPOINT_TTL_SECS: u64 = 2 * 60 * 60;
-
-/// A snapshot larger than this is not written. The old rebuild-from-history
-/// path still works, and a turn carrying tens of megabytes of tool output must
-/// not rewrite that much JSON on every round. Images are elided first, so this
-/// cap only ever costs pictures — never the messages a retry needs.
+/// Inline images are elided above this size before persisting a retry snapshot.
+/// Large tool results are retained even when the snapshot remains above the cap:
+/// rebuilding from flat history loses tool calls and completed work.
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 /// What a snapshot keeps in place of an inline picture it had to give up (see
@@ -203,7 +197,7 @@ pub(crate) enum LoadOutcome {
     Resumed(Vec<Value>),
     /// No snapshot at all: a fresh turn, or one that never got to save.
     Missing,
-    /// A snapshot existed but was older than `CHECKPOINT_TTL_SECS`.
+    /// A snapshot existed but has no valid timestamp.
     Expired,
     /// A snapshot existed but could not be trusted. The reason travels with it:
     /// four unrelated failures all printed one word, so a trace reading
@@ -288,8 +282,7 @@ impl TurnCheckpoint {
             return LoadOutcome::Unusable("unusable (other turn)");
         }
         let at = doc.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
-        if at == 0 || now_secs().saturating_sub(at) > CHECKPOINT_TTL_SECS {
-            // A snapshot nobody can resume is clutter: drop it on the way out.
+        if at == 0 {
             let _ = std::fs::remove_file(&self.path);
             return LoadOutcome::Expired;
         }
@@ -328,10 +321,6 @@ impl TurnCheckpoint {
             body = Self::encode(&self.chat_id, &self.fingerprint, fallback);
         }
         if body.len() > MAX_SNAPSHOT_BYTES {
-            // Still over: give up the PICTURES, never the messages. See
-            // `elide_snapshot_images` — a rebuild from history is what makes a
-            // retry redo finished work, and that is worse than losing a screenshot
-            // the retry can re-take.
             let source = if fallback.len() == preferred.len() {
                 fallback
             } else {
@@ -344,17 +333,10 @@ impl TurnCheckpoint {
         }
         if body.len() > MAX_SNAPSHOT_BYTES {
             eprintln!(
-                "[checkpoint] chat={} snapshot {} bytes exceeds the cap; resume falls back to history",
+                "[checkpoint] chat={} snapshot {} bytes remains over the target after image elision; preserving full retry wire",
                 self.chat_id,
                 body.len()
             );
-            // Drop whatever an EARLIER round wrote. Leaving it in place would
-            // resume a wire that stops at some older round: the retry would
-            // silently lose every message this turn added since, which is the
-            // same "context shrank on retry" bug wearing a different hat. A
-            // rebuild from history at least keeps the transcript the user sees.
-            let _ = std::fs::remove_file(&self.path);
-            return;
         }
         let Some(dir) = self.path.parent() else {
             return;

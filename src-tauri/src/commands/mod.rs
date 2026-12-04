@@ -289,7 +289,7 @@ pub use fs::{coder_delete, coder_list, coder_read, coder_write, fs_copy, fs_dele
 pub use search::{search_content};
 
 #[allow(unused_imports)] // original commands API surface, preserved verbatim
-pub use images::{IMAGE_READ_MARK, computer_permissions, image_data_url, image_data_url_for, image_read_note, image_read_path, normalize_image, read_image, read_pdf_base64, request_screen_recording, sniff_image_mime};
+pub use images::{IMAGE_READ_MARK, computer_permissions, fitted_dims, image_data_url, image_data_url_for, image_max_dim, image_read_note, image_read_path, normalize_image, read_image, read_pdf_base64, request_screen_recording, sniff_image_mime};
 
 pub use system::{capture_screen, copy_text, get_env, import_file, window_under_cursor};
 

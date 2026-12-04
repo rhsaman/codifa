@@ -390,7 +390,7 @@ pub(crate) fn assemble_candidates(
             )
         }
     };
-    let chain = crate::backend_light::resolve_slot_chain(
+    let mut chain = crate::backend_light::resolve_slot_chain(
         &slot_entry,
         &fallbacks,
         &base_model,
@@ -400,6 +400,25 @@ pub(crate) fn assemble_candidates(
         &base_kind,
         &providers_map,
     );
+    // A CUSTOMER-facing turn must never ride ONE credential. With no configured
+    // Support fallbacks this chain was the active provider alone, so an
+    // exhausted key left the messenger with an empty stream while the app —
+    // whose support turn walks `support_chain`, which appends exactly this
+    // tail — answered the same customer normally. Same desk, same question,
+    // two different outcomes; the tail is what removes the difference.
+    if matches!(profile, TurnProfile::Support { .. })
+        && fallbacks.iter().all(|f| f.trim().is_empty())
+    {
+        for rung in keyed_provider_rungs(&settings, &providers_map) {
+            if chain
+                .iter()
+                .any(|(model, _, _, pid, _)| pid == &rung.provider_id && model == &rung.model)
+            {
+                continue;
+            }
+            chain.push((rung.model, rung.base_url, rung.keys, rung.provider_id, rung.kind));
+        }
+    }
 
     let (mode, run_mode) = match profile {
         TurnProfile::Personal => (
@@ -855,6 +874,76 @@ mod tests {
         assert!(c.custom_subagents.is_empty());
         // The Settings → Tools "support" slot resolved as the primary model.
         assert_eq!(c.model, "m1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A customer turn must never ride ONE credential when the desk holds more.
+    ///
+    /// The app's support turn walks `support_chain`, which appends the desk's
+    /// keyed providers when no Support fallbacks are configured; the messenger
+    /// turn did not, so with an exhausted active provider the customer on the
+    /// phone got an empty stream while the same customer in the app was
+    /// answered. Both paths must build the same tail.
+    #[test]
+    fn a_support_turn_walks_every_keyed_provider_when_no_fallback_is_configured() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-turn-tail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "providers": [
+                    { "id": "dead", "kind": "custom", "baseUrl": "http://dead",
+                      "apiKeys": ["k1"], "model": "dead-model" },
+                    { "id": "live", "kind": "custom", "baseUrl": "http://live",
+                      "apiKeys": ["k2"], "model": "live-model" }
+                ],
+                "activeProviderId": "dead",
+                "subagentModels": { "support": "dead/dead-model" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let ctx = TurnContext {
+            data_root: dir.clone(),
+            desk: String::new(),
+            root: "/tmp/ws".into(),
+            chat_id: "soc-tail".into(),
+            doc: json!({}),
+            prompt: "hi".into(),
+            images: vec![],
+            attachments: vec![],
+            skills: vec![],
+            plugins: vec![],
+            history: None,
+        };
+        let cands = assemble_candidates(
+            &ctx,
+            &TurnProfile::Support {
+                system_prompt: "SHOP PROMPT".into(),
+                chat_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(cands[0].provider_id, "dead", "the pinned slot still leads");
+        assert!(
+            cands.iter().any(|c| c.provider_id == "live"),
+            "the healthy provider must be a rung, not left out: {:?}",
+            cands.iter().map(|c| c.provider_id.clone()).collect::<Vec<_>>()
+        );
+
+        // The OWNER's personal turn is NOT widened: this tail belongs to the
+        // customer-facing profile, whose answer must not depend on one key.
+        let personal = assemble_candidates(&ctx, &TurnProfile::Personal).unwrap();
+        assert!(
+            !personal.iter().any(|c| c.provider_id == "live"),
+            "a personal turn keeps its own chain: {:?}",
+            personal.iter().map(|c| c.provider_id.clone()).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

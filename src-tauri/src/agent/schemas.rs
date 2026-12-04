@@ -123,7 +123,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // explore rounds. Read/search here is for what the step already NAMED.
         (
             "read",
-            "Read files this step KNOWS (discovery is `explore`). One call covers all: ranges=[{\"path\":\"a.rs\",\"offset\":1,\"limit\":80},{\"path\":\"a.rs\",\"offset\":400}] reads one window PER ENTRY (overlaps merge). An entry without `path` reuses filePath. Headers give the file's TOTAL lines, and a large file's FIRST window carries its definition outline. Omit `limit` to read to the result budget; a cut names the resume `offset`. PDFs and Office docs read as TEXT too.",
+            "Read files this step KNOWS (discovery is `explore`). One call covers all: ranges=[{\"path\":\"a.rs\",\"offset\":1,\"limit\":80},{\"path\":\"a.rs\",\"offset\":400}] reads one window PER ENTRY (overlaps merge). An entry without `path` reuses filePath. Headers give the file's TOTAL lines, and a large file's FIRST window carries its definition outline. Omit `limit` to read to the result budget; a cut names the resume `offset`. A window may also be spelled [start,end] or \"start,end\". PDFs and Office docs read as TEXT too.",
             json!({
                 "filePath": {"type": "string"},
                 "offset": {"type": "integer"},
@@ -177,7 +177,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "update_plan",
-            "Set/replace the live todo checklist. Use it for EVERY multi-step task — and ALWAYS a plugin workflow with several steps — BEFORE the first action, then again whenever an item's status changes. ALWAYS send the COMPLETE list in order (it REPLACES the previous one); a long step may report \"progress\" 0-100. Issue it IN THE SAME STEP as your other tool calls, never as a solo round.",
+            "Set/replace the live todo checklist. Use it for EVERY multi-step task — and ALWAYS a plugin workflow with several steps — BEFORE the first action, then only when the LIST itself changes (a step you discover, drop or reword). Do NOT call it to report a plain `completed`: the tick is AUTOMATIC — every row above the single `in_progress` one is ticked for you and the turn end closes the last, so saying `in_progress` on the NEXT step is the whole update (traced `mx0decuo`: a lone update_plan round between every piece of work, the largest avoidable cost in the turn). ALWAYS send the COMPLETE list in order — an unfinished row you leave out is carried over from the previous list, so never drop a problem the user reported; a long step may report \"progress\" 0-100. Issue it IN THE SAME STEP as your other tool calls, never as a solo round.",
             json!({
                 "items": {
                     "type": "array",
@@ -1461,7 +1461,7 @@ pub(super) fn research_schemas() -> Vec<Value> {
     let schemas: &[(&str, &str, Value)] = &[
         (
             "read",
-            "Read files you already KNOW. ONE call covers several: ranges=[{\"path\":\"a.rs\",\"offset\":1,\"limit\":80},{\"path\":\"a.rs\",\"offset\":400},{\"path\":\"b.ts\"},…] reads one window per entry (several files and several windows alike); an entry without `path` reuses filePath. Overlapping or adjacent windows of one file arrive merged. Omit `limit` to read until the result budget; each header states the file's TOTAL lines and a cut names the exact resume `offset`. PDFs and Office docs read as TEXT too.",
+            "Read files you already KNOW. ONE call covers several: ranges=[{\"path\":\"a.rs\",\"offset\":1,\"limit\":80},{\"path\":\"a.rs\",\"offset\":400},{\"path\":\"b.ts\"},…] reads one window per entry (several files and several windows alike); an entry without `path` reuses filePath. Overlapping or adjacent windows of one file arrive merged. Omit `limit` to read until the result budget; each header states the file's TOTAL lines and a cut names the exact resume `offset`. A window may also be spelled [start,end] or \"start,end\". PDFs and Office docs read as TEXT too.",
             json!({
                 "filePath": {"type": "string"},
                 "offset": {"type": "integer"},

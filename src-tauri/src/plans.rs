@@ -236,10 +236,16 @@ pub fn delete_plan(data_root: &str, workspace: &str, chat_id: &str) -> bool {
     result
 }
 
-/// Persist the live checklist next to plan.md (mirrors state_db.save_checklist).
-pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
-    let Some(items) = items.as_array() else { return };
-    let clean: Vec<Value> = items
+/// Normalize the rows a caller passed: trim, cap each row at 200 chars, drop
+/// empty rows, fold status aliases onto the three canonical states.
+///
+/// The panel ticks a row only on the exact word `completed`, so a model that
+/// wrote `done` finished the work and left the box empty.
+fn clean_checklist(items: &Value) -> Vec<Value> {
+    let Some(items) = items.as_array() else {
+        return Vec::new();
+    };
+    items
         .iter()
         .filter_map(|it| {
             let content = it
@@ -259,10 +265,6 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
                 .unwrap_or("pending")
                 .trim()
                 .to_lowercase();
-            // The panel ticks a row only on the exact word `completed`, so a
-            // model that wrote `done` finished the work and left the box empty.
-            // Fold the spellings it actually emits onto the three canonical
-            // states instead of silently demoting them to `pending`.
             let status = match status.as_str() {
                 "completed" | "complete" | "done" | "finished" | "closed" | "resolved" | "true"
                 | "x" | "✓" => "completed",
@@ -272,9 +274,105 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
             };
             Some(json!({"content": content, "status": status}))
         })
-        .collect();
+        .collect()
+}
+
+/// Cap on a merged checklist: the carried rows are what truncation drops, never
+/// a row the model just wrote.
+pub const CHECKLIST_MAX_ITEMS: usize = 40;
+
+fn checklist_key(it: &Value) -> String {
+    it["content"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn write_checklist(data_root: &str, workspace: &str, chat_id: &str, rows: Vec<Value>) {
     let d = plan_dir(data_root, workspace, chat_id);
-    let _ = atomic_write(&d.join("checklist.json"), &serde_json::to_string(&clean).unwrap_or_default());
+    let _ = atomic_write(
+        &d.join("checklist.json"),
+        &serde_json::to_string(&rows).unwrap_or_default(),
+    );
+}
+
+/// Persist the live checklist next to plan.md (mirrors state_db.save_checklist).
+///
+/// Verbatim write: this is the path the Todos panel and the turn-end close use,
+/// where the caller already holds the full list and a removal must stick.
+pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
+    write_checklist(data_root, workspace, chat_id, clean_checklist(items));
+}
+
+/// Merge a model-written list into the stored one instead of replacing it.
+///
+/// The model narrows its list to the CURRENT turn's steps and forgets what the
+/// user reported earlier — measured on one real chat, the checklist went
+/// 9 → 3 → 3 → 2 rows across four turns while every complaint was still open,
+/// and the turn after that rebuilt 29 rows from the raw transcript. So a row
+/// that is still unfinished survives a list that no longer names it; only a
+/// `completed` row may disappear from it.
+pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
+    let mut merged = clean_checklist(items);
+    // The model's OWN rows are never dropped by the cap below: it can always
+    // name more steps than the carried history may add to.
+    let fresh_len = merged.len();
+    let mut seen: std::collections::HashSet<String> = merged.iter().map(checklist_key).collect();
+    if let Some(prev) = get_checklist(data_root, workspace, chat_id).as_array() {
+        for it in prev {
+            // A COMPLETED row is carried like any other. Skipping it kept a tick
+            // only for as long as the model restated that row verbatim, and it
+            // does not: it rewrites its list every turn with slightly different
+            // wording, so the finished row matched nothing and was dropped.
+            //
+            // Traced `mx3b432h-qoj8p5qx`: `Checklist saved: 4/40` fell to
+            // `0/40` one call later with NO row ever returning to pending — the
+            // ticks silently disappeared, the work they recorded came back as
+            // pending, and the model redid it. Replaying that trace's 41
+            // `update_plan` calls reproduces the loss exactly: 5 -> 2, then
+            // 3 -> 0.
+            let key = checklist_key(it);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            merged.push(it.clone());
+        }
+    }
+    tick_rows_the_model_moved_past(&mut merged);
+    // Fresh rows sit first, so the cap only ever drops the oldest carried ones.
+    let cap = CHECKLIST_MAX_ITEMS.max(fresh_len);
+    merged.truncate(cap);
+    write_checklist(data_root, workspace, chat_id, merged);
+}
+
+/// Tick the rows the model has already walked past.
+///
+/// The checklist contract is an ordered walk: "mark each item completed and the
+/// NEXT one in_progress". So once a row is the single `in_progress` step, every
+/// `pending` row ABOVE it is work the model already finished — and asking it to
+/// say so costs a whole provider round: `update_plan` is a tool call, so "one
+/// tick" is one extra prompt re-send (traced `mx0decuo`: a lone `update_plan`
+/// round between every piece of work, the largest avoidable cost in the turn).
+/// The tick is inferred here instead, from a statement the model already makes.
+///
+/// Only when there is EXACTLY ONE `in_progress` row: two open steps mean the
+/// order is ambiguous and a wrong tick would claim work nobody did.
+fn tick_rows_the_model_moved_past(merged: &mut [Value]) {
+    let open: Vec<usize> = merged
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it["status"].as_str() == Some("in_progress"))
+        .map(|(i, _)| i)
+        .collect();
+    let [current] = open[..] else { return };
+    for it in merged[..current].iter_mut() {
+        if it["status"].as_str() == Some("pending") {
+            it["status"] = json!("completed");
+        }
+    }
 }
 
 /// True when the prose contains a markdown heading line.

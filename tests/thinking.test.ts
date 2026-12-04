@@ -1,5 +1,5 @@
 // Quick sanity test for src/lib/thinking.ts (run: node test/thinking.test.ts)
-import { supportsReasoning } from '../src/lib/thinking.ts'
+import { supportsReasoning, kindThinkingLevels } from '../src/lib/thinking.ts'
 import { modelReasoning, modelThinkingLevels } from '../src/lib/context.ts'
 import {
   THINKING_OPTIONS,
@@ -188,7 +188,36 @@ console.log('۵) شاهدِ مشاهده‌شده (observedReasoningMap) — پ�
 }
 
 console.log('')
-console.log('6) فقط سطحی که یک منبع برای همان مدل نام برده اجازه‌ی ارسال دارد:')
+console.log('6) گوگل/جمینی نردبان تفکر خودش را دارد (payload آن effort را درجه‌بندی نمی‌کند):')
+{
+  const google = (over: Partial<ProviderConfig>): ProviderConfig =>
+    ({ id: 'google', kind: 'google', thinkingLevelsMap: {}, ...over }) as ProviderConfig
+
+  check('مدل گوگل بدون هیچ متادیتا گزینه‌های تفکر می‌گیرد', kindThinkingLevels('google') !== null)
+  check(
+    'نردبان گوگل همان توکن‌های wire است',
+    JSON.stringify(kindThinkingLevels('google')) === JSON.stringify(['low', 'medium', 'high', 'xhigh']),
+  )
+  check(
+    'انتخاب‌گر تفکر برای مدل گوگل خالی نیست',
+    thinkingOptionsFor(modelThinkingLevels(google({}), 'models/gemini-4-hydrogen')).length === 4,
+  )
+  check(
+    'سطح انتخاب‌شده رد نمی‌شود (به wire می‌رسد)',
+    levelFromSource(modelThinkingLevels(google({}), 'models/gemini-4-hydrogen'), 'high') === 'high',
+  )
+  check('kind گوگل صریحاً reasoning‌دار شناخته می‌شود', supportsReasoning('models/gemini-4-hydrogen', 'google') === true)
+  check('پرچم false همچنان بر kind اولویت دارد', supportsReasoning('x', 'google', false) === false)
+  // مدل گوگلی که خودش اعلام کرده thinking ندارد: آرایه‌ی خالی از بک‌اند می‌آید و منو را می‌بندد.
+  check(
+    'آرایه‌ی خالی گوگل انتخاب‌گر را می‌بندد',
+    thinkingOptionsFor(modelThinkingLevels(google({ thinkingLevelsMap: { 'gemini-embedding': [] } }), 'gemini-embedding')).length === 0,
+  )
+  check('kindهای دیگر نردبان ثابت ندارند', kindThinkingLevels('openrouter') === null)
+}
+
+console.log('')
+console.log('7) فقط سطحی که یک منبع برای همان مدل نام برده اجازه‌ی ارسال دارد:')
 {
   const named: ThinkingLevel[] = ['low', 'medium', 'xhigh']
   check('سطح نام‌برده‌شده می‌رود', levelFromSource(named, 'xhigh') === 'xhigh')

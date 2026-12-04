@@ -96,6 +96,27 @@ console.log('۵) capCompactedMessages فقط پیام‌های compacted فرا�
   check('زیر سقف تغییری نمی‌کند', capCompactedMessages([mk(9, false), mk(10, true)]).length === 2)
 }
 
+console.log('۶) خلاصه‌های system هرگز به سقف compacted تن نمی‌دهند:')
+{
+  const mk = (id: number, role: string, compacted: boolean) =>
+    ({ id: `m${id}`, role, content: `c${id}`, ...(compacted ? { compacted: true } : {}) }) as any
+  // The shape a real compacted chat has: the summary is the OLDEST folded row,
+  // so a cap that counts it deletes the record of everything it replaced.
+  const summary = mk(1, 'system', true)
+  const folded = Array.from({ length: MAX_COMPACTED_PER_CHAT + 10 }, (_, i) =>
+    mk(100 + i, 'user', true),
+  )
+  const live = [mk(500, 'user', false), mk(501, 'assistant', false)]
+  const out = capCompactedMessages([summary, ...folded, ...live])
+  check('خلاصه بعد از سقف هم می‌ماند', out.some((m) => m.id === summary.id))
+  check(
+    'تعداد پیام‌های compacted غیر system به سقف می‌رسد',
+    out.filter((m) => m.compacted && m.role !== 'system').length === MAX_COMPACTED_PER_CHAT,
+  )
+  check('دنبالهٔ زنده دست نمی‌خورد', out.slice(-2).every((m, i) => m.id === live[i].id))
+  check('ترتیب حفظ می‌شود', out[0].id === summary.id)
+}
+
 if (failed > 0) {
   console.error(`\n${failed} تست شکست خورد.`)
   process.exit(1)

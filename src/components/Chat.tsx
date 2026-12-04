@@ -442,10 +442,20 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
 
   // The panel now stays mounted across chat switches (no key={activeChatId}),
   // so per-chat UI state must reset explicitly when the active chat changes.
-  const [privateMode, setPrivateMode] = useState(false);
+  //
+  // In AUTO the owner's message is an INSTRUCTION to the agent, and delivery is
+  // their explicit decision: without the "send to customer" pill the turn is
+  // private coaching, so nothing the owner types reaches a customer by accident.
+  // MANUAL is the opposite — their words ARE the customer's answer.
+  const [deliverToCustomer, setDeliverToCustomer] = useState(false);
   useEffect(() => {
-    setPrivateMode(false);
+    setDeliverToCustomer(false);
   }, [chat?.id]);
+  const privateMode =
+    !!chat &&
+    chat.id.startsWith("soc-") &&
+    chat.social?.mode !== "manual" &&
+    !deliverToCustomer;
 
   const [input, setInput] = useState(() => {
     const v = chat?.draft?.input ?? "";
@@ -2300,6 +2310,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // menu; when the chat is already in Plan mode, Tab lands on Ask.
   const cycleMode = (dir: 1 | -1) => {
     if (!chat) return;
+    // A customer-support thread has no mode picker, so cycling here would flip a
+    // mode the owner can neither see nor reason about.
+    if (chat.id.startsWith("soc-")) return;
     const ids = allModes(useStore.getState().settings)
       .map((m) => m.id)
       .filter((id) => id !== "plan");
@@ -13292,27 +13305,28 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               keeps a fixed home and the center pair stays visually centered. */}
           <span className="composer-footer-left">
             <span className="composer-mode">
-              <ModeSelect
-                modes={modes}
-                menuModes={modes.filter((m) => m.id !== "plan")}
-                value={chat.mode}
-                iconOnly
-                onChange={changeMode}
-              />
+              {/* A support thread always replies to ONE customer: Ask/Build
+                  changes nothing there, so the picker would only offer a
+                  switch with no visible effect. */}
+              {!chat.id.startsWith("soc-") && (
+                <ModeSelect
+                  modes={modes}
+                  menuModes={modes.filter((m) => m.id !== "plan")}
+                  value={chat.mode}
+                  iconOnly
+                  onChange={changeMode}
+                />
+              )}
               {/* Customer-support thread: flip between the agent answering
                   automatically and the owner answering by hand. The worker
                   reads the mode fresh from the row on every customer message,
                   so the flip applies to the very next one. */}
-              {/* A customer thread shows EXACTLY ONE state pill: Auto or
-                  Manual. There is no third control.
-
-                  An earlier "send to customer" pill was wrong: the person
-                  typing this composer is the BUSINESS OWNER, and what their
-                  message does is already fixed by the mode — Auto = an
-                  instruction to the agent (delivered to the customer only while
-                  an escalated question is open), Manual = their own words sent
-                  as-is. A separate "deliver this" badge contradicted the pill
-                  beside it and read as a second mode. */}
+              {/* A customer thread shows the Auto/Manual pill, and in AUTO a
+                  second pill for DELIVERY. The two answer different questions:
+                  the mode says who answers the customer, the delivery pill says
+                  whether THIS message reaches them at all. Delivery used to be
+                  inferred from the mode, so every owner message in Auto went to
+                  the customer whether they meant it or not. */}
               {chat.id.startsWith("soc-") && (
                 <>
                 <button
@@ -13334,6 +13348,53 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 >
                   {chat.social?.mode === "manual" ? "Manual" : "Auto"}
                 </button>
+                {/* AUTO only: delivery is the owner's explicit choice. */}
+                {chat.social?.mode !== "manual" && (
+                  <button
+                    type="button"
+                    className={`social-private-toggle${deliverToCustomer ? " active" : ""}`}
+                    aria-pressed={deliverToCustomer}
+                    onClick={() => setDeliverToCustomer((v) => !v)}
+                    title={
+                      deliverToCustomer
+                        ? "The customer WILL receive this reply. Click to keep it as a private note instead."
+                        : "Private note: the customer will NOT receive this reply. Click to send it to the customer instead."
+                    }
+                  >
+                    {deliverToCustomer ? (
+                      <>
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M22 2 15 22l-4-9-9-4 20-7z" />
+                        </svg>
+                        <span>Sending</span>
+                      </>
+                    ) : (
+                      <>
+                        <svg
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          aria-hidden="true"
+                        >
+                          <rect x="4" y="10" width="16" height="11" rx="2.5" />
+                          <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+                        </svg>
+                        <span>Private</span>
+                      </>
+                    )}
+                  </button>
+                )}
                 </>
               )}
               {provider &&

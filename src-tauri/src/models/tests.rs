@@ -363,6 +363,34 @@
     }
 
     #[test]
+    fn google_models_get_the_endpoints_own_thinking_ladder() {
+        // Gemini's `/models` payload never grades its effort, so the ladder comes
+        // from the endpoint: exactly the tokens `google_compat_effort` sends, plus
+        // `xhigh`, which folds onto `high` there.
+        let entry = json!({"id": "gemini-2.5-pro"});
+        assert_eq!(
+            levels(entry, "google"),
+            owned(&["low", "medium", "high", "xhigh"])
+        );
+        assert_eq!(
+            kind_thinking_levels("google"),
+            owned(&["low", "medium", "high", "xhigh"]),
+            "the ladder is the kind's, shared with the tool slots"
+        );
+        assert_eq!(kind_thinking_levels("openrouter"), None);
+    }
+
+    #[test]
+    fn google_models_marked_without_reasoning_do_not_get_thinking_levels() {
+        // Gemini's own Model resource flags thinking support: an embedding model
+        // carries `thinking: false`, and that must win over the kind's ladder.
+        let entry = json!({"id": "gemini-embedding", "thinking": false});
+        assert_eq!(levels(entry, "google"), owned(&[]));
+        let flagless = json!({"id": "gemini-embedding", "reasoning": false});
+        assert_eq!(levels(flagless, "google"), owned(&[]));
+    }
+
+    #[test]
     fn thinking_levels_are_only_what_a_source_named() {
         // 9router-style entry: thinking is a switch and the effort is NOT
         // graded, so the source names no level. No on-token is invented here —

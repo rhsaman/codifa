@@ -50,9 +50,9 @@ pub(crate) fn provider_model_thinking_levels(
     provider_id: &str,
     model: &str,
 ) -> Option<Vec<String>> {
-    let cfg = providers.get(provider_id)?;
-    let map = cfg.get("thinkingLevelsMap")?;
-    let pick = |key: String| -> Option<Vec<String>> {
+    let cfg = providers.get(provider_id);
+    let levels = |key: String| -> Option<Vec<String>> {
+        let map = cfg?.get("thinkingLevelsMap")?;
         map.get(&key).and_then(Value::as_array).map(|list| {
             list.iter()
                 .filter_map(Value::as_str)
@@ -60,14 +60,21 @@ pub(crate) fn provider_model_thinking_levels(
                 .collect()
         })
     };
-    let bare = pick(model.to_string());
-    if bare.is_some() {
-        return bare;
+    if let Some(bare) = levels(model.to_string()) {
+        return Some(bare);
     }
-    if provider_id.is_empty() {
-        return None;
+    if !provider_id.is_empty() {
+        if let Some(prefixed) = levels(format!("{provider_id}/{model}")) {
+            return Some(prefixed);
+        }
     }
-    pick(format!("{provider_id}/{model}"))
+    // No map entry: a kind whose `/models` payload never grades its effort still
+    // fixes a ladder itself (Gemini), so a turn and every tool slot keep one.
+    let kind = cfg
+        .and_then(|cfg| cfg.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    crate::models::kind_thinking_levels(kind)
 }
 
 /// Reasoning capability of the model a slot actually runs, mirroring the
@@ -106,6 +113,18 @@ pub(crate) fn provider_model_reasoning(
     }
     if let Some(v) = map_flag("reasoningMap") {
         return v;
+    }
+    // A kind that auto-negotiates a thinking budget for every model it serves
+    // (Gemini's compat endpoint takes `reasoning_effort`, its native one a token
+    // budget) outranks the model-id heuristic: no Gemini id looks reasoning-ish,
+    // so the heuristic silenced reasoning for every tool slot on that provider.
+    let kind = providers
+        .get(provider_id)
+        .and_then(|cfg| cfg.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if crate::models::auto_think_for(kind) {
+        return true;
     }
     model_id_looks_reasoning(model)
 }

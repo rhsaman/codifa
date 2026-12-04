@@ -317,10 +317,13 @@ pub(super) fn save_checklist_and_emit(
         req.data_root.clone()
     };
     let ws = crate::plans::workspace_slug_for_root(root);
-    crate::plans::save_checklist(&data_root, &ws, &req.chat_id, items);
-    // Read back what was WRITTEN: `save_checklist` folds status aliases and
-    // drops empty rows, so echoing `items` would show the panel a list the disk
-    // never accepted.
+    // MERGE, not replace: the model narrows its list to this turn's steps, so a
+    // row it leaves out must survive while it is unfinished (see
+    // `plans::merge_checklist`).
+    crate::plans::merge_checklist(&data_root, &ws, &req.chat_id, items);
+    // Read back what was WRITTEN: the merge carries rows over and the cleaner
+    // folds status aliases and drops empty rows, so echoing `items` would show
+    // the panel a list the disk never accepted.
     let stored = crate::plans::get_checklist(&data_root, &ws, &req.chat_id);
     emit(&AgentEvent::Plan {
         items: stored.clone(),
@@ -1260,9 +1263,11 @@ customer's language, short and polite.",
     if req.mode != "subagent" && !req.plugins.is_empty() && !system.contains("update_plan") {
         system.push_str(
             "\n\nCHECKLIST: a plugin workflow has several steps, so BEFORE the first action \
-call update_plan with the COMPLETE list (short imperative items in the user's language), \
-then keep it current: mark each item completed and the next one in_progress as you finish \
-it. Put update_plan in the SAME step as your other tool calls, never alone.",
+call update_plan with the COMPLETE list (short imperative items in the user's language). \
+TICKS ARE AUTOMATIC: every row above the single in_progress one is ticked for you and the \
+turn end closes the last, so moving the in_progress mark to the next step is the whole \
+update — never spend a round reporting a plain completed. Put update_plan in the SAME step \
+as your other tool calls, never alone.",
         );
     }
     // The workspace's own AGENTS.md: the owner's standing rules for this repo.
@@ -1313,11 +1318,16 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // checklist tick can no longer invalidate the prefix.
     // The sub-agent does not get it at all: its task arrives as the user prompt,
     // and the main agent stays the owner of the plan.
+    // The PLAN + checklist are read from the SAME root they are WRITTEN to.
+    // `skill_root` is the desk's private plugin store (`desks/<desk>/`), which
+    // has no `plan/` directory at all — so every turn read an empty checklist
+    // and re-did the work already ticked off. Traced `mx0decuo`: 11 of 11
+    // rounds with `plan_chars: 0` while the save kept reporting success.
     let main_plan_section = if req.mode == "subagent" {
         String::new()
     } else {
         plan_section(
-            &skill_root,
+            &turn_data_root(req),
             &crate::plans::workspace_slug_for_root(&root),
             &req.chat_id,
             &req.mode,
@@ -2279,6 +2289,9 @@ it. Put update_plan in the SAME step as your other tool calls, never alone.",
     // provider has not reported usage yet this turn (fall back to the local
     // estimate alone).
     let mut last_prompt_tokens: usize = 0;
+    // The cache half of the same measurement. A fold is only worth its cache
+    // reset on a COLD prompt — see `context::fold_can_pay`.
+    let mut last_cache_read: usize = 0;
     // Index into `messages` up to which `last_prompt_tokens` describes the
     // prompt. Everything the turn appends AFTER the measured round-trip
     // (assistant tool calls, tool results, steers — all pushed at the end, so
@@ -2609,22 +2622,36 @@ answer the task."
         // for a copy it will never write.
         let mut pre_fold = checkpoint.as_ref().map(|_| messages.clone());
         let wire_est = estimate_wire_tokens(&messages[1..]);
+        // The removal floor is priced against THIS prompt, not a constant: a
+        // fold re-bills the cached prefix behind the rewritten result, which is
+        // a share of the whole prompt (see `context::fold_min_removal`).
+        let fold_floor = super::context::fold_min_removal(wire_est);
         // Include WRITER ARGUMENTS in this cheap pre-filter: their result is just
         // a short "wrote N bytes" receipt, while the full file lives in the
         // assistant's tool-call arguments. Looking only at tool results skipped
         // the clone precisely when a large write was the foldable bulk.
         let has_oversized = fold_candidates_present(&messages, MAIN_FOLD_KEEP_ROUNDS);
-        if req.mode != "subagent"
+        let oversized_due = req.mode != "subagent"
             && has_oversized
             && fold_pays_off(max_steps - step)
-            && super::context::fold_cooldown_ok(step, last_fold_step)
-        {
+            && super::context::fold_cooldown_ok(step, last_fold_step);
+        let cache_cold = super::context::fold_can_pay(last_prompt_tokens, last_cache_read);
+        if oversized_due && !cache_cold {
+            emit(&AgentEvent::Warn {
+                content: format!(
+                    "[fold] skipped: the prefix cache is warm ({last_cache_read} of \
+{last_prompt_tokens} tok served cached) — rewriting an early result would re-bill the whole \
+history to free tokens the cache was already serving at a fraction of the price"
+                ),
+            });
+        }
+        if oversized_due && cache_cold {
             let mut probe = messages.clone();
             let mut probe_seen = seen_lookups.clone();
             let (probe_chars, folded) =
                 fold_oversized_search_results(&mut probe, &mut probe_seen, MAIN_FOLD_KEEP_ROUNDS);
             let probe_tokens = probe_chars.div_ceil(4);
-            if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
+            if folded > 0 && probe_tokens >= fold_floor {
                 let (removed, folded) = fold_oversized_search_results(
                     &mut messages,
                     &mut seen_lookups,
@@ -2643,11 +2670,11 @@ answer the task."
                 );
             }
         }
-        if req.mode != "subagent"
+        let gated_due = req.mode != "subagent"
             && wire_est >= MAIN_FOLD_MIN_TOKENS
             && fold_pays_off(max_steps - step)
-            && super::context::fold_cooldown_ok(step, last_fold_step)
-        {
+            && super::context::fold_cooldown_ok(step, last_fold_step);
+        if gated_due && cache_cold {
             let before = wire_est;
             // The probe runs on clones of BOTH arguments: `fold_with` also
             // mutates `seen` (it retains/removes the lookups it folds), so
@@ -2664,7 +2691,7 @@ answer the task."
             // `folded=2 removed_tokens_est=1947`) where the floor meant to
             // refuse everything under 4_000 tokens.
             let probe_tokens = probe_chars.div_ceil(4);
-            if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
+            if folded > 0 && probe_tokens >= fold_floor {
                 let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen_lookups);
                 last_fold_step = step;
                 record_fold(
@@ -2680,7 +2707,7 @@ answer the task."
             } else if folded > 0 {
                 emit(&AgentEvent::Warn {
                     content: format!(
-                        "[fold] skipped: removal {probe_tokens} tok < {MAIN_FOLD_MIN_REMOVAL} floor — a prefix-cache reset would cost more than it saved"
+                        "[fold] skipped: removal {probe_tokens} tok < {fold_floor} floor (0.75 × prompt, amortised) — a prefix-cache reset would cost more than it saved"
                     ),
                 });
             }
@@ -2712,7 +2739,7 @@ answer the task."
             let mut probe_seen = seen_lookups.clone();
             let (probe_chars, folded) = fold_subagent_tool_results(&mut probe, &mut probe_seen);
             let probe_tokens = probe_chars.div_ceil(4);
-            if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
+            if folded > 0 && probe_tokens >= fold_floor {
                 let (removed, folded) =
                     fold_subagent_tool_results(&mut messages, &mut seen_lookups);
                 record_fold(
@@ -2743,7 +2770,7 @@ answer the task."
                     SUB_FOLD_KEEP_ROUNDS,
                 );
                 let probe_tokens = probe_chars.div_ceil(4);
-                if folded > 0 && probe_tokens >= MAIN_FOLD_MIN_REMOVAL {
+                if folded > 0 && probe_tokens >= fold_floor {
                     let (removed, folded) = fold_oversized_search_results(
                         &mut messages,
                         &mut seen_lookups,
@@ -2789,7 +2816,16 @@ answer the task."
             let measured =
                 measured_prompt_tokens(&messages, tools_chars, measured_upto, last_prompt_tokens);
             // messages[0] is the system prompt; the wire history is the rest.
-            let fold_at = fold_prefix_len(&messages[1..]);
+            // The verbatim half compact keeps is a TOKEN budget (the same 40%
+            // of the window the manual path uses), not "the last assistant
+            // block": a turn with 44 rounds has a two-message last block, so
+            // the structural boundary alone handed 42 rounds to the summarizer
+            // and kept 2 — traced `mx3b432h-qoj8p5qx`, where `tail_budget` was
+            // 49_561 tokens and only 2 messages survived, and the model then
+            // re-read everything the summary had swallowed.
+            let verbatim_budget =
+                crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
+            let fold_at = fold_prefix_len_within(&messages[1..], verbatim_budget);
             // A provider-declared overflow bypasses the threshold: the 400 IS
             // the measurement. Consumed here so one rejected call buys exactly
             // one forced pass; a compact that still cannot shrink below the
@@ -3432,6 +3468,7 @@ the Vision model's description instead.\n"
         let prompt_basis = usage.as_ref().map(|u| u.input_total).unwrap_or(0);
         if prompt_basis > 0 {
             last_prompt_tokens = prompt_basis as usize;
+            last_cache_read = cache_tok as usize;
             measured_upto = messages.len();
             // The provider SERVED this many billed tokens. A learned window cap
             // below this number was too tight (its estimate overcounts the

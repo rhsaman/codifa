@@ -144,8 +144,44 @@ const CHECKPOINT_TTL_SECS: u64 = 2 * 60 * 60;
 
 /// A snapshot larger than this is not written. The old rebuild-from-history
 /// path still works, and a turn carrying tens of megabytes of tool output must
-/// not rewrite that much JSON on every round.
+/// not rewrite that much JSON on every round. Images are elided first, so this
+/// cap only ever costs pictures — never the messages a retry needs.
 const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
+
+/// What a snapshot keeps in place of an inline picture it had to give up (see
+/// [`elide_snapshot_images`]).
+const SNAPSHOT_IMAGE_NOTE: &str = "[picture elided from the retry snapshot to keep it under the size cap — \
+re-take the screenshot or re-read the image file if you still need it]";
+
+/// Replace every inline image block with a text note, in place. Returns how many.
+///
+/// A snapshot is rewritten on EVERY round, which is why the cap exists — but
+/// dropping the snapshot to respect it is what actually loses the turn. A base64
+/// image is the only thing that can single-handedly push a wire past
+/// `MAX_SNAPSHOT_BYTES`, and a retry can re-take a screenshot or re-read an image
+/// file, so the PICTURES are what a size-capped save gives up — never the
+/// messages.
+///
+/// Traced `mwvqj4fi-gxvihd9j`: the cap tripped twice, `save_preferring` removed
+/// the file, and the retry rebuilt from the flat `history` projection — 63
+/// messages / 186_273 input tokens came back as 41 / 157_158, so the agent had to
+/// redo work it had already finished.
+fn elide_snapshot_images(messages: &mut [Value]) -> usize {
+    let mut elided = 0;
+    for m in messages.iter_mut() {
+        let Some(blocks) = m.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for b in blocks.iter_mut() {
+            if b.get("type").and_then(Value::as_str) != Some(crate::llm::IMAGE_BLOCK_TYPE) {
+                continue;
+            }
+            *b = json!({"type": "text", "text": SNAPSHOT_IMAGE_NOTE});
+            elided += 1;
+        }
+    }
+    elided
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -169,9 +205,13 @@ pub(crate) enum LoadOutcome {
     Missing,
     /// A snapshot existed but was older than `CHECKPOINT_TTL_SECS`.
     Expired,
-    /// A snapshot existed but could not be trusted: bad JSON, another chat,
-    /// another turn's fingerprint, or no messages in it.
-    Unusable,
+    /// A snapshot existed but could not be trusted. The reason travels with it:
+    /// four unrelated failures all printed one word, so a trace reading
+    /// "checkpoint unusable" thirteen times (chat `mx0decuo-o3ulnxft`) could not
+    /// say WHICH — and the fix depends entirely on it (a stale fingerprint is a
+    /// turn-id bug in the caller, bad JSON is a write bug here, an empty body is
+    /// a save bug).
+    Unusable(&'static str),
 }
 
 impl LoadOutcome {
@@ -181,14 +221,14 @@ impl LoadOutcome {
             LoadOutcome::Resumed(_) => "resumed",
             LoadOutcome::Missing => "no snapshot",
             LoadOutcome::Expired => "expired",
-            LoadOutcome::Unusable => "unusable",
+            LoadOutcome::Unusable(why) => why,
         }
     }
 
     /// True when a usable snapshot existed once and is gone now, so the retry
     /// cannot continue this turn — it can only rebuild it from the transcript.
     pub(crate) fn lost_continuation(&self) -> bool {
-        matches!(self, LoadOutcome::Expired | LoadOutcome::Unusable)
+        matches!(self, LoadOutcome::Expired | LoadOutcome::Unusable(_))
     }
 }
 
@@ -239,13 +279,13 @@ impl TurnCheckpoint {
             return LoadOutcome::Missing;
         };
         let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-            return LoadOutcome::Unusable;
+            return LoadOutcome::Unusable("unusable (bad json)");
         };
         if doc.get("chat_id").and_then(Value::as_str) != Some(self.chat_id.as_str()) {
-            return LoadOutcome::Unusable;
+            return LoadOutcome::Unusable("unusable (other chat)");
         }
         if doc.get("fingerprint").and_then(Value::as_str) != Some(self.fingerprint.as_str()) {
-            return LoadOutcome::Unusable;
+            return LoadOutcome::Unusable("unusable (other turn)");
         }
         let at = doc.get("updated_at").and_then(Value::as_u64).unwrap_or(0);
         if at == 0 || now_secs().saturating_sub(at) > CHECKPOINT_TTL_SECS {
@@ -259,7 +299,7 @@ impl TurnCheckpoint {
             .cloned()
             .unwrap_or_default();
         if messages.is_empty() {
-            LoadOutcome::Unusable
+            LoadOutcome::Unusable("unusable (no messages)")
         } else {
             LoadOutcome::Resumed(messages)
         }
@@ -286,6 +326,21 @@ impl TurnCheckpoint {
         let mut body = Self::encode(&self.chat_id, &self.fingerprint, preferred);
         if body.len() > MAX_SNAPSHOT_BYTES && fallback.len() == preferred.len() {
             body = Self::encode(&self.chat_id, &self.fingerprint, fallback);
+        }
+        if body.len() > MAX_SNAPSHOT_BYTES {
+            // Still over: give up the PICTURES, never the messages. See
+            // `elide_snapshot_images` — a rebuild from history is what makes a
+            // retry redo finished work, and that is worse than losing a screenshot
+            // the retry can re-take.
+            let source = if fallback.len() == preferred.len() {
+                fallback
+            } else {
+                preferred
+            };
+            let mut light = source.to_vec();
+            if elide_snapshot_images(&mut light) > 0 {
+                body = Self::encode(&self.chat_id, &self.fingerprint, &light);
+            }
         }
         if body.len() > MAX_SNAPSHOT_BYTES {
             eprintln!(

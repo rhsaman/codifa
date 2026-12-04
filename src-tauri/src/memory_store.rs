@@ -516,9 +516,12 @@ pub fn recall_knowledge_with_synonyms(
             // of a prompt), not "match nothing": every row qualifies.
             _ if q.trim().is_empty() => 1.0,
             _ => {
-                let s=score(&groups,&query_folded,&folded[i],&df,total);
-                if s<MIN_KEYWORD_SCORE{continue}
-                s
+                // A row that matched NOTHING scores zero on its own; no flat
+                // cutoff rides on top. The 0.25 floor dropped answers the base
+                // already held — a row matching one of four concepts (or only
+                // through the capped trigram rescue) scored below it and the
+                // agent re-asked the owner a question he had answered.
+                score(&groups,&query_folded,&folded[i],&df,total)
             }
         };
         if n<=0.0{continue}
@@ -559,10 +562,10 @@ fn fold_letters(s: &str) -> String {
         .collect()
 }
 
-/// Rows below this are noise. The old guard was `n > 0.0`, so ONE shared common
-/// word kept a row that never answered the question, and the model answered
-/// from it anyway.
-const MIN_KEYWORD_SCORE: f64 = 0.25;
+/// What keeps an unrelated row out is the corpus itself, not a constant: a word
+/// most rows carry is weighted to zero by `too_common`, so a row sharing only
+/// such a word scores zero. A flat minimum on top of that was a regression — it
+/// also dropped genuine answers whose wording merely overlapped less.
 
 /// The synonym table, relative to the app data root. Seeded from the shipped
 /// template on first use and then owned by the shop: its wording is DATA, so it

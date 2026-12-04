@@ -539,8 +539,12 @@ impl Server {
             // Cap the cargo/rustc subprocesses a check or build-script run can
             // start. rust-analyzer spawns them by the dozen on a big workspace
             // and each one is a full compiler; unbounded, they were the source
-            // of the multi-GB spikes that made this app look like a leak.
-            .env("CARGO_BUILD_JOBS", "2")
+            // of the multi-GB spikes that made this app look like a leak. The
+            // count comes from physical RAM, so the same rule fits every host.
+            .env(
+                "CARGO_BUILD_JOBS",
+                crate::tools::build_limits::jobs().to_string(),
+            )
             // Bound the V8 heap of node-based servers. `typescript-language-server`
             // forks tsserver, and tsserver holds the whole project index; without a
             // cap V8 lets its heap grow until macOS swaps (measured 578 MB on this

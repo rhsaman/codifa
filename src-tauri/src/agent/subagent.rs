@@ -588,10 +588,43 @@ pub(super) fn read_windows_covered(
     let served: Vec<(&str, usize, usize)> = seen.iter().filter_map(|k| coverage_span(k)).collect();
     windows.iter().all(|(file, offset, limit)| {
         let (start, end) = read_window_span(*offset, *limit);
-        served
+        let spans: Vec<(usize, usize)> = served
             .iter()
-            .any(|(f, s, e)| same_file(f, file) && *s <= start && end <= *e)
+            .filter(|(f, _, _)| same_file(f, file))
+            .map(|(_, s, e)| (*s, *e))
+            .collect();
+        spans_cover(spans, start, end)
     })
+}
+
+/// True when the UNION of `spans` covers `[start, end)`.
+///
+/// A containment test against ONE span misses the shape that dominates a real
+/// walk: the model reads a file in adjacent windows (`1-115`, `118-373`,
+/// `355-615`) and then asks for a window that is already the sum of them. It
+/// also answers "not served" for a window that straddles two served spans with
+/// a hole between them, which is the only case that must stay unserved — hence
+/// the gap check below rather than a simple min/max.
+///
+/// Traced `mx0decuo-o3ulnxft`: `web/replay.js` was read 279 times in ONE turn.
+/// Single-span containment caught 125 of them; the union catches 181 (65%).
+fn spans_cover(mut spans: Vec<(usize, usize)>, start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    spans.retain(|(s, e)| *e > start && *s < end);
+    spans.sort_unstable();
+    let mut cur = start;
+    for (s, e) in spans {
+        if s > cur {
+            return false;
+        }
+        cur = cur.max(e);
+        if cur >= end {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when two spellings of a path name the same file.
@@ -2087,7 +2120,8 @@ pub(super) fn plan_section(data_root: &str, workspace: &str, chat_id: &str, mode
             out.push_str(&format!(
                 "\n\n=== CHECKLIST (from disk) ===\n{lines}\
                  Keep it current with update_plan as you finish items; never redo a \
-                 completed one.\n"
+                 completed one, and never drop an unfinished one — narrowing the list \
+                 carries those rows over automatically.\n"
             ));
         }
     }

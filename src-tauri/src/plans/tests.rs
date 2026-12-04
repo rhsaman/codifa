@@ -130,3 +130,69 @@
         assert_eq!(arr[1]["status"], "pending");
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn a_ticked_row_survives_the_model_rewriting_its_list() {
+        // A COMPLETED row used to be skipped when the carried list was merged,
+        // so a tick lasted only as long as the model restated that row verbatim.
+        // It does not: it rewrites its list every turn with slightly different
+        // wording, the finished row matched nothing and vanished, and the work it
+        // recorded came back as pending for the model to redo.
+        //
+        // Traced `mx3b432h-qoj8p5qx`: 41 `update_plan` calls, `Checklist saved:
+        // 4/40` one call and `0/40` the next, with NO row ever returning to
+        // pending. Replaying that trace's calls reproduces the loss: 5 -> 2, 3 -> 0.
+        let root = tmp_root("tickcarry");
+        let first = json!([
+            {"content": "read the parser", "status": "pending"},
+            {"content": "fix the offset bug", "status": "in_progress"},
+            {"content": "run the tests", "status": "pending"}
+        ]);
+        merge_checklist(&root, "ws-x", "chat-4", &first);
+        // The model moves past the first row: the tick is automatic.
+        merge_checklist(&root, "ws-x", "chat-4", &first);
+        let ticked = get_checklist(&root, "ws-x", "chat-4");
+        assert_eq!(ticked[0]["status"], "completed", "{ticked}");
+
+        // Now the model REWRITES the list — same work, different wording — and
+        // leaves the finished row out of what it sent.
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-4",
+            &json!([
+                {"content": "fix the offset bug", "status": "in_progress"},
+                {"content": "run the full test suite", "status": "pending"}
+            ]),
+        );
+        let after = get_checklist(&root, "ws-x", "chat-4");
+        let carried: Vec<_> = after
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["content"] == "read the parser")
+            .collect();
+        assert_eq!(carried.len(), 1, "a ticked row must be carried: {after}");
+        assert_eq!(carried[0]["status"], "completed", "{after}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_cap_never_drops_a_row_the_model_just_wrote() {
+        // The carried history is truncated to CHECKLIST_MAX_ITEMS, but the rows
+        // the MODEL sent must survive: it can always name more steps than the cap
+        // allows, and silently dropping the tail of its own list loses work it
+        // believes it queued.
+        let root = tmp_root("tickcap");
+        let many: Vec<Value> = (0..CHECKLIST_MAX_ITEMS + 5)
+            .map(|n| json!({"content": format!("step {n}"), "status": "pending"}))
+            .collect();
+        merge_checklist(&root, "ws-x", "chat-5", &json!(many));
+        let saved = get_checklist(&root, "ws-x", "chat-5");
+        assert_eq!(
+            saved.as_array().unwrap().len(),
+            CHECKLIST_MAX_ITEMS + 5,
+            "every row the model wrote must be kept: {saved}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }

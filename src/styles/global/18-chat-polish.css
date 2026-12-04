@@ -762,9 +762,15 @@
   background: color-mix(in srgb, var(--thinking) 16%, transparent);
 }
 
+/* Delivery pill in an AUTO customer thread: OFF = private note (the customer
+   never sees this turn), ON = the reply is delivered. Muted while private so
+   "nothing goes out" reads as the default, accent once it is delivered. */
 .social-private-toggle {
   flex: 0 0 auto;
-  padding: 2px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
   border-radius: 999px;
   font-size: 10px;
   font-weight: 600;
@@ -774,6 +780,15 @@
   cursor: pointer;
   white-space: nowrap;
   user-select: none;
+}
+
+/* The pill speaks the toolbar's own icon language: a stroked glyph that takes
+   its colour from the button, so the muted/accent states drive it for free.
+   12px is the floor where a 24-unit lock still reads as a lock. */
+.social-private-toggle svg {
+  width: 12px;
+  height: 12px;
+  flex: 0 0 auto;
 }
 
 .social-private-toggle.active {

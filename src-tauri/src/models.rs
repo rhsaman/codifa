@@ -110,6 +110,12 @@ fn meta(provider: &str) -> Meta {
             env_vars: &["GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
             base_url: GOOGLE_BASE,
             strip_models_prefix: true,
+            // Every model Gemini serves negotiates a thinking budget (its compat
+            // endpoint takes `reasoning_effort`, the native one `thinkingBudget`),
+            // and its `/models` payload never grades that effort. Without this
+            // flag `apply_reasoning` gated the parameter off for the whole kind,
+            // so a level picked in the composer never reached the wire.
+            auto_think: true,
             ..Default::default()
         },
         "openrouter" => Meta {
@@ -404,7 +410,17 @@ fn entry_pricing(entry: &Value) -> Option<Value> {
 }
 
 fn entry_reasoning(entry: &Value) -> Option<bool> {
-    let flag = first_bool(entry, &["reasoning", "supports_reasoning", "reasoning_supported"]);
+    let flag = first_bool(
+        entry,
+        &[
+            "reasoning",
+            "supports_reasoning",
+            "reasoning_supported",
+            // Gemini's native Model resource states thinking support here, and
+            // it is the only capability signal that payload carries at all.
+            "thinking",
+        ],
+    );
     if flag.is_some() {
         return flag;
     }
@@ -648,8 +664,36 @@ fn resolve_thinking_levels(caps: &ThinkingCaps, kind: &str) -> Option<Vec<String
     None
 }
 
+/// Thinking ladder a provider KIND fixes itself, for the kinds whose `/models`
+/// payload never grades its effort. `None` = levels are advertised per model.
+///
+/// Gemini is the only such kind: its scale is decided by the endpoint (`low` /
+/// `medium` / `high` on the compat wire, a token budget on the native one), and
+/// `xhigh` is offered because [`crate::llm::google_compat_effort`] folds it onto
+/// `high`. Without this ladder a Gemini model reached the composer with no
+/// option at all — and `level_from_source` then refused to send a level.
+pub fn kind_thinking_levels(provider: &str) -> Option<Vec<String>> {
+    match provider {
+        "google" => Some(
+            ["low", "medium", "high", "xhigh"]
+                .iter()
+                .map(|level| level.to_string())
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Thinking levels one payload entry offers.
 fn entry_thinking_levels(entry: &Value, kind: &str) -> Option<Vec<String>> {
-    resolve_thinking_levels(&thinking_caps(entry), kind)
+    let caps = thinking_caps(entry);
+    if caps.reasoning == Some(false) {
+        return Some(Vec::new());
+    }
+    if let Some(ladder) = kind_thinking_levels(kind) {
+        return Some(ladder);
+    }
+    resolve_thinking_levels(&caps, kind)
 }
 
 fn models_dev_thinking_levels(

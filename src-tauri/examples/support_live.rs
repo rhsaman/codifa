@@ -33,6 +33,21 @@ const BALE_OWNER_ID: i64 = 555_000_2;
 const TG_OWNER_ID: i64 = 555_000_3;
 const ANSWER_ONE: &str = "موز ۴ تومنه.";
 const MANUAL_TEXT: &str = "موز ۸ تومنه، همین‌جا نوشتم.";
+/// A brand-new customer for the human walkthrough: no thread, no number, no
+/// history — the state a real stranger opens the bot in.
+const CUSTOMER2_ID: i64 = 555_000_4;
+/// The shop's answer, taught by the OWNER during the walkthrough and expected to
+/// come back out of the base afterwards.
+///
+/// A product NO other section mentions: the walkthrough's escalation is keyed on
+/// this word, so a shared product name would make the earlier scenarios escalate
+/// too and hijack their answers.
+const SUPPORT_LEARNED: &str = "زعفران ۳ تومنه";
+/// A product the owner's typed knowledge field never mentions, so the assistant
+/// has to escalate it.
+const SUPPORT_QUESTION: &str = "زعفران چنده؟";
+/// The assistant's honest line while the owner is being asked.
+const SUPPORT_WAITING: &str = "چشم، همین حالا از مدیر فروشگاه می‌پرسم.";
 
 struct Sent {
     method: String,
@@ -95,6 +110,7 @@ fn reply(sock: &mut TcpStream, content_type: &str, body: &str) {
 
 /// An OpenAI-compatible upstream that always answers with `answer` and records
 /// every request body it saw, so a test can prove the turn really ran.
+#[allow(dead_code)]
 fn mock_llm(answer: &'static str) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock llm");
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -103,7 +119,8 @@ fn mock_llm(answer: &'static str) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<St
     let (c, b) = (Arc::clone(&calls), Arc::clone(&bodies));
     std::thread::spawn(move || {
         for sock in listener.incoming() {
-            let Ok(mut sock) = sock else { break };
+            let Ok(mut sock) = sock else { continue };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let Some((head, body)) = read_request(&mut sock) else { continue };
             if !head.starts_with("POST") {
                 reply(&mut sock, "application/json", r#"{"data":[]}"#);
@@ -124,6 +141,163 @@ fn mock_llm(answer: &'static str) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<St
     (base, calls, bodies)
 }
 
+/// An upstream that behaves like a shop assistant with a boss: a question the
+/// business's own text cannot answer makes it call `ask_owner`, and once the
+/// tool result is back it tells the customer to wait. Everything else gets
+/// `answer`.
+///
+/// The decision reads the REQUEST, not a counter: the marker is the customer's
+/// own question and the tool result is the `tool` role, so a second round can
+/// never loop back into another escalation.
+fn mock_llm_escalating(
+    escalates_on: &'static str,
+    learns: &'static str,
+    question: &'static str,
+    waiting: &'static str,
+    answer: &'static str,
+) -> (String, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind support llm");
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let (c, b) = (Arc::clone(&calls), Arc::clone(&bodies));
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { continue };
+            let (c, b) = (Arc::clone(&c), Arc::clone(&b));
+            // ONE THREAD PER CONNECTION. A single accept loop blocked on the
+            // first socket, so a pooled or half-open connection from the client
+            // stalled every later turn and the harness saw
+            // "provider closed the stream without finishing".
+            std::thread::spawn(move || {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+                // ONE request per connection: `reply` advertises
+                // `connection: close`, so a keep-alive loop here would hold a
+                // socket the client already considers finished and the next
+                // request could land on it and read nothing.
+                let Some((head, body)) = read_request(&mut sock) else {
+                    return;
+                };
+                if !head.starts_with("POST") {
+                    reply(&mut sock, "application/json", r#"{"data":[]}"#);
+                    return;
+                }
+                c.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&body).to_string();
+                b.lock().unwrap().push(text.clone());
+                let wire: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                let messages: Vec<Value> = wire
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                // The tool result is FED BACK as the last message of the NEXT
+                // round. Testing "a tool message exists" was true forever after
+                // the first escalation — the transcript keeps it — so every later
+                // turn took the waiting branch and the customer never got the
+                // answer the owner had just typed.
+                let tool_answered = messages
+                    .last()
+                    .and_then(|m| m.get("role"))
+                    .and_then(Value::as_str)
+                    == Some("tool");
+                let last_user = messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(|m| m.get("content").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_string();
+                // The OWNER typing is announced by the per-turn context line, not
+                // only by the guidance note's own wording: relying on
+                // "OWNER GUIDANCE" alone missed the draft flow, so the owner's own
+                // answer was escalated straight back to them.
+                let owner_turn =
+                    text.contains("OWNER GUIDANCE") || text.contains("BUSINESS OWNER");
+                // A base that already holds the answer makes the assistant answer.
+                // That is the whole point of the recall: a question the owner has
+                // already taught must NOT be escalated a second time.
+                let asked = last_user.contains(escalates_on);
+                let knows = text.contains(learns);
+                let guided = owner_turn && text.contains(escalates_on);
+                println!(
+                    "[mock] req#{:?} last_role={:?} asked={asked} knows={knows} guided={guided} tool_answered={tool_answered} body_len={}",
+                    c.load(Ordering::SeqCst),
+                    messages.last().and_then(|m| m.get("role")).and_then(Value::as_str),
+                    text.len()
+                );
+                let sse = if asked && !guided && !knows && !tool_answered {
+                    let call = json!({"choices":[{"delta":{"tool_calls":[{
+                        "index": 0,
+                        "id": "call_owner",
+                        "type": "function",
+                        "function": {
+                            "name": "ask_owner",
+                            "arguments": json!({ "question": question }).to_string(),
+                        }
+                    }]}}]});
+                    let end = json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+                    format!("data: {call}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                } else {
+                    // KNOWLEDGE FIRST: once the base holds the answer, that is
+                    // what the customer gets — a taught question is never
+                    // answered with the wait line.
+                    let said = if guided || knows {
+                        format!("{learns} — خدمت‌تون عرض کنم.")
+                    } else if asked && tool_answered {
+                        waiting.to_string()
+                    } else {
+                        answer.to_string()
+                    };
+                    let delta = json!({"choices":[{"delta":{"content":said}}]});
+                    let end = json!({"choices":[{"delta":{},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":10,"completion_tokens":5}});
+                    format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+                };
+                reply(&mut sock, "text/event-stream", &sse);
+            });
+        }
+    });
+    (base, calls, bodies)
+}
+
+/// The app-side chat id of a customer on the messaging surface, found through
+/// the social tag the poller stamped on it.
+fn soc_chat_of(root: &std::path::Path, customer_id: i64) -> Option<String> {
+    codifa::db::list_chats(root, None)
+        .ok()?
+        .into_iter()
+        .find(|c| {
+            c.get("social")
+                .and_then(|s| s.get("customerId"))
+                .and_then(Value::as_i64)
+                == Some(customer_id)
+        })
+        .and_then(|c| c.get("id").and_then(Value::as_str).map(String::from))
+}
+
+/// The `links.json` row of one account: what the owner's phone has claimed.
+///
+/// The file is `{ "links": { "<id>": {...} } }` — reading the id off the root
+/// document silently yields `Null` for every account.
+fn links_row(root: &std::path::Path, user_id: i64) -> Value {
+    std::fs::read(root.join("telegram/links.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v.get("links").and_then(|l| l.get(user_id.to_string())).cloned())
+        .unwrap_or(Value::Null)
+}
+
+/// Every `sendMessage` text the bot api recorded, newest last.
+fn sent_texts(sent: &Arc<Mutex<Vec<Sent>>>) -> Vec<String> {
+    sent.lock()
+        .unwrap()
+        .iter()
+        .filter(|s| s.method == "sendMessage")
+        .filter_map(|s| s.body.get("text").and_then(Value::as_str).map(String::from))
+        .collect()
+}
+
 /// An upstream that always answers 402 — the dead OpenRouter key from the bug
 /// report. A customer-facing turn must walk past it, not give up on it.
 fn mock_dead_llm() -> (String, Arc<AtomicUsize>) {
@@ -133,7 +307,8 @@ fn mock_dead_llm() -> (String, Arc<AtomicUsize>) {
     let c = Arc::clone(&calls);
     std::thread::spawn(move || {
         for sock in listener.incoming() {
-            let Ok(mut sock) = sock else { break };
+            let Ok(mut sock) = sock else { continue };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let Some((head, _body)) = read_request(&mut sock) else { continue };
             if !head.starts_with("POST") {
                 reply(&mut sock, "application/json", r#"{"data":[]}"#);
@@ -170,7 +345,8 @@ fn mock_bot_api(known: &'static [i64]) -> (String, Arc<Mutex<Vec<Sent>>>, Arc<Mu
         let sent = sent_for_thread;
         let updates = updates_for_thread;
         for sock in listener.incoming() {
-            let Ok(mut sock) = sock else { break };
+            let Ok(mut sock) = sock else { continue };
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             // ONE THREAD PER CONNECTION. A single sequential loop let one open
             // or half-sent connection stall every other client, so the scenario
             // after it hung forever and the harness never reached its last
@@ -337,14 +513,27 @@ async fn main() {
     std::fs::create_dir_all(&root).expect("scratch root");
     let root_s = root.to_string_lossy().to_string();
 
-    let (llm_base, llm_calls, llm_bodies) = mock_llm(ANSWER_ONE);
+    // The assistant EVERY turn runs against. It behaves like a shop assistant
+    // with a boss: a question the base cannot answer makes it call `ask_owner`,
+    // and everything else (including the owner's guidance) gets `ANSWER_ONE`.
+    // ONE upstream on purpose: settings are CACHED in-process, so a later
+    // `settings.json` rewrite would never reach the running app — the support
+    // chain would keep dialling the old base and every turn came back empty.
+    let (llm_base, llm_calls, llm_bodies) = mock_llm_escalating(
+        "زعفران",
+        SUPPORT_LEARNED,
+        SUPPORT_QUESTION,
+        SUPPORT_WAITING,
+        ANSWER_ONE,
+    );
     let (dead_base, dead_calls) = mock_dead_llm();
 
-    let (bot_base, sent, updates) = mock_bot_api(&[CUSTOMER_ID, TG_OWNER_ID]);
+    let (bot_base, sent, updates) = mock_bot_api(&[CUSTOMER_ID, TG_OWNER_ID, CUSTOMER2_ID]);
     // The SECOND messenger. An owner with Bale AND Telegram must get the
     // question on both, so each gets its own recorder and its own counters —
     // a shared one could not prove the question reached either.
-    let (bale_base, bale_sent, _bale_updates) = mock_bot_api(&[CUSTOMER_ID, BALE_OWNER_ID]);
+    let (bale_base, bale_sent, _bale_updates) =
+        mock_bot_api(&[CUSTOMER_ID, BALE_OWNER_ID, CUSTOMER2_ID]);
     // The desk that OWNS the business: the `users` row the notify path falls
     // back to when the links cache is empty (the reported state).
     let desk = codifa::db::default_user_id(&root).expect("owner desk");
@@ -1112,6 +1301,235 @@ async fn main() {
             shared_now.contains("دراژه ۳ میلیونه"),
             "PRIVATE#4 the GENERAL price stayed shared while the personal row stayed out",
         );
+    }
+
+    // ---------- 11. A HUMAN WALKTHROUGH — CUSTOMER SIDE ----------
+    // Everything above drives the app's HTTP routes. This section drives the
+    // REAL poller with the update shapes a phone sends: that is the path the
+    // owner reported broken, and no route-level test can reach it.
+    {
+        let poller = codifa::social::support_bots(&root)[0].clone();
+        let poll_root = root.clone();
+        let poller_task = tokio::spawn(async move {
+            codifa::social::run_support_bot(poll_root, poller).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+
+        // A Cell, not a `mut` counter: the closure holds the borrow for the rest
+        // of the block, which still has to mint ids of its own.
+        let next_id = std::cell::Cell::new(900i64);
+        let say = |text: &str| {
+            let update_id = next_id.get() + 1;
+            next_id.set(update_id);
+            updates.lock().unwrap().push(json!({
+                "update_id": update_id,
+                "message": {
+                    "message_id": update_id,
+                    "text": text,
+                    "chat": { "id": CUSTOMER2_ID, "type": "private" },
+                    "from": { "id": CUSTOMER2_ID, "username": "newcomer" },
+                }
+            }));
+        };
+
+        // 11a. A STRANGER with no number on file is asked for it, and NO model
+        // turn runs: the gate exists so a thread is never minted for someone
+        // who cannot be identified later.
+        sent.lock().unwrap().clear();
+        let before = llm_calls.load(Ordering::SeqCst);
+        say("سلام");
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let nudge = sent_texts(&sent);
+        check(
+            nudge.iter().any(|t| t.contains("شماره")),
+            &format!("CUSTOMER#1 a numberless stranger is asked for their phone: {nudge:?}"),
+        );
+        check(
+            llm_calls.load(Ordering::SeqCst) == before,
+            "CUSTOMER#1 no model turn ran before the number existed",
+        );
+
+        // 11b. The platform's own contact share opens the conversation.
+        let update_id = next_id.get() + 1;
+        next_id.set(update_id);
+        updates.lock().unwrap().push(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "contact": { "phone_number": "09121234567", "user_id": CUSTOMER2_ID },
+                "chat": { "id": CUSTOMER2_ID, "type": "private" },
+                "from": { "id": CUSTOMER2_ID, "username": "newcomer" },
+            }
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let fresh_thread = soc_chat_of(&root, CUSTOMER2_ID);
+        let phone_on_thread = fresh_thread
+            .as_deref()
+            .and_then(|id| codifa::db::chat_body(&root, id, None, None).ok().flatten())
+            .and_then(|b| b.get("social").cloned())
+            .and_then(|s| s.get("customerPhone").and_then(Value::as_str).map(String::from))
+            .unwrap_or_default();
+        check(
+            phone_on_thread == "09121234567",
+            &format!("CUSTOMER#2 the shared number opened a thread: {phone_on_thread:?}"),
+        );
+
+        // 11c. The question the base cannot answer: the OWNER must be told and
+        // the CUSTOMER must be told to wait — never left silent.
+        sent.lock().unwrap().clear();
+        say(SUPPORT_QUESTION);
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let after_ask = sent.lock().unwrap().clone();
+        let card = after_ask
+            .iter()
+            .filter(|s| s.method == "sendMessage")
+            .filter(|s| s.body.get("chat_id").and_then(Value::as_i64) == Some(TG_OWNER_ID))
+            .filter_map(|s| s.body.get("text").and_then(Value::as_str).map(String::from))
+            .collect::<Vec<_>>();
+        check(
+            card.iter().any(|t| t.contains("زعفران")),
+            &format!("CUSTOMER#3 the OWNER got a card carrying the customer's own words: {card:?}"),
+        );
+        let told = after_ask
+            .iter()
+            .filter(|s| s.method == "sendMessage")
+            .filter(|s| s.body.get("chat_id").and_then(Value::as_i64) == Some(CUSTOMER2_ID))
+            .filter_map(|s| s.body.get("text").and_then(Value::as_str).map(String::from))
+            .collect::<Vec<_>>();
+        check(
+            told.iter().any(|t| t.contains("مدیر")),
+            &format!("CUSTOMER#3 the customer was told the owner is being asked: {told:?}"),
+        );
+        check(
+            links_probe(&root, TG_OWNER_ID),
+            "CUSTOMER#3 the card left a claimeable pending answer for the owner",
+        );
+
+        // ---------- 12. THE SAME WALKTHROUGH — OWNER SIDE ----------
+        // 12a. The owner answers IN THE CHAT THE CARD ARRIVED IN (no button
+        // needed): it is a DRAFT, so the customer must not hear it yet.
+        sent.lock().unwrap().clear();
+        let update_id = next_id.get() + 1;
+        next_id.set(update_id);
+        updates.lock().unwrap().push(json!({
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "text": SUPPORT_LEARNED,
+                "chat": { "id": TG_OWNER_ID, "type": "private" },
+                "from": { "id": TG_OWNER_ID, "username": "owner" },
+            }
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        let draft = links_row(&root, TG_OWNER_ID)
+            .get("answerDraft")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        check(
+            draft.contains("زعفران"),
+            &format!("OWNER#1 the owner's reply became a DRAFT: {draft:?}"),
+        );
+        let leaked_early = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.method == "sendMessage")
+            .filter(|s| s.body.get("chat_id").and_then(Value::as_i64) == Some(CUSTOMER2_ID))
+            .filter_map(|s| s.body.get("text").and_then(Value::as_str).map(String::from))
+            .collect::<Vec<_>>();
+        check(
+            !leaked_early.iter().any(|t| t.contains(SUPPORT_LEARNED)),
+            &format!("OWNER#1 the draft did NOT reach the customer yet: {leaked_early:?}"),
+        );
+
+        // 12b. «پایان پاسخ» is what sends it. AUTO runs the agent, which rewrites
+        // the guidance into the customer's answer and relays it.
+        let soc_target = soc_chat_of(&root, CUSTOMER2_ID).unwrap_or_default();
+        sent.lock().unwrap().clear();
+        let update_id = next_id.get() + 1;
+        next_id.set(update_id);
+        updates.lock().unwrap().push(json!({
+            "update_id": update_id,
+            "callback_query": {
+                "id": "cb-owner-1",
+                "from": { "id": TG_OWNER_ID, "username": "owner" },
+                "message": {
+                    "message_id": update_id,
+                    "chat": { "id": TG_OWNER_ID, "type": "private" },
+                },
+                "data": format!("ae:{soc_target}"),
+            }
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let delivered = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.method == "sendMessage")
+            .filter(|s| s.body.get("chat_id").and_then(Value::as_i64) == Some(CUSTOMER2_ID))
+            .filter_map(|s| s.body.get("text").and_then(Value::as_str).map(String::from))
+            .collect::<Vec<_>>();
+        check(
+            delivered.iter().any(|t| t.contains(SUPPORT_LEARNED)),
+            &format!("OWNER#2 «پایان پاسخ» delivered the answer to the customer: {delivered:?}"),
+        );
+        check(
+            !delivered.iter().any(|t| t.contains("OWNER GUIDANCE")),
+            &format!("OWNER#2 the owner's internal instruction never reached the customer: {delivered:?}"),
+        );
+
+        // 12c. The answer was LEARNED, keyed by the question that earned it.
+        let business = codifa::memory_store::business_for_bot(&root, "sb-1")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let learned: String = codifa::memory_store::list_knowledge(&root, &business)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|r| r.get("content").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        check(
+            learned.contains(SUPPORT_LEARNED),
+            &format!("OWNER#3 the answer entered the base: {learned:?}"),
+        );
+        check(
+            learned.contains("زعفران چنده"),
+            &format!("OWNER#3 the row kept the question that earned it: {learned:?}"),
+        );
+
+        // ---------- 13. THE SAME QUESTION AGAIN: NO OWNER, NO WAIT ----------
+        sent.lock().unwrap().clear();
+        let asked_before = llm_calls.load(Ordering::SeqCst);
+        say("قیمت زعفران چنده؟");
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let again = sent.lock().unwrap().clone();
+        let bother = again
+            .iter()
+            .filter(|s| s.method == "sendMessage")
+            .filter(|s| s.body.get("chat_id").and_then(Value::as_i64) == Some(TG_OWNER_ID))
+            .count();
+        check(
+            bother == 0,
+            &format!("RECALL#6 the owner was NOT asked a second time ({bother} cards)"),
+        );
+        let recalled = again
+            .iter()
+            .filter(|s| s.method == "sendMessage")
+            .filter(|s| s.body.get("chat_id").and_then(Value::as_i64) == Some(CUSTOMER2_ID))
+            .filter_map(|s| s.body.get("text").and_then(Value::as_str).map(String::from))
+            .collect::<Vec<_>>();
+        check(
+            recalled.iter().any(|t| t.contains(SUPPORT_LEARNED)),
+            &format!("RECALL#6 the customer got the learned answer: {recalled:?}"),
+        );
+        check(
+            llm_calls.load(Ordering::SeqCst) > asked_before,
+            "RECALL#6 the answer came from a real turn, not a canned reply",
+        );
+
+        poller_task.abort();
     }
 
     println!();

@@ -3,23 +3,34 @@ import type { Chat, ChatMessage, LspStatus } from '../../types'
 
 export const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
 
-/** Cap on persisted `compacted` summary messages kept per chat (newest kept).
- *  Compacted messages are excluded from the history sent to the model
- *  (`!m.compacted` in Chat.tsx), so beyond the newest few they are dead weight
- *  in renderer memory and in every persisted snapshot. Active history (the
- *  messages actually sent to the agent) is never touched by this cap. */
+/** Cap on persisted `compacted` messages kept per chat (newest kept).
+ *  Compacted conversation messages are excluded from the history sent to the
+ *  model, so beyond the newest few they are dead weight in renderer memory and
+ *  in every persisted snapshot. Active history is never touched by this cap.
+ *
+ *  A `system` row is NOT counted and NOT dropped: it is the summary that stands
+ *  in for the rows it folded, so it is the only surviving record of them. It is
+ *  also the OLDEST compacted row in a compacted chat, which made this cap delete
+ *  exactly the message that was supposed to replace the deleted history (traced
+ *  `mx0decuo-o3ulnxft`: 50 of 63 rows folded, every `system` row folded with
+ *  them, so each new turn rebuilt a ~20K wire and the context "kept shrinking"). */
 export const MAX_COMPACTED_PER_CHAT = 50
 
-/** Drop the OLDEST compacted messages beyond the cap (pure, for test).
+/** Whether this row is expendable once the chat has folded a lot. */
+function isDroppableCompacted(m: ChatMessage): boolean {
+  return !!m.compacted && m.role !== 'system'
+}
+
+/** Drop the OLDEST droppable compacted messages beyond the cap (pure, for test).
  *  Returns the input array unchanged when the cap is not exceeded. */
 export function capCompactedMessages(messages: ChatMessage[]): ChatMessage[] {
   let overflow = 0
-  for (const m of messages) if (m.compacted) overflow++
+  for (const m of messages) if (isDroppableCompacted(m)) overflow++
   if (overflow <= MAX_COMPACTED_PER_CHAT) return messages
   overflow -= MAX_COMPACTED_PER_CHAT
   const out: ChatMessage[] = []
   for (const m of messages) {
-    if (m.compacted && overflow > 0) {
+    if (isDroppableCompacted(m) && overflow > 0) {
       overflow--
       continue
     }

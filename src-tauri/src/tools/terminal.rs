@@ -38,6 +38,24 @@ pub(super) fn combined_tail(output: &Mutex<Vec<u8>>, max: usize) -> String {
     String::from_utf8_lossy(&guard[cut..]).into_owned()
 }
 
+/// SIGKILL the child AND everything it forked.
+///
+/// `child.kill()` reaches only the direct child, and `sh -c "cargo test … | tail"`
+/// is a fork: the compiler tree survived the timeout and kept compiling with
+/// nothing left to read its output.
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: kill(2) on plain integers. The child is a group leader
+        // (`process_group(0)` above), so the negative pid reaches the tree;
+        // ESRCH on an already-dead child is harmless.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
 /// Same as [`run_terminal_bounded`], plus an optional [`TailSink`] that
 /// receives the live output tail while the command is still running.
 pub fn run_terminal_bounded_with(
@@ -81,15 +99,26 @@ pub fn run_terminal_bounded_with(
     // billed a repair round. Inherit the LOGIN-shell PATH, probed once.
     static LOGIN_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     let login_path = LOGIN_PATH.get_or_init(crate::shell_env::shell_path);
-    let mut child = Command::new("sh")
-        .arg("-c")
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
         .arg(command)
         .current_dir(root)
         .env("PATH", login_path)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot spawn: {e}"))?;
+        .stderr(Stdio::piped());
+    // Every toolchain in `data/build-limits.json` gets a memory-derived worker
+    // count; a value the user already set in the environment wins.
+    super::build_limits::apply(&mut cmd);
+    // Own process group, so a kill reaches what `sh` forks: `sh -c "cargo test
+    // … | tail"` runs the real work in a grandchild, and killing only the direct
+    // child left a compiler tree running with nothing left to read its output.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("cannot spawn: {e}"))?;
+    let pgid = child.id();
 
     // `None` = unbounded: the loop below then only exits on child exit or a
     // full output buffer.
@@ -168,18 +197,31 @@ pub fn run_terminal_bounded_with(
     }
 
     let mut overflowed = false;
+    // A compiler fan-out can outrun the deadline: eight rustc processes swapped
+    // an 8 GB host until macOS started killing processes. The tree is MEASURED,
+    // never guessed — which is what makes the guard work for any toolchain.
+    let budget_mb = super::build_limits::memory_budget_mb();
+    let guard_every = Duration::from_secs(super::build_limits::guard_interval_secs());
+    let mut next_mem_check = guard_every;
     // Live-output ticker: every TERMINAL_TAIL_EMIT_MS the current tail of the
     // combined output goes to `on_tail` while the child is still alive. It keys
     // off BYTES PRODUCED, not buffer length — a command that outgrew the buffer
     // keeps heartbeating instead of going silent for the rest of its run.
     let mut next_tail = Duration::from_millis(TERMINAL_TAIL_EMIT_MS);
     let mut last_produced = 0usize;
-    let timed_out = loop {
+    let (timed_out, over_budget) = loop {
         if deadline.map(|d| start.elapsed() > d).unwrap_or(false) {
-            break true;
+            break (true, None);
+        }
+        if budget_mb > 0 && !guard_every.is_zero() && start.elapsed() >= next_mem_check {
+            next_mem_check = start.elapsed() + guard_every;
+            let used = super::build_limits::group_rss_mb(pgid);
+            if used > budget_mb {
+                break (false, Some(used));
+            }
         }
         match child.try_wait() {
-            Ok(Some(_)) => break false,
+            Ok(Some(_)) => break (false, None),
             // Still running (or the wait itself failed) — keep polling.
             Ok(None) | Err(_) => {}
         }
@@ -208,12 +250,12 @@ pub fn run_terminal_bounded_with(
         std::thread::sleep(Duration::from_millis(20));
     };
 
-    if timed_out {
-        // Kill on the deadline. The old code broke out of the read loop without
-        // killing, then blocked in `wait()` on a child that could never exit
-        // because nobody was draining its full pipe — a permanent hang plus an
-        // orphaned `sh`/`yes`.
-        let _ = child.kill();
+    if timed_out || over_budget.is_some() {
+        // Kill on the deadline or the memory ceiling. The old code broke out of
+        // the read loop without killing, then blocked in `wait()` on a child that
+        // could never exit because nobody was draining its full pipe — a
+        // permanent hang plus an orphaned `sh`/`yes`.
+        kill_child_tree(&mut child);
     }
     let status = child.wait().map_err(|e| e.to_string())?;
 
@@ -256,6 +298,16 @@ pub fn run_terminal_bounded_with(
         return Ok(format!(
             "EXIT CODE: {}\nThe command FAILED but produced no output — its stderr was redirected away or empty. Re-run it WITHOUT `2>/dev/null` so the real error is visible.",
             status.code().unwrap_or(-1)
+        ));
+    }
+    if let Some(used) = over_budget {
+        // In-band like the timeout below, so the model reacts instead of seeing
+        // an opaque tool error — and so it learns the CODE was not the problem.
+        return Ok(format!(
+            "ERROR: stopped after the command's process tree reached {used} MB of the \
+             {budget_mb} MB per-command budget. Nothing is wrong with the code: the build ran \
+             more workers than this machine's RAM can hold. Narrow the target (one test file, one \
+             package, one crate) or lower `jobsDivisor` in build-limits.json.\n{text}"
         ));
     }
     if timed_out {

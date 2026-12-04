@@ -572,6 +572,15 @@ pub(super) const RECAP_LEDGER_TURN_CHARS: usize = 40_000;
 /// 1.06 M chars (~265k tokens) — the entire prompt — so every compaction folded
 /// its neighbours and rebuilt the same oversized wire until the provider 400-ed.
 pub(super) const RECAP_TOTAL_CHARS: usize = 20_000;
+
+/// How many slices one message's recap may take out of the turn pool.
+///
+/// The pool is spent in transcript order, so an unbounded first message starves
+/// every turn after it: traced `mwvqj4fi`, 278 cards in one row ate the whole
+/// pool and the newest turns arrived as tool NAMES with no results, so the model
+/// redid work it had already finished. A quarter still leaves three quarters for
+/// the newer turns that seed the next step.
+pub(super) const RECAP_MESSAGE_SHARE_DIVISOR: usize = 4;
 /// Slice of a call's serialized `args` kept on its card. The arguments say WHICH
 /// file/query a call already covered, so a recap without them made the next
 /// step repeat the same lookup.
@@ -741,6 +750,69 @@ pub(super) const SUB_FOLD_ENABLED: bool = false;
 /// is testable without running a turn.
 pub(super) fn fold_pays_off(calls_left: usize) -> bool {
     calls_left >= FOLD_MIN_REMAINING_CALLS
+}
+
+/// The share of the prompt a fold's cache reset re-bills at miss price.
+///
+/// A prefix cache is a longest-prefix match, so rewriting an EARLY tool result
+/// re-bills everything behind it. Averaged over 85 traced folds the hit rate
+/// fell from 89% to 61.7% (≈ 0.28 × prompt), but the worst traced case is much
+/// harsher and it is the one that matters: in `mx1s5h0n` a fold took
+/// `cache_read` from 86_561 to 14_687 — 71_874 re-billed tokens, 0.75 × the
+/// 94_476-token prompt — to free 16K. A floor that only covers the average
+/// admits folds that lose 56K each.
+pub(super) const FOLD_CACHE_LOSS_PERCENT: usize = 75;
+
+/// The smallest removal that still pays for the cache reset it forces.
+///
+/// The break-even is NOT a constant: the loss scales with the prompt, so a
+/// fixed floor is simultaneously too strict on a small turn and far too loose
+/// on a large one. `MAIN_FOLD_MIN_REMOVAL` alone admitted every fold of the
+/// `mx1s5h0n` turn, where ~16K removals repeatedly destroyed a ~72K cache.
+///
+/// Worse than the byte cost, each of those folds also told the model to re-read
+/// the body it had just lost (and dropped that window's coverage), so the
+/// re-read put the bytes back and the next fold stripped them again — the
+/// self-sustaining "it keeps searching and never finishes" loop. Pricing the
+/// reset against the ACTUAL prompt is what stops it: a fold that cannot repay
+/// its own cache break never fires.
+///
+/// Amortised over the rounds a cooldown lets the shorter wire be reused. Never
+/// below [`MAIN_FOLD_MIN_REMOVAL`] (the measured peanut guard) and never above
+/// [`MAIN_FOLD_MIN_TOKENS`] (the growth cap folding exists to enforce, so a
+/// huge prompt cannot disable folding outright).
+pub(super) fn fold_min_removal(prompt_tokens: usize) -> usize {
+    let break_even = prompt_tokens * FOLD_CACHE_LOSS_PERCENT / (100 * FOLD_COOLDOWN_ROUNDS);
+    break_even
+        .max(MAIN_FOLD_MIN_REMOVAL)
+        .min(MAIN_FOLD_MIN_TOKENS)
+}
+
+/// Highest cache-hit rate at which a fold can still pay for itself.
+///
+/// An in-place fold rewrites an EARLY tool result, and a prefix cache is a
+/// longest-prefix match, so the whole history behind the rewrite is re-billed at
+/// miss price. When the previous round was mostly served from cache, the tokens
+/// the fold "frees" were already nearly free: the rewrite buys nothing and pays
+/// the full re-bill. This is the measurement that turned the explore sub-agent's
+/// fold OFF outright (`SUB_FOLD_ENABLED`); here it gates the main agent instead,
+/// because a COLD prompt (a fresh turn, or one that already blew its cache) still
+/// folds profitably — there the removal is real money.
+///
+/// Traced `mx3b432h`: 20 of 21 main folds fired with a 60-96% cache hit, and in
+/// EVERY one the cache break (8.8K-34.4K tokens) exceeded the prompt reduction
+/// (6.7K-17.9K) — a net loss on all 20. Each also told the model to re-read the
+/// body it had just lost, which is where the 543 same-run re-reads came from.
+pub(super) const FOLD_MAX_CACHE_HIT_PERCENT: usize = 50;
+
+/// Whether the last round's cache is cold enough for a fold to pay (see
+/// [`FOLD_MAX_CACHE_HIT_PERCENT`]). Either number at `0` means "not measured
+/// yet", and the fold is allowed: the first round of a turn is always cold.
+pub(super) fn fold_can_pay(prompt_tokens: usize, cache_read: usize) -> bool {
+    if prompt_tokens == 0 || cache_read == 0 {
+        return true;
+    }
+    cache_read * 100 / prompt_tokens < FOLD_MAX_CACHE_HIT_PERCENT
 }
 
 /// The main agent's wrap-up nudge, delivered once a few steps before a cap.
@@ -1135,6 +1207,17 @@ pub(super) struct RecapBudget {
     detail_cap: usize,
     /// Same slice for an explore/task report.
     explore_cap: usize,
+    /// Ceiling on ONE message's slice of the pool.
+    ///
+    /// Without it the FIRST message that carries tool cards spends the whole
+    /// pool: `take` handed it `left`, so one ancient turn with a few hundred
+    /// cards consumed every character and the turns after it fell to the 2K
+    /// ledger. Traced `mwvqj4fi`: 278 cards in one message ate the pool and the
+    /// work of the newest turns — the work the model continues from — arrived as
+    /// tool names with no results, so it redid them. The share is a constant of
+    /// the window, never of the row count, so a row's recap is still a pure
+    /// function of the rows before it and the cached prefix survives.
+    share: usize,
 }
 
 impl RecapBudget {
@@ -1152,6 +1235,12 @@ impl RecapBudget {
             ledger_left: RECAP_LEDGER_TURN_CHARS.min(pool),
             detail_cap,
             explore_cap: detail_cap.saturating_mul(2),
+            // At least what the LIVE turn already paid for one result: a slice
+            // below `detail_cap` rebuilds the result thinner than the wire it
+            // replaces, which is the "context shrank between turns" report.
+            share: (pool / RECAP_MESSAGE_SHARE_DIVISOR)
+                .max(RECAP_TOTAL_CHARS)
+                .max(detail_cap),
         }
     }
 
@@ -1164,7 +1253,8 @@ impl RecapBudget {
     /// kept their payload.
     pub(super) fn take(&mut self, m: &Value) -> String {
         if self.left > 0 {
-            let out = history_recap_within(m, self.left, self.detail_cap, self.explore_cap);
+            let cap = self.left.min(self.share);
+            let out = history_recap_within(m, cap, self.detail_cap, self.explore_cap);
             let used = out.chars().count();
             // The bracket header is fixed text, so a nearly-exhausted pool can
             // produce a recap LONGER than what is left; fall through to the

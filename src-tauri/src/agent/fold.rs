@@ -334,10 +334,22 @@ pub(super) fn fold_with(
                 // its windows granted must go with it — otherwise the model's
                 // re-run is answered with a pointer to text it can no longer
                 // see (the same silent loss the exact key already guards).
+                //
+                // Only the FOLDED window's span is dropped. Wiping every entry
+                // for the file also discarded windows that are still on the
+                // wire, and the model then re-read them: traced `mx0decuo`,
+                // `web/replay.js` was read 279 times in one turn, 53 of them in
+                // the rounds immediately after a fold had cleared the whole
+                // file's coverage.
                 if name == "read" {
-                    for (file, _, _) in crate::tools::read_windows_of(&args) {
-                        let needle = format!("{READ_COVERAGE_PREFIX}{file}|");
-                        seen.retain(|k| !k.starts_with(&needle));
+                    for (file, offset, limit) in crate::tools::read_windows_of(&args) {
+                        let (start, end) = super::subagent::read_window_span(offset, limit);
+                        seen.retain(|k| match super::subagent::coverage_span(k) {
+                            Some((f, s, e)) => {
+                                !(super::subagent::same_file(f, &file) && s < end && start < e)
+                            }
+                            None => true,
+                        });
                     }
                 }
             }
@@ -615,6 +627,51 @@ pub(super) fn fold_prefix_len(history: &[Value]) -> usize {
     } else {
         cut - 1
     }
+}
+
+/// [`fold_prefix_len`] widened to a TOKEN budget: the newest work is kept
+/// verbatim as long as it fits, instead of only the last assistant block.
+///
+/// The structural boundary alone is right for pairing but wrong for memory: a
+/// turn with many rounds has a two-message last block, so a compact handed
+/// every earlier round to the summarizer while most of its verbatim budget sat
+/// unused. Traced `mx3b432h-qoj8p5qx`: `tail_budget: 49_561`, `kept_messages:
+/// 2`, `folded_messages: 44` — 42 rounds became one ~4K summary, and the model
+/// then re-read the files that summary had swallowed (561 re-reads in that
+/// trace). Keeping what the budget allows is free: the summarizer is billed
+/// once either way, and every round kept verbatim is a round the model does not
+/// have to redo.
+///
+/// Every returned cut sits on an `assistant` entry, so the kept side stays a
+/// valid wire (each `tool` result keeps the call that produced it).
+///
+/// Returns the index the verbatim tail starts at — `0` when nothing fits.
+pub(super) fn fold_prefix_len_within(history: &[Value], budget: usize) -> usize {
+    let structural = fold_prefix_len(history);
+    if structural == 0 || budget == 0 {
+        return structural;
+    }
+    let mut cut = structural;
+    let mut kept = estimate_wire_tokens(&history[cut..]);
+    while cut > 0 {
+        // The previous assistant boundary at or before `cut` — a `tool` result
+        // can never open the kept side without its call.
+        let mut prev = cut;
+        while prev > 0 && history[prev - 1]["role"].as_str() != Some("assistant") {
+            prev -= 1;
+        }
+        if prev == 0 {
+            break;
+        }
+        let candidate = prev - 1;
+        let add = estimate_wire_tokens(&history[candidate..cut]);
+        if kept + add > budget {
+            break;
+        }
+        kept += add;
+        cut = candidate;
+    }
+    cut
 }
 
 /// Split the EXEMPTED tail block when the block alone is the bulk of the prompt.

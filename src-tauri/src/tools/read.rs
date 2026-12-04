@@ -214,26 +214,185 @@ pub(crate) const DIR_LIST_LIMIT: usize = 400;
 /// top-level one), `paths` is the legacy list that shares one window, and a
 /// bare `filePath` is the single-window form. Empty when the call names no file
 /// at all — the caller decides whether that is an error or simply no coverage.
-/// The `ranges` entries of a `read`, tolerating the JSON-STRING spelling.
 ///
-/// Traced (mvxqpye6 r0): the model sent `ranges` as a serialized JSON string
-/// instead of an array. Every shape check missed, the call fell through to
-/// `resolve_safe(root, "")` — the workspace ROOT — and came back as a directory
-/// listing flagged `ok: true`, costing two more rounds to disprove. A string
-/// that parses as an array of entries is the same request, so honour it.
-pub(super) fn ranges_of(args: &Value) -> Option<Vec<Value>> {
+/// The `ranges` entries of a `read`, every one of them normalised to a window
+/// OBJECT, whatever shape the model spelled it in.
+///
+/// Tolerates the JSON-STRING spelling of the whole list: traced (mvxqpye6 r0),
+/// the model sent `ranges` as a serialized array, every shape check missed, the
+/// call fell through to `resolve_safe(root, "")` — the workspace ROOT — and came
+/// back as a directory listing flagged `ok: true`, costing two more rounds.
+///
+/// An entry that ASKS for a window but spells it in no shape we can read is an
+/// ERROR, never the whole-file default. Traced `mx1s5h0n`: an entry that named
+/// no `offset` served `web/app.js (lines 1-1031 of 6136)` — 1031 lines instead
+/// of the 135 asked for — and that trace then re-sent the SAME whole file 17
+/// times. Silently answering a narrower request with the file is the costliest
+/// thing this function can do, so it refuses instead.
+pub(super) fn ranges_of(args: &Value) -> Result<Option<Vec<Value>>, String> {
     let raw = &args["ranges"];
-    if let Some(list) = raw.as_array() {
-        return Some(list.clone());
+    let list = if let Some(list) = raw.as_array() {
+        list.clone()
+    } else {
+        let Some(text) = raw.as_str().map(str::trim) else {
+            return Ok(None);
+        };
+        if !text.starts_with('[') {
+            return Ok(None);
+        }
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(list)) => list,
+            _ => return Ok(None),
+        }
+    };
+    let top = args["filePath"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .or_else(|| args["path"].as_str())
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list {
+        out.push(range_entry(entry, top)?);
     }
-    let text = raw.as_str()?.trim();
-    if !text.starts_with('[') {
+    Ok(Some(out))
+}
+
+/// Path keys an entry may carry. An entry that has one of these is naming a FILE
+/// and nothing else, so the default window (the whole file) is exactly what it
+/// asked for — `ranges: [{"path": "a.txt"}]` is a legal request.
+const WINDOW_PATH_KEYS: [&str; 2] = ["path", "filePath"];
+
+/// One `ranges` entry as an object, whatever shape the model spelled it in.
+///
+/// The model also writes a window as a bare `[start, end]` PAIR (or
+/// `[path, start, end]`). Read as an object, such an entry names no `offset` and
+/// no `limit`, so it fell back to the top-level window — "the whole file from
+/// line 1". Traced `mx0decuo` 22 times: `ranges:[[3666,3725],[3805,3828],
+/// [4885,4935]]` came back as `web/app.js (lines 1-1031 of 6136)`, i.e. 1031
+/// lines instead of the 135 asked for, and the three windows the model actually
+/// wanted were then re-read one round at a time.
+///
+/// The pair is `start..=end`, not `offset, limit`: the traced pairs are cleanly
+/// ascending and non-overlapping (`[113,184]`, `[230,253]` in a 340-line file),
+/// which a limit reading would make overlap.
+fn range_entry(entry: Value, top: &str) -> Result<Value, String> {
+    let raw = entry.to_string();
+    let window = match entry {
+        Value::Array(items) => pair_window(items),
+        Value::String(text) => string_window(&text, top),
+        Value::Object(map) => span_window(map),
+        other => return Ok(other),
+    };
+    window.ok_or_else(|| {
+        format!(
+            "read: a `ranges` entry named no usable window (got {raw}) — write it as \
+             {{\"path\":\"a.rs\",\"offset\":3,\"limit\":5}}, {{\"start\":3,\"end\":5}}, [3,5] \
+             or \"3,5\"; the first number is the 1-based line and the second the LAST line. \
+             This is the SAME call: do not re-issue it unchanged."
+        )
+    })
+}
+
+/// A window object from whatever parts the entry carried.
+fn window_json(path: Option<&str>, offset: Option<u64>, limit: Option<u64>) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(p) = path.filter(|p| !p.is_empty()) {
+        out.insert("path".into(), Value::String(p.to_string()));
+    }
+    if let Some(offset) = offset {
+        out.insert("offset".into(), Value::from(offset));
+    }
+    if let Some(limit) = limit {
+        out.insert("limit".into(), Value::from(limit));
+    }
+    Value::Object(out)
+}
+
+/// `[start, end]` / `[path, start, end]`.
+///
+/// The pair is INCLUSIVE (`start..=end`), not `offset, limit`: the traced pairs
+/// are cleanly ascending and non-overlapping (`[113,184]`, `[230,253]` in a
+/// 340-line file), which a limit reading would make overlap.
+fn pair_window(items: Vec<Value>) -> Option<Value> {
+    let mut nums: Vec<u64> = Vec::new();
+    let mut path: Option<String> = None;
+    for item in items {
+        if let Some(n) = item.as_u64() {
+            nums.push(n);
+        } else if let Some(s) = item.as_str() {
+            let s = s.trim();
+            if !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()) {
+                path.get_or_insert_with(|| s.to_string());
+            }
+        }
+    }
+    if path.is_none() && nums.is_empty() {
         return None;
     }
-    match serde_json::from_str::<Value>(text) {
-        Ok(Value::Array(list)) => Some(list),
+    let start = nums.first().copied();
+    let limit = match (start, nums.get(1)) {
+        // An end before the start is the model's typo; a zero limit would answer
+        // with an empty block.
+        (Some(start), Some(end)) => Some(end.saturating_sub(start) + 1),
         _ => None,
+    };
+    Some(window_json(path.as_deref(), start, limit))
+}
+
+/// `"3,5"`, `"path:offset:limit"`, `"[3,5]"` — the tolerant grammar
+/// `parse_ranges` already implements for the legacy list form, with the comma
+/// accepted as the pair separator (traced `mx1s5h0n` 42 times: `"420,530"`).
+fn string_window(text: &str, top: &str) -> Option<Value> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
     }
+    // The bracket form parses as-is; only the bare forms take comma == colon.
+    let normalized = if text.starts_with('[') {
+        text.to_string()
+    } else {
+        text.replace(',', ":")
+    };
+    let (jobs, _bad) = parse_ranges(&[normalized], top);
+    if let Some((file, offset, limit)) = jobs.first() {
+        return Some(window_json(Some(file), Some(*offset as u64), Some(*limit as u64)));
+    }
+    // No number at all: the entry is a bare path, i.e. that file's tail.
+    if !text.chars().any(|c| c.is_ascii_digit()) {
+        return Some(window_json(Some(text), None, None));
+    }
+    None
+}
+
+/// `{"start":3,"end":5}` and `{"from":3,"to":5}` → the advertised shape.
+///
+/// Traced `mx1s5h0n`: 96 entries spelled the window this way, and every one of
+/// them fell back to the whole file from line 1.
+fn span_window(mut map: serde_json::Map<String, Value>) -> Option<Value> {
+    if map.contains_key("offset") {
+        return Some(Value::Object(map));
+    }
+    let first = ["start", "from"]
+        .iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_u64));
+    if let Some(first) = first {
+        let last = ["end", "to"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_u64));
+        for k in ["start", "from", "end", "to"] {
+            map.remove(k);
+        }
+        map.insert("offset".into(), Value::from(first));
+        if let Some(last) = last {
+            map.insert("limit".into(), Value::from(last.saturating_sub(first) + 1));
+        }
+        return Some(Value::Object(map));
+    }
+    // No window key at all. Naming a file is a request for that file's default
+    // window; naming anything ELSE is a spelling we do not understand, and the
+    // whole file is the last thing it could have meant.
+    let names_file = map.keys().any(|k| WINDOW_PATH_KEYS.contains(&k.as_str()));
+    names_file.then_some(Value::Object(map))
 }
 
 pub(crate) fn read_windows_of(args: &Value) -> Vec<(String, usize, usize)> {
@@ -244,7 +403,9 @@ pub(crate) fn read_windows_of(args: &Value) -> Vec<(String, usize, usize)> {
         .to_string();
     let num = |v: &Value, fallback: usize| v.as_u64().map(|n| n as usize).unwrap_or(fallback);
     let mut out = Vec::new();
-    if let Some(ranges) = ranges_of(args) {
+    // An unparsable entry claims NO coverage: the guard must leave the follow-up
+    // re-requestable rather than answer it with a pointer.
+    if let Some(ranges) = ranges_of(args).ok().flatten() {
         for r in ranges {
             let file = r["path"].as_str().unwrap_or(top.as_str());
             if file.is_empty() {

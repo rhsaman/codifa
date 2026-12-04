@@ -241,21 +241,26 @@
         let msgs = vec![json!({"role": "user", "content": "hi"})];
         let body = build_request_body(&c, &msgs, None);
         assert_eq!(body["stream_options"]["include_usage"], true);
-        // Token counting is an OpenAI-stream concern only: the Anthropic and
-        // Google arms speak their own protocols and must not gain the field.
-        for kind in ["anthropic", "google"] {
-            let other = build_request_body(&cfg(kind, "https://x.example", &["k"]), &msgs, None);
-            assert!(
-                other.get("stream_options").is_none(),
-                "{kind} must not carry stream_options"
-            );
-        }
+        // Google's compat endpoint is an OpenAI stream too, and its last frame
+        // carries no `usage` at all without the field — a Gemini turn then
+        // reported (0, 0). A server that refuses it is retried without it.
+        let g = build_request_body(&cfg("google", "https://x.example", &["k"]), &msgs, None);
+        assert_eq!(g["stream_options"]["include_usage"], true);
+        // The native Anthropic arm speaks its own protocol and gains nothing.
+        let a = build_request_body(&cfg("anthropic", "https://x.example", &["k"]), &msgs, None);
+        assert!(a.get("stream_options").is_none());
     }
 
     #[test]
     fn a_rejected_stream_options_field_is_recognized() {
         assert!(rejects_stream_options(400, "unknown field \"stream_options\""));
         assert!(rejects_stream_options(400, "Unexpected property: STREAM_OPTIONS"));
+        // Every spelling a gateway has actually used for the same rejection.
+        assert!(rejects_stream_options(
+            400,
+            "Invalid JSON payload received. Unknown name \"streamOptions\": Cannot find field."
+        ));
+        assert!(rejects_stream_options(400, "stream options is not supported"));
         // Only a rejection OF THAT FIELD is retried: any other 400, and the
         // same text on a transport/server status, is a real failure.
         assert!(!rejects_stream_options(400, "context length exceeded"));
@@ -588,6 +593,22 @@
         assert!(head.contains("authorization: bearer k"), "{head}");
         assert!(wire.contains("\"tools\""), "tools must be declared: {wire}");
         assert!(wire.contains("\"parallel_tool_calls\":true"), "{wire}");
+    }
+
+    #[test]
+    fn google_compat_stream_captures_google_usage_metadata() {
+        let mut acc = StreamAcc::default();
+        let mut sink = |_: &str| {};
+        assert!(!apply_sse_payload(
+            "google",
+            r#"{"choices":[{"delta":{"content":"ok"}}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":8,"cachedContentTokenCount":32}}"#,
+            &mut acc,
+            &mut sink,
+        ));
+        let usage = NormalizedUsage::from_payload(acc.usage.as_ref().unwrap()).unwrap();
+        assert_eq!(usage.input_total, 120);
+        assert_eq!(usage.output_tokens, 8);
+        assert_eq!(usage.cache_read, 32);
     }
 
     #[test]

@@ -102,6 +102,8 @@ Use this exact template for the summary (markdown, anchored to the conversation)
 <summary>
 1. Task and scope:
    What the user asked for, verbatim intent, constraints.
+   When the user reported several problems, give EACH one its own line — never
+   merge two into one sentence, and never drop one because it looks fixed.
 2. Decisions and approach:
    Key decisions made and why.
 3. Work completed (DURABLE LEDGER — never drop an entry):

@@ -1388,6 +1388,73 @@
             "a string `ranges` must never degrade to a directory listing: {as_string}"
         );
 
+        // A pair-shaped entry (`[start, end]`) is the same window. Traced
+        // `mx0decuo` 22 times: `ranges:[[3666,3725],[3805,3828],[4885,4935]]`
+        // named no `offset`, so every entry degraded to "the whole file from
+        // line 1" — 1031 lines sent instead of the 135 asked for, and the
+        // wanted lines were then read again one window per round.
+        //
+        // The two windows sit further apart than `merge_read_targets`' GAP, so
+        // the merge cannot hide whether the pair was parsed as a window.
+        fs::write(
+            dir.join("c.txt"),
+            (1..=60).map(|n| format!("line{n:02}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let paired = dispatch(
+            &root,
+            "read",
+            &json!({"filePath": "c.txt", "ranges": [[3, 5], [40, 42]]}),
+            None,
+        )
+        .unwrap();
+        for wanted in ["line03", "line04", "line05", "line40", "line41", "line42"] {
+            assert!(paired.contains(wanted), "{wanted} was asked for: {paired}");
+        }
+        for unwanted in ["line01", "line02", "line06", "line39", "line43", "line60"] {
+            assert!(
+                !paired.contains(unwanted),
+                "a pair must not widen to the whole file: {unwanted} in {paired}"
+            );
+        }
+
+        // A window spelled in a shape the schema does NOT advertise is the same
+        // window. Traced `mx1s5h0n`: 96 entries used `{start,end}`, 42 used the
+        // string `"420,530"`, and every one of them fell back to the whole file —
+        // `web/app.js (lines 1-1031 of 6136)` where 135 lines were asked for. The
+        // same file was then re-sent 17 times as that whole-file block.
+        let spanned = dispatch(
+            &root,
+            "read",
+            &json!({"filePath": "c.txt", "ranges": [{"start": 3, "end": 5}, {"start": 40, "end": 42}]}),
+            None,
+        )
+        .unwrap();
+        assert!(spanned.contains("line03") && spanned.contains("line42"), "{spanned}");
+        assert!(!spanned.contains("line01") && !spanned.contains("line60"), "{spanned}");
+
+        let stringy = dispatch(
+            &root,
+            "read",
+            &json!({"filePath": "c.txt", "ranges": ["3,5", "40,42"]}),
+            None,
+        )
+        .unwrap();
+        assert!(stringy.contains("line03") && stringy.contains("line42"), "{stringy}");
+        assert!(!stringy.contains("line01") && !stringy.contains("line60"), "{stringy}");
+
+        // An entry that asks for a window in a shape we cannot read is REFUSED,
+        // never served as the whole file: a silent widening is what made the
+        // trace pay for the same 1031 lines 17 times.
+        let unusable = dispatch(
+            &root,
+            "read",
+            &json!({"filePath": "c.txt", "ranges": [{"near": 3}]}),
+            None,
+        )
+        .unwrap_err();
+        assert!(unusable.contains("no usable window"), "{unusable}");
+
         // A read that names NO file is an error, never the workspace root.
         let nameless = dispatch(&root, "read", &json!({}), None).unwrap_err();
         assert!(nameless.contains("no file named"), "{nameless}");
@@ -2403,6 +2470,55 @@ token mid 3
         assert!(!tails[0].contains("tick 7"), "first tail must be mid-run");
         assert!(tails.last().unwrap().contains("tick"), "{}", tails.last().unwrap());
         fs::remove_dir_all(&tmp).ok();
+    }
+
+    #[test]
+    fn terminal_caps_every_toolchain_worker_count() {
+        // The crash report: `cargo test` on an 8-core / 8 GB host started one
+        // rustc per core and swapped the machine to death. The cap is applied to
+        // the child environment, so it reaches cargo, make, cmake and the rest
+        // through the SAME door — no per-language knowledge in the terminal.
+        let tmp = std::env::temp_dir().join(format!("codifa-term-jobs-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        let out = run_terminal(
+            tmp.to_str().unwrap(),
+            "printf 'cargo=%s make=%s cmake=%s' \"$CARGO_BUILD_JOBS\" \"$MAKEFLAGS\" \"$CMAKE_BUILD_PARALLEL_LEVEL\"",
+            10,
+        )
+        .unwrap();
+        assert!(!out.contains("cargo=\n"), "cargo must see a job count: {out}");
+        for label in ["cargo=", "make=", "cmake="] {
+            let value = out
+                .split(label)
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_default();
+            // A value the user already exported wins, so only assert that the
+            // variable ARRIVED — an empty one means the cap never reached the
+            // child at all.
+            assert!(!value.is_empty(), "{label} was not set in the child: {out}");
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_timed_out_command_takes_its_whole_tree_down() {
+        // `sh -c "… | cat"` runs the real work in a grandchild, so `child.kill()`
+        // left the compiler tree compiling in the background with nothing left
+        // to read its output.
+        let tmp = std::env::temp_dir().join(format!("codifa-term-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let marker = tmp.join("survived");
+        let command = format!("sleep 4 | cat; touch '{}'", marker.display());
+        let out = run_terminal(tmp.to_str().unwrap(), &command, 1).unwrap();
+        assert!(out.contains("timed out"), "the timeout is reported: {out}");
+        std::thread::sleep(std::time::Duration::from_millis(4_500));
+        assert!(
+            !marker.exists(),
+            "a grandchild outlived the timeout: the tree was not killed"
+        );
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     thread_local! {

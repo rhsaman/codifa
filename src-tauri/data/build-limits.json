@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "jobsDivisor": 3,
+  "minJobs": 1,
+  "nodeHeapDivisor": 4,
+  "nodeHeapFloorMb": 1024,
+  "nodeHeapCeilingMb": 8192,
+  "memoryBudgetPercent": 60,
+  "guardIntervalSecs": 2,
+  "env": [
+    { "name": "CARGO_BUILD_JOBS", "kind": "jobs" },
+    { "name": "CMAKE_BUILD_PARALLEL_LEVEL", "kind": "jobs" },
+    { "name": "MAKEFLAGS", "kind": "makeJobs" },
+    { "name": "GOFLAGS", "kind": "goJobs", "append": true },
+    { "name": "GRADLE_OPTS", "kind": "gradleWorkers", "append": true },
+    { "name": "NODE_OPTIONS", "kind": "nodeHeap", "append": true }
+  ]
+}

@@ -2,6 +2,46 @@ use super::*;
 use super::{fold_round, fold_round_args};
 
 #[test]
+fn a_compact_keeps_every_round_the_verbatim_budget_allows() {
+    // The structural boundary (`fold_prefix_len`) keeps only the LAST assistant
+    // block. In a many-round turn that block is two messages, so a compact sent
+    // 42 rounds to the summarizer while most of its verbatim budget sat unused
+    // — traced `mx3b432h-qoj8p5qx`: `tail_budget: 49_561`, `kept_messages: 2`,
+    // `folded_messages: 44`, and the model then re-read what the summary
+    // swallowed. The budget must decide the boundary, not the block shape.
+    let mut messages = vec![json!({"role": "user", "content": "go"})];
+    // Each round is ~250 tokens of result, so 8 rounds is ~2K tokens.
+    for i in 0..8 {
+        messages.extend(fold_round(&format!("r{i}"), "read", &"x".repeat(1_000)));
+    }
+    let structural = fold_prefix_len(&messages);
+    // A generous budget reaches far past the structural boundary.
+    let wide = fold_prefix_len_within(&messages, 100_000);
+    assert!(
+        wide < structural,
+        "a budget wide enough for every round must keep more than the last block: {wide} vs {structural}"
+    );
+    // A budget that only fits the last block cannot reach past it.
+    let narrow = fold_prefix_len_within(&messages, 1);
+    assert_eq!(
+        narrow, structural,
+        "a budget that fits nothing extra must not fold more than the structural boundary"
+    );
+    // Whatever the budget, the kept side is a valid wire: it opens on an
+    // assistant entry, so no `tool` result is orphaned from its call.
+    for budget in [1, 500, 2_000, 5_000, 100_000] {
+        let cut = fold_prefix_len_within(&messages, budget);
+        if cut < messages.len() {
+            assert_eq!(
+                messages[cut]["role"].as_str(),
+                Some("assistant"),
+                "the kept side must start at an assistant entry (budget {budget})"
+            );
+        }
+    }
+}
+
+#[test]
 fn oversized_result_only_wire_still_triggers_the_probe() {
     let mut messages = vec![json!({"role": "user", "content": "go"})];
     messages.extend(fold_round("r0", "read", &"x".repeat(30_000)));
@@ -72,6 +112,57 @@ fn fold_existing_tests_keep_their_boundary_after_shared_prepass_change() {
     let mut seen = std::collections::HashSet::new();
     let (_, folded) = fold_stale_tool_results(&mut messages, &mut seen);
     assert_eq!(folded, 1, "only the oldest writer round may be folded");
+}
+
+#[test]
+fn one_ancient_turn_cannot_spend_the_whole_recap_pool() {
+    // The pool is spent in transcript order and `take` used to hand each row
+    // `left`, so the FIRST message with tool cards consumed every character and
+    // the turns after it fell to the 2K ledger — the model then saw the names of
+    // its newest work with no results and redid it. Traced `mwvqj4fi`: 278 cards
+    // in one message.
+    let mut budget = super::context::RecapBudget::for_window(326_576);
+    let pool = super::context::recap_pool_chars(326_576);
+
+    // One heavy message with far more cards than the pool can hold.
+    let cards: Vec<serde_json::Value> = (0..278)
+        .map(|i| {
+            serde_json::json!({
+                "tool": "read",
+                "status": "done",
+                "args": format!("{{\"path\":\"f{i}.rs\"}}"),
+                "resultText": "x".repeat(4_000),
+            })
+        })
+        .collect();
+    let ancient = serde_json::json!({"role": "user", "content": "old", "toolActivity": cards});
+    let first = budget.take(&ancient);
+
+    // The heavy turn still gets a real slice, but never the whole pool.
+    assert!(!first.is_empty(), "the ancient turn keeps its proof of work");
+    assert!(
+        first.chars().count() <= pool / super::context::RECAP_MESSAGE_SHARE_DIVISOR.max(1),
+        "one message must not outspend its share of the pool: {} of {pool}",
+        first.chars().count()
+    );
+
+    // The NEWEST turn — the one the next step continues from — still carries
+    // results, not just tool names.
+    let newest = serde_json::json!({
+        "role": "user",
+        "content": "new",
+        "toolActivity": [{
+            "tool": "read",
+            "status": "done",
+            "args": "{\"path\":\"a.rs\"}",
+            "resultText": "the line the next step needs".repeat(40),
+        }],
+    });
+    let after = budget.take(&newest);
+    assert!(
+        after.contains("the line the next step needs"),
+        "the newest turn must keep its result text, not only its tool names: {after}"
+    );
 }
 
 #[test]

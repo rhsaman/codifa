@@ -281,7 +281,7 @@ pub fn dispatch_bounded_for_turn(
             // not burn a round trip, and the shared dedupe below removes the
             // repeated file the old form allowed.
             let mut targets: Vec<(String, usize, usize, bool)> = Vec::new();
-            if let Some(ranges) = ranges_of(args) {
+            if let Some(ranges) = ranges_of(args)? {
                 for r in ranges {
                     let file = r["path"].as_str().unwrap_or(path.as_str()).to_string();
                     if file.is_empty() {
@@ -1304,13 +1304,16 @@ customer's own thread instead."
                 return Err("chat not found".into());
             };
             // A thread that belongs to the OWNER themselves (a linked account
-            // messaging its own bot) has nobody to escalate to: asking them a
-            // question about their own message is nonsense.
+            // messaging its own bot, or the owner's own thread opened in the app)
+            // has nobody to escalate to: asking them a question about their own
+            // message is nonsense. The app never stamps `social.isOwner`, so the
+            // bot's recorded `ownerChat` decides too.
             if body
                 .get("social")
                 .and_then(|s0| s0.get("isOwner"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                || crate::social::thread_is_owner(path, id)
             {
                 return Ok("The person on this thread IS the business owner (a linked account \
 using their own bot), not a customer. Do not escalate: answer them directly and briefly."

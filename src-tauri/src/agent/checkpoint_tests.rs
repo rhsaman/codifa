@@ -227,6 +227,54 @@ fn an_oversized_preferred_list_falls_back_to_the_sent_round() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A picture is the one thing that can push a wire past the cap on its own, and
+/// a retry can re-take it. Dropping the whole snapshot instead is what loses the
+/// turn: the retry rebuilds from the flat `history` projection and redoes work
+/// it had already finished — traced `mwvqj4fi-gxvihd9j`, where the cap tripped
+/// twice and a 63-message / 186_273-token round came back as 41 / 157_158.
+#[test]
+fn a_snapshot_over_the_cap_gives_up_pictures_not_messages() {
+    let root = scratch("image-cap");
+    let cp = TurnCheckpoint::new(&root, "chat-img", "shoot the screen");
+    let huge = format!(
+        "data:image/png;base64,{}",
+        "A".repeat(MAX_SNAPSHOT_BYTES + 1024)
+    );
+    let messages = vec![
+        wire("system", "you are an agent"),
+        wire("user", "look at this"),
+        json!({
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "Screenshot taken: window" },
+                { "type": crate::llm::IMAGE_BLOCK_TYPE, "data_url": huge },
+            ]
+        }),
+        wire("assistant", "I can see the window"),
+        wire("user", "now fix the header"),
+    ];
+    cp.save(&messages);
+
+    let restored = cp
+        .load()
+        .expect("an oversized snapshot must still resume — only the picture goes");
+    assert_eq!(restored.len(), messages.len(), "every message must survive");
+    assert_eq!(restored[4]["content"], "now fix the header");
+    let has_image = restored.iter().any(|m| {
+        m["content"]
+            .as_array()
+            .is_some_and(|b| b.iter().any(|x| x["type"] == crate::llm::IMAGE_BLOCK_TYPE))
+    });
+    assert!(!has_image, "the picture is what the cap gives up");
+    assert!(
+        restored
+            .iter()
+            .any(|m| m.to_string().contains(SNAPSHOT_IMAGE_NOTE)),
+        "the elided picture leaves a note so the model can get it back"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// When neither list fits, the OLD file must go too. Resuming it would replay a
 /// wire that ends many rounds before the failure.
 #[test]
@@ -260,11 +308,24 @@ fn load_outcome_names_why_a_resume_did_not_happen() {
     let dir = root.join(CHECKPOINT_DIR);
     std::fs::write(dir.join("chat-o.json"), "{not json").unwrap();
     let unusable = cp.load_outcome();
-    assert_eq!(unusable.label(), "unusable");
+    assert_eq!(unusable.label(), "unusable (bad json)");
     assert!(unusable.lost_continuation());
 
     cp.save(&[wire("user", "p")]);
+    // A snapshot that belongs to a DIFFERENT turn says so: the retry then knows
+    // the caller sent a new turn id, not that the file was corrupt.
+    let other = TurnCheckpoint::new(&root, "chat-o", "another-turn");
+    assert_eq!(other.load_outcome().label(), "unusable (other turn)");
+    // A file at THIS chat's path that claims another chat id (a moved/copied
+    // data root). The path is keyed by chat id, so a different chat alone would
+    // just be `Missing` — the doc itself has to lie for this branch to run.
     let path = dir.join("chat-o.json");
+    let mut stray: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    stray["chat_id"] = json!("chat-z");
+    std::fs::write(&path, serde_json::to_string(&stray).unwrap()).unwrap();
+    assert_eq!(cp.load_outcome().label(), "unusable (other chat)");
+
+    cp.save(&[wire("user", "p")]);
     let mut doc: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     doc["updated_at"] = json!(now_secs().saturating_sub(CHECKPOINT_TTL_SECS + 60));
     std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();

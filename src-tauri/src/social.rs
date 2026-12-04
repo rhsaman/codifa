@@ -1302,6 +1302,58 @@ const KNOWLEDGE_BUDGET: usize = 6000;
 /// char budget apply — a shop with a long base and a long Q&A history does not
 /// lose the customer's actual question inside it.
 pub fn business_knowledge(data_root: &Path, bot: &Value, query: &str) -> String {
+    business_knowledge_with(data_root, bot, query, None)
+}
+
+/// Same base, ranked with a real query EMBEDDING when the desk configured an
+/// embedding model. Rows with no vector, or one made by a different model, still
+/// fall back to keyword scoring inside the retriever — so wiring the vector in
+/// never loses an answer the keyword form already found.
+///
+/// It used to be handed `None` unconditionally, so the cosine path existed and
+/// never ran: the shop paid for embeddings at boot and retrieval ignored them.
+pub async fn business_knowledge_for(data_root: &Path, bot: &Value, query: &str) -> String {
+    match query_embedding(data_root, query).await {
+        Some(vector) => business_knowledge_with(data_root, bot, query, Some(&vector)),
+        None => business_knowledge(data_root, bot, query),
+    }
+}
+
+/// The customer's question as a vector, tagged with the model that produced it.
+/// `None` whenever no model is configured or the provider call fails: keyword
+/// ranking is the fallback, never an error the customer sees.
+async fn query_embedding(data_root: &Path, query: &str) -> Option<(String, Vec<f32>)> {
+    if query.trim().is_empty() {
+        return None;
+    }
+    let desk = crate::db::current_user_id(data_root);
+    let settings = crate::store::merged_desk_settings(data_root, &desk);
+    let model = crate::llm::embeddings::model_from_settings(&settings)?;
+    let target = crate::telegram::turn::base_target(&settings, &serde_json::Value::Null).ok()?;
+    let providers = crate::telegram::turn::providers_map(&settings);
+    let headers = crate::llm::custom_headers(&providers, &target.provider_id);
+    let embed = crate::llm::embeddings::EmbedTarget {
+        kind: target.kind,
+        base_url: target.base_url,
+        keys: target.keys,
+        headers,
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+    let vector = crate::llm::embeddings::embed_with(&client, &embed, &model, query)
+        .await
+        .ok()?;
+    Some((model, vector))
+}
+
+fn business_knowledge_with(
+    data_root: &Path,
+    bot: &Value,
+    query: &str,
+    vector: Option<&(String, Vec<f32>)>,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     let owner = bot
         .get("knowledge")
@@ -1326,7 +1378,7 @@ pub fn business_knowledge(data_root: &Path, bot: &Value, query: &str) -> String 
                 data_root,
                 &business_id,
                 query,
-                None,
+                vector,
                 60,
                 &synonyms,
             ) {
@@ -1517,6 +1569,35 @@ pub(crate) fn is_owner_note(m: &Value) -> bool {
             .and_then(Value::as_bool)
             == Some(true)
         || m.get("ownerAnswer").and_then(Value::as_bool) == Some(true)
+}
+
+/// Is this owner reply worth teaching the SHARED base?
+///
+/// `finish_owner_answer` used to save anything non-empty, so the base filled with
+/// the app's own wait lines, a bare «؟», and answers that merely repeated the
+/// customer's question. The next customer's agent then answered from that
+/// garbage. A saved row must be an ANSWER: real content, not one of our own
+/// notices, and not an echo of what was asked.
+pub(crate) fn teachable_owner_answer(answer: &str, asked: Option<&str>) -> bool {
+    let answer = answer.trim();
+    if answer.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return false;
+    }
+    let folded = crate::memory_store::fold_for_match(answer);
+    let folded = folded.trim();
+    if folded.is_empty() {
+        return false;
+    }
+    for notice in [WAITING_FOR_OWNER, SUPPORT_BUSY_NOTE, ATTACHMENT_SENT_NOTE] {
+        if crate::memory_store::fold_for_match(notice).trim() == folded {
+            return false;
+        }
+    }
+    // Repeating the question back is not an answer.
+    match asked.map(|q| crate::memory_store::fold_for_match(q)) {
+        Some(question) if question.trim() == folded => false,
+        _ => true,
+    }
 }
 
 /// The last CUSTOMER words on a thread, skipping the bracketed notes the
@@ -1733,7 +1814,7 @@ async fn support_answer_text(
     // answers products/prices/policies from the OWNER's text, never guesses.
     // The LEARNED rows (owner answers that passed the privacy gate) ride in the
     // same section: without them the escalation loop was write-only.
-    let kb = business_knowledge(data_root, bot, prompt);
+    let kb = business_knowledge_for(data_root, bot, prompt).await;
     let mut system_prompt = match knowledge_section(&kb, prompt) {
         Some(kb) => format!("{system_prompt}\n\n=== BUSINESS KNOWLEDGE ===\n{kb}"),
         None => system_prompt,
@@ -3242,6 +3323,47 @@ pub(crate) fn owner_turn_reaches_customer(mode: &str) -> bool {
     mode != "manual"
 }
 
+/// Is the person typing an in-app turn on this thread the business OWNER?
+///
+/// `social.isOwner` is written by the MESSENGER worker only, so a thread minted
+/// from the app never carried it: the owner's own thread with their bot read as
+/// a customer thread, ran the customer persona, and had its answer relayed back
+/// to them as if they were the customer. The bot's own `ownerChat` is the
+/// authority the stamp cannot replace — a thread whose customer IS that recorded
+/// owner chat is the owner talking to their own assistant.
+pub(crate) fn thread_is_owner(data_root: &Path, chat_id: &str) -> bool {
+    let Some(body) = crate::db::chat_body(data_root, chat_id, None, None)
+        .ok()
+        .flatten()
+    else {
+        return false;
+    };
+    let Some(bot) = bot_of_thread(data_root, chat_id) else {
+        return false;
+    };
+    body_is_owner_thread(&body, &bot)
+}
+
+/// Pure form of [`thread_is_owner`]: the thread's social tag against the bot's
+/// recorded owner chat.
+fn body_is_owner_thread(body: &Value, bot: &Value) -> bool {
+    let social = body.get("social");
+    if social.and_then(|s| s.get("isOwner")).and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    let Some(customer_id) = social
+        .and_then(|s| s.get("customerId"))
+        .and_then(Value::as_i64)
+    else {
+        return false;
+    };
+    let on = bot_platform(bot);
+    bot.get("ownerChat")
+        .filter(|o| o.get("id").and_then(Value::as_i64) == Some(customer_id))
+        .and_then(|o| o.get("platform").and_then(Value::as_str))
+        .is_some_and(|p| same_platform(p, &on))
+}
+
 /// Read the reply mode of a support thread (`"auto"` unless set otherwise).
 fn mode_of(data_root: &Path, chat_id: &str) -> String {
     crate::db::chat_body(data_root, chat_id, None, None)
@@ -3608,13 +3730,22 @@ pub fn finish_owner_answer(data_root: &Path, soc_chat_id: &str, answer: &str) {
     // The customer's question is deliberately discarded. If the closed-world
     // filter is uncertain, retain the answer privately rather than publishing it.
     let answer = answer.trim();
-    if !answer.is_empty() {
+    if teachable_owner_answer(answer, asked.as_deref()) {
         if let Some(bot_id) = social_obj.get("botId").and_then(Value::as_str) {
             let business = format!("business:{bot_id}");
             let _ = crate::memory_store::bind_bot(data_root, &business, bot_id);
             if let Ok(Some(business_id)) = crate::memory_store::business_for_bot(data_root, bot_id) {
                 let customer_id = crate::memory_store::customer_key(social_obj);
-                let customer_name = body.get("title").and_then(Value::as_str).unwrap_or_default();
+                // The customer's NAME comes from the social tag: `title` is the
+                // thread's display label, and reading it as the name let a
+                // personal answer that names the real customer through the
+                // privacy gate and into shared knowledge.
+                let customer_name = social_obj
+                    .get("customerName")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| body.get("title").and_then(Value::as_str))
+                    .unwrap_or_default();
                 let username = social_obj.get("username").and_then(Value::as_str).unwrap_or_default();
                 let phone = social_obj.get("customerPhone").and_then(Value::as_str).unwrap_or_default();
                 // The QUESTION rides along. Retrieval scores the customer's own
@@ -3768,6 +3899,42 @@ mod tests {
         let out = knowledge_section(&kb, "ژل رویال چنده؟").expect("something must survive");
         assert!(out.contains("۳ میلیون"), "the matching block must win: {out}");
         assert!(!out.contains("AAA"), "the unmatched intro must be dropped: {out}");
+    }
+
+    /// The owner answering from the APP is the owner.
+    ///
+    /// Only the messenger worker stamps `social.isOwner`, so the owner's own
+    /// thread with their bot carried no stamp and was answered as a customer
+    /// thread — its reply was even relayed back to the owner.
+    #[test]
+    fn the_owners_own_app_thread_is_recognised_without_the_messenger_stamp() {
+        let mut bot = bot_entry("sb-own", "");
+        bot["platform"] = json!("bale");
+        bot["ownerChat"] = json!({ "id": 777, "platform": "bale", "linkedAt": 1 });
+
+        let owner_thread = json!({
+            "social": { "botId": "sb-own", "customerId": 777, "customerName": "owner" }
+        });
+        assert!(
+            body_is_owner_thread(&owner_thread, &bot),
+            "the owner's own thread is the owner's"
+        );
+
+        let customer_thread = json!({
+            "social": { "botId": "sb-own", "customerId": 42, "customerName": "ali" }
+        });
+        assert!(
+            !body_is_owner_thread(&customer_thread, &bot),
+            "a customer thread is never the owner"
+        );
+
+        let stamped = json!({
+            "social": { "botId": "sb-own", "customerId": 42, "isOwner": true }
+        });
+        assert!(
+            body_is_owner_thread(&stamped, &bot),
+            "an explicit messenger stamp still wins"
+        );
     }
 
     /// The owner's own reply is recorded with role `user`, but it is an
@@ -5393,6 +5560,60 @@ mod tests {
         fold_history_for_budget(&mut small, 4000);
         assert_eq!(small.len(), 1);
         assert_eq!(small[0]["content"], "سلام");
+    }
+
+    /// The base must hold ANSWERS, not the app's own notices or an echo of the
+    /// question: those rows were saved and then fed to the next customer.
+    #[test]
+    fn only_a_real_owner_answer_is_taught_to_the_shared_base() {
+        assert!(teachable_owner_answer("دراژه ۳ میلیون تومان است", Some("دراژه چنده؟")));
+        assert!(!teachable_owner_answer("؟", None));
+        assert!(!teachable_owner_answer("", None));
+        assert!(
+            !teachable_owner_answer(WAITING_FOR_OWNER, None),
+            "our own wait line is not knowledge"
+        );
+        assert!(
+            !teachable_owner_answer(SUPPORT_BUSY_NOTE, None),
+            "the busy notice is not knowledge"
+        );
+        assert!(
+            !teachable_owner_answer("دراژه چنده؟", Some("دراژه چنده؟")),
+            "repeating the question back answers nothing"
+        );
+    }
+
+    /// A reply that names the real customer must stay private even though the
+    /// thread's TITLE says something else entirely.
+    #[test]
+    fn a_personal_answer_is_private_even_when_the_title_says_otherwise() {
+        let dir = scratch("privacy-name");
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 55, "sara").unwrap();
+        let mut social = crate::db::chat_body(&dir, &id, None, None)
+            .unwrap()
+            .unwrap()
+            .get("social")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        social.insert("customerName".into(), json!("مریم"));
+        crate::db::patch_chat(
+            &dir,
+            &id,
+            &json!({ "title": "گفتگو ۵۵", "social": Value::Object(social) }),
+        )
+        .unwrap();
+        finish_owner_answer(&dir, &id, "مریم جان، سفارش ۱۲۳ فردا می‌رسد");
+        let business_id = crate::memory_store::business_id_for_bot(&dir, "sb-1")
+            .unwrap()
+            .unwrap();
+        let shared = crate::memory_store::list_knowledge(&dir, &business_id).unwrap();
+        assert!(
+            shared.is_empty(),
+            "an answer naming the customer must not enter shared knowledge: {shared:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ping text for a dead turn prefers the OPEN escalation question and

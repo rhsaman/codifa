@@ -39,6 +39,36 @@
     }
 
     #[test]
+    fn the_turn_reads_plans_from_the_root_it_writes_them_to() {
+        // `save_checklist_and_emit` writes through `native_data_root()`. Reading
+        // the section through `skill_root` (the desk's private plugin store,
+        // `desks/<desk>/`) looked in a directory that never has a `plan/` at
+        // all, so every turn rebuilt an empty checklist and re-did finished
+        // work. Traced `mx0decuo`: 11 of 11 rounds with `plan_chars: 0` while
+        // the save kept reporting success.
+        let src = include_str!("turn.rs");
+        let site = src
+            .split("let main_plan_section")
+            .nth(1)
+            .expect("the plan/checklist section must be built in turn.rs");
+        let call: String = site
+            .split("};").next()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !call.contains("skill_root"),
+            "plans/checklists must be read from the data root, not the plugin store: {call}"
+        );
+        assert!(
+            call.contains("turn_data_root"),
+            "the plan read must use the same root the checklist is written to"
+        );
+    }
+
+    #[test]
     fn a_summary_in_a_user_turn_is_authoritative_too() {
         // A mid-turn compact checkpoint is stored as a `user` message
         // (compact.rs), so a rule that only covered `system` messages let the
@@ -1155,6 +1185,74 @@
         let _ = tokio::time::timeout(std::time::Duration::from_secs(30), run_turn(&req, &mut emit, &cancel)).await;
         let evs = events.lock().unwrap().clone();
         evs
+    }
+
+    /// The checklist the PROVIDER is told about must be the one on DISK.
+    ///
+    /// `plan_chars` was 0 on every round of every live trace (`mx0decuo` 11/11,
+    /// `mx1s5h0n` 21/21) while `update_plan` kept answering "Checklist saved" —
+    /// so the model rebuilt an empty list each turn and re-did work it had
+    /// already ticked off, one lone `update_plan` round at a time. No existing
+    /// test caught it: they all call `plan_section` with the SAME root on both
+    /// sides, and the divergence lived in the CALL SITE (the section was built
+    /// from the desk's private plugin store, which never holds a plan).
+    ///
+    /// So this one reads the real request body off the wire: seed a checklist
+    /// where the WRITER puts it, run a whole turn against a mock provider, and
+    /// assert the block is in the bytes the provider actually received.
+    #[tokio::test]
+    async fn a_saved_checklist_reaches_the_provider_request_body() {
+        let dir = std::env::temp_dir().join(format!("codifa-live-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data_root = dir.to_str().unwrap().to_string();
+        let root = "/tmp/codifa-gate-tests".to_string();
+        let ws = crate::plans::workspace_slug_for_root(&root);
+        crate::plans::save_checklist(
+            &data_root,
+            &ws,
+            "live-chat",
+            &json!([
+                {"content": "read the bridge", "status": "completed"},
+                {"content": "fix the digits default", "status": "in_progress"}
+            ]),
+        );
+
+        let (mock_base, mut rx) = spawn_gate_mock_upstream("current_time", "{}").await;
+        let req: AgentRequest = serde_json::from_value(json!({
+            "provider": "custom",
+            "provider_id": "chat-provider",
+            "model": "main/parent-model",
+            "base_url": format!("{mock_base}/v1"),
+            "api_key": "sk",
+            "api_keys": ["sk"],
+            "root": root,
+            "mode": "build",
+            "prompt": "go",
+            "chat_id": "live-chat",
+            "history": [],
+            "data_root": data_root,
+        }))
+        .unwrap();
+        let mut emit = |_: &AgentEvent| {};
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_turn(&req, &mut emit, &cancel),
+        )
+        .await;
+
+        // The FIRST request is the one that must already carry the checklist: a
+        // model cannot act on a plan it only learns about one round later.
+        let body = rx.try_recv().expect("the turn must have reached the provider");
+        let wire = body.to_string();
+        assert!(
+            wire.contains(PLAN_CONTEXT_HEAD),
+            "the plan/checklist block never reached the provider: {wire}"
+        );
+        assert!(wire.contains("- [x] read the bridge"), "{wire}");
+        assert!(wire.contains("- [~] fix the digits default"), "{wire}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// "Always in this chat" on the model's own confirmation ask: the popup
@@ -7459,6 +7557,91 @@
     }
 
     #[test]
+    fn adjacent_windows_together_cover_a_window_neither_covers_alone() {
+        // The dominant shape of a real walk: the model reads a file top-down in
+        // adjacent windows and then asks for one that spans the seam. Containment
+        // against a SINGLE span answers "not served" and re-sends both bodies.
+        let mut seen = seen_set();
+        record_read_coverage(&mut seen, &tools::read_windows_of(&json!({
+            "filePath": "web/replay.js", "offset": 1, "limit": 117
+        })));
+        record_read_coverage(&mut seen, &tools::read_windows_of(&json!({
+            "filePath": "web/replay.js", "offset": 118, "limit": 255
+        })));
+
+        // `40-280` sits across the seam; neither served span contains it, but
+        // together they do.
+        assert!(read_windows_covered(
+            &seen,
+            &tools::read_windows_of(&json!({"filePath": "web/replay.js", "offset": 40, "limit": 240}))
+        ));
+        // One line past the last served span is still a miss: the model must be
+        // able to fetch the line it cannot see.
+        assert!(!read_windows_covered(
+            &seen,
+            &tools::read_windows_of(&json!({"filePath": "web/replay.js", "offset": 100, "limit": 274}))
+        ));
+    }
+
+    #[test]
+    fn a_gap_between_served_windows_leaves_the_straddling_span_unserved() {
+        // Two spans with a HOLE are not a union that covers the hole. A min/max
+        // shortcut would answer "served" for lines never returned.
+        let mut seen = seen_set();
+        record_read_coverage(&mut seen, &tools::read_windows_of(&json!({
+            "filePath": "a.rs", "offset": 1, "limit": 100
+        })));
+        record_read_coverage(&mut seen, &tools::read_windows_of(&json!({
+            "filePath": "a.rs", "offset": 200, "limit": 100
+        })));
+
+        assert!(!read_windows_covered(
+            &seen,
+            &tools::read_windows_of(&json!({"filePath": "a.rs", "offset": 1, "limit": 300}))
+        ));
+        // Either side alone is covered.
+        assert!(read_windows_covered(
+            &seen,
+            &tools::read_windows_of(&json!({"filePath": "a.rs", "offset": 50, "limit": 50}))
+        ));
+        assert!(read_windows_covered(
+            &seen,
+            &tools::read_windows_of(&json!({"filePath": "a.rs", "offset": 250, "limit": 50}))
+        ));
+    }
+
+    #[test]
+    fn a_fold_drops_only_its_own_window_not_the_whole_files_coverage() {
+        // The fold marker only invalidates the body it rewrote. Dropping every
+        // coverage entry for the FILE told the model that windows still sitting
+        // on the wire were gone, and it re-read them: traced `mx0decuo`,
+        // `web/replay.js` was read 279 times in one turn.
+        let folded_args = r#"{"filePath":"a.txt","offset":1,"limit":400}"#;
+        let kept_args = r#"{"filePath":"a.txt","offset":900,"limit":100}"#;
+        let folded = tools::read_windows_of(&serde_json::from_str(folded_args).unwrap());
+        let kept = tools::read_windows_of(&serde_json::from_str(kept_args).unwrap());
+        let mut seen = seen_set();
+        record_read_coverage(&mut seen, &folded);
+        record_read_coverage(&mut seen, &kept);
+
+        let mut messages: Vec<Value> = Vec::new();
+        messages.extend(fold_round_args("c1", "read", folded_args, &"r".repeat(30_000)));
+        messages.extend(fold_round("c2", "read", "small"));
+        messages.extend(fold_round("c3", "read", "small"));
+        fold_stale_tool_results(&mut messages, &mut seen);
+
+        assert!(messages[1]["content"].as_str().unwrap().ends_with(MAIN_FOLD_MARKER));
+        assert!(
+            !read_windows_covered(&seen, &folded),
+            "the folded window's own coverage must go"
+        );
+        assert!(
+            read_windows_covered(&seen, &kept),
+            "a window still on the wire must stay covered"
+        );
+    }
+
+    #[test]
     fn a_cut_window_does_not_count_as_served() {
         // A read whose tail was cut never delivered those lines; its own marker
         // names the resume offset, and coverage must not answer that follow-up
@@ -12965,10 +13148,40 @@ done
             .nth(1)
             .expect("the sub-agent fold site must exist");
         let sub_site = sub_site.split("// --- Mid-turn").next().unwrap();
+        // The floor is `fold_floor` now — priced against the actual prompt
+        // instead of a constant, because a fold's cache reset scales with it
+        // (see `context::fold_min_removal`). It still bottoms out at the
+        // measured peanut guard, so both call sites honour a real floor.
         assert!(
-            sub_site.contains("MAIN_FOLD_MIN_REMOVAL"),
+            sub_site.contains("probe_tokens >= fold_floor"),
             "the sub-agent fold must honour a removal floor, like the main path"
         );
+        // Both MAIN fold sites must also refuse a fold on a warm cache: the same
+        // measurement that turned the sub-agent fold off entirely.
+        for site in ["let oversized_due", "let gated_due"] {
+            let main_site = src.split(site).nth(1).expect("both main fold sites must exist");
+            let gate = main_site.split("let mut probe").next().unwrap();
+            assert!(
+                gate.contains("cache_cold"),
+                "the main fold at {site} must gate on fold_can_pay"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fold_on_a_warm_cache_is_refused() {
+        // A fold rewrites an EARLY result, so the whole history behind it is
+        // re-billed at miss price. On a warm cache the freed tokens were already
+        // nearly free, so the rewrite is pure loss. Traced `mx3b432h`: 20 of 21
+        // main folds fired at a 60-96% hit rate and every one broke more cache
+        // (8.8K-34.4K) than it freed (6.7K-17.9K).
+        assert!(!fold_can_pay(50_000, 45_000), "90% hit: the fold cannot pay");
+        assert!(!fold_can_pay(50_000, 30_000), "60% hit: the fold cannot pay");
+        assert!(fold_can_pay(50_000, 20_000), "40% hit: removal is real money");
+        // Not measured yet is not a reason to refuse: the first round of every
+        // turn is cold, and a fresh turn must still be able to fold.
+        assert!(fold_can_pay(0, 0));
+        assert!(fold_can_pay(50_000, 0));
     }
 
     #[test]
@@ -13173,6 +13386,34 @@ done
         // below a real stale explore report (10-40K), so useful folds survive.
         assert!(MAIN_FOLD_MIN_REMOVAL > 1_000);
         assert!(MAIN_FOLD_MIN_REMOVAL < MAIN_FOLD_MIN_TOKENS);
+    }
+
+    #[test]
+    fn a_fold_on_a_large_prompt_must_free_more_than_a_fixed_floor_demands() {
+        // A fold's cache reset is a share of the PROMPT, so a constant floor is
+        // too loose exactly where it hurts. Traced `mx1s5h0n`: 16K removals
+        // repeatedly destroyed a ~72K cache on a ~94K prompt, and each fold then
+        // told the model to re-read what it had just lost.
+        assert_eq!(fold_min_removal(0), MAIN_FOLD_MIN_REMOVAL);
+        // A small turn cannot repay a fold either: the measured peanut guard
+        // still wins below the crossover.
+        assert_eq!(fold_min_removal(40_000), MAIN_FOLD_MIN_REMOVAL);
+        // On the traced prompt the floor rose above the removal that lost money.
+        assert!(fold_min_removal(94_476) > MAIN_FOLD_MIN_REMOVAL);
+        assert!(
+            16_000 < fold_min_removal(94_476),
+            "the traced 16K fold must be refused"
+        );
+        // A huge prompt must not disable folding outright — the growth cap it
+        // exists to enforce would go away with it.
+        assert_eq!(fold_min_removal(10_000_000), MAIN_FOLD_MIN_TOKENS);
+        // Monotone: a bigger prompt may only ever demand a bigger removal.
+        let mut prev = 0;
+        for prompt in [0, 10_000, 40_000, 94_476, 200_000, 400_000] {
+            let floor = fold_min_removal(prompt);
+            assert!(floor >= prev, "floor fell from {prev} to {floor} at {prompt}");
+            prev = floor;
+        }
     }
 
     #[test]

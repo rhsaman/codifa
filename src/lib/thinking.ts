@@ -1,4 +1,4 @@
-import type { ProviderKind } from '../types'
+import type { ProviderKind, ThinkingLevel } from '../types'
 
 /**
  * Heuristic detection of whether a model id exposes a reasoning mode the UI can
@@ -29,5 +29,23 @@ export function supportsReasoning(
   const id = (modelId || '').trim()
   if (!id) return false
   if (typeof reasoning === 'boolean') return reasoning
+  // Gemini negotiates a thinking budget on every model it serves (`thinking` in
+  // its native payload), and its `/models` list rarely carries a reasoning flag.
+  // Reading that silence as "no reasoning" hid the thinking picker for the whole
+  // provider, so the kind itself is the signal here.
+  if (kind === 'google') return true
   return REASONING_PATTERNS.some((re) => re.test(id))
+}
+
+/** Thinking ladder a provider KIND fixes itself, for the kinds whose `/models`
+ *  payload never grades its effort. `null` = levels are advertised per model.
+ *
+ *  Gemini is the only such kind: its scale is decided by the endpoint (`low` /
+ *  `medium` / `high` reach the compat wire verbatim, `xhigh` folds onto `high`
+ *  there, and the native one takes a token budget). Mirrors
+ *  `kind_thinking_levels` in src-tauri/src/models.rs. */
+export function kindThinkingLevels(
+  kind: ProviderKind | undefined | null,
+): ThinkingLevel[] | null {
+  return kind === 'google' ? ['low', 'medium', 'high', 'xhigh'] : null
 }

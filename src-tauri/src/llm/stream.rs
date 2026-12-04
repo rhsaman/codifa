@@ -395,6 +395,8 @@ pub(super) fn apply_sse_payload(
             }
             if v["usage"].is_object() {
                 acc.usage = Some(v["usage"].clone());
+            } else if v["usageMetadata"].is_object() {
+                acc.usage = Some(v["usageMetadata"].clone());
             }
         }
     }

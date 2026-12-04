@@ -346,12 +346,13 @@ pub(super) fn build_request_body(cfg: &LlmConfig, messages: &[Value], tools: Opt
             // 0 of 25 frames carried `usage` without this field, exactly one
             // did with it. A gateway that rejects the field instead of
             // ignoring it gets one retry without it (`stream_with_key`).
-            // Google rejects unknown extras (incl. stream_options) with a 400,
-            // so only OpenAI-compatible receivers get the field — its absence
-            // there just costs one retry via `stream_with_key`.
-            if !google {
-                body["stream_options"] = json!({ "include_usage": true });
-            }
+            // Google's compat endpoint gets the field too: without it its last
+            // streaming frame carries no `usage`, so a Gemini turn that really
+            // billed tokens reported (0, 0) and the meter stayed flat. An
+            // endpoint that refuses the field instead of ignoring it is caught
+            // by `rejects_stream_options` and retried once without it, so the
+            // cost of asking is one retry, never a failed step.
+            body["stream_options"] = json!({ "include_usage": true });
             // OpenRouter's OWN usage-accounting switch: without this top-level
             // field its streams may omit `usage` (and with it the cache-hit
             // numbers the meter and the pricing math read) even though the

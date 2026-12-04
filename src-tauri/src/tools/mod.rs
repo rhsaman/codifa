@@ -86,6 +86,7 @@ const READ_OUTLINE_MARK: &str = "[read] outline ";
 /// so an outline would be pure overhead on every read of a small module.
 const READ_OUTLINE_MIN_LINES: usize = 400;
 
+pub(crate) mod build_limits;
 mod diff;
 mod dispatch;
 mod hints;

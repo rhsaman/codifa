@@ -1,4 +1,5 @@
-import type { Chat, ThinkingLevel, TokenUsage } from '../types'
+import type { Chat, ProviderKind, ThinkingLevel, TokenUsage } from '../types'
+import { kindThinkingLevels } from './thinking'
 import { PERSIAN_RANGE } from './bidi'
 import { applyHistoryLimit } from './historyWindow'
 
@@ -402,6 +403,7 @@ export function modelReasoning(
 export function modelThinkingLevels(
   provider: {
     id?: string
+    kind?: ProviderKind
     thinkingLevelsMap?: Record<string, ThinkingLevel[]>
   } | null | undefined,
   model: string,
@@ -411,7 +413,10 @@ export function modelThinkingLevels(
   const direct = map[model]
   if (Array.isArray(direct)) return direct
   const prefixed = map[`${provider.id ?? ''}/${model}`]
-  return Array.isArray(prefixed) ? prefixed : null
+  if (Array.isArray(prefixed)) return prefixed
+  // Nothing graded this model's effort: a kind that fixes its own ladder
+  // (Gemini) still offers one, so the picker is not empty for the whole kind.
+  return kindThinkingLevels(provider.kind)
 }
 
 /** Format a USD amount for the context-meter cost chip. Tiny amounts (most

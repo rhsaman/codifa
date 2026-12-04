@@ -238,13 +238,12 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
             // The `social.isOwner` stamp alone was not enough: a thread minted
             // from the APP never passed through the platform handler that writes
             // it, so the manager's own message ran the CUSTOMER persona and was
-            // answered «سؤال‌تان را به مدیر رساندم» — about themselves.
-            let stamped_owner = info
-                .as_ref()
-                .and_then(|b| b.get("social"))
-                .and_then(|s0| s0.get("isOwner"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            // answered «سؤال‌تان را به مدیر رساندم» — about themselves. The bot's
+            // own `ownerChat` is the authority the stamp cannot replace.
+            let stamped_owner = crate::social::thread_is_owner(
+                std::path::Path::new(&req.data_root),
+                &req.chat_id,
+            );
             // The manual relay is about the THREAD, not the speaker.
             if mode == "manual" && !req.private_mode && !stamped_owner {
                 let text = req.prompt.trim().to_string();
@@ -303,6 +302,32 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 // Private owner turns use the normal assistant/tool surface but
                 // never inherit customer-facing support restrictions or delivery.
                 req.chat_only = false;
+                // Nobody to escalate to either way: the typist IS the owner.
+                req.owner_is_typing = true;
+                // An owner turn that is NOT delivered is private coaching on a
+                // customer thread: the model must know the customer will never
+                // see this, or it writes a customer-facing answer nobody reads.
+                if !stamped_owner {
+                    let note = "The person typing is the BUSINESS OWNER, not the customer, and \
+ this turn is PRIVATE — the customer will NOT see it. Answer the owner directly.";
+                    req.system_suffix = if req.system_suffix.trim().is_empty() {
+                        note.to_string()
+                    } else {
+                        format!("{}\n\n{note}", req.system_suffix.trim())
+                    };
+                }
+                if stamped_owner {
+                    // Say WHO is typing, or the assistant answers the owner as if
+                    // they were a customer asking about the shop.
+                    let note = "The person typing is the BUSINESS OWNER of this shop — they are \
+ talking to their own assistant, not asking as a customer. Answer them directly and briefly; \
+ never address them as a customer and never escalate to the owner.";
+                    req.system_suffix = if req.system_suffix.trim().is_empty() {
+                        note.to_string()
+                    } else {
+                        format!("{}\n\n{note}", req.system_suffix.trim())
+                    };
+                }
             } else {
                 relay_soc_answer = crate::social::owner_turn_reaches_customer(&mode);
                 // Every app `soc-` turn that is neither private nor the owner's
@@ -371,7 +396,7 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                         // asked — so scoring against it matched nothing and every
                         // known answer stayed invisible to the agent.
                         let query = crate::social::customer_words(root, &req.chat_id, &req.prompt);
-                        let kb = crate::social::business_knowledge(root, &bot, &query);
+                        let kb = crate::social::business_knowledge_for(root, &bot, &query).await;
                         req.system_prompt =
                             match crate::social::knowledge_section(&kb, &query) {
                                 Some(section) => format!(

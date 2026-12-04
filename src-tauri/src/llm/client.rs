@@ -474,7 +474,17 @@ pub(super) fn key_attempt_order(keys: &[String]) -> Vec<String> {
 /// answer, only the token accounting is lost — so the request is retried once
 /// without it rather than failing the step.
 pub(super) fn rejects_stream_options(status: u16, body: &str) -> bool {
-    status == 400 && body.to_ascii_lowercase().contains("stream_options")
+    let squash = |s: &str| -> String {
+        s.chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    // Gateways spell the field their own way in the rejection: the OpenAI name,
+    // `streamOptions` (Google's compat layer) or `STREAM_OPTIONS`. A plain
+    // substring test missed the camelCase form, so the retry never fired and the
+    // whole step failed on a field that is only an optimisation.
+    status == 400 && squash(body).contains("streamoptions")
 }
 
 /// Whether a gateway refused `parallel_tool_calls` as an unknown field.

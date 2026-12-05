@@ -143,7 +143,7 @@ pub fn schema() -> Value {
 move/click/double-click/right-click the mouse, drag, type text, press keys, scroll or zoom. A screenshot \
 comes back as an actual image you can look at, and every CHANGING action (click, type, key, \
 scroll, drag) already returns the screen AFTER it acted — only call action=screenshot for a \
-fresh look when you changed nothing. A full-display capture is downscaled before you see it, so a SMALL control is only a few pixels wide: call action=zoom on the region around it, read its coordinates off that magnified image, and only then click. Page work (including page screenshots) belongs to the \
+fresh look when you changed nothing. For any coordinate read from a screenshot (including zoom), use coordinate_space=image and the pixel coordinates exactly as shown; the tool converts them to screen points. Use coordinate_space=screen only for coordinates returned by list_screens or another screen-point source. Do not manually apply the screenshot note's scale. A full-display capture is downscaled before you see it, so a SMALL control is only a few pixels wide: call action=zoom on the region around it, read its coordinates off that magnified image, and only then click. Page work (including page screenshots) belongs to the \
 browser, not here. Only available when the user enabled Computer Use in the composer, and the \
 first action of a task asks the user for permission with the reason shown.",
             "parameters": {
@@ -157,17 +157,18 @@ first action of a task asks the user for permission with the reason shown.",
                         ],
                         "description": "What to do."
                     },
-                    "x": {"type": "integer", "description": "Screen X in points, top-left origin of the main display (click/move/drag start)."},
-                    "y": {"type": "integer", "description": "Screen Y in points, top-left origin of the main display (click/move/drag start)."},
-                    "to_x": {"type": "integer", "description": "Drag end X (action=drag)."},
-                    "to_y": {"type": "integer", "description": "Drag end Y (action=drag)."},
+                    "x": {"type": "number", "description": "X coordinate for pointer actions and zoom. Defaults to screenshot pixels (image space); set coordinate_space=screen for screen points."},
+                    "y": {"type": "number", "description": "Y coordinate for pointer actions and zoom. Defaults to screenshot pixels (image space); set coordinate_space=screen for screen points."},
+                    "to_x": {"type": "number", "description": "Drag end X in the selected coordinate_space."},
+                    "to_y": {"type": "number", "description": "Drag end Y in the selected coordinate_space."},
+                    "coordinate_space": {"type": "string", "enum": ["image", "screen"], "default": "image", "description": "Use image for coordinates read from the latest screenshot—no manual scale conversion is needed. Use screen for coordinates from list_screens or when no screenshot is available."},
                     "text": {"type": "string", "description": "Text to type (action=type)."},
                     "key": {"type": "string", "description": "Key name for action=key, e.g. return, tab, escape, up, down, space."},
                     "amount": {"type": "integer", "description": "Scroll steps for action=scroll (negative = up)."},
                     "display": {"type": "integer", "description": "1-based display index for action=screenshot (see list_screens). Default: the display under the mouse."},
                     "window": {"type": "string", "description": "App name or window title (substring, case-insensitive) for action=screenshot — captures just that window and raises it first."},
-                    "width": {"type": "number", "description": "Zoom rectangle width in screen points (action=zoom)."},
-                    "height": {"type": "number", "description": "Zoom rectangle height in screen points (action=zoom)."},
+                    "width": {"type": "number", "description": "Zoom rectangle width in the selected coordinate_space."},
+                    "height": {"type": "number", "description": "Zoom rectangle height in the selected coordinate_space."},
                     "button": {"type": "string", "description": "Mouse button for click/double_click: left (default) or right."},
                     "clicks": {"type": "integer", "description": "Click count for action=click (default 1; 2 is the same as double_click)."},
                     "reason": {"type": "string", "description": "WHY this desktop action is needed for the user's task, in one short sentence — shown in the permission prompt before the first action runs."}
@@ -550,8 +551,104 @@ fn zoom(args: &Value) -> Result<Outcome, String> {
     Ok(Outcome { text, shots: vec![shot] })
 }
 
-/// Execute one `computer` action.
-pub fn run(args: &Value) -> Result<Outcome, String> {
+#[cfg(test)]
+fn run(args: &Value) -> Result<Outcome, String> {
+    run_with_image_map(args, None, 0)
+}
+
+/// Execute a desktop action, resolving screenshot-pixel coordinates in Rust.
+pub fn run_with_image_map(
+    args: &Value,
+    latest_shot: Option<&Shot>,
+    max_dim: u32,
+) -> Result<Outcome, String> {
+    let coordinate_space = args
+        .get("coordinate_space")
+        .and_then(Value::as_str)
+        .unwrap_or(if latest_shot.is_some() { "image" } else { "screen" });
+    match coordinate_space {
+        "image" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let mapped = if matches!(action.as_str(), "screenshot" | "capture" | "list_screens" | "screens") {
+                args.clone()
+            } else {
+                let shot = match latest_shot {
+                    Some(shot) => shot,
+                    None => {
+                        return Err("image coordinates require a screenshot captured and delivered in this turn; take action=screenshot first or use coordinate_space=screen".into());
+                    }
+                };
+                image_coordinates_to_screen(args, shot, max_dim)?
+            };
+            run_screen_coordinates(&mapped)
+        }
+        "screen" => run_screen_coordinates(args),
+        other => Err(format!(
+            "coordinate_space must be \"image\" or \"screen\" (got {other:?})"
+        )),
+    }
+}
+
+fn image_coordinates_to_screen(args: &Value, shot: &Shot, max_dim: u32) -> Result<Value, String> {
+    let (image_width, image_height) = crate::commands::fitted_dims(shot.width, shot.height, max_dim);
+    if image_width == 0 || image_height == 0 || shot.width == 0 || shot.height == 0 {
+        return Err("the screenshot has no usable coordinate dimensions".into());
+    }
+    let scale_x = shot.points_per_pixel * shot.width as f64 / image_width as f64;
+    let scale_y = shot.points_per_pixel * shot.height as f64 / image_height as f64;
+    if !scale_x.is_finite() || !scale_y.is_finite() || scale_x <= 0.0 || scale_y <= 0.0 {
+        return Err("the screenshot has an invalid image-to-screen mapping".into());
+    }
+
+    let mut mapped = args.clone();
+    let object = mapped
+        .as_object_mut()
+        .ok_or("computer arguments must be an object")?;
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mapping: Vec<(&str, f64, f64, bool, bool)> = if action == "zoom" {
+        vec![
+            ("x", scale_x, shot.origin_x, true, true),
+            ("y", scale_y, shot.origin_y, true, false),
+            ("width", scale_x, 0.0, false, true),
+            ("height", scale_y, 0.0, false, false),
+        ]
+    } else {
+        vec![
+            ("x", scale_x, shot.origin_x, true, true),
+            ("y", scale_y, shot.origin_y, true, false),
+            ("to_x", scale_x, shot.origin_x, true, true),
+            ("to_y", scale_y, shot.origin_y, true, false),
+        ]
+    };
+    for (name, scale, origin, is_point, is_x) in mapping {
+        let Some(value) = object.get(name).and_then(Value::as_f64) else {
+            continue;
+        };
+        let limit = if is_x { image_width as f64 } else { image_height as f64 };
+        if !value.is_finite()
+            || (is_point && (value < 0.0 || value >= limit))
+            || (!is_point && value <= 0.0)
+        {
+            return Err(format!("{name} is outside the latest screenshot's image coordinates"));
+        }
+        object.insert(name.into(), json!(origin + value * scale));
+    }
+    object.insert("coordinate_space".into(), json!("screen"));
+    Ok(mapped)
+}
+
+/// Execute one action after coordinates have been normalized to screen points.
+fn run_screen_coordinates(args: &Value) -> Result<Outcome, String> {
     let action = args
         .get("action")
         .and_then(Value::as_str)

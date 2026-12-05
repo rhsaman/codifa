@@ -27,12 +27,18 @@
         // Drag, the screenshot targeting arguments and the mouse-button
         // arguments must be describable, or the model has no way to issue them.
         let props = &schema()["function"]["parameters"]["properties"];
-        for expected in ["to_x", "to_y", "display", "window", "width", "height", "button", "clicks", "reason"] {
+        for expected in ["to_x", "to_y", "coordinate_space", "display", "window", "width", "height", "button", "clicks", "reason"] {
             assert!(
                 props[expected].is_object(),
                 "the schema must declare `{expected}`: a model cannot pass an argument it was never told about"
             );
         }
+        assert_eq!(
+            props["coordinate_space"]["enum"],
+            json!(["image", "screen"])
+        );
+        assert_eq!(props["x"]["type"], "number");
+        assert_eq!(props["y"]["type"], "number");
     }
 
     #[test]
@@ -120,6 +126,82 @@
         let half = image::DynamicImage::from(image::RgbaImage::new(200, 150));
         let shot = save_shot(&half, "Zoomed".into(), 2100.0, 1200.0, 400.0).unwrap();
         assert!((shot.points_per_pixel - 2.0).abs() < 1e-9, "{}", shot.points_per_pixel);
+    }
+
+    #[test]
+    fn image_coordinates_map_through_the_delivered_screenshot_scale() {
+        let shot = Shot {
+            path: String::new(),
+            label: "screen".into(),
+            width: 2560,
+            height: 1440,
+            points_per_pixel: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        };
+        let args = json!({"action":"click", "x":1400, "y":407});
+        let mapped = image_coordinates_to_screen(&args, &shot, 2048).unwrap();
+        assert_eq!(mapped["x"], 1750.0);
+        assert_eq!(mapped["y"], 508.75);
+        assert_eq!(mapped["coordinate_space"], "screen");
+    }
+
+    #[test]
+    fn image_coordinates_preserve_zoom_origin_and_drag_endpoints() {
+        let shot = Shot {
+            path: String::new(),
+            label: "zoom".into(),
+            width: 320,
+            height: 100,
+            points_per_pixel: 0.5,
+            origin_x: 1360.0,
+            origin_y: 385.0,
+        };
+        let args = json!({"action":"drag", "x":10, "y":20, "to_x":30, "to_y":40});
+        let mapped = image_coordinates_to_screen(&args, &shot, 2048).unwrap();
+        assert_eq!(mapped["x"], 1365.0);
+        assert_eq!(mapped["y"], 395.0);
+        assert_eq!(mapped["to_x"], 1375.0);
+        assert_eq!(mapped["to_y"], 405.0);
+    }
+
+    #[test]
+    fn zoom_rectangle_from_image_coordinates_maps_back_to_screen_points() {
+        let shot = Shot {
+            path: String::new(),
+            label: "zoom".into(),
+            width: 320,
+            height: 100,
+            points_per_pixel: 0.5,
+            origin_x: 1360.0,
+            origin_y: 385.0,
+        };
+        let args = json!({"action":"zoom", "x":20, "y":10, "width":100, "height":20});
+        let mapped = image_coordinates_to_screen(&args, &shot, 2048).unwrap();
+        assert_eq!(mapped["x"], 1370.0);
+        assert_eq!(mapped["y"], 390.0);
+        assert_eq!(mapped["width"], 50.0);
+        assert_eq!(mapped["height"], 10.0);
+    }
+
+    #[test]
+    fn image_coordinates_outside_the_delivered_image_are_rejected() {
+        let shot = Shot {
+            path: String::new(),
+            label: "screen".into(),
+            width: 2560,
+            height: 1440,
+            points_per_pixel: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+        };
+        let err = image_coordinates_to_screen(
+            &json!({"action":"click", "x":2048, "y":10}),
+            &shot,
+            2048,
+        )
+        .unwrap_err();
+        assert!(err.contains("outside"), "{err}");
     }
 
     #[test]

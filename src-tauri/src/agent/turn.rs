@@ -2450,6 +2450,7 @@ as your other tool calls, never alone.",
     // produced a byte-identical PNG that was re-encoded and re-billed on every
     // following round. `None` until the first capture.
     let mut last_shot_digest: Option<u64> = None;
+    let mut latest_computer_shot: Option<crate::computer::Shot> = None;
     // Digests of the last few rounds (tool calls + results + screenshot pixels).
     // A repeated digest means the same calls returned the same bytes: the child
     // is looping, not working. See the guard at the end of the loop.
@@ -5242,7 +5243,11 @@ user to ask for it. Available this turn: `list` and `run`."
                         false,
                     )
                 } else {
-                    match crate::computer::run(&args) {
+                    match crate::computer::run_with_image_map(
+                        &args,
+                        latest_computer_shot.as_ref(),
+                        crate::commands::image_max_dim(&cfg.provider),
+                    ) {
                         Ok(o) => {
                             // The capture must be HANDED to the model, not described
                             // to it: the result used to be the path alone, so the
@@ -5250,6 +5255,7 @@ user to ask for it. Available this turn: `list` and `run`."
                             // clicked blind. The pixels are attached to the next
                             // request instead (see `step_shots` after this phase).
                             for shot in o.shots {
+                                latest_computer_shot = Some(shot.clone());
                                 emit(&AgentEvent::Tool {
                                     id: format!("{id}-shot"),
                                     name: "computer".into(),
@@ -6680,6 +6686,12 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                     }
                 }
             }
+        }
+
+        // Keep the coordinate map aligned with the exact image blocks sent below.
+        // If image encoding fails, the prior capture is no longer a valid target.
+        if !step_shots.is_empty() {
+            latest_computer_shot = step_shots.last().cloned();
         }
 
         // Hand the captures to the model. A tool result may only carry TEXT, so

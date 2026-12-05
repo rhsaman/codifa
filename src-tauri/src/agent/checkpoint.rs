@@ -55,6 +55,42 @@ pub(crate) fn adopt_fresh_system_prompt(resumed: &mut [Value], fresh: &Value) ->
 ///
 /// A sub-agent with no turn key would collide with the parent — it gets no
 /// checkpoint rather than a shared one.
+/// The snapshot's first `user` message, or empty when it carries none.
+fn snapshot_user_prompt(doc: &Value) -> String {
+    doc.get("messages")
+        .and_then(Value::as_array)
+        .and_then(|list| {
+            list.iter()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .and_then(|m| m.get("content").and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Do this snapshot and this prompt start the SAME user turn?
+///
+/// Compared on the FIRST `PROMPT_MATCH_CHARS` chars, not the whole message: a
+/// retry rebuilds the per-turn context notes appended to the prompt, so the tail
+/// legitimately differs while the user's actual request does not. Two unrelated
+/// requests sharing a 400-char prefix are not a realistic collision.
+fn same_user_turn(doc: &Value, prompt: &str) -> bool {
+    let want = prompt.trim();
+    if want.is_empty() {
+        return false;
+    }
+    let have = snapshot_user_prompt(doc);
+    let have = have.trim();
+    if have.is_empty() {
+        return false;
+    }
+    let head = |s: &str| -> String { s.chars().take(PROMPT_MATCH_CHARS).collect() };
+    head(have) == head(want)
+}
+
+/// How much of the user message identifies the turn (see `same_user_turn`).
+const PROMPT_MATCH_CHARS: usize = 400;
+
 pub(crate) fn snapshot_scope(mode: &str, chat_id: &str, turn_key: &str) -> Option<String> {
     if chat_id.trim().is_empty() {
         return None;
@@ -269,6 +305,25 @@ impl TurnCheckpoint {
 
     /// Same lookup, but it says WHY a resume did not happen.
     pub(crate) fn load_outcome(&self) -> LoadOutcome {
+        self.load_outcome_for("")
+    }
+
+    /// [`Self::load_outcome`], tolerating a CHANGED turn id when the snapshot is
+    /// provably the same user turn.
+    ///
+    /// The turn id is only a convenience. The auto-retry ladder and an older
+    /// client can re-send the same user message under a NEW id, and the
+    /// fingerprint then answers "other turn" — so the retry threw the wire away
+    /// and rebuilt a smaller context from the flat `history` projection. That is
+    /// the reported "context shrinks on retry": on the traced corpus 73 of 126
+    /// resume attempts failed with exactly this label.
+    ///
+    /// The turn is identified by the USER TEXT it starts with, so a snapshot
+    /// whose first user message matches this request's prompt IS this turn. A
+    /// genuinely different message never matches, and a completed turn has no
+    /// snapshot left to inherit (see `clear`), so the fallback cannot adopt work
+    /// from another turn.
+    pub(crate) fn load_outcome_for(&self, prompt: &str) -> LoadOutcome {
         let Ok(raw) = std::fs::read_to_string(&self.path) else {
             return LoadOutcome::Missing;
         };
@@ -278,7 +333,9 @@ impl TurnCheckpoint {
         if doc.get("chat_id").and_then(Value::as_str) != Some(self.chat_id.as_str()) {
             return LoadOutcome::Unusable("unusable (other chat)");
         }
-        if doc.get("fingerprint").and_then(Value::as_str) != Some(self.fingerprint.as_str()) {
+        if doc.get("fingerprint").and_then(Value::as_str) != Some(self.fingerprint.as_str())
+            && !same_user_turn(&doc, prompt)
+        {
             return LoadOutcome::Unusable("unusable (other turn)");
         }
         let at = doc.get("updated_at").and_then(Value::as_u64).unwrap_or(0);

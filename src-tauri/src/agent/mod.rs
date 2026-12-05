@@ -59,7 +59,7 @@ use context::*;
 use fold::*;
 use prompt::*;
 use schemas::*;
-use shell_safety::*;
+pub(crate) use shell_safety::{is_mutating_command, shell_targets, terminal_commands};
 use steer::*;
 use subagent::*;
 use trust::*;
@@ -74,7 +74,8 @@ pub use events::AgentEvent;
 #[allow(unused_imports)] // original API surface, preserved verbatim
 pub use steer::{SteerMessage, is_turn_running, forget_chat, deliver_answer, push_steer, cancel_steer};
 pub use trust::{add_trusted_folder, add_trusted_host};
-pub use types::{AgentRequest, ToolCaps, caps_for_mode};
+use shell_safety::*;
+pub use types::{AgentRequest, ToolCaps, caps_for_mode, plugin_store_roots};
 pub use turn::run_turn;
 #[allow(unused_imports)] // original API surface, preserved verbatim
 pub use subagent::{retry_ladder_live, nudge_subagent_retry, set_live_slot_entry};

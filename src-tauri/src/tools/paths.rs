@@ -272,7 +272,23 @@ pub fn writer_gate_paths(name: &str, args: &Value) -> Vec<String> {
         }
     };
     match name {
-        "write_file" | "edit_file" => one("path"),
+        "write_file" | "edit_file" => {
+            let mut out: Vec<String> = Vec::new();
+            let mut push = |p: Option<&str>| {
+                if let Some(p) = p.map(str::trim).filter(|p| !p.is_empty()) {
+                    if !out.iter().any(|q| q == p) {
+                        out.push(p.to_string());
+                    }
+                }
+            };
+            push(args["path"].as_str().or_else(|| args["filePath"].as_str()));
+            for list in ["files", "edits"] {
+                for entry in args[list].as_array().into_iter().flatten() {
+                    push(entry["path"].as_str());
+                }
+            }
+            out
+        }
         // A script run with an explicit working folder reads and writes around
         // it; the DEFAULT (the bundle's own folder inside ~/.codifa) needs no
         // gate, an explicit one does. This is the plugin-side rule: the bundle

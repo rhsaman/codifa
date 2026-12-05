@@ -14,7 +14,7 @@ services:
     network_mode: host
     volumes:
       # Chats, settings, the web token and downloaded model weights.
-      - codifa-data:/data
+      - data:/data
     environment:
       # Only needed when the host sits behind NAT: the detected address is then
       # the private one, and this is what makes the printed link usable.

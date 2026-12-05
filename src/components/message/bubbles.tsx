@@ -15,12 +15,17 @@ export function UserMessageBubble({
   onEdit,
   editingDisabled,
   className,
+  supportThread,
 }: {
   message: ChatMessage;
   onRetry?: (id: string) => void;
   onEdit?: (messageId: string, newText: string) => void;
   editingDisabled?: boolean;
   className?: string;
+  /** A customer-support thread: say on the bubble WHOSE words these are. The
+   *  owner answering from the app and the customer writing from the messenger
+   *  are both `user` rows, and side by side they read as one person. */
+  supportThread?: boolean;
 }) {
   const [copied, setCopied] = useState(false);
   // Inline edit mode: the bubble text swaps for a textarea with Save/Cancel.
@@ -114,15 +119,20 @@ export function UserMessageBubble({
           </div>
         ) : (
         <>
-        {message.privateMode && (
-          /* Owner-only turn: this text never reaches the customer, so the bubble
-             must say so instead of looking like a normal customer reply. */
-          <div className="user-private-chip" title="Only you and the assistant see this">
-            Private · the customer never sees this
+        {supportThread && (
+          <div
+            className={`user-speaker-chip ${message.ownerAnswer ? "owner" : "customer"}`}
+            title={
+              message.ownerAnswer
+                ? "You — typed in the app. In Auto this went to the agent, in Manual straight to the customer."
+                : "The customer's message, as it arrived from the messenger"
+            }
+          >
+            {message.ownerAnswer ? "You" : "Customer"}
           </div>
         )}
         <div
-          className={`chat-message user-text${clamped ? " clamped" : ""}${message.privateMode ? " private" : ""}`}
+          className={`chat-message user-text${clamped ? " clamped" : ""}`}
           dir={detectDir(replyBody)}
         >
           {/* Reply-quote block: dimmed text behind a start-side bar, then the

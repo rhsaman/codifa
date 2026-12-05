@@ -2453,6 +2453,31 @@
     }
 
     #[test]
+    fn a_run_never_rewrites_anything_inside_a_bundle() {
+        // Traced (`mxa15evr-28et22xe`): a bundle's script failed, and the model
+        // "fixed" it by editing the bundle's `models.json`. A run is not an
+        // authoring request, so a writer or a shell command aimed anywhere
+        // inside a bundle is refused — for EVERY bundle, not the traced one.
+        let store = std::env::temp_dir().join(format!("codifa-bundle-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        std::fs::create_dir_all(store.join("plugins/healer-article")).unwrap();
+        std::fs::write(store.join("plugins/healer-article/models.json"), "{}").unwrap();
+        for slug in ["healer-article", "any-other-bundle"] {
+            let bundle = store.join("plugins").join(slug).join("models.json");
+            let target = crate::tools::absolute_target(store.to_str().unwrap(), bundle.to_str().unwrap())
+                .expect("a bundle path resolves");
+            assert!(
+                crate::plugins::is_bundle_path(&store, &target),
+                "{slug} must be protected"
+            );
+        }
+        // The workspace itself stays writable: only `<store>/plugins/` is the
+        // agent's bundle store.
+        let ws = crate::tools::absolute_target(store.to_str().unwrap(), "src/main.rs").unwrap();
+        assert!(!crate::plugins::is_bundle_path(&store, &ws));
+    }
+
+    #[test]
     fn plugin_authoring_is_the_only_authoring_door() {
         // Skills and connectors are authored INSIDE a plugin. The standalone
         // tools are gone from the schema list entirely, so a stale transcript
@@ -2473,14 +2498,77 @@
         assert!(denied_by_caps(&caps_for_mode("build"), "write_file").is_none());
     }
 
+    /// A throwaway bundle inside the REAL plugin store, removed on drop.
+    ///
+    /// `plugin_store_roots` deliberately ignores its workspace argument and
+    /// resolves the live data root (`types.rs`), so a gate test has to plant its
+    /// bundle where the gate actually looks — a temp dir elsewhere is invisible
+    /// to it and the test would pass for the wrong reason.
+    struct TempBundle(std::path::PathBuf);
+    impl Drop for TempBundle {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn temp_bundle(tag: &str) -> TempBundle {
+        let dir = crate::agent::plugin_store_roots("")
+            .into_iter()
+            .next()
+            .expect("a plugin store root")
+            .join("plugins")
+            .join(format!("__guard-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("models.json"), "{}").unwrap();
+        TempBundle(dir)
+    }
+
+    #[test]
+    fn a_batched_shell_command_cannot_shelter_a_bundle_write() {
+        // `run_terminal` takes `commands:[…]` with `command` left empty, so a
+        // guard that read only the singular key let the batched form through the
+        // door it had just closed one level up.
+        let bundle = temp_bundle("batch");
+        let target = bundle.0.join("models.json");
+        let target = target.to_str().unwrap();
+        let root = crate::agent::plugin_store_roots("")
+            .into_iter()
+            .next()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        // Solo form refused.
+        assert!(
+            crate::tools::bundle_shell_refusal(
+                &root,
+                &json!({ "command": format!("sed -i '' 's/a/b/' {target}") })
+            )
+            .is_some(),
+            "a shell write into a bundle must be refused"
+        );
+        // The SAME command hidden in a batch is refused too.
+        let batched = json!({
+            "command": "",
+            "commands": ["echo hi", format!("sed -i '' 's/a/b/' {target}")]
+        });
+        assert!(
+            crate::tools::bundle_shell_refusal(&root, &batched).is_some(),
+            "a batched shell write into a bundle must be refused"
+        );
+        // Reading a bundle stays free: that is how the agent USES one.
+        let read_only = json!({"commands": [format!("cat {target}")]});
+        assert!(crate::tools::bundle_shell_refusal(&root, &read_only).is_none());
+    }
+
     #[test]
     fn read_only_turns_keep_the_full_plugin_enum() {
         // Ask (caps.write_files=false): the schema list is the first gate and
-        // the authoring TOOLS are absent, but `plugin` and `schedule` keep their
-        // FULL enums — both stores live outside the workspace, so NEITHER the
-        // mode NOR the request-text guess (`allow_create`) may narrow them. That
-        // narrowing is what answered a plain "update the schedule" with a
-        // `list`-only enum. The call-time mode gates are the real guard.
+        // the authoring TOOLS are absent. `schedule` keeps its FULL enum — its
+        // store is outside the workspace, and narrowing it is what answered a
+        // plain "update the schedule" with a `list`-only enum. `plugin` does
+        // NOT: a bundle has a run state to protect, and traced
+        // (`mxa15evr-28et22xe`) a failing run ended with the model rewriting the
+        // bundle's `models.json`. The model must not even SEE the action.
         let mut schemas = tool_schemas(false, false);
         let ask = caps_for_mode("ask");
         retain_allowed_tools(&mut schemas, &ask, "ask");
@@ -2504,15 +2592,27 @@
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        assert!(
-            plugin_enum.contains(&"update")
-                && plugin_enum.contains(&"delete")
-                && plugin_enum.contains(&"create")
-                && plugin_enum.contains(&"install")
-                && plugin_enum.contains(&"list")
-                && plugin_enum.contains(&"run"),
-            "plugin enum must stay full: {plugin_enum:?}"
+        assert_eq!(
+            plugin_enum,
+            vec!["list", "run"],
+            "a turn that asked for no authoring must not see update/delete: {plugin_enum:?}"
         );
+        // An AUTHORING turn gets the whole enum back, so `/plugin update` still
+        // works with exactly one gate to change.
+        let full = tool_schemas(true, false);
+        let authoring: Vec<&str> = full
+            .iter()
+            .find(|s| s["function"]["name"] == "plugin")
+            .map(|s| {
+                s["function"]["parameters"]["properties"]["action"]["enum"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect()
+            })
+            .unwrap();
+        assert!(authoring.contains(&"update"), "{authoring:?}");
         let schedule = schemas
             .iter()
             .find(|s| s["function"]["name"] == "schedule")
@@ -4268,17 +4368,13 @@
         // A scheduled Build run sends `allow_create: false` and has nobody to
         // ask, so binding the WHOLE `plugin` tool behind that flag meant a
         // bundle's scripts were unreachable there — the plugin was installed,
-        // on, and invisible.
+        // on, and invisible. So `list` and `run` stay in EVERY turn.
         //
-        // The FIX is that the flag no longer narrows the schema at all. It used
-        // to compact `action` down to ["list", "run"] on a plain turn, and that
-        // was the second half of the "[Schedule: update …] is silently refused"
-        // bug: `allow_create` is a prompt-text guess, never set by an ordinary
-        // request, so a user who plainly said "update the schedule" got a
-        // `list`-only enum and the model could not name the action — the
-        // refusal happened in the SCHEMA, before any mode gate ran. Naming an
-        // action is not doing it: `plugin_mode_refusal` and the `allow_create`
-        // check at the call site stay the real gate.
+        // The AUTHORING actions do not. Running a bundle must never change it:
+        // traced (`mxa15evr-28et22xe`) a failing script run ended with the model
+        // editing the bundle's `models.json`, and a model that cannot even NAME
+        // `update` never spends a round attempting it. `/plugin update` — and
+        // the `allow_create` it carries — is the only way back to the full set.
         let schemas = tool_schemas(false, false);
         let plugin = schemas
             .iter()
@@ -4290,10 +4386,16 @@
             .iter()
             .filter_map(Value::as_str)
             .collect();
-        for action in ["list", "run", "install", "create", "update", "toggle", "delete"] {
+        for action in ["list", "run"] {
             assert!(
                 actions.contains(&action),
                 "a plain turn must be able to NAME {action}: {actions:?}"
+            );
+        }
+        for action in ["install", "create", "update", "toggle", "delete"] {
+            assert!(
+                !actions.contains(&action),
+                "a run-only turn must not even name {action}: {actions:?}"
             );
         }
         // The authoring turn keeps the full set.

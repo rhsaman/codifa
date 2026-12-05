@@ -171,6 +171,38 @@ fn the_turn_id_not_the_prompt_identifies_the_turn() {
     assert!(same.load().is_some(), "the same turn id resumes");
     let _ = std::fs::remove_dir_all(&root);
 }
+/// A retry may re-send the SAME user message under a NEW turn id.
+///
+/// The auto-retry ladder does exactly that. The fingerprint then answered "other
+/// turn", the snapshot was thrown away, and the retry rebuilt a smaller context
+/// from the flat `history` projection — the reported "context shrinks on retry".
+/// On the traced corpus 73 of 126 resume attempts failed with that exact label.
+///
+/// This does not weaken `the_turn_id_not_the_prompt_identifies_the_turn`: a turn
+/// that finished CLEARS its snapshot (`clear` runs at every terminal exit), so a
+/// genuinely new request has nothing left to inherit. A surviving snapshot with
+/// this prompt therefore means the previous attempt FAILED — the retry case.
+#[test]
+fn a_retry_under_a_new_turn_id_still_resumes_the_same_user_turn() {
+    let root = scratch("retry-new-id");
+    let prompt = "fix the context drop on retry";
+    TurnCheckpoint::new(&root, "chat-n", "msg-1")
+        .save(&[wire("system", "sys"), wire("user", prompt)]);
+
+    let retried = TurnCheckpoint::new(&root, "chat-n", "msg-2");
+    assert!(
+        matches!(retried.load_outcome_for(prompt), LoadOutcome::Resumed(_)),
+        "the same user turn must resume even under a new turn id"
+    );
+    // A genuinely different request must never inherit that work.
+    let other = TurnCheckpoint::new(&root, "chat-n", "msg-3");
+    assert!(
+        !matches!(other.load_outcome_for("unrelated work"), LoadOutcome::Resumed(_)),
+        "a different user message must never resume"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn whitespace_does_not_change_the_turn() {
     let root = scratch("trim");

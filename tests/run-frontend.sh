@@ -290,7 +290,7 @@ xtermThemeAttach|tests/xtermTheme.attach.test.ts|--packages=external --external:
 chatMessageEdit|tests/ChatMessage.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 socialChatRoot|tests/socialChatRoot.test.ts|-
 ownerQuestionPin|tests/ownerQuestionPin.test.ts|-
-socialDeliveryPill|tests/socialDeliveryPill.test.ts|-
+supportThreadMode|tests/supportThreadMode.test.ts|-
 EOF
 
 # Split into per-job files (zero-padded so glob order == list order).

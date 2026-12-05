@@ -54,6 +54,7 @@ mod shell_env;
 mod skills;
 mod skill_router;
 mod social;
+mod support_ai;
 mod subagents;
 mod hooks;
 mod state;

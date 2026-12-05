@@ -1,10 +1,64 @@
 use super::*;
 
+/// Refuse a writer call aimed at a plugin bundle's own definition when this
+/// turn carries no authoring request.
+///
+/// `~/.codifa` is writable without a popup on purpose (`resolve_safe`), so
+/// before this the plugin store sat inside every Build turn's reach and a
+/// failing script run ended with the model rewriting the bundle's `models.json`
+/// (traced `mxa15evr-28et22de`). A run is NOT an authoring request: the model
+/// must report what failed instead of silently reconfiguring the user's plugin.
+fn bundle_write_guard(root: &str, path: &str) -> Result<(), String> {
+    let Ok(abs) = resolve_safe(root, path, true, None) else {
+        // Out-of-root paths have their own gate; do not pre-empt its message.
+        return Ok(());
+    };
+    for store in crate::agent::plugin_store_roots(root) {
+        if crate::plugins::is_bundle_path(&store, &abs) {
+            return Err(crate::plugins::bundle_edit_refusal(&abs));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a SHELL command that would rewrite a bundle's definition, unless the
+/// turn carries an authoring request.
+///
+/// The writer guard alone is not a gate: `sed -i` and `>` reach the same file
+/// from the terminal, and a model that was refused once reaches for the other
+/// door. Only a MUTATING command is inspected, so `cat`/`ls`/`grep` on a
+/// bundle stays free — reading a bundle is how the agent uses it.
+///
+/// The whole call is inspected, not just `command`: `run_terminal` also takes
+/// `commands:[…]`, where `command` is empty, so a guard that read only the
+/// singular key let `commands:["sed -i … models.json"]` through the very door
+/// it had just closed on the un-batched form (`terminal_commands` exists for
+/// exactly this).
+pub fn bundle_shell_refusal(root: &str, args: &Value) -> Option<String> {
+    for cmd in crate::agent::terminal_commands(args) {
+        if !crate::agent::is_mutating_command(cmd) {
+            continue;
+        }
+        for rel in crate::agent::shell_targets(cmd) {
+            let Ok(abs) = resolve_safe(root, &rel, true, None) else {
+                continue;
+            };
+            for store in crate::agent::plugin_store_roots(root) {
+                if crate::plugins::is_bundle_path(&store, &abs) {
+                    return Some(crate::plugins::bundle_edit_refusal(&abs));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Overwrite a file with new content (brand-new files or full rewrites).
 pub fn write_file(root: &str, path: &str, content: &str, permit: Option<&Value>) -> Result<String, String> {
     // `true`: ~/.codifa (plugins, skills) is the agent's own store — writing it
     // without a popup is the same trust reading already has.
     let target = resolve_safe(root, path, true, permit)?;
+    bundle_write_guard(root, path)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("cannot create parent dir: {e}"))?;
     }
@@ -26,6 +80,7 @@ pub fn edit_file(
         return Err("old_string and new_string are identical".into());
     }
     let target = resolve_safe(root, path, true, permit)?;
+    bundle_write_guard(root, path)?;
     // An empty old_string is the CREATE form: on a missing file it writes
     // new_string as the whole content; on an existing file it is refused.
     // Traced (mvxsy14e): the model tried to create fold_tests.rs by editing it

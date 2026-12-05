@@ -634,6 +634,27 @@ pub fn should_fall_back(err: &str) -> bool {
     if e.contains("rate limit") || e.contains("429") || e.contains("too many requests") {
         return false;
     }
+    // A provider that is merely OVERLOADED says so in words, and a 503 body that
+    // carries them also names the model — «This model is currently experiencing
+    // high demand … "status": "UNAVAILABLE"». The model-name pairing below read
+    // that as "this model no longer exists" and burned the WHOLE fallback chain:
+    // the traced turn walked eight rungs (a translation model, a video model,
+    // four dead keys) and the customer was told «الان نمی‌توانم پاسخ بدهم» while
+    // the very same primary answered fine seconds later. Overload is "come back
+    // later", exactly like a 429.
+    const OVERLOADED: [&str; 8] = [
+        "high demand",
+        "overloaded",
+        "over capacity",
+        "temporarily unavailable",
+        "temporarily overloaded",
+        "service temporarily",
+        "try again later",
+        "please retry",
+    ];
+    if OVERLOADED.iter().any(|needle| e.contains(needle)) {
+        return false;
+    }
     // "key rejected (NNN): …" carries the status. 401/402/403 mean the account
     // or key is refused; anything else that reached this branch is a request
     // problem, not a model problem.

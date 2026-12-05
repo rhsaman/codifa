@@ -373,7 +373,9 @@ pub(super) fn default_system_prompt(
             "CHECKLIST: for multi-step work — and ALWAYS for a plugin workflow with more than \
 one step — call update_plan BEFORE the first action with the COMPLETE list — one row per \
 problem the user reported, never two in one — items short and imperative in the user's \
-language, then keep it current (mark the next item in_progress as you start it, and pass \
+language, TOP TO BOTTOM in the order the work must happen (the list is the PLAN, not a log of \
+what was tried: never append a step below a finished plan, never reorder a ticked row), then \
+keep it current (mark the next item in_progress as you start it, and pass \
 \"progress\" 0-100 on a long step). TICKS ARE AUTOMATIC: a row above the in_progress one is \
 ticked for you, and the turn-end tick closes the last one — so update_plan NEVER has to report \
 a plain `completed` for a step that is merely finished, and a call whose only effect would be \

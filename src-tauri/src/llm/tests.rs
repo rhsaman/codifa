@@ -1523,6 +1523,15 @@
         ));
         // A BARE 5xx with no such body is the provider breaking, not the model:
         // it keeps the SAME model and retries it.
+        // A provider that is merely OVERLOADED is not a dead model. Google's
+        // 503 body names the model AND says "UNAVAILABLE", so the model-name
+        // pairing read it as "gone" and burned the WHOLE fallback chain: the
+        // traced customer turn walked eight rungs (a speech model, a video
+        // model, four dead keys) and answered «الان نمی‌توانم پاسخ بدهم» while
+        // the same primary served a request seconds later.
+        assert!(!should_fall_back(
+            "Google upstream HTTP 503: [{\n  \"error\": {\n    \"code\": 503,\n    \"message\": \"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.\",\n    \"status\": \"UNAVAILABLE\"\n  }\n}]"
+        ));
         assert!(!should_fall_back("503 Service Unavailable"));
         assert!(!should_fall_back(
             "{\"error\":{\"message\":\"Internal server error\"}}"

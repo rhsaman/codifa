@@ -23,6 +23,7 @@ pub mod trace;
 pub mod retention;
 pub mod scheduler;
 pub mod social;
+pub mod support_ai;
 pub mod telegram;
 pub mod lsp;
 pub mod mcp;

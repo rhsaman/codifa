@@ -318,12 +318,20 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
 pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
     let mut merged = clean_checklist(items);
     let fresh_len = merged.len();
-    let mut seen: std::collections::HashSet<String> = merged.iter().map(checklist_key).collect();
-    let mut completed_count = 0;
+    // Rows that were OPEN in the stored list. A row still open now, while a
+    // NEWER row is also open, is a step the model walked past without ticking
+    // (see `tick_superseded_open_rows`).
+    let mut prev_open: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(prev) = get_checklist(data_root, workspace, chat_id).as_array() {
         let completed_keys: std::collections::HashSet<String> = prev
             .iter()
             .filter(|it| it["status"] == "completed")
+            .map(checklist_key)
+            .filter(|key| !key.is_empty())
+            .collect();
+        prev_open = prev
+            .iter()
+            .filter(|it| it["status"] == "in_progress")
             .map(checklist_key)
             .filter(|key| !key.is_empty())
             .collect();
@@ -332,21 +340,32 @@ pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &
                 it["status"] = Value::String("completed".to_string());
             }
         }
-        for it in prev {
-            let key = checklist_key(it);
-            if key.is_empty() || !seen.insert(key) {
-                continue;
-            }
-            if it["status"] == "completed" {
-                completed_count += 1;
-            }
-            merged.push(it.clone());
+        carry_rows_at_their_plan_position(&mut merged, prev);
+    }
+    tick_superseded_open_rows(&mut merged, &prev_open);
+    tick_rows_the_model_moved_past(&mut merged);
+    // The cap may only ever drop an UNFINISHED carried row. A `completed` row is
+    // the record of work already paid for, and truncating it is what made ticks
+    // vanish: the old cap was `CHECKLIST_MAX_ITEMS + completed_count`, where that
+    // count only saw rows CARRIED from the previous list — so a finished row the
+    // model RESTATED (ticked by the loop above) bought no budget and fell off the
+    // end. Traced `mwvqj4fi-gxvihd9j`: `41/42` -> `35/40` -> `0/40` on 40+ row
+    // lists with NO row ever going back to pending, i.e. the ticks were dropped,
+    // not undone, and the agent then redid the work they recorded.
+    let keep_budget = CHECKLIST_MAX_ITEMS.max(fresh_len);
+    let mut open = 0usize;
+    let mut kept: Vec<Value> = Vec::with_capacity(merged.len());
+    for it in merged {
+        if it["status"].as_str() == Some("completed") {
+            kept.push(it);
+            continue;
+        }
+        if open < keep_budget {
+            open += 1;
+            kept.push(it);
         }
     }
-    tick_rows_the_model_moved_past(&mut merged);
-    let cap = CHECKLIST_MAX_ITEMS.max(fresh_len) + completed_count;
-    merged.truncate(cap);
-    write_checklist(data_root, workspace, chat_id, merged);
+    write_checklist(data_root, workspace, chat_id, kept);
 }
 
 /// Tick the rows the model has already walked past.
@@ -373,6 +392,60 @@ fn tick_rows_the_model_moved_past(merged: &mut [Value]) {
         if it["status"].as_str() == Some("pending") {
             it["status"] = json!("completed");
         }
+    }
+}
+
+/// Tick an open row the model walked past without saying so.
+///
+/// [`tick_rows_the_model_moved_past`] needs EXACTLY one open row, so a list that
+/// carries an older `in_progress` next to a newer one never ticks at all: traced
+/// `mwq8tsce-v3q7ogpc`, rows 0 and 4 stayed open across every save and the work
+/// behind row 0 was never marked done.
+///
+/// A row that was ALREADY open in the stored list, and is still open now while a
+/// LATER row is also open, is a step the model moved on from — it opened the
+/// newer step without closing the old one. Only such a row is ticked, and only
+/// the LAST open row counts as current. A list the model writes fresh has no
+/// entry in `prev_open`, so nothing is ever inferred from position alone.
+fn tick_superseded_open_rows(merged: &mut [Value], prev_open: &std::collections::HashSet<String>) {
+    let open: Vec<usize> = merged
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| it["status"].as_str() == Some("in_progress"))
+        .map(|(i, _)| i)
+        .collect();
+    let Some(&current) = open.last() else { return };
+    for &i in &open {
+        if i != current && prev_open.contains(&checklist_key(&merged[i])) {
+            merged[i]["status"] = json!("completed");
+        }
+    }
+}
+
+/// Re-insert every carried row at the position it held in the stored list.
+///
+/// Carried rows used to be APPENDED, so each turn pushed its leftovers BELOW the
+/// current plan and the checklist stopped being a plan: the row being worked on
+/// sat above rows from five turns ago. Traced `mwq8tsce-v3q7ogpc`: 51 rows, 21
+/// ticked, ordered by arrival instead of by plan.
+///
+/// A carried row goes immediately after the row that PRECEDED it in the stored
+/// list and survived into the merged one, so a plan narrowed to its remaining
+/// steps keeps those steps exactly where the model had put them.
+fn carry_rows_at_their_plan_position(merged: &mut Vec<Value>, prev: &[Value]) {
+    let mut anchor: Option<usize> = None;
+    for row in prev {
+        let key = checklist_key(row);
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(pos) = merged.iter().position(|r| checklist_key(r) == key) {
+            anchor = Some(pos);
+            continue;
+        }
+        let at = anchor.map(|p| p + 1).unwrap_or(0);
+        merged.insert(at, row.clone());
+        anchor = Some(at);
     }
 }
 

@@ -42,6 +42,13 @@ pub fn app_root_of(store: &Path) -> Option<&Path> {
     desks.parent()
 }
 
+/// Desk id encoded by a per-desk store path, when `store` is under `desks/`.
+pub fn desk_id_from_store_root(store: &Path) -> Option<String> {
+    app_root_of(store)?;
+    let desk = store.file_name()?.to_str()?.trim();
+    (!desk.is_empty()).then(|| desk.to_string())
+}
+
 /// Marker recording that the old shared folder was already adopted, so a
 /// second desk (or a later boot) never steals whatever is left.
 const ADOPTED: &str = ".legacy-store-adopted";

@@ -467,6 +467,17 @@ pub(super) fn batch_op_refusal(
         "write_file" | "edit_file" if !caps.write_files => Some(
             "this turn is read-only — writing or editing files needs Build mode".to_string(),
         ),
+        // A batch is not a shelter for a write into a plugin bundle either: the
+        // solo path refuses it in `tools::write`, and the op-level verdict has
+        // to agree or the model learns to hide the same call one level down.
+        "write_file" | "edit_file" => {
+            for p in crate::tools::writer_gate_paths(name, args) {
+                if let Some(r) = bundle_path_refusal(root, &p) {
+                    return Some(r);
+                }
+            }
+            None
+        }
         "run_terminal" if !caps.run_terminal => Some(
             "this turn cannot run commands — running them needs a mode with terminal access"
                 .to_string(),
@@ -478,6 +489,12 @@ pub(super) fn batch_op_refusal(
                     "this turn is read-only — a command that would change the workspace needs Build mode"
                         .to_string(),
                 );
+            }
+            // A batch must not shelter a shell write into a plugin bundle: the
+            // writer gate refuses `edit_file` on `models.json`, so `sed -i` on
+            // the same path would be the door the model tries next.
+            if let Some(refusal) = crate::tools::bundle_shell_refusal(root, args) {
+                return Some(refusal);
             }
             if (mode != "subagent" || can_search)
                 && terminal_commands(args).any(|c| is_file_search_command(c, root))
@@ -600,6 +617,20 @@ cannot {action}. Answer with the concrete change instead: which file, which line
 exact old text → new text. Tell the user to switch to Build mode if they want it applied. \
 (Do NOT re-call it in this turn — a repeat burns a round and gets the same refusal.)"
     ))
+}
+
+/// The refusal when `path` is a plugin bundle's own definition, else `None`.
+///
+/// The single rule both the writer gate and the shell gate consult, so the two
+/// can never disagree about which files belong to a bundle.
+pub(super) fn bundle_path_refusal(root: &str, path: &str) -> Option<String> {
+    let abs = crate::tools::absolute_target(root, path).ok()?;
+    for store in crate::agent::plugin_store_roots(root) {
+        if crate::plugins::is_bundle_path(&store, &abs) {
+            return Some(crate::plugins::bundle_edit_refusal(&abs));
+        }
+    }
+    None
 }
 
 /// The `plugin` actions that WRITE the bundle store.
@@ -1027,6 +1058,29 @@ impl AgentRequest {
         };
         crate::deskstore::ensure(std::path::Path::new(&base), &self.desk_id())
     }
+}
+
+/// Every plugin store a tool call may reach: the ACTING desk's, plus the data
+/// root's own `plugins/` folder (a bundle installed before desks existed still
+/// lives there).
+///
+/// A writer or shell gate needs the whole list, not one root: a turn pinned to
+/// a desk store must not be able to reach the shared one instead.
+pub fn plugin_store_roots(workspace_root: &str) -> Vec<std::path::PathBuf> {
+    let data_root = native_data_root();
+    let _ = workspace_root;
+    let mut out: Vec<std::path::PathBuf> = vec![std::path::PathBuf::from(&data_root)];
+    for entry in std::fs::read_dir(std::path::Path::new(&data_root).join("desks"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let p = entry.path();
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// App data root for the native agent.

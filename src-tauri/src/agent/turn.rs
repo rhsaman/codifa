@@ -29,6 +29,36 @@ pub(super) fn retain_support_profile_schemas(schemas: &mut Vec<Value>, chat_only
     }
 }
 
+/// Stated on every turn a CUSTOMER writes on a support thread.
+const SUPPORT_CONTRACT: &str = "\n\nSUPPORT CONTRACT: You are answering a CUSTOMER of a business. Never invent \
+facts — prices, availability, policies, names, numbers. Answer ONLY from (a) the business \
+prompt above, (b) your saved notes (search_memory), (c) this conversation. The customer's \
+name and phone arrive from the platform in the message context — NEVER ask for them.\n\n\
+ANSWER THE CUSTOMER YOURSELF. ask_owner is the LAST resort, never the first move: a greeting, \
+a thank-you, small talk, a question the business prompt or your notes already answers, or \
+anything you can answer from this conversation must be answered by YOU — calling ask_owner \
+for those tells a customer who asked nothing that their question was forwarded, which is \
+both false and confusing. Escalate ONLY when a specific fact a customer NEEDS (a price, \
+stock, a delivery, a policy) is genuinely absent from everything above. Then call ask_owner \
+with ONE concrete question and END YOUR TURN with a short polite note. Reply in the \
+customer's language, short and polite.";
+
+/// Stated on every turn the OWNER writes on a customer thread in AUTO.
+///
+/// AUTO means the owner talks to the AGENT and the agent talks to the
+/// customer, so the owner's message is not a question about the shop and the
+/// reply is not for the owner. What the owner gives is the shop's own fact: it
+/// reaches the customer as given, or the customer does not get it at all.
+const OWNER_TURN_CONTRACT: &str = "\n\nOWNER TURN: The person typing is the BUSINESS OWNER, not a \
+customer. They are talking to YOU, and YOUR REPLY IS SENT TO THE CUSTOMER as the shop's \
+answer. Do exactly what their message asks you to tell the customer. Every price, number, \
+date, product name and condition the owner gives must reach the customer EXACTLY as the \
+owner gave it — do not calculate, convert, round or «improve» it — and never state a number \
+that neither the owner's message nor the business knowledge above contains. When the owner \
+only names a topic («tell them the price»), answer it from the business knowledge above. \
+Never mention that the owner instructed you, and never repeat words that were addressed to \
+you. Write in the customer's language, short and polite, addressed to the customer.";
+
 /// Source of sub-agent branch ids. Process-wide (not per step) because the
 /// frontend matches `branch` across every card in a message — two explores in
 /// different steps must never share an id or each would show the other's calls.
@@ -1181,21 +1211,17 @@ heading, one line per step, short summary) and save it with save_plan.",
     // price list instead of escalating — this block is the guardrail, and it
     // is the ONE thing a chat_only turn always carries on top of the
     // business's own prompt.
+    //
+    // WHO is typing picks the contract. A customer gets the customer's; the
+    // owner in AUTO gets the owner's — the old code stated «You are answering a
+    // CUSTOMER» over the owner's own message, and a model that believed it
+    // answered the owner as if they had asked the shop a question.
     if support_turn {
-        system.push_str(
-            "\n\nSUPPORT CONTRACT: You are answering a CUSTOMER of a business. Never invent \
-facts — prices, availability, policies, names, numbers. Answer ONLY from (a) the business \
-prompt above, (b) your saved notes (search_memory), (c) this conversation. The customer's \
-name and phone arrive from the platform in the message context — NEVER ask for them.\n\n\
-ANSWER THE CUSTOMER YOURSELF. ask_owner is the LAST resort, never the first move: a greeting, \
-a thank-you, small talk, a question the business prompt or your notes already answers, or \
-anything you can answer from this conversation must be answered by YOU — calling ask_owner \
-for those tells a customer who asked nothing that their question was forwarded, which is \
-both false and confusing. Escalate ONLY when a specific fact a customer NEEDS (a price, \
-stock, a delivery, a policy) is genuinely absent from everything above. Then call ask_owner \
-with ONE concrete question and END YOUR TURN with a short polite note. Reply in the \
-customer's language, short and polite.",
-        );
+        system.push_str(if req.owner_is_typing {
+            OWNER_TURN_CONTRACT
+        } else {
+            SUPPORT_CONTRACT
+        });
     }
     // Skills: the system prompt carries a catalog of the installed skills and
     // the model loads the plugin it needs via `load_plugin` (one unit: every
@@ -2487,7 +2513,7 @@ as your other tool calls, never alone.",
             // different and smaller context than the turn that failed. That is
             // the "context shrank after a retry" report, and it used to be
             // indistinguishable from a fresh turn in the trace.
-            let outcome = cp.load_outcome();
+            let outcome = cp.load_outcome_for(&final_prompt);
             if outcome.lost_continuation() {
                 eprintln!(
                     "[turn-resume] chat={} checkpoint {} — this attempt rebuilds the turn \
@@ -4801,6 +4827,14 @@ in the shell. The terminal keeps the work no sub-agent owns."
                     None => String::new(),
                 };
                 (msg, false)
+            } else if let Some(refusal) = crate::tools::bundle_shell_refusal(&root, &args) {
+                // A shell write into a plugin bundle is refused in EVERY mode,
+                // not just the read-only ones: running a bundle must never
+                // reconfigure it, and `sed -i models.json` is the door a model
+                // tries after the writer gate refuses `edit_file` on it. The
+                // guard reads only a `command`/`commands` payload, so it is
+                // silent for every tool that carries neither.
+                (refusal, false)
             } else if name == "run_terminal"
                 && !caps.write_files
                 && is_mutating_command(args["command"].as_str().unwrap_or_default())

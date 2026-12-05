@@ -142,9 +142,37 @@
     }
 
     #[test]
+    fn schedule_owner_is_bound_on_create_and_preserved_on_update() {
+        let root = tmp_root("schedule-owner");
+        let created = save_schedule_for_desk(
+            &root,
+            json!({"name": "first"}),
+            "desk-a",
+        )
+        .unwrap();
+        let id = created["id"].as_str().unwrap();
+        assert_eq!(created["owner"], json!("desk-a"));
+        assert!(schedule_owned_by(&root, id, "desk-a"));
+        assert!(!schedule_owned_by(&root, id, "desk-b"));
+
+        let updated = save_schedule_for_desk(
+            &root,
+            json!({"id": id, "name": "updated", "owner": "desk-b"}),
+            "desk-a",
+        )
+        .unwrap();
+        assert_eq!(updated["owner"], json!("desk-a"));
+    }
+
+    #[test]
     fn schedules_crud_and_runs() {
         let root = tmp_root("sched");
-        let saved = save_schedule(&root, json!({"name": "nightly", "cron": "0 3 * * *"})).unwrap();
+        let saved = save_schedule_for_desk(
+            &root,
+            json!({"name": "nightly", "cron": "0 3 * * *"}),
+            "desk-a",
+        )
+        .unwrap();
         let id = saved["id"].as_str().unwrap().to_string();
         assert!(id.starts_with("sch-"));
         assert_eq!(list_schedules(&root).as_array().unwrap().len(), 1);

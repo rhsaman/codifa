@@ -28,17 +28,22 @@ fn trim_content(s: &str) -> String { s.trim().chars().take(20_000).collect() }
 /// keyboard used to normalize to a SHORTER string — a customer sharing ۰۹۱۲…
 /// then silently failed the identity check and minted a second customer.
 fn fold_digits(s: &str) -> String {
-    s.chars()
-        .filter_map(|c| {
-            let d = match c {
-                '0'..='9' => c as u32 - '0' as u32,
-                '\u{06F0}'..='\u{06F9}' => c as u32 - 0x06F0,
-                '\u{0660}'..='\u{0669}' => c as u32 - 0x0660,
-                _ => return None,
-            };
-            char::from_digit(d, 10)
-        })
-        .collect()
+    s.chars().filter_map(fold_digit_char).collect()
+}
+
+/// One character folded to an ASCII digit, or `None` when it is not a digit.
+///
+/// The price check needs every NUMBER of a sentence, so it cannot work on the
+/// all-digits string: «۷» and «8» must compare as numbers while the text around
+/// them is ignored.
+pub(crate) fn fold_digit_char(c: char) -> Option<char> {
+    let d = match c {
+        '0'..='9' => c as u32 - '0' as u32,
+        '\u{06F0}'..='\u{06F9}' => c as u32 - 0x06F0,
+        '\u{0660}'..='\u{0669}' => c as u32 - 0x0660,
+        _ => return None,
+    };
+    char::from_digit(d, 10)
 }
 pub fn normalize_phone(s: &str) -> String {
     fold_digits(s)
@@ -503,13 +508,13 @@ pub fn recall_knowledge_with_synonyms(
         let mut out=Vec::new();for row in rows{out.push(row?)}Ok(out)
     })?;
     let groups=query_groups(q,synonyms);
-    // A POLLUTED base is not repaired by fixing the writer alone: rows our own
-    // deferral notices and owner instructions already wrote still ship to the
-    // next customer's model unless they are dropped here too.
+    // The app's OWN notices are never the shop's answer, whatever wording
+    // they come back in: a row that is one of them does not ship to the next
+    // customer's model.
     let kept:Vec<usize>=(0..rows.len())
         .filter(|i|{
             let text=rows[*i].get("content").and_then(Value::as_str).unwrap_or_default();
-            !is_our_notice(r,text)&&!is_owner_instruction(r,text)
+            !crate::support_ai::is_app_notice(text)
         })
         .collect();
     // Folded ONCE: the token score, the document frequencies and the trigrams
@@ -632,74 +637,6 @@ pub fn synonym_groups(data_root:&Path)->Vec<Vec<String>>{
         let _=std::fs::write(&path,SYNONYMS_TEMPLATE);
     }
     std::fs::read_to_string(&path).map(|raw|groups_from_json(&raw)).unwrap_or_default()
-}
-
-/// Phrases that mark a message as ONE OF OUR OWN deferral notices instead of an
-/// answer the shop taught. Seeded once into the data root, then owned by the
-/// shop — same rule as the synonym table.
-const NOTICES_FILE: &str = "knowledge-notices.json";
-const NOTICES_TEMPLATE: &str = include_str!("../data/knowledge-notices.json");
-
-fn notice_markers(data_root: &Path, key: &str) -> Vec<String> {
-    let path = data_root.join(NOTICES_FILE);
-    if !path.exists() {
-        let _ = std::fs::create_dir_all(data_root);
-        let _ = std::fs::write(&path, NOTICES_TEMPLATE);
-    }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-        return Vec::new();
-    };
-    doc.get(key)
-        .and_then(Value::as_array)
-        .map(|rows| {
-            rows.iter()
-                .filter_map(Value::as_str)
-                .map(squeeze)
-                .filter(|m| !m.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Folded and whitespace-free: our notices are re-wrapped and re-spelled by the
-/// model, so `contains` on raw text missed every paraphrase.
-fn squeeze(s: &str) -> String {
-    fold_letters(s).split_whitespace().collect()
-}
-
-/// Is `text` one of our own deferral notices, in ANY wording?
-///
-/// The constants are compared exactly elsewhere; this catches the model
-/// PARAPHRASING them, which is what actually reached the base:
-/// «قیمت مداد را یادداشت کردم و به صاحب کسب‌وکار فرستادم…» was stored as the
-/// shop's answer to a price question and recited to the next customer.
-pub fn is_our_notice(data_root: &Path, text: &str) -> bool {
-    let folded = squeeze(text);
-    if folded.is_empty() {
-        return false;
-    }
-    notice_markers(data_root, "deferral_markers")
-        .iter()
-        .any(|marker| folded.contains(marker.as_str()))
-}
-
-/// Is `text` the OWNER talking TO the agent — «بهش بگو قیمتو» — rather than the
-/// customer asking something?
-///
-/// The app records the owner's reply with role `user`, so `last_customer_question`
-/// read «بهش بگو» as the customer's question and taught it to the base as the
-/// KEY of a learned pair. Every later recall then matched that instruction.
-pub fn is_owner_instruction(data_root: &Path, text: &str) -> bool {
-    let folded = squeeze(text);
-    if folded.is_empty() {
-        return false;
-    }
-    notice_markers(data_root, "owner_instruction_markers")
-        .iter()
-        .any(|marker| folded.contains(marker.as_str()))
 }
 
 /// One entry per query word, carrying every interchangeable form of it.

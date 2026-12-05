@@ -141,6 +141,8 @@ pub(crate) use dispatch::chat_memory_scope;
 pub use outline::{find_symbol, find_symbol_in};
 #[allow(unused_imports)] // original tools API surface, preserved verbatim
 pub use paths::{absolute_target, resolve_safe, is_inside_root, PathAccess, path_access, lookup_paths, writer_gate_paths};
+#[allow(unused_imports)]
+pub use write::bundle_shell_refusal;
 #[allow(unused_imports)] // original tools API surface, preserved verbatim
 pub use read::{read_window, read_window_block, read_window_block_capped, numbered_window, parse_ranges, read_pre_edit};
 #[allow(unused_imports)] // original tools API surface, preserved verbatim

@@ -17,6 +17,9 @@ use serde_json::{json, Value};
 
 /// Manifest file inside one plugin folder.
 pub const MANIFEST: &str = "plugin.json";
+/// A bundle's own directory is one authored unit; the agent's writers stay out.
+pub use bundle_guard::{bundle_edit_refusal, is_bundle_path};
+pub mod bundle_guard;
 /// Name + folder of the ONE bundle every shipped built-in skill lives in.
 ///
 /// The seeder used to give each shipped skill a bundle of its own, so Settings

@@ -561,9 +561,14 @@ export const ChatMessageView = memo(
     onCompactRetry,
     onEdit,
     editingDisabled,
+    supportThread,
   }: {
     message: ChatMessage;
     onRetry?: (id: string) => void;
+    /** This message sits in a customer-support thread, where a `user` bubble is
+     *  either the CUSTOMER's words or the OWNER's (`ownerAnswer`) — two people
+     *  who must not look alike. */
+    supportThread?: boolean;
     /** Footer Retry for a failed/interrupted TURN: keeps the transcript and
      *  continues the same assistant bubble. Distinct from `onRetry`, which is
      *  the user bubble's Regenerate (truncate + fresh run). */
@@ -972,7 +977,13 @@ export const ChatMessageView = memo(
              a Latin word/digit (e.g. "API key رو بده") flipped to LTR and the
              72ch box hugged the LEFT side even in RTL mode. A fixed dir keeps
              the rendered bubble identical to what the user typed. */
-          <UserMessageBubble message={message} onRetry={onRetry} onEdit={onEdit} editingDisabled={editingDisabled} />
+          <UserMessageBubble
+            message={message}
+            onRetry={onRetry}
+            onEdit={onEdit}
+            editingDisabled={editingDisabled}
+            supportThread={supportThread}
+          />
         ) : (
           <>
             <div className="msg-bubble">

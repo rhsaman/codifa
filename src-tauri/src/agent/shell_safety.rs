@@ -6,7 +6,7 @@ use super::*;
 /// `echo x > src/app.ts` writes a file without ever calling `write_file`, and a
 /// Plan turn whose terminal is "inspection only" could otherwise rewrite the
 /// tree from the shell.
-pub(super) fn is_mutating_command(cmd: &str) -> bool {
+pub(crate) fn is_mutating_command(cmd: &str) -> bool {
     is_mutating_depth(cmd, 0)
 }
 
@@ -237,7 +237,7 @@ pub(super) fn split_unquoted(cmd: &str, delims: &[char]) -> Vec<String> {
     out
 }
 
-pub(super) fn shell_targets(cmd: &str) -> Vec<String> {
+pub(crate) fn shell_targets(cmd: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for st in split_unquoted(cmd, &[';', '&', '|', '\n']) {
         for w in split_unquoted(&st, &[' ', '\t']) {
@@ -416,7 +416,7 @@ pub(super) fn is_indirect_search_command(cmd: &str) -> bool {
 /// is EMPTY in the batched shape, so the same lookup walked straight back in:
 /// traced, `commands:["… ls -la …", "… find . -name '*.rs'"]` came back `ok`
 /// after the gate had already closed on the un-batched form.
-pub(super) fn terminal_commands<'a>(
+pub(crate) fn terminal_commands<'a>(
     args: &'a serde_json::Value,
 ) -> impl Iterator<Item = &'a str> {
     std::iter::once(args["command"].as_str().unwrap_or_default())

@@ -250,7 +250,7 @@ pub fn dispatch_bounded_for_turn(
         _ => root,
     };
     // The store root and the DB root are NOT the same directory. Plugins and
-    // schedules live in `<data root>/desks/<desk>/`, but chats, memory and
+    // skills live in `<data root>/desks/<desk>/`, but chats, memory and
     // businesses live in `<data root>` — and an agent turn passes its
     // `store_root()`. Resolving the app root here, once, keeps every DB arm
     // below pointing at the database that actually holds the row; left as the
@@ -1319,6 +1319,21 @@ customer's own thread instead."
 using their own bot), not a customer. Do not escalate: answer them directly and briefly."
                     .into());
             }
+            // The owner was ALREADY asked on this thread and has not answered.
+            // Their card is up and they were pinged once; a customer who
+            // repeats the question or asks whether an answer is coming must not
+            // produce a second escalation — the traced thread pinged the owner
+            // three times and showed the customer three differently worded
+            // «forwarded to the manager» lines for ONE price question.
+            if let Some(open) = crate::social::pending_question_text(path, id) {
+                return Ok(format!(
+                    "The business owner has ALREADY been asked on this thread — about «{open}» — \
+and has not answered yet. The question is waiting on a banner in their app: do NOT ask again \
+and do NOT replace it. Reply to the customer briefly and politely that the business owner \
+will answer here shortly, then end your turn. Do not answer the question yourself and never \
+promise a time."
+                ));
+            }
             let mut social = body
                 .get("social")
                 .and_then(Value::as_object)
@@ -1511,7 +1526,7 @@ the question yourself."
         // an `action` multiplexer so the catalog stays short.
         "plugin" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-            let store = Path::new(store_base);
+            let store = Path::new(data_root.unwrap_or(store_base));
             match action.as_str() {
                 // Compact by default: one line per bundle. One bundle's full
                 // manifest is a `slug` away — a model that asked "what plugins
@@ -1561,26 +1576,25 @@ the question yourself."
             if data_root.is_none() {
                 return Err("schedule needs a data root".into());
             }
+            // Schedules live in the APP data root, next to the panel's listing and
+            // the due-check loop, while plugins/skills live in the DESK store —
+            // `data_root` is already remapped to the app root above. The desk is
+            // read off the store PATH because `acting_desk` on a desk path
+            // resolves against that desk's own database and can name a different
+            // user than the session that is actually typing.
             let store = Path::new(store_base);
+            let app_root = Path::new(data_root.unwrap_or(store_base));
+            let desk = crate::deskstore::desk_id_from_store_root(store)
+                .or_else(|| {
+                    let owner = crate::webauth::acting_desk(app_root);
+                    (!owner.trim().is_empty()).then_some(owner)
+                })
+                .ok_or("schedule needs a signed-in desk")?;
             match action.as_str() {
                 // Only the acting desk's own tasks: a turn never sees another
                 // user's schedules (the panel applies the same rule).
                 "list" => {
-                    let desk = crate::webauth::acting_desk(store);
-                    let first = crate::db::default_user_id(store).unwrap_or_default();
-                    let rows: Vec<Value> = crate::appstate::list_schedules(store)
-                        .as_array()
-                        .map(|rows| {
-                            rows.iter()
-                                .filter(|t| {
-                                    let owner =
-                                        t.get("owner").and_then(Value::as_str).unwrap_or("");
-                                    owner == desk || (owner.is_empty() && desk == first)
-                                })
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                    let rows = crate::appstate::schedules_for_desk(app_root, &desk);
                     Ok(Value::Array(rows).to_string())
                 }
                 "create" | "update" => {
@@ -1591,12 +1605,14 @@ the question yourself."
                         if id.trim().is_empty() {
                             return Err("update requires the schedule id".into());
                         }
-                        match crate::appstate::get_schedule(store, &id) {
-                            Some(t) => Some(t),
-                            None => return Err(format!("schedule not found: {id}")),
+                        match crate::appstate::get_schedule(app_root, &id) {
+                            Some(t) if crate::appstate::schedule_owned_by(app_root, &id, &desk) => {
+                                Some(t)
+                            }
+                            Some(_) | None => return Err(format!("schedule not found: {id}")),
                         }
                     };
-                    let mut task = existing.unwrap_or_else(|| json!({}));
+                    let mut task = existing.unwrap_or_else(|| json!({"owner": desk}));
                     let obj = task.as_object_mut().expect("task starts as an object");
                     for key in ["name", "prompt", "mode"] {
                         if let Some(v) = args[key].as_str() {
@@ -1635,19 +1651,20 @@ the question yourself."
                     if let Some(list) = args["plugins"].as_array() {
                         obj.insert("plugins".into(), json!(list));
                     }
-                    let saved = crate::appstate::save_schedule(store, task)?;
+                    let saved = crate::appstate::save_schedule_for_desk(app_root, task, &desk)?;
                     Ok(format!("Schedule saved:\n{saved}"))
                 }
                 "toggle" => {
                     let id = s("id");
-                    let Some(mut task) = crate::appstate::get_schedule(store, &id) else {
+                    let Some(mut task) = crate::appstate::get_schedule(app_root, &id)
+                        .filter(|_| crate::appstate::schedule_owned_by(app_root, &id, &desk)) else {
                         return Err(format!("schedule not found: {id}"));
                     };
                     let on = args["enabled"]
                         .as_bool()
                         .unwrap_or_else(|| !task["enabled"].as_bool().unwrap_or(true));
                     task["enabled"] = json!(on);
-                    let saved = crate::appstate::save_schedule(store, task)?;
+                    let saved = crate::appstate::save_schedule_for_desk(app_root, task, &desk)?;
                     Ok(format!(
                         "Schedule {}:\n{saved}",
                         if on { "resumed" } else { "paused" }
@@ -1658,7 +1675,10 @@ the question yourself."
                     if id.trim().is_empty() {
                         return Err("delete requires the schedule id".into());
                     }
-                    crate::appstate::delete_schedule(store, &id);
+                    if !crate::appstate::schedule_owned_by(app_root, &id, &desk) {
+                        return Err(format!("schedule not found: {id}"));
+                    }
+                    crate::appstate::delete_schedule(app_root, &id);
                     Ok(format!("Schedule deleted: {id}"))
                 }
                 other => Err(format!(

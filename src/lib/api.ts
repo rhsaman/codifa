@@ -897,8 +897,6 @@ export interface StreamParams {
    *  of its internal `plugin` tool (there is no standalone skill/connector
    *  authoring tool and no `/plugin create` command outside this gate). */
   allowCreate?: boolean
-  /** Keep this Social owner turn private instead of relaying it to the customer. */
-  privateMode?: boolean
   /** `/subagent` granted the authoring actions of the `manage_subagent` tool.
    *  Every ordinary message sends false, so the agent cannot create, edit or
    *  delete a sub-agent outside that command. */
@@ -1149,7 +1147,6 @@ export async function streamChat(
           skills: params.skills ?? [],
           plugins: params.plugins ?? [],
           allow_create: params.allowCreate ?? false,
-          private_mode: params.privateMode ?? false,
           // The ONE gate on sub-agent authoring: only `/subagent` arms it.
           allow_subagents: params.allowSubagents ?? false,
           // Omitted as `null` (not `{}`) when the caller sends nothing: the

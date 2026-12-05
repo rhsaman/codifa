@@ -181,7 +181,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             json!({
                 "items": {
                     "type": "array",
-                    "description": "The complete checklist, in order",
+                    "description": "The complete checklist, TOP TO BOTTOM in the order the work must happen — it is the plan, not a log of what was tried",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -506,8 +506,8 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         // inside a bundle through `plugin action=create/update`, never through a
         // standalone skill/connector tool. `artifact` is deliberately not gated:
         // whether a turn builds one is the MODEL's decision, not something
-        // `allow_create` (a prompt-text guess) can predict — gating it made a
-        // correctly phrased request ship a hard-coded HTML mock instead.
+        // `allow_create` can predict — gating it made a correctly phrased
+        // request ship a hard-coded HTML mock instead.
         .map(|(name, desc, props)| {
             json!({
                 "type": "function",
@@ -519,21 +519,18 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             })
         })
         .collect();
-    // `allow_create` no longer narrows anything here. It USED to swap `plugin`
-    // for `compact_plugin_schema` (action enum down to ["list", "run"]), and
-    // that was half the "[Schedule: update ...] is silently refused" bug: the
-    // flag is a prompt-text guess that an ordinary request never sets, so a user
-    // who plainly said "update the schedule" was handed a `list`-only enum and
-    // the model could not even NAME the action. Both authoring stores live
-    // outside the workspace (`~/.codifa/plugins/`, `~/.codifa/schedules/`), so
-    // neither the mode nor this guess has any business hiding the enum; the
-    // call-time gates (`plugin_mode_refusal`, `schedule_mode_refusal`) plus the
-    // `headless` compaction in `turn.rs` are what actually protect the stores.
-    //
-    // The parameter is KEPT deliberately: it is the request's authoring intent,
-    // still read at the call site in `turn.rs`, and dropping it here would make
-    // that difference invisible to the next reader.
-    let _ = allow_create;
+    // `allow_create` narrows `plugin` to its read-only actions, and ONLY that
+    // tool. The schedule enum deliberately stays whole: a user who says
+    // "update the schedule" must be able to NAME the action, and a schedule has
+    // no run-it side effect to protect against. A plugin does — running a
+    // bundle is the ordinary case, and traced (`mxa15evr-28et22xe`) the model
+    // then "fixed" a failing run by rewriting the bundle's `models.json`.
+    // Withholding the action is the cheap half of the fix: the model never
+    // SEES `update`, so it cannot spend a round attempting it and being
+    // refused. `plugin_action_needs_authoring` in the loop stays the backstop.
+    if !allow_create {
+        compact_plugin_schema(&mut out);
+    }
     retain_batch_only_lookups(&mut out);
     out
 }
@@ -1317,12 +1314,14 @@ CLI; file creation/export belongs to run_terminal instead."
 /// Swap the `plugin` tool's full schema for the compact one: a plain turn keeps
 /// the door to a bundle's scripts (`list`/`run`) but NOT the authoring prose.
 ///
-/// NO LONGER CALLED by `tool_schemas`: the request/mode narrowing it implements
-/// was the second half of the "[Schedule: update …] is silently refused" bug.
-/// Kept as the documented compact form; the gate that actually protects the
-/// store is `plugin_mode_refusal` plus the `allow_create` check at the call site
-/// in `turn.rs`.
-#[allow(dead_code)]
+/// Swap the `plugin` tool for its read-only actions when the turn carries no
+/// authoring request.
+///
+/// `list` and `run` stay in every mode and every request: naming a bundle's
+/// scripts and running one already on disk are acts of the same kind as
+/// `run_terminal`. Only the actions that WRITE the bundle disappear, and the
+/// call-time gate in `turn.rs` (`plugin_action_needs_authoring` +
+/// `req.allow_create`) still refuses a stale transcript that names one.
 pub(super) fn compact_plugin_schema(schemas: &mut [Value]) {
     for s in schemas.iter_mut() {
         if s["function"]["name"] != "plugin" {

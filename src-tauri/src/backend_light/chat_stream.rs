@@ -206,9 +206,19 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
         // (A personal `tg-…` chat below keeps its answer relay.)
         // Set when an AUTO `soc-` turn answers a CUSTOMER: its text is relayed.
         let mut relay_soc_answer = false;
+        // An owner turn's text is HELD until it has been checked. What the
+        // thread shows must be what the customer received — never a draft that
+        // was corrected or refused after the owner had already read it. The
+        // text and the terminal `done` go out once the turn is settled.
+        let mut hold_text = false;
         // The model chain a customer-facing turn walks. Empty for every other
         // turn: only a customer is owed an answer nobody can re-ask for.
         let mut soc_chain: Vec<crate::telegram::turn::ModelRung> = Vec::new();
+        // The owner's own words, everything the turn may quote a number from,
+        // and what the customer last wrote.
+        let mut owner_text = String::new();
+        let mut owner_sources: Vec<String> = Vec::new();
+        let mut customer_wrote = String::new();
         if req.chat_id.starts_with("soc-") {
             let info = crate::db::chat_body(
                 std::path::Path::new(&req.data_root),
@@ -228,12 +238,9 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 })
                 .unwrap_or_else(|| "auto".into());
             // The OWNER's OWN thread is their ASSISTANT chat in the app: a
-            // plain full-surface turn — no guidance prefix, no support persona,
-            // no customer relay (relay_soc_answer stays false), no wait line.
-            // Questions about customers answered HERE run through the
-            // customer-data tools; the customer chat itself stays
-            // customers-only. Backend-decided so the composer's private
-            // toggle cannot silently flip a customer thread into a leak.
+            // plain full-surface turn — no support persona and no customer
+            // relay. Backend-decided from the bot's own `ownerChat`, never from
+            // anything the composer sends.
             //
             // The `social.isOwner` stamp alone was not enough: a thread minted
             // from the APP never passed through the platform handler that writes
@@ -244,8 +251,22 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 std::path::Path::new(&req.data_root),
                 &req.chat_id,
             );
-            // The manual relay is about the THREAD, not the speaker.
-            if mode == "manual" && !req.private_mode && !stamped_owner {
+            if stamped_owner {
+                // Say WHO is typing, or the assistant answers the owner as if
+                // they were a customer asking about the shop.
+                req.chat_only = false;
+                req.owner_is_typing = true;
+                let note = "The person typing is the BUSINESS OWNER of this shop — they are \
+talking to their own assistant, not asking as a customer. Answer them directly and briefly; \
+never address them as a customer and never escalate to the owner.";
+                req.system_suffix = if req.system_suffix.trim().is_empty() {
+                    note.to_string()
+                } else {
+                    format!("{}\n\n{note}", req.system_suffix.trim())
+                };
+            } else if mode == "manual" {
+                // MANUAL: the owner is talking STRAIGHT to the customer. No agent
+                // turn at all — their words go out as they typed them.
                 let text = req.prompt.trim().to_string();
                 // A manual reply is whatever the owner wrote AND attached: the
                 // composer's files are part of the answer, not decoration.
@@ -258,7 +279,8 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 if !text.is_empty() || !files.is_empty() {
                     // ONE shared path with the messaging surfaces, so a reply
                     // typed here and a reply typed on the phone behave alike:
-                    // words + files relayed, then the banner cleared.
+                    // words + files relayed, then the card cleared and the
+                    // business taught.
                     let path = std::path::Path::new(&req.data_root).to_path_buf();
                     let chat = req.chat_id.clone();
                     tokio::spawn(async move {
@@ -270,7 +292,7 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                             files,
                             false,
                             // The renderer already persisted the composer text
-                            // into the thread — no second guidance note.
+                            // into the thread — no second copy.
                             false,
                         )
                         .await;
@@ -282,85 +304,39 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 ))));
                 done_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
-            }
-            // AUTO is ONE flow: the owner instructs the agent and the agent's
-            // answer is what the customer receives — whether or not an
-            // escalation card is open. Gating this on the card made every other
-            // Auto message "private coaching", so the owner typed an answer and
-            // the waiting customer heard nothing. MANUAL never reaches here: its
-            // raw text was already relayed before the turn.
-            // The FULL owner surface belongs to the owner's OWN thread, not to
-            // any turn the owner happens to type in a customer's thread.
-            //
-            // `is_owner_chat` is "the owner is typing" — true for every soc-
-            // thread opened in the app, since only the owner can type there. It
-            // therefore turned EVERY customer thread into a private owner chat:
-            // the agent's answer never reached the waiting customer, and the
-            // escalation loop had nothing to deliver. The thread stamp is the
-            // fact that actually distinguishes the two.
-            if req.private_mode || stamped_owner {
-                // Private owner turns use the normal assistant/tool surface but
-                // never inherit customer-facing support restrictions or delivery.
-                req.chat_only = false;
-                // Nobody to escalate to either way: the typist IS the owner.
+            } else if crate::social::owner_turn_reaches_customer(&mode) {
+                // AUTO: the owner is talking to the AGENT, and the agent's
+                // reply is what the customer receives — whether or not an
+                // escalation card is open. Gating this on the card made every
+                // other Auto message "private coaching", so the owner typed an
+                // answer and the waiting customer heard nothing.
+                relay_soc_answer = true;
+                hold_text = true;
+                // The owner's message is the prompt: the tool layer must not
+                // escalate it back to them.
                 req.owner_is_typing = true;
-                // An owner turn that is NOT delivered is private coaching on a
-                // customer thread: the model must know the customer will never
-                // see this, or it writes a customer-facing answer nobody reads.
-                if !stamped_owner {
-                    let note = "The person typing is the BUSINESS OWNER, not the customer, and \
- this turn is PRIVATE — the customer will NOT see it. Answer the owner directly.";
-                    req.system_suffix = if req.system_suffix.trim().is_empty() {
-                        note.to_string()
-                    } else {
-                        format!("{}\n\n{note}", req.system_suffix.trim())
-                    };
+                // The desk's OWN support chain answers a customer, not the
+                // renderer's active provider. A `soc-` thread the renderer
+                // did not create carries no model pin, so the web build fell
+                // back to `activeProviderId` — and a desk whose active
+                // provider was out of credits failed every customer turn
+                // while the desktop, whose chat had a pin, worked.
+                soc_chain = crate::telegram::turn::support_chain(
+                    std::path::Path::new(&req.data_root),
+                    &req.desk,
+                );
+                if let Some(first) = soc_chain.first() {
+                    req.provider = first.kind.clone();
+                    req.provider_id = first.provider_id.clone();
+                    req.model = first.model.clone();
+                    req.base_url = first.base_url.clone();
+                    req.api_keys = first.keys.clone();
                 }
-                if stamped_owner {
-                    // Say WHO is typing, or the assistant answers the owner as if
-                    // they were a customer asking about the shop.
-                    let note = "The person typing is the BUSINESS OWNER of this shop — they are \
- talking to their own assistant, not asking as a customer. Answer them directly and briefly; \
- never address them as a customer and never escalate to the owner.";
-                    req.system_suffix = if req.system_suffix.trim().is_empty() {
-                        note.to_string()
-                    } else {
-                        format!("{}\n\n{note}", req.system_suffix.trim())
-                    };
-                }
-            } else {
-                relay_soc_answer = crate::social::owner_turn_reaches_customer(&mode);
-                // Every app `soc-` turn that is neither private nor the owner's
-                // own thread is the OWNER telling the agent what to say to this
-                // customer — the tool layer must not escalate it back to them.
-                req.owner_is_typing = true;
-                if relay_soc_answer {
-                    // The desk's OWN support chain answers a customer, not the
-                    // renderer's active provider. A `soc-` thread the renderer
-                    // did not create carries no model pin, so the web build fell
-                    // back to `activeProviderId` — and a desk whose active
-                    // provider was out of credits told every customer «الان
-                    // نمی‌توانم پاسخ بدهم» while the desktop, whose chat had a
-                    // pin, worked. Same chain the bot worker walks, so the app
-                    // and the phone now agree on what answers a customer.
-                    soc_chain = crate::telegram::turn::support_chain(
-                        std::path::Path::new(&req.data_root),
-                        &req.desk,
-                    );
-                    if let Some(first) = soc_chain.first() {
-                        req.provider = first.kind.clone();
-                        req.provider_id = first.provider_id.clone();
-                        req.model = first.model.clone();
-                        req.base_url = first.base_url.clone();
-                        req.api_keys = first.keys.clone();
-                    }
-                }
-                // A CUSTOMER-thread turn from the app runs the LEAN support
+                // A customer-thread turn from the app runs the LEAN support
                 // surface: chat-only tools, the business's own prompt, no
                 // plugin/sub-agent scaffolding. The traced app turns burned
                 // ~45k chars of tool catalog per message on a chat that answers
-                // from the business prompt and memory — the token burn the
-                // owner complained about.
+                // from the business prompt and memory.
                 req.chat_only = true;
                 req.skills = Vec::new();
                 req.plugins = Vec::new();
@@ -373,9 +349,8 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 });
                 req.headless = true;
                 req.headless_banner = Some(false);
-                if let Some(bot) =
-                    crate::social::bot_of_thread(std::path::Path::new(&req.data_root), &req.chat_id)
-                {
+                let root = std::path::Path::new(&req.data_root);
+                if let Some(bot) = crate::social::bot_of_thread(root, &req.chat_id) {
                     let business_prompt = bot
                         .get("systemPrompt")
                         .and_then(Value::as_str)
@@ -383,19 +358,13 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                         .trim()
                         .to_string();
                     if !business_prompt.is_empty() {
-                        // The LEARNED BASE rides with the prompt here exactly as
-                        // it does on the messenger path (`support_answer_text`).
-                        // The app turn used to get the bare prompt, so an owner
-                        // who answered inside the app taught a base the app could
-                        // never read: the agent re-asked questions the owner had
-                        // already answered, and the answers piled up unread.
-                        let root = std::path::Path::new(&req.data_root);
-                        // Recall must be scored against the CUSTOMER's question. In
-                        // the app the prompt IS the owner's instruction («tell them
-                        // X»), which shares no words with what the customer actually
-                        // asked — so scoring against it matched nothing and every
-                        // known answer stayed invisible to the agent.
-                        let query = crate::social::customer_words(root, &req.chat_id, &req.prompt);
+                        // The learned base rides with the prompt here exactly as
+                        // it does on the messenger path. Recall is scored against
+                        // the CUSTOMER's words: in the app the prompt is the
+                        // owner's instruction («tell them X»), which shares no
+                        // words with what the customer actually asked.
+                        let query =
+                            crate::social::customer_words(root, &req.chat_id, &req.prompt);
                         let kb = crate::social::business_knowledge_for(root, &bot, &query).await;
                         req.system_prompt =
                             match crate::social::knowledge_section(&kb, &query) {
@@ -410,39 +379,22 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                 // into the digest, the newest tail rides verbatim.
                 crate::social::fold_history_for_budget(
                     &mut req.history,
-                    crate::social::support_compact_budget(std::path::Path::new(&req.data_root)),
+                    crate::social::support_compact_budget(root),
                 );
-            }
-            let (cname, cphone) = info
-                .as_ref()
-                .and_then(|b| b.get("social").and_then(Value::as_object))
-                .map(|s0| {
-                    (
-                        s0.get("customerName")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                        s0.get("customerPhone")
-                            .and_then(Value::as_str)
-                            .unwrap_or(""),
-                    )
-                })
-                .unwrap_or(("", ""));
-            // AUTO: the agent's answer IS the customer's reply, so the prompt
-            // asks for a customer-facing answer. This used to branch on an open
-            // escalation card and treat every other Auto message as "private
-            // coaching" — the owner typed an answer, the agent answered the
-            // OWNER, and the waiting customer heard nothing.
-            // The guidance suffix belongs to a CUSTOMER thread. `is_owner_chat`
-            // is "the owner is typing" and is true for every soc- thread opened
-            // in the app (only the owner can type there), so it suppressed the
-            // "your reply IS the customer's answer" instruction on exactly the
-            // threads that needed it. The thread stamp decides.
-            if !req.private_mode && !stamped_owner {
+                let (cname, cphone) = info
+                    .as_ref()
+                    .and_then(|b| b.get("social").and_then(Value::as_object))
+                    .map(|s0| {
+                        (
+                            s0.get("customerName").and_then(Value::as_str).unwrap_or(""),
+                            s0.get("customerPhone").and_then(Value::as_str).unwrap_or(""),
+                        )
+                    })
+                    .unwrap_or(("", ""));
                 // The reply is DELIVERED to the customer, so it must read as one:
-                // written for them, and never mentioning the owner's instructions.
-                // A thread that already has an assistant reply was greeted once —
-                // opening every later answer with «سلام» reads as if the agent had
-                // forgotten the conversation.
+                // written for them, and never mentioning the owner's words to
+                // the agent. A thread that already has an assistant reply was
+                // greeted once.
                 let already_answered = info
                     .as_ref()
                     .and_then(|b| b.get("messages"))
@@ -453,22 +405,33 @@ pub(super) async fn chat_stream_native(body: Value, data_root: PathBuf) -> Respo
                     })
                     .unwrap_or(false);
                 req.system_suffix = format!(
-                    "The person typing is the BUSINESS OWNER, not the customer. Treat their message \
-as guidance for the customer on this thread: YOUR REPLY IS SENT TO THE CUSTOMER as their \
-answer — write it in the customer's language, addressed to the customer, and never mention \
-that the owner instructed you. The customer on this thread: {} (phone {}, provided by the \
-platform — NEVER ask for it).{}",
+                    "The customer on this thread: {} (phone {}, provided by the platform — \
+NEVER ask for it).{}",
                     cname,
                     cphone,
                     if already_answered {
-                        " This conversation is ALREADY UNDER WAY and you have greeted this customer \
-before: do NOT open with a greeting (no «سلام», no «خوش آمدید») — answer only what the owner \
-just told you to convey."
+                        " This conversation is ALREADY UNDER WAY and the customer has been \
+greeted before: do NOT open with a greeting (no «سلام», no «خوش آمدید»)."
                     } else {
                         ""
                     }
                 );
-                req.prompt = crate::social::owner_guidance_prompt(&req.prompt);
+                // What the reply may quote: the prompt with its knowledge, the
+                // customer's side of the thread, and the owner's own message.
+                owner_text = req.prompt.clone();
+                owner_sources.push(req.system_prompt.clone());
+                owner_sources.push(cphone.to_string());
+                owner_sources.extend(req.history.iter().filter_map(|m| {
+                    m.get("content").and_then(Value::as_str).map(String::from)
+                }));
+                customer_wrote = req
+                    .history
+                    .iter()
+                    .rev()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                    .and_then(|m| m.get("content").and_then(Value::as_str))
+                    .unwrap_or_default()
+                    .to_string();
             }
         }
         // A turn on a Telegram-originated (`tg-…`) chat must reach the phone
@@ -486,11 +449,20 @@ just told you to convey."
                     if let Ok(mut buf) = acc.lock() {
                         buf.push_str(content);
                     }
+                    // A held turn's text goes out once, after it is settled.
+                    if hold_text {
+                        return;
+                    }
                 }
                 // A Stop button press: the partial text must NOT reach the
-                // phone — the user explicitly ended the turn early.
-                agent::AgentEvent::Done { aborted: true } => {
-                    aborted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                // customer — the owner explicitly ended the turn early.
+                agent::AgentEvent::Done { aborted } => {
+                    if *aborted {
+                        aborted_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if hold_text {
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -512,9 +484,9 @@ just told you to convey."
         let turn = {
             let mut turn = agent::run_turn(&req, &mut emit, &cancel).await;
             // A customer-facing turn walks the rest of the chain: one dead key
-            // must not leave a customer with the busy note while the desk holds
-            // dozens of healthy providers. A retry is only safe while NOTHING
-            // was streamed — re-running after partial text would double it.
+            // must not leave a customer unanswered while the desk holds
+            // healthy providers. A retry is only safe while NOTHING was
+            // streamed — re-running after partial text would double it.
             for rung in soc_chain.iter().skip(1) {
                 let Some(err) = turn.as_ref().err() else { break };
                 if !crate::llm::should_fall_back(err) {
@@ -531,6 +503,8 @@ just told you to convey."
                     "[soc-chain] chat={} {}/{} failed, retrying on {}/{}",
                     req.chat_id, req.provider_id, req.model, rung.provider_id, rung.model
                 );
+                // The rung that just refused sits out; the next one is asked.
+                crate::telegram::turn::bench_rung(&req.provider_id, &req.model, &req.api_keys, err);
                 req.provider = rung.kind.clone();
                 req.provider_id = rung.provider_id.clone();
                 req.model = rung.model.clone();
@@ -556,65 +530,101 @@ just told you to convey."
             // on top of the real error.
             let done = agent::AgentEvent::Done { aborted: false }.to_json();
             let _ = tx_err.send(Ok(axum::body::Bytes::from(format!("data: {done}\n\n"))));
-            // The AUTO answer the customer was owed never existed — the logs
-            // caught dead LLM keys leaving a customer in silence. The wait
-            // line goes out and the question returns to the owner's bots.
-            if relay_soc_answer {
+            // A CUSTOMER's turn that died is escalated to the owner silently
+            // (`auto_turn_failed` sends the customer nothing). An OWNER's turn
+            // that died is not: they are the one who just typed, and raising
+            // their own customer's question back at them would be noise.
+            eprintln!("[soc-chain] an owner turn died — nothing was sent to the customer of {}", req.chat_id);
+        } else if relay_soc_answer {
+            // The turn landed. Its text was held: settle it, then show the
+            // thread exactly what the customer received.
+            let aborted = relay_aborted.load(std::sync::atomic::Ordering::Relaxed);
+            let draft = relay_acc
+                .lock()
+                .map(|buf| buf.trim().to_string())
+                .unwrap_or_default();
+            // Why nothing reached the customer, when nothing does.
+            let mut refused = if aborted || draft.is_empty() {
+                // The turn "succeeded" but said nothing: for the owner, the
+                // same silence as a turn that could not run.
+                Some(crate::support_ai::Problem::TurnDied)
+            } else {
+                None
+            };
+            let outgoing = if refused.is_some() {
+                None
+            } else {
+                let root = std::path::Path::new(&req.data_root);
+                let settled = match crate::social::bot_of_thread(root, &req.chat_id) {
+                    Some(bot) => {
+                        crate::social::settle_with_model(
+                            root,
+                            &bot,
+                            &owner_text,
+                            &draft,
+                            owner_sources.clone(),
+                            &customer_wrote,
+                        )
+                        .await
+                    }
+                    None => crate::support_ai::OwnerReply {
+                        text: Some(draft.clone()),
+                        problem: None,
+                    },
+                };
+                refused = settled.problem;
+                settled.text
+            };
+            if let Some(text) = outgoing.clone() {
+                // The reply is the customer's — send it, then let the business
+                // learn from the owner's words, as on every other surface.
                 let root = req.data_root.clone();
                 let chat = req.chat_id.clone();
+                let turn_id = req.turn_id.clone();
+                let owner_text = owner_text.clone();
                 tokio::spawn(async move {
-                    crate::social::auto_turn_failed(std::path::Path::new(&root), &chat).await;
+                    let path = std::path::Path::new(&root);
+                    crate::social::relay_answer_to_customer(path, &chat, &turn_id, &text).await;
+                    crate::social::finish_owner_answer(path, &chat, &owner_text);
                 });
             }
-        } else if (req.chat_id.starts_with("tg-") || relay_soc_answer)
-            && !req.private_mode
+            // The thread shows exactly what happened: the customer's reply, or
+            // — for the owner's eyes only; it never reaches the customer — why
+            // there is none. The renderer persists what is shown, and a notice
+            // (`⚠️ …`) is kept out of what the agent later reads as the shop's
+            // side of the conversation.
+            let shown = match &outgoing {
+                Some(text) => text.clone(),
+                None if aborted => String::new(),
+                None => crate::social::owner_notice(refused.as_ref()),
+            };
+            if !shown.is_empty() {
+                let text = agent::AgentEvent::Text { content: shown }.to_json();
+                let _ = tx_err.send(Ok(axum::body::Bytes::from(format!(
+                    "data: {text}\n\n"
+                ))));
+            }
+            let done = agent::AgentEvent::Done { aborted }.to_json();
+            let _ = tx_err.send(Ok(axum::body::Bytes::from(format!("data: {done}\n\n"))));
+        } else if req.chat_id.starts_with("tg-")
             && !relay_aborted.load(std::sync::atomic::Ordering::Relaxed)
         {
             // A personal-bot (`tg-…`) chat: the answer reaches the owner's
-            // phone. A `soc-…` AUTO turn is the opposite direction — its answer
-            // belongs to the CUSTOMER, so it goes through the Social relay and
-            // clears the escalated-question card (MANUAL never gets here: the
-            // raw owner text was already relayed before the turn).
+            // phone.
             let text = relay_acc
                 .lock()
                 .map(|buf| buf.trim().to_string())
                 .unwrap_or_default();
-            if text.is_empty() && relay_soc_answer {
-                // The turn "succeeded" but said nothing — the same silence
-                // with the same fix as a hard error.
+            if !text.is_empty() {
                 let root = req.data_root.clone();
                 let chat = req.chat_id.clone();
                 tokio::spawn(async move {
-                    crate::social::auto_turn_failed(std::path::Path::new(&root), &chat).await;
-                });
-            } else if !text.is_empty() {
-                let root = req.data_root.clone();
-                let chat = req.chat_id.clone();
-                let turn_id = req.turn_id.clone();
-                let to_customer = relay_soc_answer;
-                // The owner's INSTRUCTION is not the customer's answer. The
-                // messenger path refuses a verbatim echo (social.rs
-                // `is_verbatim_echo`); the app path did not, so a model that
-                // copied the guidance had its copy relayed straight to the
-                // customer — the reported «whatever I say, that is what the
-                // customer gets».
-                let instruction = req
-                    .prompt
-                    .strip_prefix(crate::social::OWNER_GUIDANCE_PREFIX)
-                    .unwrap_or(&req.prompt)
-                    .to_string();
-                tokio::spawn(async move {
-                    let path = std::path::Path::new(&root);
-                    if to_customer {
-                        if crate::social::is_verbatim_echo(&text, &instruction) {
-                            crate::social::auto_turn_failed(path, &chat).await;
-                            return;
-                        }
-                        crate::social::relay_answer_to_customer(path, &chat, &turn_id, &text).await;
-                        crate::social::finish_owner_answer(path, &chat, &text);
-                    } else {
-                        crate::telegram::relay_app_answer(path, &chat, &text).await;
-                    }
+                    crate::telegram::relay_app_answer(
+                        std::path::Path::new(&root),
+                        &chat,
+                        &text,
+                    )
+                    .await;
                 });
             }
         }

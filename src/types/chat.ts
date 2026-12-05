@@ -174,8 +174,13 @@ export type MessageSegment =
     }
 
 export interface ChatMessage {
-  /** Owner-only assistant exchange in a Social customer thread; never use as customer context. */
+  /** Set on rows written when a Social thread still had a "private" owner turn.
+   *  Kept only so those old rows stay out of the customer's history. */
   privateMode?: boolean
+  /** In a customer-support thread, the person typing in the app is the OWNER:
+   *  in Auto these words are addressed to the agent, in Manual they go straight
+   *  to the customer. Never the customer's side of the conversation. */
+  ownerAnswer?: boolean
   id: string
   role: Role
   content: string
@@ -319,7 +324,6 @@ export interface QueuedMessage {
   mcpServers?: Record<string, McpServerConfig>
   skills?: string[]
   plugins?: string[]
-  privateMode?: boolean
   kind: 'steer' | 'queue'
   createdAt: number
   sent?: boolean

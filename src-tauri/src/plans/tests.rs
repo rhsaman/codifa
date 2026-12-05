@@ -219,6 +219,103 @@
     }
 
     #[test]
+    fn the_cap_never_drops_a_ticked_row_at_the_end_of_the_list() {
+        // A `completed` row is the record of work already paid for, and the cap
+        // used to count it against the same budget as an open one. The carried
+        // rows sit AFTER the model's fresh list, so a tick near the end of a long
+        // checklist was exactly what `truncate` cut — the row vanished while the
+        // work stayed done, and the agent redid it. Traced `mwvqj4fi-gxvihd9j`:
+        // `41/42` -> `35/40` -> `0/40` with no row ever going back to pending.
+        let root = tmp_root("tickcap-end");
+        let mut prev: Vec<Value> = (0..35)
+            .map(|n| json!({"content": format!("open step {n}"), "status": "pending"}))
+            .collect();
+        for n in 0..5 {
+            prev.push(json!({"content": format!("done step {n}"), "status": "completed"}));
+        }
+        save_checklist(&root, "ws-x", "chat-7", &json!(prev));
+
+        // The model narrows to this turn's steps; the ticks are carried, and they
+        // land at the END of the merged list where the cap cuts.
+        let fresh = json!([]);
+        merge_checklist(&root, "ws-x", "chat-7", &fresh);
+        let saved = get_checklist(&root, "ws-x", "chat-7");
+        let done = saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["status"] == "completed")
+            .count();
+        assert_eq!(done, 5, "every ticked row must survive the cap: {saved}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_carried_row_keeps_the_plan_position_it_had() {
+        // Carried rows used to be APPENDED, so every earlier turn's work landed
+        // below the current plan and the list became a log of what was tried
+        // rather than a plan of what is left. Traced `mwq8tsce-v3q7ogpc`: 51
+        // rows, 21 ticked, in arrival order.
+        let root = tmp_root("carry-order");
+        save_checklist(
+            &root,
+            "ws-x",
+            "chat-order",
+            &json!([
+                {"content": "first", "status": "pending"},
+                {"content": "second", "status": "pending"},
+                {"content": "third", "status": "in_progress"}
+            ]),
+        );
+        // The model sends only the steps it still has to do, and adds one.
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-order",
+            &json!([
+                {"content": "third", "status": "in_progress"},
+                {"content": "fourth", "status": "pending"}
+            ]),
+        );
+        let saved = get_checklist(&root, "ws-x", "chat-order");
+        let order: Vec<&str> = saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(order, vec!["first", "second", "third", "fourth"], "{saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_superseded_in_progress_row_is_ticked_when_the_next_step_starts() {
+        let root = tmp_root("superseded-in-progress");
+        let previous = json!([
+            {"content":"finish first task", "status":"in_progress"},
+            {"content":"other work", "status":"pending"},
+            {"content":"finish second task", "status":"in_progress"}
+        ]);
+        save_checklist(&root, "ws-x", "chat-superseded", &previous);
+
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-superseded",
+            &json!([
+                {"content":"finish first task", "status":"in_progress"},
+                {"content":"other work", "status":"pending"},
+                {"content":"finish second task", "status":"in_progress"}
+            ]),
+        );
+
+        let saved = get_checklist(&root, "ws-x", "chat-superseded");
+        assert_eq!(saved[0]["status"], "completed", "superseded step: {saved}");
+        assert_eq!(saved[2]["status"], "in_progress", "current step: {saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_cap_never_drops_a_row_the_model_just_wrote() {
         // The carried history is truncated to CHECKLIST_MAX_ITEMS, but the rows
         // the MODEL sent must survive: it can always name more steps than the cap

@@ -703,7 +703,7 @@ fn run_file_key(path: &Path) -> (u8, u64, String) {
 
 /// The tasks ONE desk owns. A legacy task written before the `owner` field
 /// existed belongs to the FIRST desk.
-fn schedules_for_desk(data_root: &Path, desk: &str) -> Vec<Value> {
+pub(crate) fn schedules_for_desk(data_root: &Path, desk: &str) -> Vec<Value> {
     let first = crate::db::default_user_id(data_root).unwrap_or_default();
     match list_schedules(data_root) {
         Value::Array(rows) => rows
@@ -718,7 +718,7 @@ fn schedules_for_desk(data_root: &Path, desk: &str) -> Vec<Value> {
 }
 
 /// Whether `desk` may touch the task `id` (same rule as `schedules_for_desk`).
-fn schedule_owned_by(data_root: &Path, id: &str, desk: &str) -> bool {
+pub(crate) fn schedule_owned_by(data_root: &Path, id: &str, desk: &str) -> bool {
     schedules_for_desk(data_root, desk)
         .iter()
         .any(|t| t.get("id").and_then(Value::as_str) == Some(id))
@@ -742,7 +742,11 @@ pub fn list_schedules(data_root: &Path) -> Value {
     Value::Array(out.into_iter().map(|(_, v)| v).collect())
 }
 
-pub fn save_schedule(data_root: &Path, mut task: Value) -> Result<Value, String> {
+pub(crate) fn save_schedule_for_desk(
+    data_root: &Path,
+    mut task: Value,
+    owner: &str,
+) -> Result<Value, String> {
     // A non-object body (array/number/string, trivially sent by any local POST)
     // used to `Box::leak` a fresh map on EVERY request — an unbounded memory
     // leak. Replace it with an owned empty object instead.
@@ -774,24 +778,7 @@ pub fn save_schedule(data_root: &Path, mut task: Value) -> Result<Value, String>
     obj.entry("enabled".to_string()).or_insert(json!(true));
     obj.entry("mode".to_string()).or_insert(json!("build"));
     obj.entry("run_count".to_string()).or_insert(json!(0));
-    // Tasks belong to the desk that created them (multi-user): the scheduler
-    // still runs everything, but listings and Telegram runs scope by owner.
-    //
-    // `or_insert` alone left a stored `"owner": null` in place — the KEY is
-    // present, so nothing was ever written, and every listing then read the
-    // task as ownerless ("belongs to the FIRST desk"), which in serve mode
-    // showed one person's task to another. A missing, null or blank owner is
-    // therefore filled, not just an absent key.
-    let has_owner = obj
-        .get("owner")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    if !has_owner {
-        obj.insert(
-            "owner".into(),
-            json!(crate::webauth::acting_desk(data_root)),
-        );
-    }
+    obj.insert("owner".into(), json!(owner));
     // Stale next_run in the past would make the panel show a past clock and
     // the loop burst — drop it (mirror of state_db.save_schedule).
     if let Some(nxt) = obj.get("next_run").and_then(Value::as_f64) {
@@ -1290,9 +1277,19 @@ pub async fn schedules_list(State(st): State<crate::backend_light::AppState>) ->
 
 pub async fn schedules_upsert(
     State(st): State<crate::backend_light::AppState>,
-    Json(body): Json<Value>,
+    Json(mut body): Json<Value>,
 ) -> Response {
-    match save_schedule(&st.root(), body) {
+    let root = st.root();
+    let desk = crate::webauth::acting_desk(&root);
+    if let Some(id) = body.get("id").and_then(Value::as_str) {
+        if get_schedule(&root, id).is_some() && !schedule_owned_by(&root, id, &desk) {
+            return (StatusCode::NOT_FOUND, "schedule not found").into_response();
+        }
+    }
+    if !body.is_object() {
+        body = Value::Object(Map::new());
+    }
+    match save_schedule_for_desk(&root, body, &desk) {
         // Wrapped on purpose: the renderer reads `schedule` (a bare object made
         // every save look like a failure with a 200 status).
         Ok(v) => Json(json!({ "schedule": v })).into_response(),

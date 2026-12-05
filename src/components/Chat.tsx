@@ -443,22 +443,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // The panel now stays mounted across chat switches (no key={activeChatId}),
   // so per-chat UI state must reset explicitly when the active chat changes.
   //
-  // In AUTO the owner's message is an INSTRUCTION to the agent and the agent's
-  // answer IS the customer's reply — that is what "Auto" means. The pill used to
-  // start OFF, so the default behaviour of an Auto thread was that nothing the
-  // owner typed ever reached the customer: they answered a price question and the
-  // customer kept repeating it. Delivery is now the default and privacy is the
-  // explicit choice; MANUAL has no pill because there the owner's own words ARE
-  // the answer.
-  const [deliverToCustomer, setDeliverToCustomer] = useState(true);
-  useEffect(() => {
-    setDeliverToCustomer(true);
-  }, [chat?.id]);
-  const privateMode =
-    !!chat &&
-    chat.id.startsWith("soc-") &&
-    chat.social?.mode !== "manual" &&
-    !deliverToCustomer;
+  // A customer-support thread has NO delivery choice: the thread's MODE is the
+  // whole rule. MANUAL sends what the owner types straight to the customer;
+  // AUTO hands it to the agent, whose reply is the customer's. A Sending /
+  // Private toggle used to sit next to the mode pill and contradicted it — an
+  // owner's answer stayed "private" while the customer kept asking. What the
+  // owner types in a support thread is marked `ownerAnswer`, so the backend
+  // and the wire history both know whose words they are.
 
   const [input, setInput] = useState(() => {
     const v = chat?.draft?.input ?? "";
@@ -4281,7 +4272,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       allowSubagents?: boolean
     },
     forChatId?: string,
-    privateModeOverride?: boolean,
   ) => {
     // Per-chat isolation: resolve the ORIGIN chat first (background drains via
     // registry must target their own chat, not the currently viewed one), then
@@ -4593,6 +4583,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       userMsg = chat.messages.find((m) => m.id === reuseMsgId);
       if (userMsg) s.updateMessage(userMsg.id, { steerPending: false });
     }
+    // In a customer-support thread the person typing is the OWNER. Their words
+    // are addressed to the agent (Auto) or go straight to the customer
+    // (Manual) — they are never the customer's side of the conversation.
+    const isSupportTurn = chat.id.startsWith("soc-");
     if (!userMsg) {
       userMsg = s.addMessage(chat.id, {
         role: "user",
@@ -4607,12 +4601,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // This also guarantees a retry (which re-sends via send()) inherits the
         // mode the user is IN now, never the mode of the old message it replaces.
         mode: chat.mode,
-        privateMode: chat.id.startsWith("soc-") && (privateModeOverride ?? privateMode),
+        ownerAnswer: isSupportTurn,
       });
+    } else {
+      // A reused bubble (steer, queued, retry) was created elsewhere: it must
+      // carry the same mark.
+      s.updateMessage(userMsg.id, { ...(isSupportTurn ? { ownerAnswer: true } : {}) });
     }
-    const isPrivateTurn =
-      chat.id.startsWith("soc-") &&
-      (userMsg.privateMode ?? privateModeOverride ?? privateMode);
     let assistantMsg: ChatMessage;
     if (continueAssistantId) {
       // Auto-retry / watchdog continuation: keep the SAME assistant bubble and
@@ -4622,7 +4617,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         assistantMsg = existing;
         s.updateMessage(existing.id, {
           streaming: true,
-          privateMode: isPrivateTurn,
           // Keep an INLINE retry line across the resend: the ladder's compact
           // footer line (attempt counter + last error) is the only place the
           // user sees WHY the turn is cycling — wiping it here made the pill
@@ -4653,7 +4647,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         assistantMsg = s.addMessage(chat.id, {
           role: "assistant",
           content: "",
-          privateMode: isPrivateTurn,
           mode: chat.mode,
           toolActivity: [],
           segments: [],
@@ -4666,7 +4659,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       assistantMsg = s.addMessage(chat.id, {
         role: "assistant",
         content: "",
-        privateMode: isPrivateTurn,
         mode: chat.mode,
         toolActivity: [],
         segments: [],
@@ -4720,7 +4712,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         (m) =>
           m.id !== userMsg.id &&
           isWireHistoryMessage(m) &&
-          (isPrivateTurn || !m.privateMode),
+          !m.privateMode &&
+          // The owner's words in a customer thread are not the customer's
+          // side of the conversation. (The owner's OWN thread — `isOwner` — is
+          // an ordinary chat with the assistant and keeps everything.)
+          !(chat.id.startsWith("soc-") && !chat.social?.isOwner && m.ownerAnswer),
       )
       // The summary is stored last (so it renders below the conversation), but
       // the model must receive it FIRST — it stands in for the older turns.
@@ -4858,9 +4854,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       assistantMsg = s.addMessage(chat.id, {
         role: "assistant",
         content: "",
-        // A rotated bubble continues the SAME private turn: without the flag the
-        // later segments would be filed as customer-visible history.
-        privateMode: isPrivateTurn,
         mode: mode ?? chat.mode,
         toolActivity: [],
         segments: [],
@@ -6289,7 +6282,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // setting, so every chat in the project switches together.
           runMode: chatRunMode,
           chatId: chat.id,
-          privateMode: isPrivateTurn,
           // The turn's STABLE identity, not its prompt: the backend keys the
           // interrupted-turn checkpoint on it, so a retry (or the resume after a
           // Stop) restores the exact wire context instead of rebuilding a
@@ -6586,8 +6578,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   {
     const boundId = chatIdRef.current;
     if (boundId) {
-      registerChatSend(boundId, (text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides, privateMode) =>
-        void send(text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides, boundId, privateMode),
+      registerChatSend(boundId, (text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides) =>
+        void send(text, atts, imgs, allowCreate, reuseMsgId, continueAssistantId, forceScroll, overrides, boundId),
       );
     }
   }
@@ -8211,7 +8203,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           false,
           undefined,
           targetId,
-          userMsg.privateMode,
         ),
       );
       return;
@@ -8231,7 +8222,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       const imgs = userMsg.images ?? [];
       // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
       autoRetryFor(targetId).schedule(0, () =>
-        send(text, atts, imgs, false, undefined, undefined, false, undefined, targetId, userMsg.privateMode),
+        send(text, atts, imgs, false, undefined, undefined, false, undefined, targetId),
       );
     }
   }, [send]);
@@ -8293,7 +8284,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         const imgs = userMsg.images ?? [];
         // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
         autoRetryFor(targetId).schedule(0, () =>
-          send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId, userMsg.privateMode),
+          send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId),
         );
       }
     },
@@ -8344,7 +8335,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       const imgs = userMsg.images ?? [];
       // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
       autoRetryFor(targetId).schedule(0, () =>
-        send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId, userMsg.privateMode),
+        send(text, atts, imgs, false, undefined, undefined, false, { restart: true }, targetId),
       );
     },
     [send],
@@ -8465,7 +8456,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         mcpServers: selectedMcpServers,
         skills: selectedSkills,
         plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
-        privateMode: chatObj.id.startsWith("soc-") && privateMode,
         kind: "queue",
       });
       setInput("");
@@ -8482,25 +8472,6 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // next turn REUSING this same message (send clears steerPending, no
     // duplicate bubble). The input is NOT consumed by the stream — no abort.
     if (freshStreaming) {
-      if (chatObj.id.startsWith("soc-") && privateMode) {
-        ss.queueMessage(chatObj.id, {
-          id: uid2(),
-          text: v,
-          attachments: atts,
-          images: imgs,
-          mcpServers: selectedMcpServers,
-          skills: selectedSkills,
-          plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
-          privateMode: true,
-          kind: "queue",
-        });
-        setInput("");
-        setPastedBlocks([]);
-        setActiveQuote(null);
-        setCmdOpen(null);
-        forceScrollToBottom();
-        return;
-      }
       const userMsg = ss.addMessage(chatObj.id, {
         role: "user",
         content: v,
@@ -8509,7 +8480,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         mcpServers: selectedMcpServers,
         skills: selectedSkills,
         plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
-        privateMode: chatObj.id.startsWith("soc-") && privateMode,
+        ownerAnswer: chatObj.id.startsWith("soc-"),
         steerPending: true,
       });
       setInput("");
@@ -8540,7 +8511,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // reachable), so no running turn consumed the steer. Never leave the
         // bubble pending forever: deliver it as the NEXT turn, reusing this
         // same user message (send clears steerPending, no duplicate bubble).
-        void send(v, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id, userMsg.privateMode);
+        void send(v, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id);
       });
       return;
     }
@@ -8576,7 +8547,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         mcpServers: q.mcpServers,
         skills: q.skills,
         plugins: q.plugins,
-      }, chatObj.id, q.privateMode);
+      }, chatObj.id);
       return;
     }
     const userMsg = ss.addMessage(chatObj.id, {
@@ -8587,7 +8558,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       mcpServers: q.mcpServers,
       skills: q.skills,
       plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
-      privateMode: q.privateMode,
+      ownerAnswer: chatObj.id.startsWith("soc-"),
       steerPending: true,
     });
     forceScrollToBottom();
@@ -8613,7 +8584,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       // The turn ended between the click and the POST (or the backend is not
       // reachable): deliver as the NEXT turn, reusing this same user message
       // (send clears steerPending, no duplicate bubble).
-      void send(text, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id, userMsg.privateMode);
+      void send(text, atts, imgs, false, userMsg.id, undefined, true, undefined, chatObj.id);
     });
   };
 
@@ -11725,6 +11696,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                         onResume={onResume}
                         onCompactRetry={onCompactRetry}
                         onEdit={onEdit}
+                        supportThread={!!chat.social?.botId}
                       />
                       {/* Newer messages render tool cards inline via `segments`; only
                         older persisted messages without segments keep the stacked
@@ -13324,12 +13296,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   automatically and the owner answering by hand. The worker
                   reads the mode fresh from the row on every customer message,
                   so the flip applies to the very next one. */}
-              {/* A customer thread shows the Auto/Manual pill, and in AUTO a
-                  second pill for DELIVERY. The two answer different questions:
-                  the mode says who answers the customer, the delivery pill says
-                  whether THIS message reaches them at all. Delivery used to be
-                  inferred from the mode, so every owner message in Auto went to
-                  the customer whether they meant it or not. */}
+              {/* The MODE is the only switch: Manual = the owner chats with the
+                  customer directly; Auto = the owner talks to the agent and the
+                  agent messages the customer. */}
               {chat.id.startsWith("soc-") && (
                 <>
                 <button
@@ -13351,55 +13320,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 >
                   {chat.social?.mode === "manual" ? "Manual" : "Auto"}
                 </button>
-                {/* AUTO only: delivery is the owner's explicit choice. */}
-                {chat.social?.mode !== "manual" && (
-                  <button
-                    type="button"
-                    className={`social-private-toggle${deliverToCustomer ? " active" : ""}`}
-                    aria-pressed={deliverToCustomer}
-                    onClick={() => setDeliverToCustomer((v) => !v)}
-                    title={
-                      deliverToCustomer
-                        ? "The customer WILL receive this reply. Click to keep it as a private note instead."
-                        : "Private note: the customer will NOT receive this reply. Click to send it to the customer instead."
-                    }
-                  >
-                    {deliverToCustomer ? (
-                      <>
-                        <svg
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <path d="M22 2 15 22l-4-9-9-4 20-7z" />
-                        </svg>
-                        <span>Sending</span>
-                      </>
-                    ) : (
-                      <>
-                        <svg
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          strokeWidth="2"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          aria-hidden="true"
-                        >
-                          <rect x="4" y="10" width="16" height="11" rx="2.5" />
-                          <path d="M8 10V7a4 4 0 0 1 8 0v3" />
-                        </svg>
-                        <span>Private</span>
-                      </>
-                    )}
-                  </button>
-                )}
-                </>
-              )}
+              </>
+            )}
               {provider &&
                 thinkingOptionsFor(activeThinkingLevels).length > 0 &&
                 (modelReasoning(provider, activeModel) ??

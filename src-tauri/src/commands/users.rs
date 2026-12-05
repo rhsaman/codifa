@@ -314,14 +314,16 @@ mod tests {
         .unwrap();
 
         // Schedules: one owned by uid, one by other.
-        let _ = crate::appstate::save_schedule(
+        let _ = crate::appstate::save_schedule_for_desk(
             &root,
-            serde_json::json!({"id": "mine", "owner": uid, "name": "m"}),
+            serde_json::json!({"id": "mine", "name": "m"}),
+            &uid,
         )
         .unwrap();
-        let _ = crate::appstate::save_schedule(
+        let _ = crate::appstate::save_schedule_for_desk(
             &root,
-            serde_json::json!({"id": "theirs", "owner": other, "name": "t"}),
+            serde_json::json!({"id": "theirs", "name": "t"}),
+            &other,
         )
         .unwrap();
 

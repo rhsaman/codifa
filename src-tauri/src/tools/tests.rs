@@ -1,6 +1,68 @@
     use super::*;
 
     #[test]
+    fn a_schedule_is_saved_in_the_app_root_for_the_desk_that_asked() {
+        // The bug this pins: a turn passes its DESK store path while the panel,
+        // the due-check loop and run history read the APP data root. Saving under
+        // `<desks>/<desk>/schedules` made a task that existed on disk but never
+        // appeared in the list, owned by a user id taken from the desk's own DB.
+        let app = std::env::temp_dir().join(format!("codifa-sched-desk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&app);
+        let desk = "u-testdesk";
+        let desk_root = app.join("desks").join(desk);
+        fs::create_dir_all(&desk_root).unwrap();
+        let workspace = app.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let out = dispatch_with_data_root(
+            workspace.to_str().unwrap(),
+            "schedule",
+            &json!({"action": "create", "name": "nightly", "cron": "0 3 * * *"}),
+            None,
+            Some(desk_root.to_str().unwrap()),
+        )
+        .expect("create must succeed");
+        assert!(out.contains("Schedule saved"), "{out}");
+
+        let saved_dir = app.join("schedules");
+        let files: Vec<_> = fs::read_dir(&saved_dir)
+            .expect("schedules must live in the app root")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+            .collect();
+        assert_eq!(files.len(), 1, "exactly one task file: {files:?}");
+        let task: Value = serde_json::from_str(&fs::read_to_string(&files[0]).unwrap()).unwrap();
+        assert_eq!(task["owner"], json!(desk));
+        assert!(!desk_root.join("schedules").exists(), "nothing written into the desk store");
+
+        // The same desk lists it back; another desk sees nothing.
+        let listed = dispatch_with_data_root(
+            workspace.to_str().unwrap(),
+            "schedule",
+            &json!({"action": "list"}),
+            None,
+            Some(desk_root.to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(listed.contains("nightly"), "{listed}");
+
+        let other_root = app.join("desks").join("u-other");
+        fs::create_dir_all(&other_root).unwrap();
+        let other = dispatch_with_data_root(
+            workspace.to_str().unwrap(),
+            "schedule",
+            &json!({"action": "list"}),
+            None,
+            Some(other_root.to_str().unwrap()),
+        )
+        .unwrap();
+        assert!(!other.contains("nightly"), "another desk must not see it: {other}");
+
+        let _ = fs::remove_dir_all(&app);
+    }
+
+    #[test]
     fn a_greeting_is_never_escalated_to_the_owner() {
         use super::is_real_question;
         // The traced incident: a customer typed «سلام» and was told «سؤال‌تان را

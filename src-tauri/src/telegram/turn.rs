@@ -71,6 +71,11 @@ pub(crate) enum TurnProfile {
         /// reaches this same profile (its own bot), and hiding the machine
         /// surface from them leaves an assistant that cannot look anything up.
         chat_only: bool,
+        /// AUTO, the owner typing: their message is addressed TO the agent,
+        /// and the agent's reply is the customer's answer. The runner then
+        /// states the owner-turn contract instead of the customer one, and
+        /// `ask_owner` refuses — there is nobody above the person typing.
+        owner_is_typing: bool,
     },
 }
 
@@ -217,6 +222,7 @@ pub(crate) fn settings_fallbacks(
 }
 
 /// One rung of a resolved model chain: everything needed to talk to it.
+#[derive(Clone)]
 pub(crate) struct ModelRung {
     pub kind: String,
     pub provider_id: String,
@@ -299,7 +305,30 @@ pub(crate) fn support_chain(data_root: &std::path::Path, desk: &str) -> Vec<Mode
             chain.push(rung);
         }
     }
-    chain
+    // Benched rungs drop out here, on EVERY call, so the walk the next customer
+    // pays for starts at a model that can answer.
+    live_rungs(chain)
+        .into_iter()
+        .take(MAX_RUNGS_PER_TURN)
+        .collect()
+}
+
+/// Providers this desk assigned to a NON-chat slot (image, video, speech).
+///
+/// They carry a key and a model like any other provider, so the "every provider"
+/// tail swept them in as chat rungs. The traced customer turn walked eight of
+/// them — a speech-translation model and a video model among the dead keys —
+/// paying a failure each before the chain gave up and the customer was told
+/// «الان نمی‌توانم پاسخ بدهم». A slot a human explicitly pointed at pictures,
+/// video or voice is not a candidate to answer a customer's question.
+fn non_chat_provider_ids(settings: &Value) -> std::collections::HashSet<String> {
+    ["imageProviderId", "videoProviderId", "sttProviderId", "ttsProviderId"]
+        .iter()
+        .filter_map(|key| settings.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+        .collect()
 }
 
 /// Every provider on this desk that HAS a key and a model, as rungs — the tail
@@ -309,7 +338,12 @@ fn keyed_provider_rungs(
     providers: &std::collections::HashMap<String, Value>,
 ) -> Vec<ModelRung> {
     let active = str_of(settings, "activeProviderId");
-    let mut ids: Vec<String> = providers.keys().cloned().collect();
+    let media_only = non_chat_provider_ids(settings);
+    let mut ids: Vec<String> = providers
+        .keys()
+        .filter(|id| !media_only.contains(*id))
+        .cloned()
+        .collect();
     // The active provider is the one most likely to be exhausted — it is the
     // default pick, so it dies first. Try the rest before it.
     ids.sort_by_key(|id| *id == active);
@@ -330,6 +364,227 @@ fn keyed_provider_rungs(
         });
     }
     out
+}
+
+// ---------- rung health ----------
+//
+// The chain remembers which rungs cannot serve a request. The traced customer
+// turn paid for eight of them in twelve seconds — a translation model, a video
+// model, four dead keys — and the NEXT customer message walked the very same
+// eight again, because nothing remembered that they had just failed. A rung
+// that the provider REFUSED (not one that was merely busy) sits out for a
+// while; the turn reaches a working model at once instead of re-paying the
+// dead ones on every message.
+
+/// The most rungs one turn may burn before it gives up. The tail of a chain is
+/// every keyed provider on the desk; without a bound, a desk of dead keys held
+/// a waiting customer for the whole walk.
+pub(crate) const MAX_RUNGS_PER_TURN: usize = 6;
+
+/// Rung identity → the Instant its bench expires. In memory only.
+static RUNG_BENCH: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String, u64), std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn bench_map() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String, u64), std::time::Instant>> {
+    RUNG_BENCH.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A rung is its provider, its model and a FINGERPRINT of its keys — never the
+/// keys themselves. Editing the key in Settings is how an owner revives a
+/// rejected provider, and the new key makes a new rung: healthy at once, with
+/// no restart and no waiting a window out.
+fn rung_identity(provider_id: &str, model: &str, keys: &[String]) -> (String, String, u64) {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for key in keys {
+        hasher.write(key.as_bytes());
+        hasher.write_u8(0);
+    }
+    (provider_id.to_string(), model.to_string(), hasher.finish())
+}
+
+/// The HTTP status a failure names, wherever the provider carried it: a
+/// `key rejected (402)` prefix, an `upstream HTTP 503` line, or the `status`
+/// / `code` field of a JSON error body. `None` when it names none.
+pub(crate) fn failure_status(err: &str) -> Option<u16> {
+    let e = err.to_ascii_lowercase();
+    const NEEDLES: [&str; 6] = [
+        "rejected (",
+        "http ",
+        "\"status\": ",
+        "\"status\":",
+        "\"code\": ",
+        "\"code\":",
+    ];
+    for needle in NEEDLES {
+        let mut from = 0usize;
+        while let Some(found) = e[from..].find(needle) {
+            let at = from + found + needle.len();
+            let digits: String = e[at..].chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(status) = digits.parse::<u16>() {
+                if (400..600).contains(&status) {
+                    return Some(status);
+                }
+            }
+            from = at;
+        }
+    }
+    None
+}
+
+/// How long a rung that failed with `err` sits out. `None` for a failure that
+/// says nothing about the RUNG — a dropped connection, an overload, a user
+/// abort — which is retried at once.
+///
+/// A refused KEY sits out until the owner changes it (the fingerprint above is
+/// what revives it); an empty CREDIT balance for half an hour, because a top-up
+/// is one click away; an endpoint that cannot serve this model at all (a video
+/// or translation model swept in as chat, a model id that is gone) for as long
+/// as the key, since no wait will make `@cf/…/indictrans2` answer a customer.
+fn bench_time(err: &str) -> Option<std::time::Duration> {
+    if !crate::llm::should_fall_back(err) {
+        return None;
+    }
+    let e = err.to_ascii_lowercase();
+    let hours = |n: u64| std::time::Duration::from_secs(n * 60 * 60);
+    let out_of_credits = ["insufficient_quota", "usage limit", "quota", "credit"]
+        .iter()
+        .any(|needle| e.contains(needle))
+        || failure_status(&e) == Some(402);
+    Some(match failure_status(&e) {
+        Some(401 | 403) => hours(4),
+        _ if out_of_credits => std::time::Duration::from_secs(30 * 60),
+        Some(400 | 404 | 405 | 415 | 422) => hours(4),
+        // An allowance the provider reported without a usable status, or a
+        // model that answered with nothing: short, so it is retried soon.
+        _ => std::time::Duration::from_secs(10 * 60),
+    })
+}
+
+pub(crate) fn bench_rung(provider_id: &str, model: &str, keys: &[String], err: &str) {
+    let Some(for_how_long) = bench_time(err) else {
+        return;
+    };
+    let identity = rung_identity(provider_id, model, keys);
+    let mut map = bench_map().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !map.contains_key(&identity) {
+        let reason = err.lines().next().unwrap_or_default().trim();
+        eprintln!(
+            "[chain] {provider_id}/{model} sits out for {}s: {}",
+            for_how_long.as_secs(),
+            reason.chars().take(160).collect::<String>()
+        );
+    }
+    map.insert(identity, std::time::Instant::now() + for_how_long);
+}
+
+pub(crate) fn unbench_rung(provider_id: &str, model: &str, keys: &[String]) {
+    bench_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&rung_identity(provider_id, model, keys));
+}
+
+pub(crate) fn rung_is_benched(provider_id: &str, model: &str, keys: &[String]) -> bool {
+    let identity = rung_identity(provider_id, model, keys);
+    bench_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&identity)
+        .is_some_and(|until| *until > std::time::Instant::now())
+}
+
+/// The chain without the rungs that are sitting out. When EVERY rung is
+/// benched the chain runs whole: the memory could be stale (the owner just
+/// topped up), and a customer must never be refused for lack of an ATTEMPT.
+pub(crate) fn live_rungs(chain: Vec<ModelRung>) -> Vec<ModelRung> {
+    let benched = |r: &ModelRung| rung_is_benched(&r.provider_id, &r.model, &r.keys);
+    if chain.iter().all(benched) {
+        return chain;
+    }
+    chain.into_iter().filter(|r| !benched(r)).collect()
+}
+
+/// How long ONE one-shot question may take on a rung before the next is asked.
+const ONE_SHOT_TIMEOUT_SECS: u64 = 45;
+
+/// One non-streaming question, answered by the first rung of `chain` that can.
+///
+/// The side questions of a support turn — what the owner taught, which part of
+/// their message was for the agent — need no tools and no stream: one request
+/// and an answer. It walks the same chain the customer's turn uses, skips the
+/// rungs that are sitting out, and benches the ones that refuse.
+pub(crate) async fn ask_chain(
+    data_root: &std::path::Path,
+    desk: &str,
+    chain: &[ModelRung],
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+) -> Result<String, String> {
+    let rungs = live_rungs(chain.to_vec());
+    if rungs.is_empty() {
+        return Err("no support model is configured".into());
+    }
+    let settings = crate::store::merged_desk_settings(data_root, desk);
+    let providers = providers_map(&settings);
+    let client = crate::llm::http_client();
+    let mut last = String::new();
+    for rung in rungs.iter().take(MAX_RUNGS_PER_TURN) {
+        let model_reasoning =
+            crate::agent::provider_model_reasoning(&providers, &rung.provider_id, &rung.model);
+        let (reasoning_level, model_reasoning, auto_think) =
+            crate::llm::reasoning_fields(&rung.kind, "", model_reasoning);
+        let cfg = crate::llm::LlmConfig {
+            provider: rung.kind.clone(),
+            headers: crate::llm::custom_headers(&providers, &rung.provider_id),
+            provider_id: rung.provider_id.clone(),
+            model: rung.model.clone(),
+            base_url: rung.base_url.clone(),
+            api_keys: rung.keys.clone(),
+            temperature: Some(0.1),
+            max_tokens: Some(max_tokens),
+            timeout_secs: ONE_SHOT_TIMEOUT_SECS,
+            reasoning_level,
+            model_reasoning,
+            auto_think,
+        };
+        match crate::llm::complete(&client, &cfg, system, user).await {
+            Ok(res) if !res.text.trim().is_empty() => {
+                unbench_rung(&rung.provider_id, &rung.model, &rung.keys);
+                return Ok(res.text);
+            }
+            // An empty answer says nothing about the rung's health: move on
+            // without benching it.
+            Ok(_) => last = "the model answered with nothing".into(),
+            Err(e) => {
+                last = e.clone();
+                bench_rung(&rung.provider_id, &rung.model, &rung.keys, &e);
+            }
+        }
+    }
+    Err(last)
+}
+
+/// How many extra attempts ONE model gets when it answers "come back later".
+///
+/// The walk is a single pass, so a transient failure used to end the turn (or
+/// spend a whole rung on a provider that was merely busy). Overload is a word,
+/// not a broken model, so the SAME model is asked once more first.
+pub(crate) const TRANSIENT_RETRY_PAUSE_MS: u64 = 2_500;
+
+/// How many extra attempts one model gets after a transient failure.
+const TRANSIENT_RETRIES: usize = 2;
+
+/// Should this failure re-try the SAME model instead of handing the call to the
+/// next rung?
+///
+/// `llm::should_fall_back` answers "is this model unable to serve the request".
+/// A provider that is briefly overloaded, rate limited or had a transport blip
+/// says NO — the model works, the moment did not.
+pub(crate) fn retry_same_model(err: &str) -> bool {
+    !crate::llm::should_fall_back(err)
 }
 
 /// Assemble the fallback chain of fully-formed requests for one bot turn: the
@@ -419,6 +674,23 @@ pub(crate) fn assemble_candidates(
             chain.push((rung.model, rung.base_url, rung.keys, rung.provider_id, rung.kind));
         }
     }
+    // Same health memory as `support_chain`: the rungs that are sitting out
+    // never become candidates, and no turn walks an unbounded tail.
+    let rungs: Vec<ModelRung> = chain
+        .into_iter()
+        .map(|(model, base_url, keys, provider_id, kind)| ModelRung {
+            kind,
+            provider_id,
+            model,
+            base_url,
+            keys,
+        })
+        .collect();
+    let chain: Vec<(String, String, Vec<String>, String, String)> = live_rungs(rungs)
+        .into_iter()
+        .take(MAX_RUNGS_PER_TURN)
+        .map(|r| (r.model, r.base_url, r.keys, r.provider_id, r.kind))
+        .collect();
 
     let (mode, run_mode) = match profile {
         TurnProfile::Personal => (
@@ -623,12 +895,17 @@ pub(crate) fn assemble_candidates(
                 TurnProfile::Personal => false,
                 TurnProfile::Support { chat_only, .. } => *chat_only,
             },
-            // A Telegram customer turn is addressed TO the customer: the answer
-            // is always relayed, so a bot or WhatsApp turn is never private.
+            // A messenger turn's answer is addressed TO the customer, so a bot
+            // or WhatsApp turn is never private.
             private_mode: false,
-        // A bot or WhatsApp turn's speaker IS the customer, so nobody above
-        // them is typing and `ask_owner` may escalate.
-        owner_is_typing: false,
+            // A messenger customer turn's speaker IS the customer, so nobody
+            // above them is typing and `ask_owner` may escalate. In AUTO the
+            // owner's own message is the prompt: the tool layer must not send
+            // it back to them as a question.
+            owner_is_typing: matches!(
+                profile,
+                TurnProfile::Support { owner_is_typing: true, .. }
+            ),
         }
     };
 
@@ -704,7 +981,9 @@ pub(crate) async fn run_candidates(
     let mut final_text = String::new();
     let mut last_err = String::new();
 
-    for cand in candidates {
+    let mut pending: std::collections::VecDeque<(crate::agent::AgentRequest, usize)> =
+        candidates.into_iter().map(|c| (c, 0)).collect();
+    while let Some((cand, tries)) = pending.pop_front() {
         // The emit closure is `Send` and outlives the borrow, so the pieces it
         // appends to are shared through a mutex and read back after the turn.
         let sink = std::sync::Arc::new(std::sync::Mutex::new((String::new(), Vec::<String>::new())));
@@ -760,6 +1039,34 @@ pub(crate) async fn run_candidates(
             .lock()
             .map(|mut g| (std::mem::take(&mut g.0), std::mem::take(&mut g.1)))
             .unwrap_or_default();
+        // A model that answered "come back later" is not broken: ask the SAME
+        // one again before spending another rung. The walk is a single pass, so
+        // a momentarily busy provider either burned a whole rung or ended the
+        // turn — the traced customer turn walked eight rungs for one 503 and
+        // answered «الان نمی‌توانم پاسخ بدهم».
+        let transient = res
+            .as_ref()
+            .err()
+            .map(|e| retry_same_model(e))
+            .unwrap_or(false);
+        if transient && tries < TRANSIENT_RETRIES && text.trim().is_empty() {
+            if let Some(err) = res.as_ref().err() {
+                eprintln!(
+                    "[turn] {}/{} asked again after a transient failure: {err}",
+                    cand.provider_id, cand.model
+                );
+            }
+            crate::ladder::pause(&cancel, TRANSIENT_RETRY_PAUSE_MS).await;
+            if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                pending.push_front((cand, tries + 1));
+                continue;
+            }
+        }
+        match &res {
+            Ok(()) => unbench_rung(&cand.provider_id, &cand.model, &cand.api_keys),
+            // A rung the provider REFUSED sits out; a merely busy one does not.
+            Err(e) => bench_rung(&cand.provider_id, &cand.model, &cand.api_keys, e),
+        }
         match res {
             Ok(()) if errors.is_empty() => {
                 final_text = text;
@@ -834,6 +1141,7 @@ mod tests {
             &TurnProfile::Support {
                 system_prompt: "SHOP PROMPT".into(),
                 chat_only: true,
+                owner_is_typing: false,
             },
         )
         .unwrap();
@@ -851,6 +1159,7 @@ mod tests {
             &TurnProfile::Support {
                 system_prompt: "SHOP PROMPT".into(),
                 chat_only: false,
+                owner_is_typing: false,
             },
         )
         .unwrap();
@@ -926,6 +1235,7 @@ mod tests {
             &TurnProfile::Support {
                 system_prompt: "SHOP PROMPT".into(),
                 chat_only: true,
+                owner_is_typing: false,
             },
         )
         .unwrap();
@@ -944,6 +1254,66 @@ mod tests {
             "a personal turn keeps its own chain: {:?}",
             personal.iter().map(|c| c.provider_id.clone()).collect::<Vec<_>>()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider assigned to a picture/video/voice slot holds a key and a model
+    /// exactly like a chat provider, so the "every keyed provider" tail used to
+    /// sweep it in. The traced turn paid a guaranteed failure on a speech model
+    /// and a video model before the chain gave up on the customer.
+    #[test]
+    fn the_customer_chain_never_walks_a_media_provider() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-turn-media-tail-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::json!({
+                "providers": [
+                    { "id": "chatty", "kind": "custom", "baseUrl": "http://chat",
+                      "apiKeys": ["k1"], "model": "chat-model" },
+                    { "id": "pixels", "kind": "custom", "baseUrl": "http://img",
+                      "apiKeys": ["k2"], "model": "image-model" },
+                    { "id": "reels", "kind": "custom", "baseUrl": "http://vid",
+                      "apiKeys": ["k3"], "model": "video-model" }
+                ],
+                "activeProviderId": "chatty",
+                "imageProviderId": "pixels",
+                "videoProviderId": "reels",
+                "subagentModels": { "support": "chatty/chat-model" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let ctx = TurnContext {
+            data_root: dir.clone(),
+            desk: String::new(),
+            root: "/tmp/ws".into(),
+            chat_id: "soc-media".into(),
+            doc: json!({}),
+            prompt: "قیمت چنده؟".into(),
+            images: vec![],
+            attachments: vec![],
+            skills: vec![],
+            plugins: vec![],
+            history: None,
+        };
+        let cands = assemble_candidates(
+            &ctx,
+            &TurnProfile::Support {
+                system_prompt: "SHOP PROMPT".into(),
+                chat_only: true,
+                owner_is_typing: false,
+            },
+        )
+        .unwrap();
+        let walked: Vec<String> = cands.iter().map(|c| c.provider_id.clone()).collect();
+        assert!(!walked.iter().any(|id| id == "pixels"), "{walked:?}");
+        assert!(!walked.iter().any(|id| id == "reels"), "{walked:?}");
+        assert!(walked.iter().any(|id| id == "chatty"), "{walked:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

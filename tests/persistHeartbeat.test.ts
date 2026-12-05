@@ -125,7 +125,18 @@ console.log('3) پایان streaming: write کامل، flag interrupted پاک �
   check('toolActivity همچنان هست', Array.isArray(m.toolActivity) && m.toolActivity.length === 1)
 }
 
-console.log('4) updateMessage هنگام streaming → heartbeat (maybePersistMidStream):')
+console.log('4) گرنت چت پس از تغییر ذخیره میشود:')
+{
+  storeCalls.length = 0
+  const s = useStore.getState()
+  const chatId = s.chats[0].id
+  s.setChatGrant(chatId, { desktop: true })
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  const persisted = lastChatsPayload()?.find((c: any) => c.id === chatId)
+  check('گرنت دسکتاپ در چت ذخیره شد', persisted?.chatGrants?.desktop === true, persisted?.chatGrants)
+}
+
+console.log('5) updateMessage هنگام streaming → heartbeat (maybePersistMidStream):')
 {
   storeCalls.length = 0
   const s = useStore.getState()

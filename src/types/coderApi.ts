@@ -18,6 +18,15 @@ export interface FileEntry {
   path: string
 }
 
+/** Guarded `fs_read` result. Binary files return `content: null` and are
+ *  never shipped over IPC; text is capped at 1 MiB (`truncated`). */
+export interface FsReadResult {
+  content: string | null
+  size: number
+  binary: boolean
+  truncated: boolean
+}
+
 /** One personal remote-control bot (Telegram or Bale). The bridge runs ONE
  *  long-poll worker per enabled entry — both platforms can be live at once.
  *  `token` is encrypted at rest by `secrets.ts`, exactly like the flat
@@ -318,9 +327,13 @@ export interface CoderApi {
   importFile(absPath: string): Promise<string | null>
   fsList(root: string, rel: string): Promise<FileEntry[]>
   fsWalk(root: string): Promise<{ rel: string; name: string }[]>
-  fsRead(root: string, rel: string): Promise<{ content: string } | null>
+  fsRead(root: string, rel: string): Promise<FsReadResult | null>
   fsWrite(root: string, rel: string, content: string): Promise<boolean>
   fsDelete(root: string, rel: string): Promise<boolean>
+  /** Create a directory (and missing parents) inside the workspace. */
+  fsMkdir(root: string, rel: string): Promise<boolean>
+  /** Create an EMPTY file, refusing an existing path (never truncates). */
+  fsTouch(root: string, rel: string): Promise<boolean>
   /** Copy a file/folder to a new workspace-relative path. Rejects an existing
    *  destination (no silent overwrite). */
   fsCopy(root: string, from: string, to: string): Promise<boolean>

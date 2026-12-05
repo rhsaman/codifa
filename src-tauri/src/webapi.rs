@@ -277,7 +277,7 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         // --- files (workspace + arbitrary absolute paths, like the commands) ---
         "fs_list" => serde_json::to_value(crate::commands::fs_list(s("root"), s("rel")))
             .map_err(|e| e.to_string()),
-        "fs_walk" => serde_json::to_value(crate::commands::fs_walk(s("root")))
+        "fs_walk" => serde_json::to_value(crate::commands::walk_workspace(s("root")))
             .map_err(|e| e.to_string()),
         "fs_read" => Ok(json!(crate::commands::fs_read(s("root"), s("rel"))
             .map_err(|e| e.to_string())?)),
@@ -287,6 +287,10 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         "fs_copy" => Ok(json!(crate::commands::fs_copy(s("root"), s("from"), s("to"))
             .map_err(|e| e.to_string())?)),
         "fs_rename" => Ok(json!(crate::commands::fs_rename(s("root"), s("from"), s("to"))
+            .map_err(|e| e.to_string())?)),
+        "fs_mkdir" => Ok(json!(crate::commands::fs_mkdir(s("root"), s("rel"))
+            .map_err(|e| e.to_string())?)),
+        "fs_touch" => Ok(json!(crate::commands::fs_touch(s("root"), s("rel"))
             .map_err(|e| e.to_string())?)),
         "search_content" => serde_json::to_value(crate::commands::search_content(s("root"), s("query")))
             .map_err(|e| e.to_string()),

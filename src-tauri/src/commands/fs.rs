@@ -1,5 +1,7 @@
 use super::*;
 
+use std::io::{Seek, SeekFrom};
+
 pub fn skip_dirs() -> HashSet<&'static str> {
     HashSet::from([
         "node_modules", ".git", ".venv", "venv", "__pycache__", ".next",
@@ -65,7 +67,19 @@ pub fn fs_list(root: String, rel: String) -> Vec<FileEntry> {
 pub(super) const MAX_WALK_FILES: usize = 50_000;
 
 #[tauri::command]
-pub fn fs_walk(root: String) -> Vec<FileEntry> {
+pub async fn fs_walk(root: String) -> Vec<FileEntry> {
+    // A 50k-file walk is tens to hundreds of milliseconds of blocking I/O.
+    // Tauri runs SYNC commands on the UI thread, so the walk happens on the
+    // blocking pool instead: opening the explorer's filter must never stall a
+    // frame (the frontend folds the result once it arrives).
+    tauri::async_runtime::spawn_blocking(move || walk_workspace(root))
+        .await
+        .unwrap_or_default()
+}
+
+/// The synchronous body of `fs_walk`, shared with the web API (which is not a
+/// Tauri command and has no UI thread to protect).
+pub(crate) fn walk_workspace(root: String) -> Vec<FileEntry> {
     crate::lsp::prewarm(&root);
     let root = PathBuf::from(&root);
     if !root.exists() {
@@ -120,6 +134,33 @@ fn read_text_lossy(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&raw).into_owned())
 }
 
+/// How much of a file is inspected for NUL bytes before it is declared binary.
+const FS_READ_SNIFF: usize = 8 * 1024;
+/// Hard cap on the text returned to the renderer (1 MiB). Anything larger is
+/// truncated and flagged read-only by the viewer.
+pub(crate) const FS_READ_MAX_TEXT: usize = 1024 * 1024;
+
+/// Read at most `limit` bytes starting at `offset`. A short read (EOF) returns
+/// fewer bytes; interrupted syscalls are retried.
+fn read_upto(path: &Path, offset: u64, limit: usize) -> Result<Vec<u8>, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if offset > 0 {
+        f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+    }
+    let mut buf = vec![0u8; limit];
+    let mut filled = 0usize;
+    while filled < limit {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
 #[tauri::command]
 pub fn fs_read(root: String, rel: String) -> Result<Option<serde_json::Value>, String> {
     let target = resolve_safe(Path::new(&root), &rel)?;
@@ -129,8 +170,72 @@ pub fn fs_read(root: String, rel: String) -> Result<Option<serde_json::Value>, S
     if target.is_dir() {
         return Err("path is a directory".into());
     }
-    let content = read_text_lossy(&target)?;
-    Ok(Some(serde_json::json!({ "content": content })))
+    let size = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+    // Sniff a small prefix FIRST: a database or executable is not text, and
+    // shipping its bytes over IPC was what froze the window on a large .db.
+    let mut raw = read_upto(&target, 0, FS_READ_SNIFF)?;
+    if raw.contains(&0) {
+        return Ok(Some(serde_json::json!({
+            "content": serde_json::Value::Null,
+            "size": size,
+            "binary": true,
+            "truncated": false,
+        })));
+    }
+    // Text reads are capped: the viewer can show a megabyte, but a multi-GB
+    // log must never be copied into the renderer (or into an editor buffer).
+    if raw.len() == FS_READ_SNIFF {
+        let rest = read_upto(
+            &target,
+            raw.len() as u64,
+            FS_READ_MAX_TEXT + 1 - raw.len(),
+        )?;
+        raw.extend_from_slice(&rest);
+    }
+    let truncated = raw.len() > FS_READ_MAX_TEXT;
+    if truncated {
+        raw.truncate(FS_READ_MAX_TEXT);
+    }
+    let content = String::from_utf8_lossy(&raw).into_owned();
+    Ok(Some(serde_json::json!({
+        "content": content,
+        "size": size,
+        "binary": false,
+        "truncated": truncated,
+    })))
+}
+
+/// Create one directory (and any missing parents) inside the workspace. The
+/// explorer's "New Folder" uses this; files are created with `fs_touch`.
+#[tauri::command]
+pub fn fs_mkdir(root: String, rel: String) -> Result<bool, String> {
+    let target = resolve_safe(Path::new(&root), &rel)?;
+    if target.exists() {
+        return Err("path already exists".into());
+    }
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Create an EMPTY file for the explorer's "New File", refusing an existing
+/// path. `fs_write` must stay able to overwrite (it backs the editor's save),
+/// so the create action gets its own `create_new` entry point: typing an
+/// existing name must never truncate that file.
+#[tauri::command]
+pub fn fs_touch(root: String, rel: String) -> Result<bool, String> {
+    let target = resolve_safe(Path::new(&root), &rel)?;
+    if target.exists() {
+        return Err("path already exists".into());
+    }
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[tauri::command]

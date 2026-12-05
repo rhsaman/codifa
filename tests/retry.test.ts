@@ -1,7 +1,7 @@
 // Quick sanity test for the retry decision logic (src/lib/retry.ts).
 // Run: node test/retry.test.ts
 import type { ChatMessage } from '../src/types.ts'
-import { planRetry, isKeepTextRetry } from '../src/lib/retry.ts'
+import { isSuccessfulTurnEnd, planRetry, isKeepTextRetry } from '../src/lib/retry.ts'
 
 let failed = 0
 function check(name: string, cond: boolean, extra?: unknown) {
@@ -19,6 +19,11 @@ function user(id: string, content: string): ChatMessage {
 function assistant(id: string, content: string, extra: Partial<ChatMessage> = {}): ChatMessage {
   return { id, role: 'assistant', content, createdAt: Date.now(), ...extra }
 }
+
+console.log('0) فقط پایان موفق باید وضعیت قطع‌شدن قبلی را پاک کند:')
+check('موفق بدون خطا → پاک‌سازی', isSuccessfulTurnEnd(false, false))
+check('خطای همین تلاش → حفظ خطا', !isSuccessfulTurnEnd(true, false))
+check('لغو کاربر → حفظ قطع‌شدن', !isSuccessfulTurnEnd(false, true))
 
 const messages: ChatMessage[] = [
   user('u1', 'سلام'),

@@ -18,7 +18,7 @@ import { shouldEnterInsert, shouldLeaveInsert } from "../lib/chatNormalMode";
 import { isPrefixArmed } from "../lib/prefixState";
 import { isEditableTarget, paneOwner } from "../lib/panePointer";
 import { physicalKey } from "../lib/shortcuts";
-import { AutoRetryScheduler, isDeterministicTurnError, isKeepTextRetry, planRetry, resetStreamForRetry, resolveRestartUser, resumeClockRestart, retryBackoffMs, retryRetiredByEvent, shouldIgnoreLateRetryEvent } from "../lib/retry";
+import { AutoRetryScheduler, isDeterministicTurnError, isKeepTextRetry, isSuccessfulTurnEnd, planRetry, resetStreamForRetry, resolveRestartUser, resumeClockRestart, retryBackoffMs, retryRetiredByEvent, shouldIgnoreLateRetryEvent } from "../lib/retry";
 import { markModelTestFailed } from "../lib/useModelTests";
 import {
   isSlashCommand,
@@ -6224,21 +6224,23 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // resume delivered the complete reply, and the footer still read
         // "failed / The turn failed." — `error` is only cleared on the MANUAL
         // retry path, never on a successful resume.
-        const recovered =
-          !sawTurnError &&
-          (event as { aborted?: boolean }).aborted !== true &&
-          curMsg?.error === true;
-        if (recovered) {
+        const successfulEnd = isSuccessfulTurnEnd(
+          sawTurnError,
+          (event as { aborted?: boolean }).aborted === true,
+        );
+        const recovered = successfulEnd && curMsg?.error === true;
+        const currentRetry = curMsg?.retry;
+        if (successfulEnd) {
           useStore.getState().updateMessage(assistantMsg.id, {
-            error: false,
-            errorReason: undefined,
+            interrupted: false,
+            ...(recovered ? { error: false, errorReason: undefined } : {}),
             // A still-attached reconnecting banner belonged to the failed
             // attempt; this stream just succeeded, so it retires too.
             // Terminal banners (gaveUp/watchdog/fallback) carry information
             // and are left for their own paths.
-            ...(curMsg.retry &&
-            curMsg.retry.gaveUp !== true &&
-            curMsg.retry.watchdog !== true
+            ...(currentRetry &&
+            currentRetry.gaveUp !== true &&
+            currentRetry.watchdog !== true
               ? { retry: null }
               : {}),
           });

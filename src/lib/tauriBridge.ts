@@ -9,6 +9,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import type {
   CoderApi,
   FileEntry,
+  FsReadResult,
   OpResult,
   SearchMatch,
   TelegramLinkInfo,
@@ -154,11 +155,13 @@ const bridge: CoderApi = {
     invoke<{ path: string; name: string }[]>('fs_walk', { root }).then((entries) =>
       entries.map((e) => ({ rel: e.path, name: e.name })),
     ),
-  fsRead: (root, rel) => invoke<{ content: string } | null>('fs_read', { root, rel }),
+  fsRead: (root, rel) => invoke<FsReadResult | null>('fs_read', { root, rel }),
   fsWrite: (root, rel, content) => invoke<boolean>('fs_write', { root, rel, content }),
   fsDelete: (root, rel) => invoke<boolean>('fs_delete', { root, rel }),
   fsCopy: (root, from, to) => invoke<boolean>('fs_copy', { root, from, to }),
   fsRename: (root, from, to) => invoke<boolean>('fs_rename', { root, from, to }),
+  fsMkdir: (root, rel) => invoke<boolean>('fs_mkdir', { root, rel }),
+  fsTouch: (root, rel) => invoke<boolean>('fs_touch', { root, rel }),
   coderList: (rel) => invoke<FileEntry[]>('coder_list', { rel }),
   coderRead: (rel) => invoke<{ content: string }>('coder_read', { rel }),
   coderWrite: (rel, content) => invoke<boolean>('coder_write', { rel, content }),

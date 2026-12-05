@@ -3,7 +3,7 @@
 // The panel reads ONE directory level at a time, so the interesting behaviour
 // is how fetched levels are merged and how open folders flatten into rows —
 // pure logic, no DOM needed.
-import { ancestorDirs, flattenTree, filterRows, isLoaded, isInWorkspace, mergeChildren, nextFilterIndex, pruneSubtree, sortEntries, splitWorkspaceFiles, toggleExpanded, toWorkspacePath } from '../src/lib/fileTree'
+import { ancestorDirs, buildWalkedIndex, flattenTree, filterRows, hideExplorerPaths, isHiddenPath, isLoaded, isInWorkspace, mergeChildren, nextFilterIndex, pruneSubtree, sortEntries, splitWorkspaceFiles, toggleExpanded, toWorkspacePath, visibleTreeCache } from '../src/lib/fileTree'
 import type { FileEntry } from '../src/lib/fs'
 
 export {}
@@ -252,6 +252,87 @@ console.log('12) ancestorDirs opens the chain down to a revealed file:')
   check('a one-level file opens just its folder', ancestorDirs('src/main.ts').join(',') === 'src')
   check('an empty path yields nothing', ancestorDirs('').length === 0)
   check('leading/trailing slashes are ignored', ancestorDirs('/src/lib/x.ts').join(',') === 'src,src/lib')
+}
+
+console.log('13) hidden entries: dot paths by default, databases always:')
+{
+  check('a dotfile is hidden', isHiddenPath('.env'))
+  check('a nested dotfolder is hidden', isHiddenPath('.config/settings.json'))
+  check('a plain path is visible', !isHiddenPath('src/App.tsx'))
+  check('dot-dot is not a dotfile', !isHiddenPath('a/../b'))
+
+  const cache = mergeChildren(
+    mergeChildren({}, '', [dir('.git'), dir('src'), file('.env'), file('app.db'), file('readme.md'), dir('data')]),
+    'src',
+    [file('src/App.tsx'), file('src/.secret')],
+  )
+  const visible = visibleTreeCache(cache, false)
+  check(
+    'dot entries are dropped at the root',
+    (visible[''] ?? []).map((e) => e.name).join() === 'data,src,readme.md',
+    visible[''],
+  )
+  check(
+    'dot entries are dropped inside a level',
+    (visible['src'] ?? []).map((e) => e.name).join() === 'App.tsx',
+    visible['src'],
+  )
+  check(
+    'a database is hidden even when hidden files are shown',
+    !(visibleTreeCache(cache, true)[''] ?? []).some((e) => e.name === 'app.db'),
+  )
+  check(
+    'a dotfile appears when hidden files are shown',
+    (visibleTreeCache(cache, true)[''] ?? []).some((e) => e.name === '.env'),
+  )
+  const withHiddenLevel = mergeChildren(cache, '.config', [file('.config/secret')])
+  check('a hidden folder level is dropped', !('.config' in visibleTreeCache(withHiddenLevel, false)))
+  check('the same level returns when shown', '.config' in visibleTreeCache(withHiddenLevel, true))
+
+  check(
+    'walked dot paths are dropped',
+    hideExplorerPaths(['src/a.ts', '.env', 'data/x.db'], false).join() === 'src/a.ts',
+  )
+  check(
+    'walked databases stay dropped when hidden files are shown',
+    hideExplorerPaths(['src/a.ts', '.env', 'data/x.db'], true).join() === 'src/a.ts,.env',
+  )
+
+  check(
+    'the name filter never surfaces a hidden row',
+    filterRows(visibleTreeCache(cache, false), 'env').length === 0,
+  )
+  check(
+    'the name filter can surface a dot row when shown',
+    filterRows(visibleTreeCache(cache, true), 'env').map((r) => r.path).join() === '.env',
+  )
+  check(
+    'the name filter never surfaces a database',
+    filterRows(visibleTreeCache(cache, true), 'chart').length === 0 &&
+      filterRows(visibleTreeCache(cache, true), 'app.db').length === 0,
+  )
+
+  const walked = ['src/lib/deep.ts', 'src/main.ts', '.env', 'data/chart.db']
+  const index = buildWalkedIndex(hideExplorerPaths(walked, false))
+  check('the walked index drops hidden paths', index.paths.join() === 'src/lib/deep.ts,src/main.ts')
+  check('the walked index knows every ancestor', index.dirs.has('src') && index.dirs.has('src/lib'))
+  check(
+    'the indexed filter matches the unindexed one',
+    filterRows(mergeChildren({}, '', [dir('src')]), 'deep', index.paths, '', 0, index)
+      .map((r) => r.path)
+      .join() ===
+      filterRows(mergeChildren({}, '', [dir('src')]), 'deep', index.paths)
+        .map((r) => r.path)
+        .join(),
+  )
+
+  // A one-letter query in a 50k-path repo matches nearly everything: the walk
+  // pass must stop at its row cap instead of handing the renderer the whole
+  // workspace (which would freeze typing again).
+  const huge = Array.from({ length: 5000 }, (_, i) => `pkg${i % 20}/file${i}.ts`)
+  const hugeRows = filterRows({}, 'file', huge)
+  check('a broad walked query is capped', hugeRows.length <= 1010, hugeRows.length)
+  check('the cap still returns matches', hugeRows.length > 0)
 }
 
 if (failures > 0) {

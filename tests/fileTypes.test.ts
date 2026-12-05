@@ -11,6 +11,8 @@ import {
   fileBasename,
   fileIconSpec,
   filePathFromHref,
+  isBinaryPath,
+  isDatabasePath,
   looksLikeFilePath,
   splitPathLine,
 } from "../src/lib/fileTypes.ts";
@@ -191,6 +193,22 @@ console.log("6) extractInlinePathParts — paths inside composite spans:");
   check("anchor href is NOT a file", filePathFromHref("#section") === null);
   check("bare word href is NOT a file", filePathFromHref("docs") === null);
   check("empty href is NOT a file", filePathFromHref(undefined) === null && filePathFromHref("  ") === null);
+}
+
+console.log("6b) database / binary classification:");
+{
+  check("sqlite db", isDatabasePath("data/chart.db"));
+  check("sqlite3", isDatabasePath("data/chart.sqlite3"));
+  check("wal sidecar", isDatabasePath("data/chart.db-wal"));
+  check("sidecar of an extensionless db", isDatabasePath("data/mydb-wal"));
+  check("shm sidecar", isDatabasePath("data/mydb-shm"));
+  check("journal sidecar", isDatabasePath("data/mydb-journal"));
+  check("line suffix ignored", isDatabasePath("data/chart.db:12"));
+  check("plain text is not a db", !isDatabasePath("src/App.tsx"));
+  check("db is binary", isBinaryPath("data/chart.db"));
+  check("archives are binary", isBinaryPath("dist/app.zip"));
+  check("source is not binary", !isBinaryPath("src/App.tsx"));
+  check("image viewers handle their own ext", !isBinaryPath("a.png"));
 }
 
 if (failed > 0) {

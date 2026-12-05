@@ -10,7 +10,7 @@
  * row dragged onto a folder moves into it. Every mutation goes through the
  * same path — run it, then re-read the tree from disk, never guess.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { useStore } from "../lib/store";
 import { api, workspaceFiles } from "../lib/fs";
@@ -24,8 +24,11 @@ import { focusChatInput } from "../lib/chatFocus";
 import { focusAppPane } from "../lib/paneFocus";
 import { onGitChange } from "../lib/liveEvents";
 import {
+  buildWalkedIndex,
   copyName,
   flattenTree,
+  hideExplorerPaths,
+  isHiddenPath,
   isLoaded,
   joinPath,
   mergeChildren,
@@ -35,8 +38,11 @@ import {
   toggleExpanded,
   ancestorDirs,
   filterRows,
+  visibleTreeCache,
   type TreeCache,
+  type TreeRow,
 } from "../lib/fileTree";
+import { isDatabasePath } from "../lib/fileTypes";
 
 /** State of the explorer's right-click menu. `confirming` is the second step
  *  of Delete: the menu asks before touching the disk (no native dialog, which
@@ -102,6 +108,24 @@ function TrashIcon() {
   );
 }
 
+function NewFileIcon() {
+  return (
+    <svg {...MENU_ICON}>
+      <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
+      <path d="M14 3v5h5M12 12v6M9 15h6" />
+    </svg>
+  );
+}
+
+function NewFolderIcon() {
+  return (
+    <svg {...MENU_ICON}>
+      <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+      <path d="M12 11v6M9 14h6" />
+    </svg>
+  );
+}
+
 /** Header filter controls, same 13px glyph set as the context menu. */
 function SearchIcon() {
   return (
@@ -131,6 +155,10 @@ function errText(err: unknown): string {
 /** Shared empty value for the store's per-chat folder set: a stable identity
  *  so a chat with nothing open never re-renders on every store write. */
 const EMPTY_DIRS: readonly string[] = [];
+
+/** Sentinel path for the inline "new file / new folder" row. NUL can never
+ *  appear in a real file name, so it cannot collide with a disk entry. */
+const CREATE_ROW_PATH = "\u0000new-entry";
 
 /** Last filter / reveal signal values this module has acted on. The explorer
  *  unmounts whenever the sidebar shows the chats or is collapsed, while the
@@ -162,6 +190,8 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
   const expandedList = useViewerTabs((s) => s.expandedByChat[treeChatId] ?? EMPTY_DIRS);
   const expandedByChat = useViewerTabs((s) => s.expandedByChat);
   const setExpandedDirs = useViewerTabs((s) => s.setExpandedDirs);
+  const showHiddenFiles = useViewerTabs((s) => s.showHiddenFiles);
+  const setShowHiddenFiles = useViewerTabs((s) => s.setShowHiddenFiles);
   const expanded = useMemo(() => new Set(expandedList), [expandedList]);
   const setExpanded = useCallback(
     (fn: (prev: ReadonlySet<string>) => ReadonlySet<string>) => {
@@ -182,6 +212,9 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
   const [menu, setMenu] = useState<MenuState | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
+  // Inline "new file / new folder" row: which kind, and the folder it will be
+  // created in ('' = the workspace root).
+  const [creating, setCreating] = useState<{ kind: "file" | "dir"; dir: string } | null>(null);
   // Drag & drop: the row being dragged and the folder it currently hovers.
   const [dragPath, setDragPath] = useState<string | null>(null);
   const [dropDir, setDropDir] = useState<string | null>(null);
@@ -288,14 +321,19 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
 
   /** Re-read every directory that is currently loaded, keeping the expanded
    *  set — a refresh must not collapse the tree under the user. Called after
-   *  every mutation (rename, copy, move, delete) so the tree reflects disk. */
+   *  every mutation (rename, copy, move, delete) so the tree reflects disk.
+   *  The root and every OPEN folder are always included: a mutation can land
+   *  before the first listing resolves, and that in-flight read is invalidated
+   *  by the generation bump below. */
   const refreshTree = useCallback(() => {
     genRef.current += 1;
     const gen = genRef.current;
-    const dirs = Object.keys(cacheRef.current);
+    const dirs = new Set(Object.keys(cacheRef.current));
+    dirs.add("");
+    for (const d of expandedRef.current) dirs.add(d);
     setCache({});
     setError(null);
-    void Promise.all(dirs.map((d) => loadDir(d, gen, true)));
+    void Promise.all([...dirs].map((d) => loadDir(d, gen, true)));
   }, [loadDir]);
 
   // LIVE: the tree follows the disk without a refresh button. The backend
@@ -404,22 +442,44 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
     requestAnimationFrame(() => filterRef.current?.focus());
   }, [filterFocusAt]);
 
-  // Panel-scoped Ctrl/Cmd+F: focus the filter box. Strictly containment-gated
-  // (same guard style as the split-pane chords): a find pressed inside a
-  // dialog, the search overlay or the terminal — or with focus in another
-  // pane's document, which runs its OWN in-viewer search — is not ours. When
-  // NO rail surface holds focus (the composer, the transcript) the app-wide
-  // handler covers it by activating this tab, so only the in-panel case is
-  // handled here.
+  // Panel-scoped chords, strictly containment-gated (same guard style as the
+  // split-pane chords): a key pressed inside a dialog, the search overlay or
+  // the terminal — or with focus in another pane's document — is not ours.
+  //
+  //  • Ctrl/Cmd+F focuses the filter box. When NO rail surface holds focus
+  //    (the composer, the transcript) the app-wide handler covers it by
+  //    activating this tab, so only the in-panel case is handled here.
+  //  • Shift+H toggles dotfiles/dotfolders. Databases stay hidden. The handler
+  //    lives on the PANEL, not the list, so it still works when the tree is
+  //    empty (a workspace whose only entries are hidden); fields keep their
+  //    own keys, so a capital H typed in the filter is still filter text.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // Another handler already claimed this find (the file viewer's in-document
+      // Another handler already claimed this key (the file viewer's in-document
       // search runs on the same node when a split view shows both panes).
       if (e.defaultPrevented) return;
-      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
-      if (physicalKey(e) !== "f") return;
       const t = e.target as HTMLElement | null;
       if (!t?.closest?.(".files-panel")) return;
+      // Fields keep their own keys: a capital H typed in the filter box is
+      // filter text, not a hidden-files toggle. (Ctrl+F below still belongs to
+      // the panel even from its own box, as before.)
+      const inField = !!t.closest("input, textarea, select, [contenteditable='true']");
+      if (
+        !inField &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        physicalKey(e) === "h"
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const st = useViewerTabs.getState();
+        st.setShowHiddenFiles(!st.showHiddenFiles);
+        return;
+      }
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey) return;
+      if (physicalKey(e) !== "f") return;
       e.preventDefault();
       e.stopPropagation();
       setFilter((prev) => (prev === null ? "" : prev));
@@ -494,21 +554,79 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
     };
   }, [filterOpen, root]);
 
-  const plainRows = flattenTree(cache, expanded);
+  // Hidden entries are filtered BEFORE the tree helpers run, so the render path
+  // never sees a dotfile/database row — and the filtered cache is memoized so
+  // typing in the filter does not rebuild it.
+  const visibleCache = useMemo(
+    () => visibleTreeCache(cache, showHiddenFiles),
+    [cache, showHiddenFiles],
+  );
+  // The walked list is 50k paths in a big repo: filter + fold it ONCE per
+  // walked list / hidden toggle, never per keystroke.
+  const walkedIndex = useMemo(
+    () => buildWalkedIndex(hideExplorerPaths(walked, showHiddenFiles)),
+    [walked, showHiddenFiles],
+  );
+
+  const plainRows = useMemo(
+    () => flattenTree(visibleCache, expanded),
+    [visibleCache, expanded],
+  );
   const query = (filter ?? "").trim();
+  // Typing must never block on the 50k-path walk: the input updates at once,
+  // the row list catches up in a low-priority render.
+  const deferredQuery = useDeferredValue(query);
   // With a query the lazy tree is swapped for the matches: `filterRows` walks
   // every LOADED level and auto-opens the chain to each hit (laziness intact —
-  // unread folders simply have nothing to search yet). The `walked` path list
-  // extends that beyond the cache, so a deep folder/file is findable too.
-  const rows = query ? filterRows(cache, query, walked) : plainRows;
+  // unread folders simply have nothing to search yet). The prebuilt `walked`
+  // index extends that beyond the cache, so a deep folder/file is findable too
+  // without re-folding every path on each keystroke.
+  const rows = useMemo(
+    () =>
+      deferredQuery
+        ? filterRows(visibleCache, deferredQuery, walkedIndex.paths, "", 0, walkedIndex)
+        : plainRows,
+    [visibleCache, deferredQuery, walkedIndex, plainRows],
+  );
   const rootLoaded = isLoaded(cache, "");
   const busy = loading.has("");
+  // Root has entries, but every one of them is hidden. Only dot paths can be
+  // revealed with Shift+H — databases stay hidden forever.
+  const hiddenOnly = useMemo(() => {
+    if (showHiddenFiles || deferredQuery || !rootLoaded) return false;
+    const all = cache[""] ?? [];
+    if (all.length === 0 || (visibleCache[""] ?? []).length > 0) return false;
+    return all.some((e) => isHiddenPath(e.path) && !isDatabasePath(e.path));
+  }, [showHiddenFiles, deferredQuery, rootLoaded, cache, visibleCache]);
+
+  // Inline create row: the FIRST child of the target folder (VS Code's new-row
+  // position), or the top of the list at the workspace root.
+  const createDepth = creating ? (creating.dir ? creating.dir.split("/").length : 0) : 0;
+  const createAt = useMemo(() => {
+    if (!creating) return -1;
+    if (!creating.dir) return 0;
+    const parentIdx = rows.findIndex((r) => r.path === creating.dir);
+    return parentIdx < 0 ? rows.length : parentIdx + 1;
+  }, [creating, rows]);
+  const displayRows = useMemo(() => {
+    if (!creating) return rows;
+    const at = Math.max(0, Math.min(rows.length, createAt));
+    const row: TreeRow = {
+      path: CREATE_ROW_PATH,
+      name: "",
+      kind: creating.kind,
+      depth: createDepth,
+      expanded: false,
+      expandable: false,
+    };
+    return [...rows.slice(0, at), row, ...rows.slice(at)];
+  }, [rows, creating, createAt, createDepth]);
 
   // Every new query restarts the keyboard highlight at the first hit; a query
   // that shrinks the result list pulls a stale index back in range.
   useEffect(() => {
     setFilterIdx((prev) => (prev < rows.length ? prev : 0));
-  }, [query, rows.length]);
+  }, [deferredQuery, rows.length]);
 
   // Keep the filter's highlighted row in view as the keyboard walks the tree
   // (j/k on a row also advances filterIdx).
@@ -544,6 +662,72 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
     el?.focus({ preventScroll: true });
     el?.scrollIntoView({ block: "nearest" });
   };
+
+  /** Start an inline create row in `dir` ('' = root). A closed target folder
+   *  is opened and loaded first, otherwise its new row would have no place to
+   *  render. */
+  const beginCreate = useCallback(
+    (kind: "file" | "dir", dir: string) => {
+      if (!root) return;
+      setMenu(null);
+      setRenaming(null);
+      setActionError(null);
+      closeFilter();
+      if (dir) {
+        setExpanded((prev) => (prev.has(dir) ? prev : toggleExpanded(prev, dir)));
+        if (!isLoaded(cacheRef.current, dir)) void loadDir(dir, genRef.current, true);
+      }
+      setCreating({ kind, dir });
+    },
+    [root, closeFilter, setExpanded, loadDir],
+  );
+
+  /** Commit the inline create row. Files go through `fs_touch` (create-only:
+   *  an existing name is an error, never a truncation); folders are a real
+   *  mkdir. The backend creates any missing parents. */
+  const createEntry = useCallback(
+    async (rawName: string) => {
+      const pending = creating;
+      setCreating(null);
+      const name = rawName.trim();
+      if (!pending || !name) return;
+      // A name is ONE entry: separators would silently create a nested path.
+      if (name === "." || name === ".." || /[\\/]/.test(name)) {
+        setActionError("A name cannot contain / or \\.");
+        return;
+      }
+      const path = joinPath(pending.dir, name);
+      const label = pending.kind === "dir" ? "Could not create folder" : "Could not create file";
+      try {
+        const ok =
+          pending.kind === "dir"
+            ? await api.fsMkdir(root, path)
+            : await api.fsTouch(root, path);
+        setActionError(ok ? null : label);
+        if (ok) {
+          // Highlight the new row once `refreshTree` reloads its level.
+          setRevealed(path);
+          // A dotfile would otherwise be created into hiding: showing hidden
+          // files keeps the row the user just made visible.
+          if (isHiddenPath(path)) setShowHiddenFiles(true);
+          if (pending.kind === "file") openFileAndFocus(path);
+          if (pending.dir) {
+            setExpanded((prev) => (prev.has(pending.dir) ? prev : toggleExpanded(prev, pending.dir)));
+          }
+        }
+      } catch (err) {
+        setActionError(`${label}: ${errText(err)}`);
+      } finally {
+        refreshTree();
+        // `refreshTree` only re-reads levels that were loaded BEFORE this
+        // create. The target folder may still be loading (or was just
+        // expanded): re-read it under the new generation, otherwise the new
+        // entry never appears.
+        if (pending?.dir) void loadDir(pending.dir, genRef.current, true);
+      }
+    },
+    [creating, root, openFileAndFocus, setExpanded, setShowHiddenFiles, refreshTree, loadDir],
+  );
 
   /** Rows covered by Ctrl+D / Ctrl+U: half a screenful, measured from a real
    *  row so the list's own spacing is included. */
@@ -676,6 +860,12 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
     if (revealAt.at === servedRevealAt) return;
     servedRevealAt = revealAt.at;
     const rel = revealAt.path;
+    // A database never gets an explorer row (hidden forever), so probing for
+    // one would spin for 30 frames: the store redirects those to the filter.
+    if (isDatabasePath(rel)) return;
+    // A dot path is hidden by default: turn hidden files on so the revealed
+    // row can actually mount.
+    if (isHiddenPath(rel)) setShowHiddenFiles(true);
     const chain = ancestorDirs(rel);
     // Snapshot of the open folders: a fold made by the user while this file is
     // revealed must STICK, so the effect never depends on `expanded`.
@@ -791,6 +981,28 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
             </button>
           ) : null}
         </div>
+        <div className="sidebar-head-actions">
+          <button
+            type="button"
+            className="sidebar-head-btn files-panel-action"
+            title="New file"
+            aria-label="New file"
+            disabled={!root}
+            onClick={() => beginCreate("file", "")}
+          >
+            <NewFileIcon />
+          </button>
+          <button
+            type="button"
+            className="sidebar-head-btn files-panel-action"
+            title="New folder"
+            aria-label="New folder"
+            disabled={!root}
+            onClick={() => beginCreate("dir", "")}
+          >
+            <NewFolderIcon />
+          </button>
+        </div>
       </div>
 
       {actionError ? (
@@ -806,12 +1018,26 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
         </div>
       ) : error ? (
         <div className="viewer-empty">{error}</div>
-      ) : rows.length === 0 ? (
-        query && rootLoaded && !busy ? (
-          <div className="viewer-empty">No name matches “{query}” in the loaded folders.</div>
+      ) : displayRows.length === 0 ? (
+        deferredQuery && rootLoaded && !busy ? (
+          <div className="viewer-empty">No name matches “{deferredQuery}”.</div>
         ) : (
           <div className="viewer-empty">
-            {rootLoaded && !busy ? "This folder is empty." : "Reading the workspace…"}
+            {rootLoaded && !busy ? (
+              hiddenOnly ? (
+                <button
+                  type="button"
+                  className="files-hidden-hint"
+                  onClick={() => setShowHiddenFiles(true)}
+                >
+                  Only hidden files here — show them (Shift+H).
+                </button>
+              ) : (
+                "This folder is empty."
+              )
+            ) : (
+              "Reading the workspace…"
+            )}
           </div>
         )
       ) : (
@@ -841,7 +1067,7 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
             setDragPath(null);
           }}
         >
-          {rows.map((row, pos) => {
+          {displayRows.map((row, pos) => {
             const isDir = row.kind === "dir";
             // `--depth` feeds the CSS indent guides (one thin line per level).
             const indent = {
@@ -850,9 +1076,29 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
             } as CSSProperties;
             // Two independent highlights: the filter's Ctrl+K/J cursor, and the
             // row a file header asked to reveal (kept until another reveal).
-            const filterActive = query ? pos === filterIdx : false;
+            const filterActive = deferredQuery ? pos === filterIdx : false;
             const revealActive = revealed === row.path;
             const active = filterActive || revealActive;
+
+            // Inline "new file / new folder" row (sentinel path, never on disk).
+            if (row.path === CREATE_ROW_PATH) {
+              return (
+                <div key={CREATE_ROW_PATH} className="files-row files-row-renaming" style={indent}>
+                  <span className="files-row-caret" />
+                  <span className="files-row-icon">
+                    {isDir ? <FolderIcon /> : <FileIcon path="new-file" size={16} />}
+                  </span>
+                  <ChatRenameInput
+                    initialValue=""
+                    className="files-rename-input files-create-input"
+                    ariaLabel={isDir ? "New folder name" : "New file name"}
+                    placeholder={isDir ? "Folder name" : "File name"}
+                    onCommit={(value) => void createEntry(value)}
+                    onCancel={() => setCreating(null)}
+                  />
+                </div>
+              );
+            }
 
             // Renaming swaps the row's button for a plain row: an <input> can
             // never live inside a <button>, and the click-to-open handler must
@@ -993,6 +1239,28 @@ export function FilesPanel({ chatId }: { chatId?: string }) {
                 </>
               ) : (
                 <>
+                  <button
+                    type="button"
+                    className="ws-menu-btn"
+                    role="menuitem"
+                    onClick={() =>
+                      beginCreate("file", menu.kind === "dir" ? menu.path : parentPath(menu.path))
+                    }
+                  >
+                    <NewFileIcon />
+                    New File
+                  </button>
+                  <button
+                    type="button"
+                    className="ws-menu-btn"
+                    role="menuitem"
+                    onClick={() =>
+                      beginCreate("dir", menu.kind === "dir" ? menu.path : parentPath(menu.path))
+                    }
+                  >
+                    <NewFolderIcon />
+                    New Folder
+                  </button>
                   <button
                     type="button"
                     className="ws-menu-btn"

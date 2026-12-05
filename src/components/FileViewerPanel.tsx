@@ -13,7 +13,7 @@ import { commentFileSelection } from "../lib/fileComments";
 import { selectionBarPos } from "../lib/selectionBar";
 import { APP_DIR, useStore } from "../lib/store";
 import { copyToClipboard } from "../lib/clipboard";
-import { IMAGE_EXTS, defaultAppForExt, extOf, fileBasename } from "../lib/fileTypes";
+import { IMAGE_EXTS, defaultAppForExt, extOf, fileBasename, isBinaryPath, isDatabasePath } from "../lib/fileTypes";
 import { FileChip, FileIcon } from "./FileIcon";
 import { mdComponents } from "./ChatMessage";
 import { getHighlightedLines } from "../lib/highlight";
@@ -25,6 +25,7 @@ import { downloadServerFile } from "../lib/webDownload";
 import type { CodeEditorHandle } from "./CodeEditor";
 import type { LspUiState } from "../lib/editorLsp";
 import { formatText, type LocationKind, type LspLocation } from "../lib/editorTools";
+import { fmtSize } from "../lib/renderCap";
 import { OPEN_LOCATION_EVENT, openRefDock, useRefDock } from "../lib/refDock";
 
 // CodeMirror and its grammars are fetched when the first editable file opens
@@ -456,6 +457,12 @@ export function FileViewerPanel({
     /** Plain text read straight from the file by fs:read — the only content
      *  that may be written back (rendered Word/Excel/CSV text must not be). */
     editable?: boolean;
+    /** Guarded-read facts: binary files carry no content at all; truncated
+     *  text is shown read-only so a save can never write back a partial file. */
+    binary?: boolean;
+    truncated?: boolean;
+    /** Real file size in bytes (for the binary/truncated notes). */
+    size?: number;
   }>({ loading: true });
   // Read by the selection/comment handlers, which outlive a single render:
   // true while the CodeMirror editor is what the pane shows.
@@ -856,7 +863,14 @@ export function FileViewerPanel({
   // while the fresh bytes load in the background.
   useEffect(() => {
     let alive = true;
-    setState((prev) => ({ ...prev, loading: true, error: undefined }));
+    setState((prev) => ({
+      ...prev,
+      loading: true,
+      error: undefined,
+      binary: undefined,
+      truncated: undefined,
+      size: undefined,
+    }));
     (async () => {
       try {
         if (isImage) {
@@ -926,6 +940,15 @@ export function FileViewerPanel({
         // A trailing ":42" / ":42-45" line suffix inside the path would miss
         // the file — strip it (the line reaches the viewer via its own prop).
         const cleanPath = normPath(filePath.replace(/:\d+(?:-\d+)?$/, ""));
+        // A database/binary file is NEVER handed to fs:read: the viewer cannot
+        // render it, and reading a huge .db over IPC froze the whole window.
+        // The extension check catches it before a single byte leaves disk; the
+        // backend's NUL sniff covers unknown binary formats below.
+        if (isBinaryPath(cleanPath)) {
+          readTargetRef.current = null;
+          setState({ loading: false, binary: true });
+          return;
+        }
         let target = cleanPath.startsWith("/")
           ? {
               root: cleanPath.slice(0, cleanPath.lastIndexOf("/")) || "/",
@@ -933,7 +956,7 @@ export function FileViewerPanel({
             }
           : { root, rel: cleanPath };
         let res = await api.fsRead(target.root, target.rel);
-        if (res?.content == null) {
+        if (res && !res.binary && res.content == null) {
           // The chip may carry a bare or stale path (a scoped grep returns
           // "toolNesting.test.ts", a moved file keeps its name). Resolve it
           // against the workspace index before declaring it missing.
@@ -944,17 +967,29 @@ export function FileViewerPanel({
           }
         }
         if (!alive) return;
-        if (res?.content != null) readTargetRef.current = target;
-        setState(
-          res?.content != null
-            ? { loading: false, content: res.content, editable: true }
-            : {
-                loading: false,
-                // Name the attempted path and root: a bare "not found" made
-                // this undebuggable when the chip carried a stale path.
-                error: `No file exists at this path: ${cleanPath}${root ? ` (workspace: ${root})` : ""} — it may be planned but never created, or it has moved.`,
-              },
-        );
+        if (res?.binary) {
+          readTargetRef.current = null;
+          setState({ loading: false, binary: true, size: res.size });
+          return;
+        }
+        if (res?.content != null) {
+          readTargetRef.current = target;
+          setState({
+            loading: false,
+            content: res.content,
+            // A capped read must never be saved back: the buffer is partial.
+            editable: !res.truncated,
+            truncated: res.truncated === true,
+            size: res.size,
+          });
+        } else {
+          setState({
+            loading: false,
+            // Name the attempted path and root: a bare "not found" made
+            // this undebuggable when the chip carried a stale path.
+            error: `No file exists at this path: ${cleanPath}${root ? ` (workspace: ${root})` : ""} — it may be planned but never created, or it has moved.`,
+          });
+        }
       } catch (err) {
         if (!alive) return;
         setState({
@@ -985,7 +1020,8 @@ export function FileViewerPanel({
   }, [state.error, filePath, root]);
 
   const content = state.content ?? "";
-  const binary = content.includes("\u0000");
+  const binary = state.binary === true || content.includes("\u0000");
+  const truncated = state.truncated === true;
   const shown = content;
   const lines = useMemo(() => (binary ? [] : shown.split("\n")), [shown, binary]);
   const highlighted = useMemo(
@@ -1203,6 +1239,7 @@ export function FileViewerPanel({
     state.editable === true &&
     state.content != null &&
     !binary &&
+    !truncated &&
     state.content.length <= MAX_EDIT_CHARS;
   const editorOn = canEdit && !(isMarkdownFile && mdView === "md");
   editingRef.current = editorOn;
@@ -1501,7 +1538,11 @@ export function FileViewerPanel({
         <button
           type="button"
           className="file-viewer-name file-viewer-name-btn"
-          title={`${filePath} — show in Files`}
+          title={
+            isDatabasePath(filePath)
+              ? `${filePath} — database files are hidden from the explorer`
+              : `${filePath} — show in Files`
+          }
           onClick={() =>
             useViewerTabs
               .getState()
@@ -1985,7 +2026,17 @@ export function FileViewerPanel({
         </div>
       )}
       {extNote && <div className="file-viewer-note">⚠ {extNote}</div>}
-      {binary && <div className="file-viewer-note">Binary file — no text preview.</div>}
+      {binary && (
+        <div className="file-viewer-note">
+          Binary file — no text preview{state.size != null ? ` (${fmtSize(state.size)})` : ""}.
+        </div>
+      )}
+      {truncated && (
+        <div className="file-viewer-note">
+          Showing the first 1 MB of this file
+          {state.size != null ? ` (${fmtSize(state.size)} total)` : ""} — editing is disabled.
+        </div>
+      )}
       {state.imageData && (
         <div className="file-viewer-image">
           <img src={state.imageData} alt={fileBasename(filePath)} />

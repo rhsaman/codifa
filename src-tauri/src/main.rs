@@ -255,6 +255,8 @@ fn main() {
             commands::fs_delete,
             commands::fs_copy,
             commands::fs_rename,
+            commands::fs_mkdir,
+            commands::fs_touch,
             commands::search_content,
             // in-app editor: format-on-save + language-server calls
             editor_tools::editor_format,

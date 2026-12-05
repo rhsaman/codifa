@@ -17,6 +17,7 @@ export function ChatRenameInput({
   dir,
   className,
   ariaLabel,
+  placeholder,
   onCommit,
   onCancel,
 }: {
@@ -24,6 +25,7 @@ export function ChatRenameInput({
   dir?: string;
   className?: string;
   ariaLabel?: string;
+  placeholder?: string;
   onCommit: (value: string) => void;
   onCancel: () => void;
 }) {
@@ -61,6 +63,7 @@ export function ChatRenameInput({
       dir="auto"
       value={value}
       aria-label={ariaLabel ?? "Rename chat"}
+      placeholder={placeholder}
       onChange={(e) => setValue(e.target.value)}
       onBlur={() => commit(value)}
       onKeyDown={(e) => {

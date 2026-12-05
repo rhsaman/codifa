@@ -190,6 +190,82 @@
     }
 
     #[test]
+    fn fs_read_never_ships_a_binary_file() {
+        // A .db must never travel over IPC: the viewer cannot render it, and a
+        // large one froze the whole window. Only its metadata comes back.
+        let root = temp_root("readbin");
+        std::fs::create_dir_all(&root).unwrap();
+        let body = b"SQLite format 3\0\x01\x02 more bytes";
+        std::fs::write(root.join("chart.db"), body).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let got = fs_read(root_s, "chart.db".into()).unwrap().unwrap();
+        assert_eq!(got["content"], serde_json::Value::Null);
+        assert_eq!(got["binary"], true);
+        assert_eq!(got["truncated"], false);
+        assert_eq!(got["size"].as_u64(), Some(body.len() as u64));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn fs_read_caps_large_text_and_marks_it_truncated() {
+        let root = temp_root("readcap");
+        std::fs::create_dir_all(&root).unwrap();
+        let big = "a".repeat(FS_READ_MAX_TEXT + 4096);
+        std::fs::write(root.join("big.log"), &big).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let got = fs_read(root_s, "big.log".into()).unwrap().unwrap();
+        assert_eq!(got["binary"], false);
+        assert_eq!(got["truncated"], true);
+        assert_eq!(
+            got["content"].as_str().unwrap().len(),
+            FS_READ_MAX_TEXT,
+            "the renderer must receive at most the cap"
+        );
+        assert_eq!(got["size"].as_u64(), Some(big.len() as u64));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn fs_read_leaves_small_text_untruncated() {
+        let root = temp_root("readsmall");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("small.txt"), "hello").unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let got = fs_read(root_s, "small.txt".into()).unwrap().unwrap();
+        assert_eq!(got["content"], "hello");
+        assert_eq!(got["binary"], false);
+        assert_eq!(got["truncated"], false);
+        assert_eq!(got["size"].as_u64(), Some(5));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn fs_mkdir_creates_nested_folders_and_refuses_existing() {
+        let root = temp_root("mkdir");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        assert!(fs_mkdir(root_s.clone(), "a/b".into()).unwrap());
+        assert!(root.join("a/b").is_dir());
+        assert!(fs_mkdir(root_s, "a/b".into()).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn fs_touch_creates_an_empty_file_and_never_truncates() {
+        let root = temp_root("touch");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        assert!(fs_touch(root_s.clone(), "notes/todo.md".into()).unwrap());
+        assert_eq!(std::fs::read_to_string(root.join("notes/todo.md")).unwrap(), "");
+        // A second create must fail AND leave the existing bytes alone — this is
+        // what keeps "New File" from wiping a file the user mistyped.
+        std::fs::write(root.join("notes/todo.md"), "keep me").unwrap();
+        assert!(fs_touch(root_s, "notes/todo.md".into()).is_err());
+        assert_eq!(std::fs::read_to_string(root.join("notes/todo.md")).unwrap(), "keep me");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn image_data_url_is_cached_and_re_reads_a_changed_file() {
         let root = temp_root("imgcache");
         let src = root.join("a.png");

@@ -25,6 +25,29 @@
   border-radius: 8px;
 }
 
+.files-panel .files-panel-action svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* The hidden-only empty state is actionable: a workspace whose every entry is
+   a dotfile still needs a way to reveal them (Shift+H is handled on the panel,
+   this button is the discoverable equivalent). */
+.files-panel .files-hidden-hint {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-dim);
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+}
+
+.files-panel .files-hidden-hint:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+
 .files-panel .files-filter-input {
   height: 30px;
   padding: 0 11px;

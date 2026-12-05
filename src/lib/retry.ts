@@ -2,6 +2,10 @@ import type { ChatMessage, MessageSegment } from '../types'
 
 export type RetrySource = 'message' | 'banner'
 
+export function isSuccessfulTurnEnd(sawTurnError: boolean, aborted: boolean): boolean {
+  return !sawTurnError && !aborted
+}
+
 /**
  * Adaptive delay before an automatic re-send.
  *

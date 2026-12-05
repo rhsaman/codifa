@@ -252,8 +252,11 @@ export const ToolCallView = memo(function ToolCallView({
       // THIS path stays complete, so prefer it for the reverse diff.
       const revertDiff =
         activity.diffs?.find((e) => e.path === path)?.diff ?? activity.diff;
-      const { content: current } = (await api.fsRead(root, path)) ?? {};
-      const oldContent = applyReverseDiff(revertDiff, current ?? "");
+      // Never revert over a binary or capped read: the buffer is not the whole
+      // file, so writing the reverse diff back would corrupt it.
+      const read = await api.fsRead(root, path);
+      if (!read || read.binary || read.truncated || read.content == null) return;
+      const oldContent = applyReverseDiff(revertDiff, read.content);
       const ok = await api.fsWrite(root, path, oldContent);
       if (ok) onReverted?.();
     } finally {

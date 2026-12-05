@@ -21,6 +21,7 @@
 import type {
   CoderApi,
   FileEntry,
+  FsReadResult,
   LearnedKnowledgeRow,
   OpResult,
   SearchMatch,
@@ -419,11 +420,13 @@ const bridge: CoderApi = {
     call<{ path: string; name: string }[]>('fs_walk', { root }).then((entries) =>
       entries.map((e) => ({ rel: e.path, name: e.name })),
     ),
-  fsRead: (root, rel) => call<{ content: string } | null>('fs_read', { root, rel }),
+  fsRead: (root, rel) => call<FsReadResult | null>('fs_read', { root, rel }),
   fsWrite: (root, rel, content) => call<boolean>('fs_write', { root, rel, content }),
   fsDelete: (root, rel) => call<boolean>('fs_delete', { root, rel }),
   fsCopy: (root, from, to) => call<boolean>('fs_copy', { root, from, to }),
   fsRename: (root, from, to) => call<boolean>('fs_rename', { root, from, to }),
+  fsMkdir: (root, rel) => call<boolean>('fs_mkdir', { root, rel }),
+  fsTouch: (root, rel) => call<boolean>('fs_touch', { root, rel }),
   coderList: (rel) => call<FileEntry[]>('coder_list', { rel }),
   coderRead: (rel) => call<{ content: string }>('coder_read', { rel }),
   coderWrite: (rel, content) => call<boolean>('coder_write', { rel, content }),

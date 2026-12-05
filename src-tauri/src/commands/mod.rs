@@ -284,7 +284,11 @@ pub use launch::*;
 pub use updater::*;
 pub use users::*;
 
-pub use fs::{coder_delete, coder_list, coder_read, coder_write, fs_copy, fs_delete, fs_list, fs_read, fs_rename, fs_walk, fs_write, skip_dirs};
+pub use fs::{coder_delete, coder_list, coder_read, coder_write, fs_copy, fs_delete, fs_list, fs_mkdir, fs_read, fs_rename, fs_touch, fs_walk, fs_write, skip_dirs};
+
+/// The blocking body behind the async `fs_walk` command (the web API is not a
+/// Tauri command and calls it directly).
+pub(crate) use fs::walk_workspace;
 
 pub use search::{search_content};
 

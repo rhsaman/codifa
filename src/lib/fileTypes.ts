@@ -159,6 +159,59 @@ export function isDocPath(raw: string): boolean {
   return DOC_EXTS.has(extOf(path));
 }
 
+/** Database files: SQLite and its WAL/SHM/journal sidecars plus the common
+ *  embedded-DB formats. The explorer hides these permanently (even while
+ *  hidden files are shown) and the viewer never reads their bytes. */
+export const DB_EXTS = new Set([
+  "db", "db3", "sqlite", "sqlite3", "s3db", "sl3",
+  "db-wal", "db-shm", "db-journal",
+  "sqlite-wal", "sqlite-shm", "sqlite-journal",
+  "db3-wal", "db3-shm", "db3-journal",
+  "duckdb", "realm", "mdb", "accdb", "dbf",
+]);
+
+/** Suffixes SQLite gives its sidecar files, independent of the database's own
+ *  extension (`mydb-wal` for a database named `mydb`). */
+const DB_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"];
+
+/** True when a path is a database file. Accepts optional `:line` suffixes. */
+export function isDatabasePath(raw: string): boolean {
+  if (!raw) return false;
+  const s = raw.replace(INVISIBLE, "").trim();
+  if (!s) return false;
+  const { path } = splitPathLine(s);
+  const base = (path.split(/[\\/]/).pop() ?? "").toLowerCase();
+  if (DB_SIDECAR_SUFFIXES.some((suffix) => base.endsWith(suffix))) return true;
+  return DB_EXTS.has(extOf(path));
+}
+
+/** Extensions whose bytes are not text: the viewer shows a "no preview" note
+ *  instead of asking the backend to ship the whole file over IPC. Image,
+ *  audio, video and document extensions have their own viewers, so they are
+ *  deliberately absent here. */
+export const BINARY_EXTS = new Set([
+  ...DB_EXTS,
+  // archives / packages
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "jar", "war",
+  "apk", "aab", "ipa", "dmg", "iso", "pkg", "deb", "rpm",
+  // executables / objects / native libraries
+  "exe", "dll", "so", "dylib", "bin", "wasm", "o", "obj", "a", "lib",
+  "class", "pyc", "pyo", "node", "pdb", "ilk",
+  // fonts
+  "ttf", "otf", "woff", "woff2",
+  // serialized / columnar data
+  "parquet", "arrow", "feather", "avro", "orc", "lmdb",
+]);
+
+/** True when a path must never be opened as text. Accepts `:line` suffixes. */
+export function isBinaryPath(raw: string): boolean {
+  if (!raw) return false;
+  const s = raw.replace(INVISIBLE, "").trim();
+  if (!s) return false;
+  const { path } = splitPathLine(s);
+  return isDatabasePath(path) || BINARY_EXTS.has(extOf(path));
+}
+
 /** Web schemes that keep their link behaviour. */
 const WEB_HREF_RE = /^(?:https?|mailto|tel):/i;
 

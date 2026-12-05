@@ -1,3 +1,5 @@
+import type { FsReadResult } from '../types/coderApi'
+
 export interface FileEntry {
   name: string
   kind: 'file' | 'dir' | 'link'
@@ -32,7 +34,7 @@ export const api = {
   importFile: (absPath: string): Promise<string | null> => window.coder.importFile(absPath),
   fsList: (root: string, rel: string): Promise<FileEntry[]> => window.coder.fsList(root, rel),
   fsWalk: (root: string): Promise<WorkspaceFile[]> => window.coder.fsWalk(root),
-  fsRead: (root: string, rel: string): Promise<{ content: string } | null> => window.coder.fsRead(root, rel),
+  fsRead: (root: string, rel: string): Promise<FsReadResult | null> => window.coder.fsRead(root, rel),
   fsWrite: (root: string, rel: string, content: string): Promise<boolean> =>
     window.coder.fsWrite(root, rel, content),
   fsDelete: (root: string, rel: string): Promise<boolean> =>
@@ -41,6 +43,10 @@ export const api = {
     window.coder.fsCopy(root, from, to),
   fsRename: (root: string, from: string, to: string): Promise<boolean> =>
     window.coder.fsRename(root, from, to),
+  fsMkdir: (root: string, rel: string): Promise<boolean> =>
+    window.coder.fsMkdir(root, rel),
+  fsTouch: (root: string, rel: string): Promise<boolean> =>
+    window.coder.fsTouch(root, rel),
   coderList: (rel: string): Promise<FileEntry[]> => window.coder.coderList(rel),
   coderRead: (rel: string): Promise<{ content: string }> => window.coder.coderRead(rel),
   coderWrite: (rel: string, content: string): Promise<boolean> =>

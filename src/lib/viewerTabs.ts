@@ -7,7 +7,8 @@ import { chatWorkspaceKey, registerChatDeleteHook, useStore, workspaceKey } from
 import { useSidebarView } from './sidebarView'
 import type { ChatDropPos, ChatTreeNode } from './chatTree'
 import { appendChat as appendViewerLeaf, buildFromList as buildViewerTree, collectChatIds as collectViewerTabIds, containsChat as viewerTreeContains, dropOnto as dropViewerOnto, leafCount as viewerLeafCount, normalizeTree as normalizeViewerTreeRaw, removeChat as removeViewerLeaf, replaceChat as replaceViewerLeafTab, resizePair as resizeViewerPairRaw, setNodeSize as setViewerNodeSizeRaw } from './chatTree'
-import { toWorkspacePath } from './fileTree'
+import { isHiddenPath, toWorkspacePath } from './fileTree'
+import { isDatabasePath } from './fileTypes'
 
 export type ViewerKind = 'review' | 'trace' | 'inbox' | 'schedule' | 'todos' | 'plan' | 'browser' | 'file' | 'text' | 'explore' | 'artifact' | 'artifacts' | 'media' | 'terminal'
 
@@ -554,6 +555,10 @@ interface ViewerTabsState {
   expandedByChat: Record<string, string[]>
   /** Remember one chat's open folders (the explorer's `expanded` set). */
   setExpandedDirs: (chatId: string | undefined, dirs: readonly string[]) => void
+  /** Show dotfiles/dotfolders in the explorer (Shift+H). Database files stay
+   *  hidden regardless. Session state — a restart starts hidden. */
+  showHiddenFiles: boolean
+  setShowHiddenFiles: (v: boolean) => void
   /** Bumped when the file header asks the explorer to REVEAL one file: the
    *  panel consumes the new value, opens the file's folder chain and highlights
    *  the row. A counter so asking twice for the same file re-fires. `focus`
@@ -923,6 +928,7 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
   closedTabs: initial.closed,
   filesFilterFocusAt: 0,
   expandedByChat: {},
+  showHiddenFiles: false,
   filesReveal: null,
   fullscreen: typeof window !== 'undefined' ? loadFullscreen() : false,
   paneOpen: typeof window !== 'undefined' ? loadPaneOpen() : false,
@@ -949,7 +955,9 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
       // An absolute path that is NOT under the tab's root (an agent-written
       // temp file, say) has no explorer row to land on: fall through to the
       // filter instead of probing for 30 frames and leaving the caret put.
-      if (!rel.startsWith('/') && !rel.startsWith('~/')) {
+      // Databases are hidden from the explorer forever, so they take the same
+      // fallback.
+      if (!rel.startsWith('/') && !rel.startsWith('~/') && !isDatabasePath(rel)) {
         get().revealFile(rel, true)
         return
       }
@@ -971,12 +979,21 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
       if (prev && prev.length === next.length && prev.every((d, i) => d === next[i])) return s
       return { expandedByChat: { ...s.expandedByChat, [cid]: next } }
     }),
+  setShowHiddenFiles: (v) => set({ showHiddenFiles: v }),
   revealFile: (path, focus = false) => {
     // The reveal SIGNAL carries the focused chat, because only that chat's
     // explorer may jump to the file.
     showExplorer()
+    // Databases never get an explorer row, so a reveal would probe for one
+    // that can never exist: fall back to the name filter instead.
+    if (isDatabasePath(path)) {
+      set((st) => ({ filesFilterFocusAt: st.filesFilterFocusAt + 1 }))
+      return
+    }
     const cid = currentChatId()
     set((s) => ({
+      // A dot path is hidden by default: the reveal must make its row visible.
+      showHiddenFiles: s.showHiddenFiles || isHiddenPath(path),
       filesReveal: { chatId: cid ?? null, path, at: (s.filesReveal?.at ?? 0) + 1, focus },
     }))
   },

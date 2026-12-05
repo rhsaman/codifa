@@ -12,6 +12,7 @@
  */
 import type { FileEntry } from './fs'
 import { foldFa } from './fuzzy'
+import { isDatabasePath } from './fileTypes'
 
 /** Fetched children for a directory, keyed by workspace-relative dir path
  *  ('' = the workspace root itself). */
@@ -85,6 +86,80 @@ function isExpandable(cache: TreeCache, entry: FileEntry): boolean {
   return !(kids && kids.length === 0)
 }
 
+// --- hidden entries (dotfiles / dotfolders / databases) ---------------------
+
+/** True when any segment of a workspace-relative path is a dotfile or
+ *  dotfolder (".env", ".config/settings.json"). "." / ".." never count. */
+export function isHiddenPath(path: string): boolean {
+  return path
+    .split('/')
+    .some((seg) => seg.length > 1 && seg.startsWith('.') && seg !== '..')
+}
+
+/** What the explorer hides: dot paths unless the user asked for them, and
+ *  database files ALWAYS (a .db row only invites a viewer that cannot render
+ *  it). `showHidden` therefore never reveals databases. */
+export function isExplorerHiddenPath(path: string, showHidden = false): boolean {
+  if (isDatabasePath(path)) return true
+  return !showHidden && isHiddenPath(path)
+}
+
+/** Filter one fetched level before it reaches the renderer. */
+export function hideExplorerEntries(
+  entries: readonly FileEntry[],
+  showHidden = false,
+): FileEntry[] {
+  return entries.filter((e) => !isExplorerHiddenPath(e.path, showHidden))
+}
+
+/** The cache as the explorer should see it: hidden entries dropped from every
+ *  loaded level, and levels whose OWN directory is hidden dropped entirely
+ *  (their children were fetched while hidden files were shown). */
+export function visibleTreeCache(cache: TreeCache, showHidden = false): TreeCache {
+  const out: TreeCache = {}
+  for (const dir of Object.keys(cache)) {
+    if (dir && isExplorerHiddenPath(dir, showHidden)) continue
+    out[dir] = hideExplorerEntries(cache[dir], showHidden)
+  }
+  return out
+}
+
+/** The walked path list with hidden entries removed (databases always). */
+export function hideExplorerPaths(
+  walked: readonly string[],
+  showHidden = false,
+): string[] {
+  return walked.filter((p) => !isExplorerHiddenPath(p, showHidden))
+}
+
+/** Precomputed lookup for the 50k-path `fs_walk` list. Folding every path on
+ *  every keystroke (once per loaded level, because `filterRows` recurses) was
+ *  what made typing in the explorer's filter freeze the window. Build this
+ *  ONCE per walked list / hidden toggle and pass it to `filterRows`. */
+export interface WalkedIndex {
+  /** Normalized workspace paths (no leading slash). */
+  paths: readonly string[]
+  /** `foldFa(path)`, parallel to `paths`. */
+  folded: readonly string[]
+  /** Every ancestor directory of every walked path. */
+  dirs: ReadonlySet<string>
+}
+
+export function buildWalkedIndex(walked: readonly string[]): WalkedIndex {
+  const paths: string[] = []
+  const folded: string[] = []
+  const dirs = new Set<string>()
+  for (const raw of walked) {
+    const path = raw.replace(/^\/+/, '')
+    if (!path) continue
+    paths.push(path)
+    folded.push(foldFa(path))
+    const parts = path.split('/')
+    for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join('/'))
+  }
+  return { paths, folded, dirs }
+}
+
 /**
  * Depth-first walk of the OPEN folders into the flat row list the panel
  * renders. Closed folders contribute their own row only — their children are
@@ -141,15 +216,34 @@ export function filterRows(
   walked: readonly string[] = [],
   dir = '',
   depth = 0,
+  /** Precomputed `buildWalkedIndex(walked)` — pass it from render paths so a
+   *  keystroke never re-folds 50k paths. */
+  index?: WalkedIndex,
 ): TreeRow[] {
   if (!query) return []
   const needle = foldFa(query).trim()
   if (!needle) return []
-  const rows: TreeRow[] = []
+  // ONE `seen` set for every loaded level: the walked pass runs once, at the
+  // top, and must not repeat a row the recursive pass already emitted.
   const seen = new Set<string>()
+  const rows = filterLoaded(cache, needle, dir, depth, seen)
+  rows.push(...walkedRows(walked, needle, cache, seen, index))
+  return rows
+}
+
+/** The LOADED-level half of the filter (recursive). Kept separate so the
+ *  walked pass runs exactly once instead of at every recursion level. */
+function filterLoaded(
+  cache: TreeCache,
+  needle: string,
+  dir: string,
+  depth: number,
+  seen: Set<string>,
+): TreeRow[] {
+  const rows: TreeRow[] = []
   for (const entry of cache[dir] ?? []) {
     const isDir = entry.kind === 'dir'
-    const kids = isDir && cache[entry.path] ? filterRows(cache, query, walked, entry.path, depth + 1) : []
+    const kids = isDir && cache[entry.path] ? filterLoaded(cache, needle, entry.path, depth + 1, seen) : []
     if (kids.length === 0 && !filterName(needle, entry.name)) continue
     seen.add(entry.path)
     rows.push({
@@ -164,7 +258,6 @@ export function filterRows(
     })
     rows.push(...kids)
   }
-  rows.push(...walkedRows(walked, needle, cache, seen))
   return rows
 }
 
@@ -177,29 +270,35 @@ export function filterRows(
  * an unopened folder still renders with its indent. Ancestors that ARE loaded
  * inherit the real children, so the row behaves as a folder rather than a
  * dead end.
+ *
+ * The walk can hold 50k paths in a big repo, and a one-letter query matches
+ * nearly all of them: rendering every hit would freeze the window just like the
+ * old fold-per-level filter did. The row cap keeps typing responsive; a query
+ * that broad is meant to be narrowed, not scrolled.
  */
+const WALKED_ROW_LIMIT = 1000
+
 function walkedRows(
   walked: readonly string[],
   needle: string,
   cache: TreeCache,
   seen: ReadonlySet<string>,
+  index?: WalkedIndex,
 ): TreeRow[] {
   // Every path the walk knows is a directory when it also prefixes another
   // walked path (or when its level was already fetched). Guessing from `cache`
   // alone labelled an unopened folder as a FILE, so a deep match rendered with
   // the wrong icon and no chevron.
-  const dirs = new Set<string>()
-  for (const raw of walked) {
-    const path = raw.replace(/^\/+/, '')
-    const cut = path.lastIndexOf('/')
-    if (cut > 0) dirs.add(path.slice(0, cut))
-  }
-  for (const p of Object.keys(cache)) if (p) dirs.add(p)
+  const idx = index ?? buildWalkedIndex(walked)
+  // A path is a folder when it prefixes another walked path OR its level is in
+  // the cache. Checking both sets directly avoids rebuilding a merged set on
+  // every keystroke (the index already holds ~10k directories in a big repo).
+  const isDirPath = (path: string) => idx.dirs.has(path) || cache[path] !== undefined
   const emitted = new Map<string, TreeRow>()
   const emit = (path: string, depth: number) => {
     const existing = emitted.get(path)
     if (existing) return
-    const isDir = dirs.has(path)
+    const isDir = isDirPath(path)
     emitted.set(path, {
       path,
       name: path.split('/').pop() ?? path,
@@ -211,9 +310,10 @@ function walkedRows(
       expandable: isDir && cache[path] ? isExpandable(cache, { kind: 'dir', path } as FileEntry) : false,
     })
   }
-  for (const raw of walked) {
-    const path = raw.replace(/^\/+/, '')
-    if (!path || seen.has(path) || !filterName(needle, path)) continue
+  for (let n = 0; n < idx.paths.length; n++) {
+    if (emitted.size >= WALKED_ROW_LIMIT) break
+    const path = idx.paths[n]
+    if (!path || seen.has(path) || !idx.folded[n].includes(needle)) continue
     const parts = path.split('/')
     for (let i = 1; i < parts.length; i++) {
       const dirPath = parts.slice(0, i).join('/')

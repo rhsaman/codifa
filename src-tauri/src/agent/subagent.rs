@@ -1385,7 +1385,7 @@ pub(super) fn single_call_hint_with(
         }
         if name == "computer" {
             return Some(Cow::Borrowed(
-                "[hint] Desktop actions are serial: act on the screen you already have, and do not screenshot again immediately after an action that returned the new screen. Finish the smallest sequence, then report.",
+                "[hint] Desktop actions are serial: inspect the screen already returned by each action before deciding what to do next; do not take a duplicate screenshot. Verify each important effect from that screen or a non-mutating check before continuing or reporting success. If the result is unclear, gather evidence instead of repeating a potentially consequential action. Finish the smallest sequence that fully verifies the goal, then report.",
             ));
         }
         // A child binds whatever its kind and its own declaration allow, so the

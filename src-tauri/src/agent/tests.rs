@@ -5206,9 +5206,11 @@
         assert!(super::single_call_hint_with(&nothing, "subagent", &one("edit_file"), 1, root).is_none());
         // ...but a desktop action still gets its OWN serial wording: it is a
         // driver chain, not a missing batch.
-        assert!(super::single_call_hint_with(&nothing, "subagent", &one("computer"), 1, root)
-            .unwrap()
-            .contains("Desktop"));
+        let desktop_hint = super::single_call_hint_with(&nothing, "subagent", &one("computer"), 1, root)
+            .expect("desktop actions need serial guidance");
+        assert!(desktop_hint.contains("inspect the screen already returned"), "{desktop_hint}");
+        assert!(desktop_hint.contains("Verify each important effect"), "{desktop_hint}");
+        assert!(desktop_hint.contains("instead of repeating a potentially consequential action"), "{desktop_hint}");
         assert!(!super::single_call_is_serial_with(&nothing, &one("edit_file"), root));
         // ...while the same lone write DOES count once `batch` is bound, which is
         // exactly the custom-profile case the old blanket guard hid.

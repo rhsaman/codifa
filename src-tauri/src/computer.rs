@@ -83,6 +83,7 @@ pub fn permission_reason(args: &Value) -> String {
             Some(w) => format!("Take a screenshot of the `{w}` window."),
             None => "Take a screenshot of the desktop.".to_string(),
         },
+        "zoom" => "Zoom into a rectangle of the desktop.".to_string(),
         "list_screens" => "List the displays and windows of the desktop.".to_string(),
         "click" => {
             let right = args["button"]
@@ -139,10 +140,10 @@ pub fn schema() -> Value {
         "function": {
             "name": "computer",
             "description": "Control the user's desktop: take a screenshot (any display or one window), \
-move/click/double-click/right-click the mouse, drag, type text, press keys or scroll. A screenshot \
+move/click/double-click/right-click the mouse, drag, type text, press keys, scroll or zoom. A screenshot \
 comes back as an actual image you can look at, and every CHANGING action (click, type, key, \
 scroll, drag) already returns the screen AFTER it acted — only call action=screenshot for a \
-fresh look when you changed nothing. Page work (including page screenshots) belongs to the \
+fresh look when you changed nothing. A full-display capture is downscaled before you see it, so a SMALL control is only a few pixels wide: call action=zoom on the region around it, read its coordinates off that magnified image, and only then click. Page work (including page screenshots) belongs to the \
 browser, not here. Only available when the user enabled Computer Use in the composer, and the \
 first action of a task asks the user for permission with the reason shown.",
             "parameters": {
@@ -151,7 +152,7 @@ first action of a task asks the user for permission with the reason shown.",
                     "action": {
                         "type": "string",
                         "enum": [
-                            "screenshot", "click", "double_click", "right_click", "move", "drag",
+                            "screenshot", "zoom", "click", "double_click", "right_click", "move", "drag",
                             "type", "key", "scroll", "list_screens"
                         ],
                         "description": "What to do."
@@ -165,6 +166,8 @@ first action of a task asks the user for permission with the reason shown.",
                     "amount": {"type": "integer", "description": "Scroll steps for action=scroll (negative = up)."},
                     "display": {"type": "integer", "description": "1-based display index for action=screenshot (see list_screens). Default: the display under the mouse."},
                     "window": {"type": "string", "description": "App name or window title (substring, case-insensitive) for action=screenshot — captures just that window and raises it first."},
+                    "width": {"type": "number", "description": "Zoom rectangle width in screen points (action=zoom)."},
+                    "height": {"type": "number", "description": "Zoom rectangle height in screen points (action=zoom)."},
                     "button": {"type": "string", "description": "Mouse button for click/double_click: left (default) or right."},
                     "clicks": {"type": "integer", "description": "Click count for action=click (default 1; 2 is the same as double_click)."},
                     "reason": {"type": "string", "description": "WHY this desktop action is needed for the user's task, in one short sentence — shown in the permission prompt before the first action runs."}
@@ -478,6 +481,75 @@ fn screenshot(args: &Value) -> Result<Outcome, String> {
 /// How long to let a raised window paint before capturing it.
 const RAISE_SETTLE_MS: u64 = 180;
 
+/// Magnify a rectangle of the screen so a SMALL control can be aimed at.
+///
+/// A full-display capture is downscaled to the provider's vision cap before the
+/// model sees it, so a 16-point chevron becomes a handful of pixels and the
+/// traced desktop agent guessed its coordinates off neighbours — it clicked
+/// (992, 1358) for a control that was not there. Cropping first keeps the same
+/// pixels at up to 1:1, and the note states the crop's own mapping so a click
+/// built from it lands inside the rectangle.
+fn zoom(args: &Value) -> Result<Outcome, String> {
+    let (x, y) = point_arg(args, "x", "y")?;
+    let width = args
+        .get("width")
+        .and_then(Value::as_f64)
+        .ok_or("`width` is required for action=zoom")?;
+    let height = args
+        .get("height")
+        .and_then(Value::as_f64)
+        .ok_or("`height` is required for action=zoom")?;
+    if width < 1.0 || height < 1.0 {
+        return Err(format!(
+            "zoom needs a rectangle at least 1 point wide and tall (got {width}x{height})"
+        ));
+    }
+    if !screen::screen_recording_allowed() {
+        screen::request_screen_recording();
+        return Err(
+            "macOS is not giving Codifa the screen contents, so this capture would show only the \
+             wallpaper. Enable Codifa in System Settings → Privacy & Security → Screen Recording, \
+             then quit and reopen Codifa."
+                .into(),
+        );
+    }
+    let raw = screen::capture_region(x, y, width, height)?;
+    // The crop is native pixels; shrink only if it still exceeds the cap, so a
+    // small rectangle arrives at 1:1 and a huge one is not refused by the
+    // provider. `MAX_IMAGE_EDGE` is the same cap `prepare` applies.
+    let img = {
+        let longest = raw.width().max(raw.height());
+        if longest > MAX_IMAGE_EDGE {
+            let k = MAX_IMAGE_EDGE as f64 / longest as f64;
+            let w = ((raw.width() as f64 * k).round() as u32).max(1);
+            let h = ((raw.height() as f64 * k).round() as u32).max(1);
+            raw.resize(w, h, image::imageops::FilterType::Lanczos3)
+        } else {
+            raw
+        }
+    };
+    // The rectangle's own span, so the note maps image pixels back into it.
+    let shot = save_shot(
+        &img,
+        format!("Zoomed ({}, {}) {}x{}", x.round(), y.round(), width.round(), height.round()),
+        x,
+        y,
+        width,
+    )?;
+    let text = format!(
+        "zoomed into screen ({}, {}) to ({}, {}) — {}x{} image. The mapping from image pixels \
+         to screen points is stated on the attached screenshot note; use that, never this image's \
+         own size.",
+        x.round(),
+        y.round(),
+        (x + width).round(),
+        (y + height).round(),
+        shot.width,
+        shot.height,
+    );
+    Ok(Outcome { text, shots: vec![shot] })
+}
+
 /// Execute one `computer` action.
 pub fn run(args: &Value) -> Result<Outcome, String> {
     let action = args
@@ -488,6 +560,7 @@ pub fn run(args: &Value) -> Result<Outcome, String> {
         .to_ascii_lowercase();
     let text = match action.as_str() {
         "screenshot" | "capture" => return screenshot(args),
+        "zoom" => return zoom(args),
         "list_screens" | "screens" => return list_screens(),
         "click" => {
             let (x, y) = point_arg(args, "x", "y")?;
@@ -588,7 +661,7 @@ pub fn run(args: &Value) -> Result<Outcome, String> {
         }
         other => {
             return Err(format!(
-                "unknown computer action {other:?}; expected screenshot, list_screens, click, \
+                "unknown computer action {other:?}; expected screenshot, zoom, list_screens, click, \
 double_click, right_click, move, drag, type, key or scroll"
             ))
         }

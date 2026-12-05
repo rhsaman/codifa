@@ -8,6 +8,7 @@
             .unwrap_or_default();
         for expected in [
             "screenshot",
+            "zoom",
             "list_screens",
             "click",
             "double_click",
@@ -26,7 +27,7 @@
         // Drag, the screenshot targeting arguments and the mouse-button
         // arguments must be describable, or the model has no way to issue them.
         let props = &schema()["function"]["parameters"]["properties"];
-        for expected in ["to_x", "to_y", "display", "window", "button", "clicks", "reason"] {
+        for expected in ["to_x", "to_y", "display", "window", "width", "height", "button", "clicks", "reason"] {
             assert!(
                 props[expected].is_object(),
                 "the schema must declare `{expected}`: a model cannot pass an argument it was never told about"
@@ -99,6 +100,42 @@
     fn unknown_button_is_rejected() {
         let err = run(&json!({"action": "click", "x": 1, "y": 1, "button": "middle"})).unwrap_err();
         assert!(err.contains("\"left\" or \"right\""), "{err}");
+    }
+
+    /// A zoomed crop must map back into ITS OWN rectangle, not the display: the
+    /// traced desktop agent aimed at a 16-point chevron in a downscaled
+    /// full-display image, guessed (992, 1358) off the neighbouring stat blocks,
+    /// and hit nothing. A crop keeps the pixels, so the note has to say where the
+    /// rectangle starts and how wide the delivered image is.
+    #[test]
+    fn a_zoom_note_maps_the_crop_not_the_display() {
+        // 400x300 points cropped out at (2100, 1200), delivered 1:1.
+        let img = image::DynamicImage::from(image::RgbaImage::new(400, 300));
+        let shot = save_shot(&img, "Zoomed".into(), 2100.0, 1200.0, 400.0).unwrap();
+        assert!((shot.points_per_pixel - 1.0).abs() < 1e-9, "{}", shot.points_per_pixel);
+        assert_eq!((shot.origin_x, shot.origin_y), (2100.0, 1200.0));
+
+        // The same crop delivered at half width still maps to its 400 points, so
+        // a coordinate read off the small image converts to the right place.
+        let half = image::DynamicImage::from(image::RgbaImage::new(200, 150));
+        let shot = save_shot(&half, "Zoomed".into(), 2100.0, 1200.0, 400.0).unwrap();
+        assert!((shot.points_per_pixel - 2.0).abs() < 1e-9, "{}", shot.points_per_pixel);
+    }
+
+    #[test]
+    fn a_zoom_without_its_rectangle_is_refused() {
+        // A zoom with only x/y is ambiguous about WHAT to magnify; refuse it
+        // rather than capture the whole display and call it a zoom.
+        let err = run(&json!({"action": "zoom", "x": 10, "y": 10})).unwrap_err();
+        assert!(err.contains("width"), "{err}");
+
+        let err = run(&json!({"action": "zoom", "x": 10, "y": 10, "width": 40})).unwrap_err();
+        assert!(err.contains("height"), "{err}");
+
+        let err =
+            run(&json!({"action": "zoom", "x": 10, "y": 10, "width": 0, "height": 0}))
+                .unwrap_err();
+        assert!(err.contains("at least 1 point"), "{err}");
     }
 
     #[test]

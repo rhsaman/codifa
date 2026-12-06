@@ -32,6 +32,9 @@ release/
 out/
 .vite/
 src-tauri/target/
+# Host Cargo registry cache for the Docker image build (~283 MB, 1300 crates).
+# cargo repopulates it inside the build itself — see .dockerignore.
+.docker-cargo/
 # Vendored media binaries (fetched by `npm run vendor:ffmpeg`, ~50 MB each):
 # shipped inside the bundle, never committed.
 src-tauri/bin/

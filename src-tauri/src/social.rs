@@ -1570,6 +1570,47 @@ if trimmed.is_empty() {
 pub(crate) const WAITING_FOR_OWNER: &str =
     "سؤال‌تان را به مدیر فروشگاه رساندم — پاسخش را همین‌جا برایتان می‌فرستم 🙏";
 
+fn claims_owner_received_question(answer: &str) -> bool {
+    let folded = crate::memory_store::fold_for_match(answer);
+    [
+        "مدیر فروشگاه",
+        "صاحب کسب و کار",
+        "صاحب کسب وکار",
+        "صاحب کسبوکار",
+        "صاحب کسبکار",
+        "صاحب مغازه",
+    ]
+    .iter()
+    .any(|owner| folded.contains(owner))
+        && ["رساندم", "رسید", "ارجاع", "ثبت شد", "خبر دادم"]
+            .iter()
+            .any(|claim| folded.contains(claim))
+}
+
+fn record_claimed_owner_question(data_root: &Path, chat_id: &str) -> Option<String> {
+    let question = last_customer_question(data_root, chat_id)
+        .filter(|question| crate::tools::is_real_question(question))?;
+    let mut social = crate::db::chat_body(data_root, chat_id, None, None)
+        .ok()
+        .flatten()
+        .and_then(|body| body.get("social")?.as_object().cloned())?;
+    social.insert(
+        "ownerQuestion".into(),
+        json!({ "question": question, "at": now_ms() }),
+    );
+    let Ok(true) = crate::db::patch_chat(
+        data_root,
+        chat_id,
+        &json!({ "social": Value::Object(social) }),
+    ) else {
+        return None;
+    };
+    if !last_message_is(data_root, chat_id, WAITING_FOR_OWNER) {
+        let _ = chat::append(data_root, "", chat_id, "assistant", WAITING_FOR_OWNER, None);
+    }
+    Some(question)
+}
+
 /// The meta key that marks a transcript row as the OWNER's own words.
 ///
 /// The app records what the owner types with role `user` — the same role the
@@ -1786,6 +1827,22 @@ async fn support_turn_and_reply(
             WAITING_FOR_OWNER.to_string()
         } else {
             return;
+        }
+    } else if claims_owner_received_question(&answer) {
+        if has_pending_owner_question(data_root, chat_id) {
+            answer
+        } else {
+            let Some(question) = record_claimed_owner_question(data_root, chat_id) else {
+                return;
+            };
+            let root = data_root.to_path_buf();
+            let chat = chat_id.to_string();
+            let asked = question;
+            let _ = tokio::task::spawn_blocking(move || {
+                notify_owner(&root, &chat, &asked);
+            });
+            emit_chat_changed(chat_id);
+            WAITING_FOR_OWNER.to_string()
         }
     } else {
         answer
@@ -4976,6 +5033,31 @@ mod tests {
     /// turned AUTO into MANUAL, after which every message answered «رساندم» to a
     /// customer who had asked nothing. The «مشکل موقت در سرویس» line that replaced
     /// it was no better — it told a customer THEIR SHOP was broken.
+    #[test]
+    fn owner_forwarding_claim_requires_a_real_pending_question() {
+        assert!(claims_owner_received_question(
+            "سوال شما را به مدیر فروشگاه رساندم"
+        ));
+        assert!(claims_owner_received_question(
+            "سوال شما به صاحب کسب‌وکار ارجاع شد"
+        ));
+        assert!(!claims_owner_received_question("سوال شما را بررسی می‌کنم"));
+        assert!(!claims_owner_received_question("مدیر فروشگاه پاسخ داد"));
+
+        let dir = scratch("false-owner-claim");
+        let bot = bot_entry("sb-1", "");
+        let (id, _) = find_or_create_customer_chat(&dir, &bot, 7, "reza").unwrap();
+        crate::db::append_message(&dir, &id, "user", "خودکار هم دارین؟", None).unwrap();
+
+        let question = record_claimed_owner_question(&dir, &id).unwrap();
+        assert_eq!(question, "خودکار هم دارین؟");
+        assert!(has_pending_owner_question(&dir, &id));
+        assert_eq!(pending_question_text(&dir, &id).as_deref(), Some("خودکار هم دارین؟"));
+        assert_eq!(mode_of(&dir, &id), "auto");
+        assert!(last_message_is(&dir, &id, WAITING_FOR_OWNER));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_dead_auto_turn_with_no_question_says_nothing_to_the_customer() {
         let dir = scratch("dead-auto");

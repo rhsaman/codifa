@@ -109,3 +109,10 @@ test: cover small-context compaction
 
 If you're unsure about a bigger change, open an issue first to discuss it —
 that usually saves everyone time.
+
+## Licensing of contributions
+
+By opening a pull request you agree that your contribution is licensed under the
+repository's [MIT license](LICENSE), and that the Codifa author may use, modify
+and redistribute it under that same license. The project's name and marks are
+not part of that grant — see [TRADEMARK.md](TRADEMARK.md).

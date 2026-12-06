@@ -618,8 +618,19 @@ pull request.
 
 ## 📄 License / مجوز
 
-MIT — do whatever you like, just keep the license. / هر طور که می‌خواهید
-استفاده کنید؛ فقط مجوز را نگه دارید.
+**Code — [MIT](LICENSE).** Use it, read it, modify it, build on it, for any
+purpose. Keep the copyright and license notices.
+
+**Brand — not MIT.** The name, wordmark, logo and icons are protected. A fork
+may be published, but it must carry its own name and say plainly that it is
+unofficial. Read [TRADEMARK.md](TRADEMARK.md) before you fork or redistribute.
+
+**کد — [MIT](LICENSE).** استفاده کنید، بخوانید، تغییر دهید و رویش بسازید، برای
+هر هدفی. فقط اعلان کپی‌رایت و مجوز را نگه دارید.
+
+**برند — نه MIT.** نام، وردمارک، لوگو و آیکون‌ها محفوظ‌اند. فورک می‌تواند منتشر
+شود، اما باید نام خودش را داشته باشد و صریح بگوید نسخهٔ غیررسمی است. پیش از فورک
+یا توزیع، [TRADEMARK.md](TRADEMARK.md) را بخوانید.
 
 ---
 

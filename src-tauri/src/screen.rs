@@ -77,6 +77,7 @@ pub enum Button {
 }
 
 /// All displays, primary first.
+#[cfg(target_os = "macos")]
 pub fn displays() -> Result<Vec<Display>, String> {
     let screens = screenshots::Screen::all().map_err(|e| format!("cannot list displays: {e}"))?;
     if screens.is_empty() {
@@ -104,6 +105,7 @@ pub fn displays() -> Result<Vec<Display>, String> {
 /// `screenshots` depends on image 0.24 while this crate is on 0.25, so the
 /// pixels are copied through raw bytes: the two `RgbaImage` types are different
 /// types even though they describe the same buffer.
+#[cfg(target_os = "macos")]
 pub fn capture_display(index: usize) -> Result<DynamicImage, String> {
     let screens = screenshots::Screen::all().map_err(|e| format!("cannot list displays: {e}"))?;
     let screen = screens
@@ -882,6 +884,16 @@ fn request_screen_capture() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn accessibility_trusted() -> bool {
     true
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn displays() -> Result<Vec<Display>, String> {
+    Err(unsupported())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_display(_index: usize) -> Result<DynamicImage, String> {
+    Err(unsupported())
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use super::*;
 /// display. A non-`async` `#[tauri::command]` runs on the MAIN thread, so doing
 /// it inline froze the event loop — macOS reported the app unresponsive and
 /// terminated it while the capture was still running.
+#[cfg(target_os = "macos")]
 #[tauri::command]
 pub async fn capture_screen() -> Option<serde_json::Value> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -23,6 +24,14 @@ pub async fn capture_screen() -> Option<serde_json::Value> {
     .await
     .ok()
     .flatten()
+}
+
+/// `screenshots` is a macOS-only dependency (see Cargo.toml), so there is no
+/// display grab to hand the composer elsewhere.
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+pub async fn capture_screen() -> Option<serde_json::Value> {
+    None
 }
 
 // --- import / dialogs / clipboard / env -------------------------------------

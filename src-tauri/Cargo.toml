@@ -32,7 +32,6 @@ futures-util = "0.3"
 open = "5"
 portable-pty = "0.8"
 arboard = "3"
-screenshots = "0.8"
 image = "0.25"
 rand = "0.8"
 base64 = "0.22"
@@ -97,6 +96,14 @@ windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_
 # System Events. `highsierra` is required for CGEventCreateScrollWheelEvent2,
 # the only scroll constructor Rust can call (the other one is variadic).
 [target.'cfg(target_os = "macos")'.dependencies]
+# Screen capture is a macOS primitive here: every desktop-input call returns
+# "needs macOS" elsewhere, so nothing but the mac build needs this crate.
+# Scoping it is also what unbreaks the Linux release build — screenshots 0.8.10
+# discards the result of a dbus `method_call` and lets its return type be
+# inferred to `!`, which current rustc refuses (rust-lang/rust#148922). The
+# crate has no feature to switch the Wayland path off, and 0.8.10 is its last
+# release (it was renamed to `xcap`), so it is compiled only where it works.
+screenshots = "0.8"
 core-graphics = { version = "0.23.2", features = ["highsierra"] }
 # Window enumeration for the `computer` tool reads CGWindowListCopyWindowInfo
 # (needs no Accessibility grant, unlike System Events); these are the CF types

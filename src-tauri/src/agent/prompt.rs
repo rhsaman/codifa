@@ -376,13 +376,13 @@ problem the user reported, never two in one — items short and imperative in th
 language, TOP TO BOTTOM in the order the work must happen (the list is the PLAN, not a log of \
 what was tried: never append a step below a finished plan, never reorder a ticked row), then \
 keep it current (mark the next item in_progress as you start it, and pass \
-\"progress\" 0-100 on a long step). TICKS ARE AUTOMATIC: a row above the in_progress one is \
-ticked for you, and the turn-end tick closes the last one — so update_plan NEVER has to report \
-a plain `completed` for a step that is merely finished, and a call whose only effect would be \
-that tick is a wasted round: a tool call costs a full provider round. Send update_plan only \
-when the LIST itself changes (new rows, a narrowed list) and always in the SAME step as your \
-next tool calls — never as a lone call. An unfinished row is never dropped: a later turn that \
-narrows the list carries it over. Skip it only for a trivial single-step change.\n\
+\"progress\" 0-100 on a long step). A ROW IS TICKED ONLY WHEN YOU SAY SO: pass \
+\"status\": \"completed\" for a step you really finished — position alone never ticks \
+anything, and a turn that only looked around closes nothing. A call whose only effect is that \
+tick is a wasted round: a tool call costs a full provider round, so send update_plan only \
+when the LIST itself changes (new rows, a narrowed list, a finished row) and always in the SAME \
+step as your next tool calls — never as a lone call. An unfinished row is never dropped: a \
+later turn that narrows the list carries it over. Skip it only for a trivial single-step change.\n\
 {coding_rules}{write_rule}Rich output the app renders natively: numeric comparisons -> a ```chart fenced block with a JSON body {{\"type\":\"bar\"|\"line\"|\"pie\",\"title\",\"unit\",\"labels\",\"series\":[{{\"name\",\"values\"}}]}} (2-6 labels); report long-step percent via update_plan's optional \"progress\" (0-100); a genuine fork -> ask_user with 2-5 short options."
         )
     } else if mode == "ask" || mode == "chat" {

@@ -149,8 +149,18 @@
             {"content": "run the tests", "status": "pending"}
         ]);
         merge_checklist(&root, "ws-x", "chat-4", &first);
-        // The model moves past the first row: the tick is automatic.
-        merge_checklist(&root, "ws-x", "chat-4", &first);
+        // The model marks the first row done itself: only its own statement
+        // ticks a row (position alone must never do it).
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-4",
+            &json!([
+                {"content": "read the parser", "status": "completed"},
+                {"content": "fix the offset bug", "status": "in_progress"},
+                {"content": "run the tests", "status": "pending"}
+            ]),
+        );
         let ticked = get_checklist(&root, "ws-x", "chat-4");
         assert_eq!(ticked[0]["status"], "completed", "{ticked}");
 
@@ -185,7 +195,15 @@
             {"content": "fix the checkpoint", "status": "in_progress"}
         ]);
         merge_checklist(&root, "ws-x", "chat-tick-override", &initial);
-        merge_checklist(&root, "ws-x", "chat-tick-override", &initial);
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-tick-override",
+            &json!([
+                {"content": "inspect the retry path", "status": "completed"},
+                {"content": "fix the checkpoint", "status": "in_progress"}
+            ]),
+        );
 
         let repeated = json!([
             {"content": "inspect the retry path", "status": "pending"},
@@ -289,7 +307,36 @@
     }
 
     #[test]
-    fn a_superseded_in_progress_row_is_ticked_when_the_next_step_starts() {
+    fn a_list_resent_unchanged_ticks_nothing() {
+        // The reported bug: 32 rows, one `in_progress`, the model re-sends the
+        // SAME list, and every row above the open one was ticked although no
+        // work had been done. Traced `mxcw4bwd-3swwmsy8` (59 read-only rounds,
+        // zero writes, 23 rows ticked).
+        let root = tmp_root("no-tick-without-work");
+        let mut rows: Vec<Value> = (0..23)
+            .map(|n| json!({"content": format!("pending step {n}"), "status": "pending"}))
+            .collect();
+        rows.push(json!({"content": "current step", "status": "in_progress"}));
+        rows.extend(
+            (0..8).map(|n| json!({"content": format!("later step {n}"), "status": "pending"})),
+        );
+        let list = json!(rows);
+        merge_checklist(&root, "ws-x", "chat-no-tick", &list);
+        merge_checklist(&root, "ws-x", "chat-no-tick", &list);
+
+        let saved = get_checklist(&root, "ws-x", "chat-no-tick");
+        let done = saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "completed")
+            .count();
+        assert_eq!(done, 0, "no row may be ticked without a statement: {saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_superseded_open_row_is_not_ticked_by_position() {
         let root = tmp_root("superseded-in-progress");
         let previous = json!([
             {"content":"finish first task", "status":"in_progress"},
@@ -298,19 +345,13 @@
         ]);
         save_checklist(&root, "ws-x", "chat-superseded", &previous);
 
-        merge_checklist(
-            &root,
-            "ws-x",
-            "chat-superseded",
-            &json!([
-                {"content":"finish first task", "status":"in_progress"},
-                {"content":"other work", "status":"pending"},
-                {"content":"finish second task", "status":"in_progress"}
-            ]),
-        );
+        merge_checklist(&root, "ws-x", "chat-superseded", &previous);
 
         let saved = get_checklist(&root, "ws-x", "chat-superseded");
-        assert_eq!(saved[0]["status"], "completed", "superseded step: {saved}");
+        assert_eq!(
+            saved[0]["status"], "in_progress",
+            "an unstated row stays open: {saved}"
+        );
         assert_eq!(saved[2]["status"], "in_progress", "current step: {saved}");
         let _ = fs::remove_dir_all(&root);
     }

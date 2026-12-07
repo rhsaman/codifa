@@ -398,25 +398,43 @@ pub(super) fn save_checklist_and_emit(
 /// `in_progress` cannot mean "still running": it means the model did not report
 /// the finish. Ticking it costs one disk read and one event — never a model
 /// round and never an extra step.
+///
+/// Two guards keep that honest, because the user's rule is that a row is never
+/// ticked before its work is done:
+/// * `worked` — a turn that only READ things (59 `batch_search` rounds, no
+///   writer, no terminal) finished nothing. Traced `mxcw4bwd-3swwmsy8`: 23 of 32
+///   rows ticked in a turn that wrote nothing, which is exactly what the user
+///   saw: the list claimed work nobody had done.
+/// * exactly ONE open row — two open steps make the order ambiguous, and a
+///   position guess would tick the wrong one.
 pub(super) fn close_checklist_at_turn_end(
     data_root: &str,
     root: &str,
     chat_id: &str,
+    worked: bool,
     emit: &mut (dyn FnMut(&AgentEvent) + Send),
 ) {
+    if !worked {
+        return;
+    }
     let ws = crate::plans::workspace_slug_for_root(root);
     let items = crate::plans::get_checklist(data_root, &ws, chat_id);
     let Some(arr) = items.as_array() else { return };
-    if !arr
+    // EXACTLY ONE open step, or nothing is closed. Two open rows mean the plan
+    // itself is ambiguous — which of them the model just finished is unknowable
+    // from the transcript, and a guess would tick work nobody did.
+    let open: Vec<usize> = arr
         .iter()
-        .any(|i| i["status"].as_str() == Some("in_progress"))
-    {
-        return;
-    }
+        .enumerate()
+        .filter(|(_, i)| i["status"].as_str() == Some("in_progress"))
+        .map(|(n, _)| n)
+        .collect();
+    let [current] = open[..] else { return };
     let closed: Vec<Value> = arr
         .iter()
-        .map(|i| {
-            let status = if i["status"].as_str() == Some("in_progress") {
+        .enumerate()
+        .map(|(n, i)| {
+            let status = if n == current {
                 "completed"
             } else {
                 i["status"].as_str().unwrap_or("pending")
@@ -429,6 +447,13 @@ pub(super) fn close_checklist_at_turn_end(
         items: crate::plans::get_checklist(data_root, &ws, chat_id),
         chat_id: chat_id.to_string(),
     });
+}
+
+/// Tools that only RECORD what the plan says. They change no file and produce no
+/// deliverable, so calling one is not work — and a turn that only rewrote its own
+/// checklist must not close a row (see `close_checklist_at_turn_end`).
+pub(super) fn is_plan_bookkeeping(name: &str) -> bool {
+    matches!(name, "update_plan" | "save_plan")
 }
 
 /// What the "Working" pill names while a tool runs. `batch_search` is only a
@@ -1305,10 +1330,9 @@ heading, one line per step, short summary) and save it with save_plan.",
         system.push_str(
             "\n\nCHECKLIST: a plugin workflow has several steps, so BEFORE the first action \
 call update_plan with the COMPLETE list (short imperative items in the user's language). \
-TICKS ARE AUTOMATIC: every row above the single in_progress one is ticked for you and the \
-turn end closes the last, so moving the in_progress mark to the next step is the whole \
-update — never spend a round reporting a plain completed. Put update_plan in the SAME step \
-as your other tool calls, never alone.",
+TICKS ARE YOURS TO MAKE: pass \"status\": \"completed\" for a step you really finished \
+— a row is never ticked by position, so moving the in_progress mark does not close the step \
+above it. Put update_plan in the SAME step as your other tool calls, never alone.",
         );
     }
     // The workspace's own AGENTS.md: the owner's standing rules for this repo.
@@ -2279,6 +2303,10 @@ as your other tool calls, never alone.",
     // and the explore prompt forbids it, yet a traced run re-read three files
     // in round 3 that round 1 had returned and repeated a refused grep.
     let mut seen_lookups: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Whether this turn DID anything beyond looking. The turn-end checklist close
+    // reads it: a row may only be ticked when the turn that ended actually
+    // produced something (see `close_checklist_at_turn_end`).
+    let mut worked_this_turn = false;
     // A new turn starts a NEW transcript: the definition map of a large file is
     // worth re-sending once (nothing above carries it yet) but never twice in
     // the same turn.
@@ -3857,7 +3885,7 @@ the Vision model's description instead.\n"
                 } else {
                     req.data_root.clone()
                 };
-                close_checklist_at_turn_end(&data_root, &root, &req.chat_id, emit);
+                close_checklist_at_turn_end(&data_root, &root, &req.chat_id, worked_this_turn, emit);
             }
             // The turn produced its final answer: nothing left to resume.
             clear_turn_checkpoint(checkpoint.as_ref());
@@ -6541,6 +6569,17 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 result_cap,
                 &mut lookups,
             );
+            // Did this turn DO anything? A turn that only looked around left the
+            // workspace exactly as it found it, so it cannot have finished a
+            // checklist step — and ticking one would claim work nobody did
+            // (traced `mxcw4bwd-3swwmsy8`: 59 read-only rounds, 23 rows ticked).
+            // `mutates_workspace` is the conservative cache rule and counts EVERY
+            // shell command as a writer; that is right for cache invalidation but
+            // wrong here, where a turn of `ls` must still close nothing.
+            if ok && !is_plan_bookkeeping(&name) && mutates_workspace(&name, &args) {
+                worked_this_turn |= name != "run_terminal"
+                    || !is_shell_read_only(args["command"].as_str().unwrap_or_default(), &root);
+            }
             // Plugin `PostToolUse`: the call already happened, so this cannot veto
             // it — a handler's stdout is shipped back as extra information about
             // what just ran (a linter, a formatter, a policy note). Only a

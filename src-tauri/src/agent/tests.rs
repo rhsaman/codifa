@@ -122,7 +122,7 @@
                     events.push(items.clone());
                 }
             };
-            close_checklist_at_turn_end(base, base, "chat-9", &mut emit);
+            close_checklist_at_turn_end(base, base, "chat-9", true, &mut emit);
         }
         let items = crate::plans::get_checklist(base, &ws, "chat-9");
         assert_eq!(items[1]["status"], "completed", "{items}");
@@ -139,9 +139,97 @@
                     events.push(json!(null));
                 }
             };
-            close_checklist_at_turn_end(base, base, "chat-9", &mut emit);
+            close_checklist_at_turn_end(base, base, "chat-9", true, &mut emit);
         }
         assert!(events.is_empty(), "a finished checklist emits nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_turn_that_only_read_things_ticks_nothing() {
+        // Traced `mxcw4bwd-3swwmsy8`: a redesign turn of 59 read-only
+        // `batch_search` rounds, zero writers, and its open row was closed anyway
+        // — the checkbox claimed work the turn never did.
+        let root = std::env::temp_dir().join(format!(
+            "codifa-close-checklist-no-work-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.to_str().unwrap();
+        let ws = crate::plans::workspace_slug_for_root(base);
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-readonly",
+            &json!([
+                {"content": "rewrite the order panel", "status": "in_progress"},
+                {"content": "run the tests", "status": "pending"}
+            ]),
+        );
+        let mut events: Vec<Value> = Vec::new();
+        {
+            let mut emit = |e: &AgentEvent| {
+                if let AgentEvent::Plan { .. } = e {
+                    events.push(json!(null));
+                }
+            };
+            close_checklist_at_turn_end(base, base, "chat-readonly", false, &mut emit);
+        }
+        let items = crate::plans::get_checklist(base, &ws, "chat-readonly");
+        assert_eq!(
+            items[0]["status"], "in_progress",
+            "an unfinished step stays unfinished: {items}"
+        );
+        assert!(events.is_empty(), "nothing to repaint: no tick happened");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_turn_that_only_rewrote_its_checklist_ticks_nothing() {
+        // `update_plan` falls through `mutates_workspace`'s "unknown reach is a
+        // writer" default, so without the bookkeeping guard a turn that only
+        // saved a plan would close its own open row.
+        assert!(is_plan_bookkeeping("update_plan"));
+        assert!(is_plan_bookkeeping("save_plan"));
+        assert!(!is_plan_bookkeeping("edit_file"));
+        assert!(!is_plan_bookkeeping("run_terminal"));
+    }
+
+    #[test]
+    fn two_open_rows_stay_open_at_turn_end() {
+        // The user's rule: a row is never ticked before its work is done. With
+        // two `in_progress` rows the plan is ambiguous, so neither closes.
+        let root = std::env::temp_dir().join(format!(
+            "codifa-close-checklist-ambiguous-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.to_str().unwrap();
+        let ws = crate::plans::workspace_slug_for_root(base);
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-open",
+            &json!([
+                {"content": "one", "status": "in_progress"},
+                {"content": "two", "status": "in_progress"}
+            ]),
+        );
+        let mut events: Vec<Value> = Vec::new();
+        {
+            let mut emit = |e: &AgentEvent| {
+                if let AgentEvent::Plan { .. } = e {
+                    events.push(json!(null));
+                }
+            };
+            close_checklist_at_turn_end(base, base, "chat-open", true, &mut emit);
+        }
+        let items = crate::plans::get_checklist(base, &ws, "chat-open");
+        assert_eq!(items[0]["status"], "in_progress", "{items}");
+        assert_eq!(items[1]["status"], "in_progress", "{items}");
+        assert!(events.is_empty(), "nothing was closed, so nothing repaints");
         let _ = std::fs::remove_dir_all(&root);
     }
 

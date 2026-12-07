@@ -315,23 +315,23 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
 /// and the turn after that rebuilt 29 rows from the raw transcript. So a row
 /// that is still unfinished survives a list that no longer names it; only a
 /// `completed` row may disappear from it.
+///
+/// Ticks are NOT inferred here. This function used to close every `pending` row
+/// ABOVE the single `in_progress` one, on the theory that the model had "walked
+/// past" it. Traced `mxcw4bwd-3swwmsy8`: a redesign turn that ran 59 read-only
+/// `batch_search` rounds and wrote NOTHING had 23 of its 32 rows ticked —
+/// `Checklist saved: 0/17` → `0/23` → `23/32` with the model never marking one
+/// row done. The user's complaint was exact: nothing was done, yet the list said
+/// it was. A tick records work already paid for, so it comes only from the
+/// model's own statement (or the turn-end close, which checks that the turn
+/// actually wrote something).
 pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
     let mut merged = clean_checklist(items);
     let fresh_len = merged.len();
-    // Rows that were OPEN in the stored list. A row still open now, while a
-    // NEWER row is also open, is a step the model walked past without ticking
-    // (see `tick_superseded_open_rows`).
-    let mut prev_open: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(prev) = get_checklist(data_root, workspace, chat_id).as_array() {
         let completed_keys: std::collections::HashSet<String> = prev
             .iter()
             .filter(|it| it["status"] == "completed")
-            .map(checklist_key)
-            .filter(|key| !key.is_empty())
-            .collect();
-        prev_open = prev
-            .iter()
-            .filter(|it| it["status"] == "in_progress")
             .map(checklist_key)
             .filter(|key| !key.is_empty())
             .collect();
@@ -342,8 +342,6 @@ pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &
         }
         carry_rows_at_their_plan_position(&mut merged, prev);
     }
-    tick_superseded_open_rows(&mut merged, &prev_open);
-    tick_rows_the_model_moved_past(&mut merged);
     // The cap may only ever drop an UNFINISHED carried row. A `completed` row is
     // the record of work already paid for, and truncating it is what made ticks
     // vanish: the old cap was `CHECKLIST_MAX_ITEMS + completed_count`, where that
@@ -366,60 +364,6 @@ pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &
         }
     }
     write_checklist(data_root, workspace, chat_id, kept);
-}
-
-/// Tick the rows the model has already walked past.
-///
-/// The checklist contract is an ordered walk: "mark each item completed and the
-/// NEXT one in_progress". So once a row is the single `in_progress` step, every
-/// `pending` row ABOVE it is work the model already finished — and asking it to
-/// say so costs a whole provider round: `update_plan` is a tool call, so "one
-/// tick" is one extra prompt re-send (traced `mx0decuo`: a lone `update_plan`
-/// round between every piece of work, the largest avoidable cost in the turn).
-/// The tick is inferred here instead, from a statement the model already makes.
-///
-/// Only when there is EXACTLY ONE `in_progress` row: two open steps mean the
-/// order is ambiguous and a wrong tick would claim work nobody did.
-fn tick_rows_the_model_moved_past(merged: &mut [Value]) {
-    let open: Vec<usize> = merged
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| it["status"].as_str() == Some("in_progress"))
-        .map(|(i, _)| i)
-        .collect();
-    let [current] = open[..] else { return };
-    for it in merged[..current].iter_mut() {
-        if it["status"].as_str() == Some("pending") {
-            it["status"] = json!("completed");
-        }
-    }
-}
-
-/// Tick an open row the model walked past without saying so.
-///
-/// [`tick_rows_the_model_moved_past`] needs EXACTLY one open row, so a list that
-/// carries an older `in_progress` next to a newer one never ticks at all: traced
-/// `mwq8tsce-v3q7ogpc`, rows 0 and 4 stayed open across every save and the work
-/// behind row 0 was never marked done.
-///
-/// A row that was ALREADY open in the stored list, and is still open now while a
-/// LATER row is also open, is a step the model moved on from — it opened the
-/// newer step without closing the old one. Only such a row is ticked, and only
-/// the LAST open row counts as current. A list the model writes fresh has no
-/// entry in `prev_open`, so nothing is ever inferred from position alone.
-fn tick_superseded_open_rows(merged: &mut [Value], prev_open: &std::collections::HashSet<String>) {
-    let open: Vec<usize> = merged
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| it["status"].as_str() == Some("in_progress"))
-        .map(|(i, _)| i)
-        .collect();
-    let Some(&current) = open.last() else { return };
-    for &i in &open {
-        if i != current && prev_open.contains(&checklist_key(&merged[i])) {
-            merged[i]["status"] = json!("completed");
-        }
-    }
 }
 
 /// Re-insert every carried row at the position it held in the stored list.

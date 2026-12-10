@@ -2114,9 +2114,10 @@ pub(super) fn plan_section(data_root: &str, workspace: &str, chat_id: &str, mode
             out.push_str(&format!(
                 "\n\n=== CHECKLIST (from disk) ===\n{lines}\
                  Keep it current with update_plan as you finish items; never redo a \
-                 completed one, and never drop an unfinished one — narrowing the list \
-                 carries those rows over automatically. A block shorter than what you \
-                 sent is ELISION, not a lost tick: elided rows are still done.\n"
+                 completed one. The list you send is the current plan, so an unfinished \
+                 row you leave out is dropped; finished rows you leave out stay above it \
+                 as ticked history. A block shorter than what you sent is ELISION, not a \
+                 lost tick: elided rows are still done.\n"
             ));
         }
     }
@@ -2737,20 +2738,14 @@ pub(super) async fn run_subagent(
         // Overwritten per attempt below: the first attempt starts clean, a retry
         // resumes the wire list this same delegation already built.
         restart: true,
-        system_prompt: {
-            let base = match profile.as_ref().and_then(|p| p["prompt"].as_str()) {
-                Some(text) if !text.trim().is_empty() => text.to_string(),
-                _ => explore_system_prompt(&parent.root),
-            };
-            // The child carries the same standing rules the parent was given:
-            // the delegate is the one that actually opens and writes the files,
-            // so a workspace convention missing here is broken by the agent that
-            // does the work.
-            format!(
-                "{base}{}",
-                super::project_rules::project_rules_block(&parent.root)
-            )
+        system_prompt: match profile.as_ref().and_then(|p| p["prompt"].as_str()) {
+            Some(text) if !text.trim().is_empty() => text.to_string(),
+            _ => explore_system_prompt(&parent.root),
         },
+        // NOTE: the workspace's `AGENTS.md` is appended ONCE, by `turn.rs`
+        // (`project_rules_block`), for every non-support turn — including a
+        // sub-agent. Appending it here as well duplicated the whole block in
+        // every child prompt (traced: ~8.9K chars twice per delegation).
         // A sub-agent is read, not heard: never apply the live-voice rules.
         // A browser child ALSO gets the web-reader boundary: the traced runs
         // drove a whole Chromium round-trip (navigate → snapshot → evaluate)

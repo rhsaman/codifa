@@ -236,26 +236,26 @@ carries the same plan. If a SAVED PLAN block is in context, REVISE it — keep e
 that is still correct and change only what the discussion altered — instead of starting \
 over.";
 
-/// UI/UX rule for a CODE turn: the shipped `Test UI` skill carries the harness
-/// (dev-server reuse, `tests/ui/harness.html`, DOM asserts, screenshots), so a
-/// frontend change must be verified THROUGH it instead of through a harness the
-/// model invents on the spot.
+/// UI/UX rule for a CODE turn: the shipped `Test UI` skill carries the GENERIC
+/// procedure (find the project's dev server or existing harness, drive the real
+/// page, DOM asserts, screenshots), so a frontend change in ANY project must be
+/// verified THROUGH it instead of through a harness the model invents on the
+/// spot.
 ///
 /// The rule is deliberately CONDITIONAL on both sides: naming the trigger
 /// (a change you would have to LOOK AT) and the counter-trigger (backend, build,
 /// config, docs, non-rendering tests) is what keeps a backend turn from spending
 /// a `load_plugin` round it never needed. A rule that only says "use the skill"
 /// makes the model load it on every turn.
-const UI_TEST_RULE: &str = "UI/UX WORK — the shipped harness comes FIRST: when the task touches this app's \
-FRONTEND (layout, CSS, a panel, the composer, a component's behavior or anything else you \
-would have to LOOK AT to call done), your FIRST call of the turn is `load_plugin` with \
+const UI_TEST_RULE: &str = "UI/UX WORK — the shipped harness comes FIRST: when the task touches the \
+project's FRONTEND (layout, CSS, a panel, the composer, a component's behavior or anything else \
+you would have to LOOK AT to call done), your FIRST call of the turn is `load_plugin` with \
 `slug=builtin-plugin` and `skill=Test UI` — in the SAME step as your other tool calls, never as \
-a solo round — and then follow that skill's harness: reuse the dev server already running, \
-assert on the DOM and take a screenshot. Never stand up a harness of your own, and never call a \
-UI change done because the code \"looks right\". If that skill is not installed here (another \
-project), fall back to that project's OWN dev workflow as described above. A turn that touches \
-ONLY the backend, a build, config, docs or tests that never render anything has nothing to load \
-— do NOT call `load_plugin` for it. ";
+a solo round — and then follow that skill: reuse the project's own dev server or EXISTING UI \
+harness if it has one, otherwise drive the real dev page; assert on the DOM and take a \
+screenshot. Never stand up a harness of your own, and never call a UI change done because the \
+code \"looks right\". A turn that touches ONLY the backend, a build, config, docs or tests that \
+never render anything has nothing to load — do NOT call `load_plugin` for it. ";
 
 /// The coding rules as they ride a CODE turn's prompt. `ask` describes a change
 /// instead of making it, so it needs its own header; every other mode applies
@@ -375,15 +375,16 @@ one step — call update_plan BEFORE the first action with the COMPLETE list —
 problem the user reported, never two in one — items short and imperative in the user's \
 language, TOP TO BOTTOM in the order the work must happen (the list is the PLAN, not a log of \
 what was tried: never append a step below a finished plan, never reorder a ticked row), then \
-keep it current (ONE row is `in_progress` at a time: when you start the next step, mark the row you just finished `completed` in the SAME call — an `in_progress` left above a started step is a finished step whose tick never shows — and pass \
-\"progress\" 0-100 on a long step). A ROW IS TICKED BY YOUR STATEMENT, never by its \
+keep it current (ONE row is `in_progress` at a time: when you start the next step, mark the row you just finished `completed` in the SAME call — moving the mark forward also closes it — and pass \
+\"progress\" 0-100 on a long step). A ROW IS TICKED BY YOUR STATEMENT OR BY THAT MARK, never by its \
 position: pass \
 \"status\": \"completed\" for a step you really finished — a turn that only looked around \
 closes nothing, and a list that names no `in_progress` row at all closes nothing either. A call whose only effect is that \
 tick is a wasted round: a tool call costs a full provider round, so send update_plan only \
 when the LIST itself changes (new rows, a narrowed list, a finished row) and always in the SAME \
-step as your next tool calls — never as a lone call. An unfinished row is never dropped: a \
-later turn that narrows the list carries it over. Skip it only for a trivial single-step change.\n\
+step as your next tool calls — never as a lone call. The list you send is the current plan: an \
+unfinished row you leave out is dropped, while a finished row you leave out stays above it as \
+ticked history — so send every problem that is still open. Skip it only for a trivial single-step change.\n\
 {coding_rules}{write_rule}Rich output the app renders natively: numeric comparisons -> a ```chart fenced block with a JSON body {{\"type\":\"bar\"|\"line\"|\"pie\",\"title\",\"unit\",\"labels\",\"series\":[{{\"name\",\"values\"}}]}} (2-6 labels); report long-step percent via update_plan's optional \"progress\" (0-100); a genuine fork -> ask_user with 2-5 short options."
         )
     } else if mode == "ask" || mode == "chat" {

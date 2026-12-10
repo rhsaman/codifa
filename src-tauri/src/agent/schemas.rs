@@ -177,7 +177,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
         ),
         (
             "update_plan",
-            "Set/replace the live todo checklist. Use it for EVERY multi-step task — and ALWAYS a plugin workflow with several steps — BEFORE the first action, then only when the LIST itself changes (a step you discover, drop or reword). KEEP ONE ROW `in_progress`: when you start the next step, mark the row you just finished `completed` in the SAME call — moving the mark off a row ticks it, and a stale `in_progress` above a started step is a finished step whose tick never lands. A ROW IS TICKED BY YOUR STATEMENT, never by its position, and a list that names no `in_progress` row at all closes nothing. Send it only when the LIST changes (new rows, a narrowed list, a finished row) and ALWAYS send the COMPLETE list in order — an unfinished row you leave out is carried over from the previous list, so never drop a problem the user reported; a long step may report \"progress\" 0-100. When EVERY row is completed and you start a new batch, send ONLY the new rows: the old ticked rows are cleared, they are not part of the new plan. Issue it IN THE SAME STEP as your other tool calls, never as a solo round.",
+            "Set/replace the live todo checklist. Use it for EVERY multi-step task — and ALWAYS a plugin workflow with several steps — BEFORE the first action, then only when the LIST itself changes (a step you discover, drop or reword). KEEP ONE ROW `in_progress`: when you start the next step, mark the row you just finished `completed` in the SAME call (moving the mark forward also closes it). A ROW IS TICKED BY YOUR STATEMENT OR BY THAT MARK, never by its position, and a list that names no `in_progress` row at all closes nothing. Send it only when the LIST changes (new rows, a narrowed list, a finished row) and ALWAYS send the COMPLETE list in order — the list you send is the current plan; an unfinished row you leave out is dropped, while a finished row you leave out stays above it as ticked history. Never omit a problem that is still open. When EVERY row is completed and you start a new batch, send ONLY the new rows: the old ticked rows are cleared, they are not part of the new plan. Issue it IN THE SAME STEP as your other tool calls, never as a solo round.",
             json!({
                 "items": {
                     "type": "array",
@@ -533,6 +533,34 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
     }
     retain_batch_only_lookups(&mut out);
     out
+}
+
+/// The browser driver's actions as FULL function schemas.
+///
+/// [`crate::browser_driver::entries`] yields each action's PROPERTIES map (the
+/// main-agent path wraps it in `{"type":"object","properties":…}`). A browser
+/// sub-agent passed that map straight in as `parameters`, so every `browser_*`
+/// tool advertised no `type` and no `properties` — a schema-driven provider
+/// then offered the model zero arguments, and `browser_navigate` arrived as
+/// `{}` while the model's prose claimed it had passed the URL (traced
+/// `mxhrxnui-fey8b6bw`, `mxhy38mf-y5spj41h`: 9/9 navigations refused with
+/// "navigate needs a url"). `batch_search` in the same child was built the
+/// normal way and did carry arguments. One builder, so the two paths cannot
+/// disagree again.
+pub(super) fn browser_driver_schemas() -> Vec<Value> {
+    crate::browser_driver::entries()
+        .into_iter()
+        .map(|(name, desc, props)| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": desc,
+                    "parameters": {"type": "object", "properties": props},
+                },
+            })
+        })
+        .collect()
 }
 
 /// Swap the `schedule` tool's full schema for the list-only one.

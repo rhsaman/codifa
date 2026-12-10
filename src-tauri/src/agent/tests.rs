@@ -2787,6 +2787,40 @@
     }
 
     #[test]
+    fn subagent_browser_tools_advertise_the_same_full_schema_as_the_main_agent() {
+        // `browser_driver::entries()` returns PROPERTIES, not a full schema.
+        // The browser child used to pass that map straight in as `parameters`,
+        // so every browser tool advertised no `type`/`properties`; the provider
+        // then handed the model an argument-less call and `browser_navigate`
+        // arrived as `{}` (traced `mxhrxnui-fey8b6bw`, `mxhy38mf-y5spj41h`).
+        let child = super::schemas::browser_driver_schemas();
+        assert_eq!(child.len(), crate::browser_driver::ACTIONS.len());
+        let main = tool_schemas(false, true);
+        for schema in &child {
+            let name = schema["function"]["name"].as_str().expect("tool name");
+            let params = &schema["function"]["parameters"];
+            assert_eq!(params["type"], "object", "{name} must declare an object schema");
+            assert!(params["properties"].is_object(), "{name} must declare properties");
+            let sibling = main
+                .iter()
+                .find(|s| s["function"]["name"] == name)
+                .unwrap_or_else(|| panic!("{name} missing from the main agent's tools"));
+            assert_eq!(
+                &sibling["function"]["parameters"], params,
+                "{name} must advertise ONE parameter schema on both paths"
+            );
+        }
+        let navigate = child
+            .iter()
+            .find(|s| s["function"]["name"] == "browser_navigate")
+            .expect("browser_navigate schema");
+        assert_eq!(
+            navigate["function"]["parameters"]["properties"]["url"]["type"], "string",
+            "navigate must declare the url it refuses to run without"
+        );
+    }
+
+    #[test]
     fn plugin_run_follows_the_terminal_cap_not_write_files() {
         // "ترید کن" in Ask must fire an MT5-style plugin script: the script is
         // a command like any other and Ask's mutating-command gate covers its
@@ -10163,6 +10197,76 @@ done
             None => std::env::remove_var("CODER_DATA_DIR"),
         }
         let _ = std::fs::remove_dir_all(&data);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A child prompt carries the workspace's `AGENTS.md` ONCE. `subagent.rs`
+    /// used to append `project_rules_block` on top of `turn.rs`'s own append, so
+    /// every delegation paid for the whole block twice (traced: ~8.9K duplicated
+    /// chars in a tvchart explore prompt).
+    #[tokio::test]
+    async fn a_subagent_prompt_carries_the_project_rules_once() {
+        let dir = std::env::temp_dir().join(format!("codifa-scen-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("AGENTS.md"),
+            "PROJECT RULE MARKER: keep the workspace conventions.\n",
+        )
+        .unwrap();
+        let (base, mut rx) = spawn_scripted_mock_upstream(vec![
+            vec![
+                tool_call_frame(
+                    "c1",
+                    "explore",
+                    r#"{"description":"look","prompt":"what files exist"}"#,
+                ),
+                finish_frame("tool_calls", 100, 5),
+            ],
+            vec![text_frame("one file"), finish_frame("stop", 120, 5)],
+            vec![text_frame("done"), finish_frame("stop", 140, 8)],
+        ])
+        .await;
+        let chat = format!("scen-rules-{}", std::process::id());
+        let req = json!({
+            "provider": "custom",
+            "provider_id": "chat-provider",
+            "model": "main/scenario-model",
+            "base_url": format!("{base}/v1"),
+            "api_key": "sk",
+            "api_keys": ["sk"],
+            "root": dir.to_str().unwrap(),
+            "mode": "build",
+            "prompt": "research the area",
+            "history": [],
+            "chat_id": chat,
+            "data_root": dir.to_str().unwrap(),
+            "headless": true,
+        });
+        let req: AgentRequest = serde_json::from_value(req).unwrap();
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut emit = |_e: &AgentEvent| {};
+        run_turn(&req, &mut emit, &cancel).await.expect("turn runs");
+
+        let mut with_rules: Vec<String> = Vec::new();
+        while let Ok(body) = rx.try_recv() {
+            let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+            if system.contains("PROJECT RULE MARKER") {
+                with_rules.push(system.to_string());
+            }
+        }
+        assert!(
+            with_rules.len() >= 2,
+            "the main AND the child prompt must carry the rules: {}",
+            with_rules.len()
+        );
+        for prompt in &with_rules {
+            assert_eq!(
+                prompt.matches("PROJECT RULE MARKER").count(),
+                1,
+                "the project rules must ride a prompt exactly once"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

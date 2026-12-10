@@ -896,6 +896,35 @@ pub fn shipped_skills_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
     candidates.into_iter().flatten().find(|p| p.is_dir())
 }
 
+/// Shipped versions that a later shipped change REPLACED, as
+/// `(description, sha1 of the normalized body)`.
+///
+/// Why this exists: markers arrived after several shipped skills were already
+/// in stores. The legacy fallback compared a markerless copy against the text
+/// being shipped NOW, so the FIRST upstream change after that migration looked
+/// like a user edit and wrote a `user` marker onto it — freezing the built-in
+/// forever. A copy that matches BOTH halves of one of these entries is a
+/// byte-for-byte copy of a version WE shipped, never text the user typed, so
+/// the seeder may safely refresh it. Add an entry only when a shipped skill
+/// changes in a way that leaves untouched copies behind.
+const SUPERSEDED_SHIPPED_SKILLS: &[(&str, &str)] = &[(
+    // `Test UI` was Codifa's own renderer harness; it is a generic procedure
+    // for any project now.
+    "Live-test codifa's own renderer UI in a browser — mounts the real ChatPanel with a stubbed backend, seeds store scenarios, simulates events and takes screenshots via the browser tools.",
+    "8ab80a93124b9777ce59d1fb1bfc6e7f71335bda",
+)];
+
+/// True when `(description, body)` is exactly one of the superseded shipped
+/// versions above — the only case where a `user` marker may be overridden.
+fn is_superseded_shipped(description: &str, body: &str) -> bool {
+    let body_hash = sha1_hex(norm_ws(body).as_bytes());
+    SUPERSEDED_SHIPPED_SKILLS
+        .iter()
+        .any(|(old_description, old_body)| {
+            norm_ws(old_description) == description && *old_body == body_hash
+        })
+}
+
 /// Seed/re-sync the shipped built-in skills from `skills/*.md`.
 ///
 /// Mirrors the Python sidecar's `sync_builtin_skills` (which lived in the now
@@ -983,13 +1012,27 @@ pub fn seed_builtin_skills(root: &Path, shipped_dir: &Path) -> Vec<String> {
                 .unwrap_or_default();
             let hash_now = sha1_hex(md_now.as_bytes());
             let marker = dir.as_ref().and_then(|d| read_marker(d));
+            // A copy that still matches a version WE shipped and later
+            // replaced cannot be the user's own text — see the constant.
+            let superseded = meta
+                .get(&name)
+                .or_else(|| meta.get(&slug))
+                .map(|(description, body)| is_superseded_shipped(description, body))
+                .unwrap_or(false);
             let user_owns = match &marker {
-                Some(m) if m.origin == "user" => true,
+                // A `user` marker is final, except for the legacy migration
+                // that wrote it onto an untouched copy of an OLD shipped file
+                // the moment the shipped text moved.
+                Some(m) if m.origin == "user" => !superseded,
                 // We wrote it: any byte we did not write means the user edited it.
                 Some(m) => m.file_hash != hash_now,
-                // No marker (seeded by an older build): fall back to comparing
-                // the stored text with the shipped one.
-                None => !legacy_match(),
+                // No marker (a store from a build before markers): this folder
+                // lives in the built-in bundle, so the copy is ours. Comparing
+                // it to the CURRENT shipped text would call every untouched
+                // copy user-owned on the first upstream change and freeze
+                // official fixes forever — exactly the bug this path used to
+                // have. Re-seed it and record provenance below.
+                None => false,
             };
             if user_owns {
                 // Record which shipped version we are deliberately NOT applying,
@@ -1572,6 +1615,119 @@ mod tests {
         assert_eq!(seed_builtin_skills(&store, &shipped), vec!["Movie Finder".to_string()]);
         assert!(catalog(&store)["skills"][0]["content"].as_str().unwrap().contains("v2"));
         assert!(seed_builtin_skills(&store, &shipped).is_empty(), "idempotent again");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A store that predates `.shipped` markers still receives official fixes.
+    /// The old fallback compared the untouched copy with the NEW shipped text,
+    /// called every difference a user edit, and froze it forever.
+    #[test]
+    fn seed_builtin_skills_refreshes_a_markerless_copy_after_an_upgrade() {
+        let tmp = std::env::temp_dir().join(format!("codifa-seed-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let store = tmp.join("store");
+        let shipped = tmp.join("shipped");
+        fs::create_dir_all(&shipped).unwrap();
+        fs::write(
+            shipped.join("movie-finder.md"),
+            "---\nname: Movie Finder\ndescription: find movies\n---\n\n# Movie Finder\nbody\n",
+        )
+        .unwrap();
+        assert_eq!(seed_builtin_skills(&store, &shipped).len(), 1);
+
+        // A pre-marker build seeded the file but wrote no provenance.
+        let dir = crate::plugins::skill_dir_for(&store, "Movie Finder").unwrap();
+        fs::remove_file(dir.join(SHIPPED_MARKER)).unwrap();
+
+        fs::write(
+            shipped.join("movie-finder.md"),
+            "---\nname: Movie Finder\ndescription: find movies\n---\n\n# Movie Finder\nv2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            seed_builtin_skills(&store, &shipped),
+            vec!["Movie Finder".to_string()],
+            "an unmarked official copy must follow the shipped file"
+        );
+        assert!(catalog(&store)["skills"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("v2"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The legacy migration wrote a `user` marker onto an untouched copy as soon
+    /// as the shipped text changed. A copy that still matches a superseded
+    /// shipped version exactly is ours and must be refreshed; a real edit — even
+    /// one that keeps the old description — never matches and keeps winning.
+    #[test]
+    fn seed_builtin_skills_thaws_a_copy_frozen_by_a_superseded_shipped_version() {
+        let tmp = std::env::temp_dir().join(format!("codifa-seed-superseded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let legacy_body = include_str!("../tests/fixtures/legacy-test-ui-body.md");
+        let (old_description, old_body_hash) = SUPERSEDED_SHIPPED_SKILLS[0];
+        let old_file = format!(
+            "---\nname: Test UI\ndescription: {old_description}\n---\n\n{legacy_body}"
+        );
+        let new_file =
+            "---\nname: Test UI\ndescription: a generic procedure\n---\n\n# Test UI\nNEW BODY\n";
+        // A THAWABLE copy: our old shipped version, frozen with a user marker.
+        let store = tmp.join("store");
+        let shipped = tmp.join("shipped");
+        fs::create_dir_all(&shipped).unwrap();
+        fs::write(shipped.join("test-ui.md"), &old_file).unwrap();
+        assert_eq!(seed_builtin_skills(&store, &shipped).len(), 1);
+        let dir = crate::plugins::skill_dir_for(&store, "Test UI").unwrap();
+        let stored_body = catalog(&store)["skills"][0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(
+            sha1_hex(norm_ws(&stored_body).as_bytes()),
+            old_body_hash,
+            "the fixture must match the recorded shipped body"
+        );
+        let md = fs::read_to_string(dir.join("skill.md")).unwrap();
+        write_marker(&dir, "user", "old-fingerprint", &sha1_hex(md.as_bytes()));
+
+        fs::write(shipped.join("test-ui.md"), new_file).unwrap();
+        assert_eq!(
+            seed_builtin_skills(&store, &shipped),
+            vec!["Test UI".to_string()],
+            "a superseded official version must not freeze the built-in"
+        );
+        let listed = catalog(&store);
+        assert_eq!(listed["skills"][0]["description"], "a generic procedure");
+        assert!(listed["skills"][0]["content"].as_str().unwrap().contains("NEW BODY"));
+        assert!(seed_builtin_skills(&store, &shipped).is_empty(), "idempotent after the thaw");
+
+        // A GENUINE edit to the same old version must stay: the body no longer
+        // matches the shipped bytes, so the user marker still wins.
+        let edited_store = tmp.join("edited-store");
+        let edited_shipped = tmp.join("edited-shipped");
+        fs::create_dir_all(&edited_shipped).unwrap();
+        fs::write(edited_shipped.join("test-ui.md"), &old_file).unwrap();
+        assert_eq!(seed_builtin_skills(&edited_store, &edited_shipped).len(), 1);
+        sync_skill(
+            &edited_store,
+            &json!({
+                "name": "Test UI",
+                "description": old_description,
+                "content": "MY OWN BODY",
+            }),
+        )
+        .expect("user edit saves");
+        fs::write(edited_shipped.join("test-ui.md"), new_file).unwrap();
+        assert!(
+            seed_builtin_skills(&edited_store, &edited_shipped).is_empty(),
+            "an edited copy must not be re-seeded, even with the old description"
+        );
+        assert!(catalog(&edited_store)["skills"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("MY OWN BODY"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1744,7 +1744,17 @@ pub fn run(op: &str, args: &Value, chat_id: &str) -> Result<String, String> {
     .unwrap_or(0);
     let value = with_driver(&chat, |d| match op {
         "status" => op_status(d),
-        "navigate" => op_navigate(d, &navigate_url(args).unwrap_or_default()),
+        "navigate" => match navigate_url(args) {
+            Some(url) => op_navigate(d, &url),
+            // Name the exact shape: the traced failure (`mxhrxnui-fey8b6bw`,
+            // `mxhy38mf-y5spj41h`) was a model that wrote the address in its PROSE
+            // and sent `{}`, then repeated it twice with no new information.
+            None => Err(
+                "navigate needs a url as the call's argument — browser_navigate{\"url\":\
+                 \"https://…\"}, never the address in prose"
+                    .to_string(),
+            ),
+        },
         "navigate_back" => op_navigate_back(d),
         "snapshot" => op_snapshot(
             d,

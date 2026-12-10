@@ -38,7 +38,7 @@ pub const BUILTIN_BUNDLE_SLUG: &str = "builtin-plugin";
 /// automation, writing and research skills invisible: a live-test request had
 /// nothing in the catalog to match. Keep the major capabilities, most
 /// actionable first; the catalog clips the tail, not the head.
-pub const BUILTIN_BUNDLE_DESCRIPTION: &str = "Built-in library: live-test and debug Codifa's UI in a browser harness, drive the browser, design/review frontends, plus research, writing, planning, git, data and translation.";
+pub const BUILTIN_BUNDLE_DESCRIPTION: &str = "Built-in library: live-test any project's UI in a browser, drive the browser, design/review frontends, plus research, writing, planning, git, data and translation.";
 /// The seeded Docker connector bundle. The bundle and the connector key share
 /// one name, so `mcp__docker-mcp__*` tool names match the Settings row.
 pub const DOCKER_BUNDLE: &str = "docker-mcp";

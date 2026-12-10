@@ -362,13 +362,13 @@ pub(super) fn save_checklist_and_emit(
         req.data_root.clone()
     };
     let ws = crate::plans::workspace_slug_for_root(root);
-    // MERGE, not replace: the model narrows its list to this turn's steps, so a
-    // row it leaves out must survive while it is unfinished (see
-    // `plans::merge_checklist`).
+    // The model's list IS the plan and its order; the merge keeps ticks on rows
+    // it restates and carries any finished row it left out as a ticked prefix
+    // (see `plans::merge_checklist`).
     crate::plans::merge_checklist(&data_root, &ws, &req.chat_id, items);
-    // Read back what was WRITTEN: the merge carries rows over and the cleaner
-    // folds status aliases and drops empty rows, so echoing `items` would show
-    // the panel a list the disk never accepted.
+    // Read back what was WRITTEN: the merge carries ticks onto restated rows and
+    // the cleaner folds status aliases and drops empty rows, so echoing `items`
+    // would show the panel a list the disk never accepted.
     let stored = crate::plans::get_checklist(&data_root, &ws, &req.chat_id);
     emit(&AgentEvent::Plan {
         items: stored.clone(),
@@ -384,9 +384,9 @@ pub(super) fn save_checklist_and_emit(
         })
         .unwrap_or(0);
     // The STORED rows ride back inside the tool result. A bare `5/6 items` count
-    // left the model blind to what the merge had carried over, so it re-planned
-    // work the disk still held and reported ticks it could not see. Capped: this
-    // result is a wire message on every following round.
+    // left the model blind to the list the disk accepted (its order, the ticks the
+    // merge kept onto restated rows), so it re-planned work the disk still held.
+    // Capped: this result is a wire message on every following round.
     const STORED_BLOCK_CAP: usize = 4_000;
     let block = stored
         .as_array()
@@ -394,8 +394,8 @@ pub(super) fn save_checklist_and_emit(
         .unwrap_or_default();
     (
         format!(
-            "Checklist saved: {done}/{total} items completed. This is the STORED list \
-             after the merge — carry it over, and never restart a row marked [x]:\n{block}"
+            "Checklist saved: {done}/{total} items completed. This is the STORED \
+             list, in plan order — never restart a row marked [x]:\n{block}"
         ),
         true,
     )
@@ -427,8 +427,8 @@ pub(super) fn save_checklist_and_emit(
 ///   next step, not the finished one. Closing it ticked work before it was done.
 ///
 /// The close reads the STORED list (what `update_plan` persisted), never the
-/// model's fresh `items`: the merge may have carried the running row over from
-/// an earlier turn, and that row is the one the mark moved past.
+/// model's fresh `items`: the panel must see exactly the rows this function
+/// ticks, and the merge has already applied the ticks it inferred from the mark.
 pub(super) fn close_checklist_at_turn_end(
     data_root: &str,
     root: &str,
@@ -1381,8 +1381,8 @@ heading, one line per step, short summary) and save it with save_plan.",
             "\n\nCHECKLIST: a plugin workflow has several steps, so BEFORE the first action \
 call update_plan with the COMPLETE list (short imperative items in the user's language). \
 TICKS ARE YOURS TO MAKE: pass \"status\": \"completed\" for a step you really finished \
-— a row is never ticked by position, so moving the in_progress mark does not close the step \
-above it. Put update_plan in the SAME step as your other tool calls, never alone.",
+— moving the in_progress mark to the next step also closes the one above it, never a row by \
+position. Put update_plan in the SAME step as your other tool calls, never alone.",
         );
     }
     // The workspace's own AGENTS.md: the owner's standing rules for this repo.
@@ -2003,14 +2003,7 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
         // single source of truth: no switch-flip can widen a child.
         let add_driver = |tools: &mut Vec<Value>| {
             if kind == "browser" && req.allow_browser {
-                tools.extend(crate::browser_driver::actions::entries().into_iter().map(
-                    |(name, desc, params)| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": { "name": name, "description": desc, "parameters": params }
-                        })
-                    },
-                ));
+                tools.extend(super::schemas::browser_driver_schemas());
             }
             if kind == "computer" && req.allow_computer {
                 tools.push(crate::computer::schema());

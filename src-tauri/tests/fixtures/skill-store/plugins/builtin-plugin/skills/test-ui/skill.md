@@ -1,5 +1,5 @@
 ---
 name: Test UI
-description: Live-test codifa's own renderer UI in a browser — mounts the real ChatPanel with a stubbed backend, seeds store scenarios, simulates events and takes screenshots via the browser tools.
+description: Live-test ANY project's UI in a browser — reuse the project's own dev server or existing UI harness, drive the real page, assert on the DOM and take screenshots with the browser tools.
 ---
-Fixture body for Test UI: harness steps live here.
+Fixture body for Test UI: the generic harness steps live here.

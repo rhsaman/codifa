@@ -132,58 +132,43 @@
     }
 
     #[test]
-    fn a_ticked_row_survives_the_model_rewriting_its_list() {
+    fn a_tick_survives_a_reworded_restatement_of_the_step() {
         // A COMPLETED row used to be skipped when the carried list was merged,
         // so a tick lasted only as long as the model restated that row verbatim.
         // It does not: it rewrites its list every turn with slightly different
         // wording, the finished row matched nothing and vanished, and the work it
         // recorded came back as pending for the model to redo.
-        //
-        // Traced `mx3b432h-qoj8p5qx`: 41 `update_plan` calls, `Checklist saved:
-        // 4/40` one call and `0/40` the next, with NO row ever returning to
-        // pending. Replaying that trace's calls reproduces the loss: 5 -> 2, 3 -> 0.
         let root = tmp_root("tickcarry");
         let first = json!([
-            {"content": "read the parser", "status": "pending"},
+            {"content": "read the parser", "status": "completed"},
             {"content": "fix the offset bug", "status": "in_progress"},
             {"content": "run the tests", "status": "pending"}
         ]);
         merge_checklist(&root, "ws-x", "chat-4", &first);
-        // The model marks the first row done itself: only its own statement
-        // ticks a row (position alone must never do it).
-        merge_checklist(
-            &root,
-            "ws-x",
-            "chat-4",
-            &json!([
-                {"content": "read the parser", "status": "completed"},
-                {"content": "fix the offset bug", "status": "in_progress"},
-                {"content": "run the tests", "status": "pending"}
-            ]),
-        );
-        let ticked = get_checklist(&root, "ws-x", "chat-4");
-        assert_eq!(ticked[0]["status"], "completed", "{ticked}");
 
-        // Now the model REWRITES the list — same work, different wording — and
-        // leaves the finished row out of what it sent.
+        // The model rewrites the list — same work, different wording — and sends
+        // the finished row as `pending` again.
         merge_checklist(
             &root,
             "ws-x",
             "chat-4",
             &json!([
+                {"content": "read the parser carefully", "status": "pending"},
                 {"content": "fix the offset bug", "status": "in_progress"},
                 {"content": "run the full test suite", "status": "pending"}
             ]),
         );
         let after = get_checklist(&root, "ws-x", "chat-4");
-        let carried: Vec<_> = after
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["content"] == "read the parser")
-            .collect();
-        assert_eq!(carried.len(), 1, "a ticked row must be carried: {after}");
-        assert_eq!(carried[0]["status"], "completed", "{after}");
+        assert_eq!(
+            after[0]["content"], "read the parser carefully",
+            "the stored order is the model's order: {after}"
+        );
+        assert_eq!(
+            after[0]["status"], "completed",
+            "a reworded restatement keeps its tick: {after}"
+        );
+        assert_eq!(after[1]["status"], "in_progress", "{after}");
+        assert_eq!(after[2]["status"], "pending", "{after}");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -216,7 +201,7 @@
     }
 
     #[test]
-    fn completed_rows_survive_when_fresh_rows_exceed_the_normal_cap() {
+    fn a_long_fresh_list_keeps_only_finished_history_above_it() {
         let root = tmp_root("completed-over-cap");
         save_checklist(
             &root,
@@ -227,27 +212,31 @@
                 {"content":"still running","status":"in_progress"}
             ]),
         );
-        let fresh: Vec<Value> = (0..CHECKLIST_MAX_ITEMS + 5)
+        let fresh: Vec<Value> = (0..45)
             .map(|n| json!({"content": format!("new step {n}"), "status":"pending"}))
             .collect();
         merge_checklist(&root, "ws-x", "chat-completed-over-cap", &json!(fresh));
         let saved = get_checklist(&root, "ws-x", "chat-completed-over-cap");
-        assert_eq!(saved.as_array().unwrap().len(), CHECKLIST_MAX_ITEMS + 6);
-        assert!(saved.as_array().unwrap().iter().any(|row| {
-            row["content"] == "finished setup" && row["status"] == "completed"
-        }), "{saved}");
+        let rows = saved.as_array().unwrap();
+        assert_eq!(rows.len(), 46, "one tick above the model's 45 rows: {saved}");
+        assert_eq!(rows[0]["content"], "finished setup", "{saved}");
+        assert_eq!(rows[0]["status"], "completed", "{saved}");
+        assert_eq!(rows[1]["content"], "new step 0", "{saved}");
+        assert_eq!(rows[45]["content"], "new step 44", "{saved}");
+        assert!(
+            rows.iter().all(|row| row["content"] != "still running"),
+            "an unfinished row the model left out is not carried: {saved}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn the_cap_never_drops_a_ticked_row_at_the_end_of_the_list() {
-        // A `completed` row is the record of work already paid for, so the
-        // carried history budgets it APART from the open steps. When the open
-        // backlog fills its budget, the ticks at the end of the stored list must
-        // still survive — they used to be cut by the same cap, the row vanished
-        // while the work stayed done, and the agent redid it. Traced
-        // `mwvqj4fi-gxvihd9j`: `41/42` -> `35/40` -> `0/40` with no row ever
-        // going back to pending.
+    fn a_narrowed_list_keeps_its_ticks_but_drops_the_stale_open_rows() {
+        // The visible bug: the model narrowed its list to the current turn and
+        // every older row was appended BELOW it, so the panel showed a plan no
+        // single `update_plan` call had ever sent — fresh steps first, then the
+        // stale backlog in arrival order. Finished rows are history and stay, as
+        // a prefix; unfinished rows the model left out are gone.
         let root = tmp_root("tickcap-end");
         let mut prev: Vec<Value> = (0..35)
             .map(|n| json!({"content": format!("open step {n}"), "status": "pending"}))
@@ -257,27 +246,33 @@
         }
         save_checklist(&root, "ws-x", "chat-7", &json!(prev));
 
-        // The model narrows to this turn's steps; the ticks are carried from the
-        // END of the stored list, where the old single cap used to cut them.
-        let fresh = json!([]);
-        merge_checklist(&root, "ws-x", "chat-7", &fresh);
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-7",
+            &json!([{"content": "only the current step", "status": "in_progress"}]),
+        );
         let saved = get_checklist(&root, "ws-x", "chat-7");
-        let done = saved
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|i| i["status"] == "completed")
-            .count();
-        assert_eq!(done, 5, "every ticked row must survive the cap: {saved}");
-        let _ = std::fs::remove_dir_all(&root);
+        let rows = saved.as_array().unwrap();
+        assert_eq!(rows.len(), 6, "five ticks + the current plan: {saved}");
+        for n in 0..5 {
+            assert_eq!(rows[n]["content"], format!("done step {n}"), "{saved}");
+            assert_eq!(rows[n]["status"], "completed", "{saved}");
+        }
+        assert_eq!(rows[5]["content"], "only the current step", "{saved}");
+        assert_eq!(rows[5]["status"], "in_progress", "{saved}");
+        assert!(
+            rows.iter().all(|r| !r["content"].as_str().unwrap().starts_with("open step")),
+            "no stale open row is carried: {saved}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn a_carried_row_keeps_the_plan_position_it_had() {
-        // Carried rows used to be APPENDED, so every earlier turn's work landed
-        // below the current plan and the list became a log of what was tried
-        // rather than a plan of what is left. Traced `mwq8tsce-v3q7ogpc`: 51
-        // rows, 21 ticked, in arrival order.
+    fn the_stored_order_is_the_models_order() {
+        // The checklist is the plan, so the model's top-to-bottom order is the
+        // only order. Carrying rows "at their old position" still let a previous
+        // revision interleave with the new one.
         let root = tmp_root("carry-order");
         save_checklist(
             &root,
@@ -289,13 +284,13 @@
                 {"content": "third", "status": "in_progress"}
             ]),
         );
-        // The model sends only the steps it still has to do, and adds one.
         merge_checklist(
             &root,
             "ws-x",
             "chat-order",
             &json!([
                 {"content": "third", "status": "in_progress"},
+                {"content": "second", "status": "pending"},
                 {"content": "fourth", "status": "pending"}
             ]),
         );
@@ -306,15 +301,92 @@
             .iter()
             .map(|r| r["content"].as_str().unwrap())
             .collect();
-        assert_eq!(order, vec!["first", "second", "third", "fourth"], "{saved}");
+        assert_eq!(order, vec!["third", "second", "fourth"], "{saved}");
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn a_carried_row_anchors_above_a_reworded_survivor() {
-        // Every call rewords the plan a little. The anchor was found by exact key
-        // only, so a reworded survivor matched nothing, the carried row was
-        // appended, and each turn pushed the old plan below the new one.
+    fn the_stored_list_is_the_latest_update_plan_call_not_a_stack_of_revisions() {
+        // Replay of traced `mxhy38mf-y5spj41h`: the model sent a 5-row plan, then
+        // a reworded 7-row plan (2 ticked), then a reworded 9-row plan (same 2
+        // ticked). The old merge appended every earlier revision below the fresh
+        // one, so the panel showed 18 rows in an order no single call had sent.
+        let root = tmp_root("trace-revisions");
+        let call = |rows: Value| merge_checklist(&root, "ws-x", "chat-trace", &rows);
+
+        call(json!([
+            {"content": "find the double-click path", "status": "in_progress"},
+            {"content": "open the right panel", "status": "pending"},
+            {"content": "find the risk logic", "status": "pending"},
+            {"content": "persist the manual risk", "status": "pending"},
+            {"content": "add the tests", "status": "pending"}
+        ]));
+        call(json!([
+            {"content": "find the double-click path in app.js", "status": "completed"},
+            {"content": "find the auto-reset of the risk percent", "status": "completed"},
+            {"content": "wire onOpenPanel in app.js", "status": "pending"},
+            {"content": "align the order line with the panel", "status": "pending"},
+            {"content": "store units/value/pct per order", "status": "pending"},
+            {"content": "pin a manual percent", "status": "pending"},
+            {"content": "add and run the tests", "status": "pending"}
+        ]));
+        let second = get_checklist(&root, "ws-x", "chat-trace");
+        assert_eq!(second.as_array().unwrap().len(), 7, "{second}");
+        assert_eq!(second[0]["status"], "completed", "{second}");
+        assert_eq!(second[1]["status"], "completed", "{second}");
+
+        call(json!([
+            {"content": "find the double-click path in app.js", "status": "completed"},
+            {"content": "find the auto-reset of the risk percent", "status": "completed"},
+            {"content": "add the shared sizing module", "status": "pending"},
+            {"content": "store raw units/value/pct", "status": "pending"},
+            {"content": "add the pctPinned flag", "status": "pending"},
+            {"content": "show the typed number without rounding", "status": "pending"},
+            {"content": "wire the panel openers", "status": "pending"},
+            {"content": "align charts and panel numbers", "status": "pending"},
+            {"content": "add and run the tests", "status": "pending"}
+        ]));
+        let third = get_checklist(&root, "ws-x", "chat-trace");
+        let rows = third.as_array().unwrap();
+        assert_eq!(rows.len(), 9, "the latest call is the whole list: {third}");
+        assert_eq!(rows[0]["content"], "find the double-click path in app.js", "{third}");
+        assert_eq!(rows[0]["status"], "completed", "{third}");
+        assert_eq!(rows[1]["status"], "completed", "{third}");
+        assert_eq!(rows[8]["content"], "add and run the tests", "{third}");
+        assert_eq!(rows[8]["status"], "pending", "{third}");
+        assert!(
+            rows.iter().all(|r| r["content"] != "find the double-click path"),
+            "no earlier revision is stacked below the current plan: {third}"
+        );
+
+        // The next plan starts the FIX phase and omits the two finished
+        // investigations. They stay as the ticked prefix — work already paid for
+        // — while the new steps keep the model's order.
+        call(json!([
+            {"content": "fix the double-click bug", "status": "in_progress"},
+            {"content": "pin the manual risk percent", "status": "in_progress"},
+            {"content": "align chart and panel numbers", "status": "pending"},
+            {"content": "update and run the tests", "status": "in_progress"}
+        ]));
+        let fourth = get_checklist(&root, "ws-x", "chat-trace");
+        let rows = fourth.as_array().unwrap();
+        assert_eq!(rows.len(), 6, "two carried ticks + the four new steps: {fourth}");
+        assert_eq!(rows[0]["content"], "find the double-click path in app.js", "{fourth}");
+        assert_eq!(rows[0]["status"], "completed", "{fourth}");
+        assert_eq!(rows[1]["content"], "find the auto-reset of the risk percent", "{fourth}");
+        assert_eq!(rows[1]["status"], "completed", "{fourth}");
+        assert_eq!(rows[2]["content"], "fix the double-click bug", "{fourth}");
+        assert_eq!(rows[2]["status"], "in_progress", "{fourth}");
+        assert_eq!(rows[5]["content"], "update and run the tests", "{fourth}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reworded_narrowed_list_is_stored_verbatim() {
+        // Every call rewords the plan a little. The old merge tried to anchor the
+        // dropped row above its reworded survivor; when the wording moved too far
+        // the row was appended and each turn pushed the old plan below the new
+        // one. The model's list is authoritative now.
         let root = tmp_root("carry-reworded-anchor");
         save_checklist(
             &root,
@@ -344,15 +416,11 @@
             .collect();
         assert_eq!(
             order,
-            vec![
-                "first open task",
-                "finish the parser rewrite now",
-                "start the secondary job now"
-            ],
-            "the carried row anchors above the reworded survivor: {saved}"
+            vec!["finish the parser rewrite now", "start the secondary job now"],
+            "the stored list is exactly the model's narrowed list: {saved}"
         );
         assert_eq!(
-            saved[1]["status"], "in_progress",
+            saved[0]["status"], "in_progress",
             "a reworded running row is still running, not a fresh tick: {saved}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -532,12 +600,46 @@
     }
 
     #[test]
-    fn a_long_finished_history_is_elided_instead_of_resent() {
-        // A ticked row is never dropped in favour of an unfinished one, but the
-        // CARRIED history must not be exempt from the cap either: `mxd044a1-zf3yn1sx`
-        // reached 143 rows on a model that never sent more than six, and the block
-        // rode the wire in every round of every turn. The plan still has an open
-        // row here, so the finished history is carried (newest kept only).
+    fn a_step_the_model_moved_past_stays_ticked_when_left_out_of_the_new_list() {
+        // The model marks the next step running and narrows the list to what is
+        // left. The finished step is gone from the new list but its work is done,
+        // so its tick must survive as history instead of being erased.
+        let root = tmp_root("moved-past-omitted");
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-moved-omitted",
+            &json!([
+                {"content": "read the parser", "status": "in_progress"},
+                {"content": "fix the offset bug", "status": "pending"},
+                {"content": "run the tests", "status": "pending"}
+            ]),
+        );
+        merge_checklist(
+            &root,
+            "ws-x",
+            "chat-moved-omitted",
+            &json!([
+                {"content": "fix the offset bug", "status": "in_progress"},
+                {"content": "run the tests", "status": "pending"}
+            ]),
+        );
+        let saved = get_checklist(&root, "ws-x", "chat-moved-omitted");
+        let rows = saved.as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{saved}");
+        assert_eq!(rows[0]["content"], "read the parser", "{saved}");
+        assert_eq!(rows[0]["status"], "completed", "{saved}");
+        assert_eq!(rows[1]["content"], "fix the offset bug", "{saved}");
+        assert_eq!(rows[1]["status"], "in_progress", "{saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_newest_finished_history_is_carried_above_the_plan() {
+        // `mxd044a1-zf3yn1sx` reached 143 rows because every finished row rode the
+        // list forever and was re-sent in every round of every turn. The current
+        // plan is what is stored; only the newest finished rows ride above it as
+        // history, and only while the plan is still active.
         let root = tmp_root("done-budget");
         let mut prev: Vec<Value> = (0..60)
             .map(|n| json!({"content": format!("finished step {n}"), "status": "completed"}))
@@ -554,19 +656,18 @@
             ]),
         );
         let saved = get_checklist(&root, "ws-x", "chat-done");
-        let done = saved
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|r| r["status"] == "completed")
-            .count();
+        let rows = saved.as_array().unwrap();
+        assert_eq!(rows.len(), CHECKLIST_DONE_KEEP + 2, "{saved}");
+        let done = rows.iter().filter(|r| r["status"] == "completed").count();
         assert_eq!(done, CHECKLIST_DONE_KEEP, "{saved}");
-        // The NEWEST finished steps survive; the archaeology does not.
+        assert_eq!(rows[0]["content"], "finished step 40", "{saved}");
+        assert_eq!(rows[19]["content"], "finished step 59", "{saved}");
+        assert_eq!(rows[20]["content"], "current step one", "{saved}");
+        assert_eq!(rows[20]["status"], "in_progress", "{saved}");
+        assert_eq!(rows[21]["content"], "current step two", "{saved}");
         assert!(
-            saved.as_array().unwrap().iter().any(|r| {
-                r["content"] == "finished step 59" && r["status"] == "completed"
-            }),
-            "{saved}"
+            rows.iter().all(|r| r["content"] != "finished step 0"),
+            "the oldest archaeology is elided: {saved}"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -697,14 +798,29 @@
     }
 
     #[test]
-    fn cap_keeps_the_newest_tick_the_model_just_reported() {
-        // The real regression: a chat already held CHECKLIST_DONE_KEEP finished
-        // rows, the model marked one more `completed`, and the cap deleted the
-        // FRESH tick (it sits at the front of the merged list) while keeping the
-        // twenty oldest. `Checklist saved: 20/55` stayed pinned for every call.
-        // A row the model just wrote must never count against the history cap.
+    fn the_block_keeps_the_newest_finished_rows_when_it_elides() {
+        // Finished rows form the prefix just above the live plan. The model must
+        // see the ticks NEXT to the work in hand, so elision drops the oldest
+        // archaeology, not the newest ticks.
+        let mut rows: Vec<Value> = (0..100)
+            .map(|n| json!({"content": format!("finished {n:02}"), "status": "completed"}))
+            .collect();
+        rows.push(json!({"content": "still open", "status": "pending"}));
+        let block = checklist_block(&rows, 600);
+        assert!(block.contains("finished 99"), "{block}");
+        assert!(!block.contains("finished 00"), "{block}");
+        assert!(block.contains("still open"), "{block}");
+        assert!(block.contains("elided"), "{block}");
+    }
+
+    #[test]
+    fn a_tick_the_model_reports_is_never_dropped_by_old_history() {
+        // The old cap deleted the FRESH tick (it sat at the front of the merged
+        // list) while keeping twenty older rows, so `Checklist saved: 20/55` stayed
+        // pinned for every call. A row the model just wrote never counts against
+        // the history budget.
         let root = tmp_root("cap-tail");
-        let mut prev: Vec<Value> = (0..CHECKLIST_DONE_KEEP + 5)
+        let mut prev: Vec<Value> = (0..25)
             .map(|n| json!({"content": format!("old tick {n}"), "status": "completed"}))
             .collect();
         prev.push(json!({"content": "still running", "status": "in_progress"}));
@@ -719,25 +835,23 @@
             ]),
         );
         let saved = get_checklist(&root, "ws-x", "chat-cap");
-        let contents: Vec<&str> = saved
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|r| r["content"].as_str().unwrap())
-            .collect();
-        assert!(
-            contents.contains(&"the newest tick"),
-            "the newest tick fell off the cap: {contents:?}"
-        );
+        let rows = saved.as_array().unwrap();
+        assert_eq!(rows.len(), CHECKLIST_DONE_KEEP + 2, "{saved}");
         assert_eq!(
-            saved
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|r| r["status"] == "completed")
-                .count(),
+            rows.iter().filter(|r| r["status"] == "completed").count(),
             CHECKLIST_DONE_KEEP + 1,
-            "the fresh tick is kept on top of the carried history: {saved}"
+            "twenty carried ticks plus the fresh one: {saved}"
+        );
+        assert_eq!(rows[CHECKLIST_DONE_KEEP]["content"], "the newest tick", "{saved}");
+        assert_eq!(rows[CHECKLIST_DONE_KEEP]["status"], "completed", "{saved}");
+        assert_eq!(rows[CHECKLIST_DONE_KEEP + 1]["content"], "still running", "{saved}");
+        assert_eq!(
+            rows[CHECKLIST_DONE_KEEP + 1]["status"], "in_progress",
+            "{saved}"
+        );
+        assert!(
+            rows.iter().all(|r| r["content"] != "old tick 0"),
+            "the oldest carried ticks are the ones elided: {saved}"
         );
         let _ = fs::remove_dir_all(&root);
     }
@@ -771,20 +885,19 @@
     }
 
     #[test]
-    fn the_cap_never_drops_a_row_the_model_just_wrote() {
-        // The carried history is truncated to CHECKLIST_MAX_ITEMS, but the rows
-        // the MODEL sent must survive: it can always name more steps than the cap
-        // allows, and silently dropping the tail of its own list loses work it
-        // believes it queued.
+    fn every_row_the_model_writes_is_stored() {
+        // There is no cap on the rows the MODEL sent: it can name more steps than
+        // an arbitrary budget, and silently dropping the tail of its own list
+        // loses work it believes it queued.
         let root = tmp_root("tickcap");
-        let many: Vec<Value> = (0..CHECKLIST_MAX_ITEMS + 5)
+        let many: Vec<Value> = (0..45)
             .map(|n| json!({"content": format!("step {n}"), "status": "pending"}))
             .collect();
         merge_checklist(&root, "ws-x", "chat-5", &json!(many));
         let saved = get_checklist(&root, "ws-x", "chat-5");
         assert_eq!(
             saved.as_array().unwrap().len(),
-            CHECKLIST_MAX_ITEMS + 5,
+            45,
             "every row the model wrote must be kept: {saved}"
         );
         let _ = fs::remove_dir_all(&root);

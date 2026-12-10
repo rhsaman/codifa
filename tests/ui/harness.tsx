@@ -11,7 +11,7 @@
  *
  *   composer    — one empty chat; composer/paste tests.
  *   queue       — a long steer-pending user message plus long/short queued and
- *                 steer bubbles; folding/clamping tests.
+ *                 steer bubbles; clamping tests.
  *   empty       — no active chat; shell/empty-state tests.
  *   longhistory — 300 messages with a saved MID-history scroll position, so the
  *                 mounted window starts large; scrolling back to the newest
@@ -20,7 +20,7 @@
  * Exposed on `window.__ui` for browser drivers (the app's browser tools, etc.):
  *   __ui.store               zustand store — .getState() / .setState(patch)
  *   __ui.dispatchPaste(text) dispatch a ClipboardEvent paste on .composer-input
- *   __ui.longText            N-line sample text for fold/clamp cases
+ *   __ui.longText            N-line sample text for clamp cases
  *   __ui.renderedMessages()  ids of the currently MOUNTED messages — the DOM
  *                            window size, used to assert the transcript trim
  *

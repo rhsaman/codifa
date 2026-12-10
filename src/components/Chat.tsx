@@ -18,7 +18,7 @@ import { shouldEnterInsert, shouldLeaveInsert } from "../lib/chatNormalMode";
 import { isPrefixArmed } from "../lib/prefixState";
 import { isEditableTarget, paneOwner } from "../lib/panePointer";
 import { physicalKey } from "../lib/shortcuts";
-import { AutoRetryScheduler, isDeterministicTurnError, isKeepTextRetry, isSuccessfulTurnEnd, planRetry, resetStreamForRetry, resolveRestartUser, resumeClockRestart, retryBackoffMs, retryRetiredByEvent, shouldIgnoreLateRetryEvent } from "../lib/retry";
+import { AutoRetryScheduler, isDeterministicTurnError, isKeepTextRetry, isSuccessfulTurnEnd, owningUserMessage, planRetry, resetStreamForRetry, resolveRestartUser, resumeClockRestart, retryBackoffMs, retryRetiredByEvent, shouldIgnoreLateRetryEvent } from "../lib/retry";
 import { markModelTestFailed } from "../lib/useModelTests";
 import {
   isSlashCommand,
@@ -91,6 +91,7 @@ import {
   formatTokens,
   formatTokensK,
   modelContextWindow,
+  reportedContextWindow,
   contextWarn,
   modelReasoning,
   modelThinkingLevels,
@@ -170,7 +171,10 @@ import {
   levelFromSource,
   thinkingOptionsFor,
 } from "../lib/thinking-options";
-import { isWireHistoryMessage, projectHistoryMessage } from "../lib/historyPayload";
+import {
+  projectHistoryMessage,
+  wireHistoryMessages,
+} from "../lib/historyPayload";
 import { applyHistoryLimit } from "../lib/historyWindow";
 import { allModes, getMode, promptKey, readModePrompt } from "../lib/modes";
 import {
@@ -1645,12 +1649,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     allowed: boolean,
     chatId: string,
     note?: string,
+    alwaysChat = false,
   ) => {
     if (answerSendingRef.current) return;
     answerSendingRef.current = true;
     const typed = note?.trim() ?? "";
     try {
-      if (await respondPermission(id, allowed, typed, chatId)) {
+      if (await respondPermission(id, allowed, typed, chatId, alwaysChat)) {
         useStore.getState().setChatPendingPermission(chatId, null);
         setPermNote("");
         if (typed) {
@@ -3019,7 +3024,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // scroll-to-top handler (the trigger for loading an older page) can never
   // fire. Keep raising the page count until the transcript either overflows or
   // every RENDERABLE message is mounted. Without this, a chat whose first page
-  // was mostly folded (`compacted`) messages showed a "Load earlier" button
+  // was mostly compacted (`compacted`) messages showed a "Load earlier" button
   // with no scroll gesture available to reveal the rest.
   useLayoutEffect(() => {
     if (!isActive || !chat) return;
@@ -3334,7 +3339,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // Always a number: `modelContextWindow` applies the capacity rule
   // (models.dev → provider metadata → DEFAULT_CONTEXT_WINDOW), so the meter and
   // the backend's compaction trigger measure against the same window.
-  const ctxWindow = modelContextWindow(provider, activeModel);
+  //
+  // The BACKEND's reported window wins once a request has been billed: it can be
+  // smaller than the map (a learned provider cap), and dividing the ring by the
+  // map while the trigger divides by the backend's number is what showed ~17%
+  // when a compact had already fired (`mxcw4bwd-3swwmsy8`).
+  const backendCtxWindow = useMemo(() => reportedContextWindow(chat), [chat]);
+  const ctxWindow =
+    backendCtxWindow > 0
+      ? backendCtxWindow
+      : modelContextWindow(provider, activeModel);
 
   // Context count for the titlebar meter — see `computeContextUsed`: the latest
   // assistant turn's token total (input + output + reasoning + cache), matching
@@ -3352,9 +3366,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   );
 
   // Warn (yellow) when used context reaches the auto-compaction threshold
-  // (compactAtPercent% of the raw window) — the same point where backend
-  // auto-compaction fires. The context popover's slider can override the
-  // General default for THIS chat only.
+  // (compactAtPercent% of the raw window). The context popover's slider can
+  // override the General default for THIS chat only. The backend never fires
+  // below what a rebuild costs (`compact_threshold`), so an unusually low
+  // setting — a stray drag on this slider leaves one behind — fills the ring
+  // without arming a pass. That is deliberate: a trigger under the rebuild
+  // cost re-fires on the wire it just produced.
   const compactAtPercent =
     chat?.compactAtPercent ?? settings.compactAtPercent ?? 80;
   const usable = Math.round(ctxWindow * (compactAtPercent / 100));
@@ -4707,17 +4724,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // nothing) is stale by now — the new turn re-resolves its own mentions.
     if (chat.skillNotice) s.setChatSkillNotice(chat.id, null);
 
-    const allHistory = chat.messages
-      .filter(
-        (m) =>
-          m.id !== userMsg.id &&
-          isWireHistoryMessage(m) &&
-          !m.privateMode &&
-          // The owner's words in a customer thread are not the customer's
-          // side of the conversation. (The owner's OWN thread — `isOwner` — is
-          // an ordinary chat with the assistant and keeps everything.)
-          !(chat.id.startsWith("soc-") && !chat.social?.isOwner && m.ownerAnswer),
-      )
+    const sendable = chat.messages.filter(
+      (m) =>
+        m.id !== userMsg.id &&
+        !m.privateMode &&
+        // The owner's words in a customer thread are not the customer's
+        // side of the conversation. (The owner's OWN thread — `isOwner` — is
+        // an ordinary chat with the assistant and keeps everything.)
+        !(chat.id.startsWith("soc-") && !chat.social?.isOwner && m.ownerAnswer),
+    );
+    const allHistory = wireHistoryMessages(sendable)
       // The summary is stored last (so it renders below the conversation), but
       // the model must receive it FIRST — it stands in for the older turns.
       .sort(
@@ -4979,13 +4995,17 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // Read the latest messages from the store, not the closure. The stall
         // watchdog fires 10s apart on a stable `setInterval`; reading
         // `chat.messages` from the closure would let it see a stale chat object
-        // during a long stream and pick an outdated `lastUser` to retry.
+        // during a long stream and resolve the wrong turn.
         const liveChat = useStore
           .getState()
           .chats.find((c) => c.id === chat.id);
         const msgs = liveChat?.messages ?? [];
-        const lastUser = [...msgs].reverse().find((m) => m.role === "user");
-        if (lastUser) {
+        // The turn's OWNING user bubble, never the newest one: a steer sent
+        // while the turn ran sits below the assistant bubble and would become
+        // a new turn id — the backend checkpoint would miss and the retry
+        // rebuilt a smaller context from flat history.
+        const owner = owningUserMessage(msgs, assistantMsg.id);
+        if (owner) {
           // Show a visible "stalled — retrying" pill instead of a silent
           // interrupt, so the user understands the pause (the backend resumes
           // from its checkpoint rather than starting over).
@@ -5016,11 +5036,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // Epoch-guarded: dropped when Stop bumps the epoch before it fires.
           autoRetryFor(originId).schedule(0, () =>
             send(
-              lastUser.content,
-              lastUser.attachments ?? [],
-              lastUser.images ?? [],
+              owner.content,
+              owner.attachments ?? [],
+              owner.images ?? [],
               false,
-              lastUser.id,
+              owner.id,
               assistantMsg.id,
               false,
               undefined,
@@ -5078,7 +5098,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       if (doneActs.length === 0) return;
       // Token saver: keep this block tiny — it is re-sent on every later
       // request. Tool outputs already live in history as ToolMessages, so only
-      // fold a short per-tool summary here (no item rows, no file bodies).
+      // store a short per-tool summary here (no item rows, no file bodies).
       const MAX_ITEMS = 5;
       const MAX_SUMMARY_CHARS = 200;
       const MAX_BLOCK_CHARS = 2000;
@@ -5600,7 +5620,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           at: Date.now(),
         });
       } else if (event.kind === "compact") {
-        // Auto-compact: fold the older messages into the summary. The summary
+        // Auto-compact: move the older messages into the summary. The summary
         // is persisted as a system message so the next request still sends it
         // to the backend — the agent doesn't forget the compacted context.
         // Deliberately does NOT touch scroll position: this can fire on almost
@@ -5616,7 +5636,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         const chatId = chat.id;
         if (chatId) {
           // Auto-compact: the backend tells us exactly how many recent turns it
-          // preserved verbatim (`keep`), so we fold the SAME older turns and keep
+          // preserved verbatim (`keep`), so we compact the SAME older turns and keep
           // the SAME recent ones — the summary never contradicts the tail it
           // renders next. Fall back to 1 (opencode-style: only the last message
           // survives verbatim) on older backends that don't report `keep`.
@@ -5933,14 +5953,17 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         // kept-failing state, so there is always a one-click manual path left.
         const liveChat = useStore.getState().chats.find((c) => c.id === chat.id);
         const liveMsgs = liveChat?.messages ?? [];
-        const lastUserMsg = [...liveMsgs].reverse().find((m) => m.role === "user");
+        // Same rule as the watchdog: continue the turn that OWNS this assistant
+        // bubble. A steer is already in its wire; using the newest user bubble
+        // would forge a new turn id and throw the checkpoint away.
+        const owner = owningUserMessage(liveMsgs, assistantMsg.id);
         // Count from the per-chat REF, never from the message: the resend clears
         // `retry` on the continuation bubble and the static give-up line
         // written just above reports `attempt: 1`, so a message-derived count
         // always re-read 1 and the ladder re-armed at "2/10" on every cycle —
         // the turn restarted every 10s forever and never reached its cap.
     const spent = autoRetryCountRef.current.get(chat.id) ?? 1;
-        if (lastUserMsg && spent < CHAT_ERROR_MAX_RETRIES) {
+        if (owner && spent < CHAT_ERROR_MAX_RETRIES) {
           autoRetryCountRef.current.set(chat.id, spent + 1);
           // Adaptive, capped cadence: a short first wait recovers a blip fast,
           // while a provider outage backs off to 60s instead of hammering it.
@@ -5965,11 +5988,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           const continueId = assistantMsg.id;
           autoRetryFor(originId).schedule(delayMs, () =>
             send(
-              lastUserMsg.content,
-              lastUserMsg.attachments ?? [],
-              lastUserMsg.images ?? [],
+              owner.content,
+              owner.attachments ?? [],
+              owner.images ?? [],
               false,
-              lastUserMsg.id,
+              owner.id,
               continueId,
               false,
               undefined,
@@ -6121,6 +6144,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               outputTokens,
               totalTokens: total,
               contextTokens: event.context_tokens ?? undefined,
+              contextWindow: event.context_window || undefined,
               reasoningTokens: event.reasoning_tokens ?? 0,
               cacheReadTokens: event.cache_read_tokens ?? 0,
               cacheWriteTokens: event.cache_write_tokens ?? 0,
@@ -6368,16 +6392,27 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           // "Always in this chat" grants (chatGrants) — merged here so a grant
           // the user gave on a permission card rides EVERY turn of this chat,
           // while a fresh chat starts clean.
-          allowOutside: s.outsideAllowed || !!chat.chatGrants?.outsideAll,
+          // Same live-store read as mcpActive above: a grant clicked mid-turn
+          // must ride the NEXT send of this chat, and the closure-captured
+          // `chat` still holds the render from before that click.
+          allowOutside:
+            s.outsideAllowed ||
+            !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.outsideAll,
           allowOutsideFolders: [
             ...(s.outsideFolders ?? []),
-            ...(chat.chatGrants?.folders ?? []),
+            ...(s.chats.find((c) => c.id === chat.id)?.chatGrants?.folders ?? []),
           ],
-          allowComputer: s.computerUse || !!chat.chatGrants?.desktop,
-          allowComputerChat: !!chat.chatGrants?.desktop,
-          allowConfirmChat: !!chat.chatGrants?.confirm,
-          allowMediaChat: !!chat.chatGrants?.media,
-          allowSshHosts: chat.chatGrants?.hosts ?? [],
+          allowComputer:
+            s.computerUse ||
+            !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.desktop,
+          allowComputerChat:
+            !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.desktop,
+          allowConfirmChat:
+            !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.confirm,
+          allowMediaChat:
+            !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.media,
+          allowSshHosts:
+            s.chats.find((c) => c.id === chat.id)?.chatGrants?.hosts ?? [],
           allowBrowser: s.browserUse,
           subagentModels: s.subagentModels,
           customSubagents: s.customSubagents ?? [],
@@ -6708,7 +6743,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     useStore.getState().setChatCompacting(ch.id, true);
 
     // A manual /compact is an explicit "re-summarize this chat" action, so send
-    // the FULL transcript — including messages folded by earlier compactions and
+    // the FULL transcript — including messages compacted by earlier compactions and
     // the latest compact summary. Relying only on the previous summary is what
     // made a bad summary permanent: the backend could merge a wrong checkpoint
     // but never recover the turns it had already dropped. The backend caps the
@@ -7686,7 +7721,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       case "/compact":
         // Guard re-entrancy at the call site: compactContext only waits for a
         // live stream, it does not check the `compacting` flag it sets itself,
-        // so two fast submissions would run two summarizers and fold the
+        // so two fast submissions would run two summarizers and compact the
         // history in interleaved order. The palette button is disabled while
         // compacting; the typed command must be too.
         if (ch?.compacting) {
@@ -11952,6 +11987,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                         permissionReq.id,
                         true,
                         chatIdRef.current,
+                        undefined,
+                        isComputer,
                       );
                     }}
                   >

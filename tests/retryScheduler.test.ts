@@ -7,6 +7,7 @@
 import type { MessageSegment } from "../src/types"
 import {
   AutoRetryScheduler,
+  owningUserMessage,
   resetStreamForRetry,
   resolveRestartUser,
   shouldIgnoreLateRetryEvent,
@@ -120,6 +121,21 @@ console.log('۱۰) resolveRestartUser با محتوای خالی null است:')
 {
   const msgs = [{ id: 'u1', role: 'user', content: '   ' }] as any
   check('null برمی‌گردد', resolveRestartUser(msgs, 'u1') === null)
+}
+
+console.log('۱۱) owningUserMessage: استیر زیر پیام دستیار، مالک تِرن نمی‌شود:')
+{
+  const msgs = [
+    { id: 'u1', role: 'user', content: 'درستش کن' },
+    { id: 'a1', role: 'assistant', content: 'working' },
+    { id: 'u2', role: 'user', content: 'steer' },
+  ] as any
+  check('مالک u1 است، نه استیر', owningUserMessage(msgs, 'a1')?.id === 'u1')
+  const imageOnly = [
+    { id: 'u3', role: 'user', content: '' },
+    { id: 'a2', role: 'assistant', content: 'x' },
+  ] as any
+  check('پرامپت فقط-عکس هم مالک دارد', owningUserMessage(imageOnly, 'a2')?.id === 'u3')
 }
 
 console.log('11) AutoRetryScheduler: stop prevents a scheduled retry from firing:');

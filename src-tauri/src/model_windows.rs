@@ -135,6 +135,60 @@ pub fn note_served_input(data_root: &str, provider_id: &str, model: &str, input_
     let _ = save_entries(data_root, &entries);
 }
 
+/// The largest input this pair was ever SERVED, if recorded.
+///
+/// DIAGNOSTIC ONLY — never clamp a window with it. A served prompt proves
+/// everything BELOW its size is real; it says nothing about the region above,
+/// so treating it as an upper bound is what ratcheted `mxcw4bwd-3swwmsy8`
+/// down to 80k. The trigger's only teacher is a real provider rejection
+/// (`learned_window_cap`); this number explains a trace after the fact.
+pub fn largest_served_input(data_root: &str, provider_id: &str, model: &str) -> Option<usize> {
+    if model.trim().is_empty() {
+        return None;
+    }
+    load_entries(data_root)
+        .iter()
+        .find(|e| key_matches(e, provider_id, model))
+        .and_then(|e| e.get("largest_served").and_then(Value::as_u64))
+        .map(|n| n as usize)
+        .filter(|n| *n > 0)
+}
+
+/// A call was SERVED and billed `input_tokens`: remember the largest such
+/// input for the pair.
+///
+/// DIAGNOSTIC ONLY. Do not derive a window bound from this number: see
+/// [`largest_served_input`]. It is recorded so a trace can distinguish "the
+/// gateway really is small" from "the trigger fired early", not to clamp the
+/// window.
+pub fn note_served_largest(data_root: &str, provider_id: &str, model: &str, input_tokens: usize) {
+    if input_tokens == 0 || model.trim().is_empty() {
+        return;
+    }
+    let mut entries = load_entries(data_root);
+    if let Some(entry) = entries
+        .iter_mut()
+        .find(|e| key_matches(e, provider_id, model))
+    {
+        let prev = entry
+            .get("largest_served")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        if input_tokens <= prev {
+            return;
+        }
+        entry["largest_served"] = json!(input_tokens);
+    } else {
+        entries.push(json!({
+            "provider_id": provider_id,
+            "model": model,
+            "largest_served": input_tokens,
+            "at": now_secs(),
+        }));
+    }
+    let _ = save_entries(data_root, &entries);
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

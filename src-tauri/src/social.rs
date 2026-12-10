@@ -1571,29 +1571,37 @@ pub(crate) const WAITING_FOR_OWNER: &str =
     "سؤال‌تان را به مدیر فروشگاه رساندم — پاسخش را همین‌جا برایتان می‌فرستم 🙏";
 
 fn claims_owner_received_question(answer: &str) -> bool {
+    // Both sides are folded: the haystack was normalized and the needles were not,
+    // so a claim written with a ZWNJ («صاحب کسب‌وکار») never matched any needle and
+    // the escalation went unnoticed while the customer was told the owner knew.
     let folded = crate::memory_store::fold_for_match(answer);
+    let hit = |needle: &str| folded.contains(&crate::memory_store::fold_for_match(needle));
     [
         "مدیر فروشگاه",
         "صاحب کسب و کار",
         "صاحب کسب وکار",
-        "صاحب کسبوکار",
+        "صاحب کسب‌وکار",
         "صاحب کسبکار",
         "صاحب مغازه",
     ]
     .iter()
-    .any(|owner| folded.contains(owner))
+    .any(|owner| hit(owner))
         && ["رساندم", "رسید", "ارجاع", "ثبت شد", "خبر دادم"]
             .iter()
-            .any(|claim| folded.contains(claim))
+            .any(|claim| hit(claim))
 }
 
 fn record_claimed_owner_question(data_root: &Path, chat_id: &str) -> Option<String> {
     let question = last_customer_question(data_root, chat_id)
         .filter(|question| crate::tools::is_real_question(question))?;
+    // A thread that never carried a `social` object yet (a fresh support chat) used
+    // to bail out here on `?`, so the question was never recorded, the Inbox stayed
+    // empty and the reply still told the customer the owner had been told.
     let mut social = crate::db::chat_body(data_root, chat_id, None, None)
         .ok()
         .flatten()
-        .and_then(|body| body.get("social")?.as_object().cloned())?;
+        .and_then(|body| body.get("social").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
     social.insert(
         "ownerQuestion".into(),
         json!({ "question": question, "at": now_ms() }),

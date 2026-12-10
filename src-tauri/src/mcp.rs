@@ -3,7 +3,7 @@
 //! The composer's MCP popup switches connectors on per turn; the frontend
 //! sends the enabled ones as `mcp_servers` on the agent request. This module
 //! turns each connector into agent tools named `mcp__<server>__<tool>`:
-//! `tool_schemas` advertises them to the model and `call_tool` executes them.
+//! `discover` advertises them to the model and `call_tool` executes them.
 //!
 //! Two transports are supported, mirroring the Python bridge:
 //!   * stdio — spawn `command` + `args`, newline-delimited JSON-RPC
@@ -12,7 +12,7 @@
 //! Sessions are cached per server so a turn does not re-spawn (and
 //! re-initialize) the same server for every tool call. Every failure is
 //! fail-open: a broken connector contributes no tools instead of breaking
-//! the turn — but the reason is RETURNED (see `tool_schemas`) so the agent
+//! the turn — but the reason is RETURNED (see `Discovered::failures`) so the agent
 //! loop can surface it, instead of the connector silently doing nothing.
 
 use std::collections::HashMap;
@@ -470,6 +470,18 @@ pub struct Discovered {
     pub failures: Vec<String>,
 }
 
+impl Discovered {
+    /// Nothing enabled, or nothing walked yet: the turn runs without connector
+    /// tools and the very next turn carries them.
+    fn empty() -> Self {
+        Discovered {
+            schemas: Vec::new(),
+            index: Vec::new(),
+            failures: Vec::new(),
+        }
+    }
+}
+
 /// Discover every enabled connector's tools.
 ///
 /// Returns the raw material for BOTH the schema list and the prompt index — and
@@ -482,22 +494,30 @@ pub struct Discovered {
 /// never waits on a connector.
 const DISCOVERY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
-/// Successful discoveries, keyed by the CANONICAL connector map.
+/// Every connector's `tools/list` result, cached PER CONNECTOR.
 ///
-/// One entry PER configuration, not one slot overall: with per-desk stores two
-/// desks can switch between different connector sets on alternate turns, and a
-/// single slot made every switch a cold miss — the turn ran without tools and
-/// the background walk was discarded because another key had landed first.
-/// A config change still produces a new key, so a stale result can never be
-/// served for it; the old entry ages out with the process.
+/// The key is the connector's NAME plus its canonical config — never the whole
+/// enabled-connector map. That map is assembled per turn (an enabled plugin's
+/// connectors merged with the composer's own, desk-seeded ones included), so it
+/// gains and loses entries between turns: `docker-mcp` sits in one turn's map
+/// and not in the next. Keyed by the map, every such difference was a cold miss
+/// — and a cold miss hands the turn an EMPTY tool set while the walk runs in the
+/// background (see [`discover`]). Measured on the attached-plugin scenario: the
+/// warm-up walked `{live}`, the turn's map was `{docker-mcp, live}`, and the
+/// plugin's `echo` tool never reached the first request. Per-connector entries
+/// survive that churn, so a connector pays its spawn once per config change.
+///
+/// The result is `Err` for a connector that could not be reached, so the reason
+/// is remembered with the same TTL as a success instead of being re-walked.
 ///
 /// One wedged connector holds a spawned session for up to [`REQUEST_TIMEOUT`]
 /// (60s) before its tools/list gives up — measured 54-68s inside `discover` on
 /// EVERY turn while a connector's `npx …` was cold, i.e. every user message paid
 /// the full wait before its prompt was even built. Caching turns that wait into
 /// a once-per-config-change cost, with a background refresh past the TTL.
-static DISCOVERY_CACHE: std::sync::Mutex<Vec<(String, std::time::Instant, Discovered)>> =
-    std::sync::Mutex::new(Vec::new());
+static DISCOVERY_CACHE: std::sync::Mutex<
+    Vec<(String, std::time::Instant, Result<Vec<Value>, String>)>,
+> = std::sync::Mutex::new(Vec::new());
 
 /// Connector configurations whose handshake failed, with the reason and when.
 ///
@@ -640,20 +660,31 @@ pub(crate) fn retry_quarantined(server: &str) -> bool {
     if !release_quarantine(server) {
         return false;
     }
-    // The cached walks still carry this connector's failure, so drop them: the
-    // next walk starts cold and spawns ONLY the connector that was released.
+    // The cached walk still carries this connector's FAILURE, so drop that one
+    // entry: the next walk starts cold and spawns ONLY the connector that was
+    // released. Every other connector keeps its tools — clearing the whole cache
+    // made a single retry cost every switched-on connector one cold turn.
+    let wanted = normalize_server(server);
     if let Ok(mut cache) = DISCOVERY_CACHE.lock() {
-        cache.clear();
+        cache.retain(|(cached, _, _)| {
+            let name = cached.split('\u{1}').next().unwrap_or_default();
+            normalize_server(name) != wanted
+        });
     }
-    let servers = LAST_SERVERS
+    let released = LAST_SERVERS
         .lock()
         .ok()
         .and_then(|g| g.clone())
-        .unwrap_or(Value::Null);
-    if servers.as_object().map(|m| !m.is_empty()).unwrap_or(false) {
-        let key = canonical(&servers).to_string();
+        .and_then(|servers| {
+            servers
+                .as_object()?
+                .iter()
+                .find(|(name, _)| normalize_server(name) == wanted)
+                .map(|(name, cfg)| (name.clone(), cfg.clone()))
+        });
+    if let Some((name, cfg)) = released {
         // An explicit request is exactly the walk that MAY open the sign-in tab.
-        std::thread::spawn(move || refresh_discovery(key, servers, true));
+        walk_on_its_own(name, cfg, true);
     }
     true
 }
@@ -698,116 +729,31 @@ fn canonical(v: &Value) -> Value {
 }
 
 pub fn discover(servers: &Value) -> Discovered {
-    let Some(_map) = servers.as_object() else {
-        // No connector is enabled at all: every cached session is now orphaned,
-        // so release them rather than keep their child processes alive.
-        retire_disabled(&serde_json::Map::new());
-        return Discovered {
-            schemas: Vec::new(),
-            index: Vec::new(),
-            failures: Vec::new(),
-        };
-    };
-    // The canonical map is the cache identity: an empty map is its own cheap
-    // identity, and any configuration change (a connector edited, a plugin
-    // toggled) changes the key and forces one fresh walk.
-    let key = canonical(servers).to_string();
-    if let Ok(mut last) = LAST_SERVERS.lock() {
-        *last = Some(servers.clone());
-    }
-    if key == "{}" {
-        return Discovered {
-            schemas: Vec::new(),
-            index: Vec::new(),
-            failures: Vec::new(),
-        };
-    }
-    if let Ok(guard) = DISCOVERY_CACHE.lock() {
-        if let Some((_, at, cached)) = guard.iter().find(|(k, _, _)| k == &key) {
-            // Fresh: serve as-is. Stale past the TTL: serve the cached
-            // result NOW and refresh in a background thread — the walk may
-            // take up to REQUEST_TIMEOUT per connector, and no turn ever
-            // waits for a connector again.
-            if at.elapsed() >= DISCOVERY_TTL {
-                let key = key.clone();
-                let servers = servers.clone();
-                std::thread::spawn(move || refresh_discovery(key, servers, false));
-            }
-            return cached.clone();
-        }
-    }
-    // COLD cache — the first turn of a process. Spawning every connector here
-    // (an `npx -y …` resolves its package over the network, `docker mcp
-    // gateway` needs a daemon) measured 54-76s BEFORE the prompt was built:
-    // the user's first message paid a full minute. Hand out an EMPTY set
-    // instead (the turn runs without connector tools; the model simply does
-    // not see them yet) and discover on a background thread, so the very next
-    // turn carries the index. One wedged connector can then delay nothing.
-    let servers = servers.clone();
-    std::thread::spawn(move || refresh_discovery(key, servers, false));
-    Discovered {
-        schemas: Vec::new(),
-        index: Vec::new(),
-        failures: Vec::new(),
-    }
+    walk(servers, false)
 }
 
-/// Run a full discovery walk and install it as the cached result for `key`.
+/// One discovery walk over `servers`.
 ///
-/// `allow_browser` is false for every walk nobody asked for: see [`ALLOW_BROWSER`].
-fn refresh_discovery(key: String, servers: Value, allow_browser: bool) {
-    let (schemas, index, failures) = with_browser_allowed(allow_browser, || {
-        build(servers.as_object().unwrap_or(&serde_json::Map::new()))
-    });
-    let result = Discovered {
-        schemas,
-        index,
-        failures,
-    };
-    if let Ok(mut g) = DISCOVERY_CACHE.lock() {
-        // Every configuration keeps its own entry: a slow walk for one desk's
-        // connector set must never discard another desk's already-known tools.
-        g.retain(|(k, _, _)| k != &key);
-        g.push((key, std::time::Instant::now(), result));
-    }
-}
-
-/// Kept for the tools that still need the schema list alone (tests, and any
-/// caller that does not build an index). `discover` is the one the agent loop
-/// uses, because it returns the index too.
-#[cfg(test)]
-pub fn tool_schemas(servers: &Value) -> (Vec<Value>, Vec<String>) {
+/// `sync_cold` decides what a connector this process has never listed costs:
+/// false (every real caller) hands it back empty and walks it on its own thread,
+/// because `npx -y …` resolving a package measured 54-76s BEFORE the prompt was
+/// built; true (the quarantine tests) walks it here so the call can be asserted
+/// on.
+fn walk(servers: &Value, sync_cold: bool) -> Discovered {
     let Some(map) = servers.as_object() else {
         // No connector is enabled at all: every cached session is now orphaned,
         // so release them rather than keep their child processes alive.
         retire_disabled(&serde_json::Map::new());
-        return (Vec::new(), Vec::new());
+        return Discovered::empty();
     };
-    let (schemas, _index, failures) = build(map);
-    (schemas, failures)
-}
-
-/// Shared body of `discover` and `tool_schemas`.
-#[cfg(test)]
-pub(crate) fn build_for_test(
-    map: &serde_json::Map<String, Value>,
-) -> (Vec<Value>, Vec<crate::mcp_index::ConnectorEntry>, Vec<String>) {
-    build(map)
-}
-
-/// Shared body of `discover` and `tool_schemas`.
-fn build(
-    map: &serde_json::Map<String, Value>,
-) -> (
-    Vec<Value>,
-    Vec<crate::mcp_index::ConnectorEntry>,
-    Vec<String>,
-) {
+    if let Ok(mut last) = LAST_SERVERS.lock() {
+        *last = Some(servers.clone());
+    }
     retire_disabled(map);
-    let mut failures = Vec::new();
-    // Collect every connector's tools first: the bare/qualified decision needs
-    // the whole picture (a name is only short when nothing else claims it).
-    let mut found: Vec<(String, Vec<Value>)> = Vec::new();
+    if map.is_empty() {
+        return Discovered::empty();
+    }
+    let mut walked: Vec<(String, Value, Result<Vec<Value>, String>)> = Vec::with_capacity(map.len());
     for (server, cfg) in map {
         // A connector that already failed is NOT spawned again: see QUARANTINE.
         // It is also not reported again — the walk that failed already told the
@@ -815,10 +761,102 @@ fn build(
         if quarantine_reason(server, cfg).is_some() {
             continue;
         }
-        match list_tools(server, cfg) {
-            Ok(tools) => found.push((server.clone(), tools)),
+        match cached_tools(server, cfg) {
+            Some((at, result)) => {
+                if at.elapsed() >= DISCOVERY_TTL {
+                    // Serve what is known NOW and refresh in the background — the
+                    // walk may take up to REQUEST_TIMEOUT, and no turn ever waits
+                    // for a connector again.
+                    walk_on_its_own(server.clone(), cfg.clone(), false);
+                }
+                walked.push((server.clone(), cfg.clone(), result));
+            }
+            // COLD for this ONE connector: this process has never listed it.
+            // Only a connector actually switched on pays this, and only once.
+            None if sync_cold => walked.push((
+                server.clone(),
+                cfg.clone(),
+                with_browser_allowed(false, || list_tools(server, cfg)),
+            )),
+            None => walk_on_its_own(server.clone(), cfg.clone(), false),
+        }
+    }
+    assemble(walked)
+}
+
+/// The cached walk for exactly this connector configuration, if one exists.
+fn cached_tools(server: &str, cfg: &Value) -> Option<(Instant, Result<Vec<Value>, String>)> {
+    let k = quarantine_key(server, cfg);
+    let guard = DISCOVERY_CACHE.lock().ok()?;
+    guard
+        .iter()
+        .find(|(cached, _, _)| cached == &k)
+        .map(|(_, at, result)| (*at, result.clone()))
+}
+
+/// Walk SPECIFIC connectors before a turn builds its tool array.
+///
+/// Only for connectors the turn has already PROMISED to the model: an attached
+/// plugin's connectors, whose ACTIVE PLUGIN note says their tools are callable
+/// now. Discovery is lazy per connector, so in a fresh process those arrived as
+/// a cold miss and the promise was false for the first request of the session.
+/// The wait is bounded to the connectors named here, which the user chose by
+/// attaching the plugin — never to every enabled connector.
+pub fn warm(servers: &Value, names: impl IntoIterator<Item = String>) {
+    let Some(map) = servers.as_object() else {
+        return;
+    };
+    let wanted: Vec<String> = names.into_iter().map(|n| normalize_server(&n)).collect();
+    for (server, cfg) in map {
+        if !wanted.contains(&normalize_server(server)) {
+            continue;
+        }
+        if cached_tools(server, cfg).is_none() && quarantine_reason(server, cfg).is_none() {
+            let _ = with_browser_allowed(false, || walk_one(server, cfg));
+        }
+    }
+}
+
+/// Walk one connector and install the result — success OR failure — as its
+/// cached entry, so the connector is spawned at most once per [`DISCOVERY_TTL`].
+fn walk_one(server: &str, cfg: &Value) -> Result<Vec<Value>, String> {
+    let result = list_tools(server, cfg);
+    let k = quarantine_key(server, cfg);
+    if let Ok(mut guard) = DISCOVERY_CACHE.lock() {
+        guard.retain(|(cached, _, _)| cached != &k);
+        guard.push((k, Instant::now(), result.clone()));
+    }
+    result
+}
+
+/// [`walk_one`] on its own thread, so no turn waits on a connector.
+///
+/// `allow_browser` is false for every walk nobody asked for: see [`ALLOW_BROWSER`].
+fn walk_on_its_own(server: String, cfg: Value, allow_browser: bool) {
+    std::thread::spawn(move || {
+        let _ = with_browser_allowed(allow_browser, || walk_one(&server, &cfg));
+    });
+}
+
+/// The same walk, on the calling thread instead of a background one. Only the
+/// quarantine tests need it: they assert on the REPORT a failing connector
+/// produces, and `discover` hands a cold connector back empty by design.
+#[cfg(test)]
+pub(crate) fn discover_now(servers: &Value) -> Discovered {
+    walk(servers, true)
+}
+
+/// Join the per-connector walks into what one configuration exposes.
+fn assemble(walked: Vec<(String, Value, Result<Vec<Value>, String>)>) -> Discovered {
+    let mut failures = Vec::new();
+    // Collect every connector's tools first: the bare/qualified decision needs
+    // the whole picture (a name is only short when nothing else claims it).
+    let mut found: Vec<(String, Vec<Value>)> = Vec::new();
+    for (server, cfg, result) in walked {
+        match result {
+            Ok(tools) => found.push((server, tools)),
             Err(e) => {
-                quarantine(server, cfg, &e);
+                quarantine(&server, &cfg, &e);
                 failures.push(format!(
                     "MCP connector {server:?} is unavailable this turn: {e}. It is not retried \
                      again in this session unless its configuration changes or `load_plugin` asks \
@@ -886,7 +924,11 @@ fn build(
             }));
         }
     }
-    (out, index, failures)
+    Discovered {
+        schemas: out,
+        index,
+        failures,
+    }
 }
 
 /// Split `mcp__<server>__<tool>` back into its two parts.
@@ -1066,9 +1108,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_schemas_is_empty_without_connectors() {
-        assert!(tool_schemas(&Value::Null).0.is_empty());
-        assert!(tool_schemas(&json!({})).0.is_empty());
+    fn no_connector_advertises_no_tools() {
+        assert!(discover_now(&Value::Null).schemas.is_empty());
+        assert!(discover_now(&json!({})).schemas.is_empty());
     }
 
     /// A background walk must never pop the user's browser: the shims it puts on
@@ -1134,16 +1176,102 @@ mod tests {
         assert!(session_is_enabled(&edited, &enabled));
     }
 
+    /// A connector this process never listed is handed to the turn as a cold
+    /// miss, so a tool array built from it carries no connector tools. An
+    /// ATTACHED plugin PROMISES its tools from the very first request, and
+    /// `warm` is what makes that promise true in the SAME round trip.
+    #[test]
+    fn warming_a_connector_makes_it_callable_in_the_same_round_trip() {
+        let servers = json!({ "warm-probe": live_echo_fixture() });
+        let cold = discover(&servers);
+        assert!(
+            cold.schemas.is_empty(),
+            "a cold connector must not be waited on: {:?}",
+            cold.schemas
+        );
+
+        warm(&servers, vec!["warm-probe".to_string()]);
+        let warmed = discover(&servers);
+        assert_eq!(
+            warmed.schemas.len(),
+            1,
+            "an explicitly warmed connector must be walkable right away: {:?}",
+            warmed.failures
+        );
+        assert!(
+            warmed.schemas[0]["function"]["name"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("echo"),
+            "{:?}",
+            warmed.schemas[0]
+        );
+    }
+
+    /// A walk of one connector must not be invalidated by an UNRELATED connector
+    /// entering the map: that is exactly what made an attached plugin's tools
+    /// vanish on the first request.
+    #[test]
+    fn a_walked_connector_survives_an_unrelated_connector_joining_the_map() {
+        let first = json!({ "cache-probe-a": live_echo_fixture() });
+        let warmed = discover(&first);
+        assert!(warmed.index.is_empty(), "the first walk is lazy: {:?}", warmed.index);
+        let warm = wait_for_tools(&first, "cache-probe-a");
+        assert_eq!(warm.len(), 1, "{warm:?}");
+
+        // The next turn's map carries one MORE connector. The walked one must
+        // still answer from cache instead of being a cold miss again.
+        let second = json!({
+            "cache-probe-a": live_echo_fixture(),
+            "cache-probe-b": live_echo_fixture(),
+        });
+        let again = discover(&second);
+        assert_eq!(
+            again.index.iter().filter(|c| c.server == "cache-probe-a").count(),
+            1,
+            "the already-walked connector must not go cold because the map grew: {:?}",
+            again.index
+        );
+    }
+
+    /// A minimal stdio connector that answers `initialize` and lists one tool.
+    fn live_echo_fixture() -> Value {
+        json!({
+            "command": "sh",
+            "args": ["-c", r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" ;;
+  esac
+done
+"#]
+        })
+    }
+
+    /// Poll until the background walk for `server` has landed its tools.
+    fn wait_for_tools(servers: &Value, server: &str) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(entry) = discover(servers).index.iter().find(|c| c.server == server) {
+                return entry.tools.clone();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Vec::new()
+    }
+
     /// A connector that cannot start must be REPORTED, not silently dropped:
     /// the old code swallowed the spawn error, so the model simply had no MCP
     /// tools and the user saw nothing explaining why.
     #[test]
-    fn tool_schemas_reports_a_connector_that_cannot_start() {
+    fn a_connector_that_cannot_start_is_reported() {
         let servers = json!({ "broken-start": {"command": "codifa-no-such-binary-start"} });
-        let (schemas, failures) = tool_schemas(&servers);
-        assert!(schemas.is_empty(), "{schemas:?}");
-        assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].contains("broken-start"), "{failures:?}");
+        let broken = discover_now(&servers);
+        assert!(broken.schemas.is_empty(), "{:?}", broken.schemas);
+        assert_eq!(broken.failures.len(), 1, "{:?}", broken.failures);
+        assert!(broken.failures[0].contains("broken-start"), "{:?}", broken.failures);
     }
 
     /// A remote OAuth connector (e.g. `mcp-remote <url>`) answers a background
@@ -1160,12 +1288,13 @@ mod tests {
         let mut map = serde_json::Map::new();
         map.insert("broken-quarantine".into(), cfg.clone());
 
-        let (_, _, first) = build_for_test(&map);
+        let servers = Value::Object(map.clone());
+        let first = discover_now(&servers).failures;
         assert_eq!(first.len(), 1, "{first:?}");
         assert!(first[0].contains("unavailable this turn"), "{first:?}");
 
         // Same configuration: no second spawn and no second report.
-        let (_, _, second) = build_for_test(&map);
+        let second = discover_now(&servers).failures;
         assert!(second.is_empty(), "{second:?}");
 
         // An edit to the connector is a NEW identity, so it is tried again.
@@ -1173,7 +1302,7 @@ mod tests {
             "broken-quarantine".into(),
             json!({ "command": "codifa-no-such-binary-quarantine", "args": ["--changed"] }),
         );
-        let (_, _, third) = build_for_test(&map);
+        let third = discover_now(&Value::Object(map)).failures;
         assert_eq!(third.len(), 1, "{third:?}");
         assert!(third[0].contains("unavailable this turn"), "{third:?}");
     }
@@ -1220,7 +1349,7 @@ mod tests {
         let mut map = serde_json::Map::new();
         map.insert("video-gen".into(), cfg.clone());
 
-        let (_, _, first) = build_for_test(&map);
+        let first = discover_now(&Value::Object(map.clone())).failures;
         assert!(first[0].contains("unavailable this turn"), "{first:?}");
         assert!(quarantine_reason("video-gen", &cfg).is_some());
 
@@ -1232,7 +1361,7 @@ mod tests {
 
         // The released connector is spawned on the next walk — and a failure
         // then quarantines it again, so the tab does not open a second time.
-        let (_, _, again) = build_for_test(&map);
+        let again = discover_now(&Value::Object(map)).failures;
         assert!(again[0].contains("unavailable this turn"), "{again:?}");
         assert!(quarantine_reason("video-gen", &cfg).is_some());
     }
@@ -1288,9 +1417,9 @@ while IFS= read -r line; do
 done
 "#;
         let servers = json!({ "web": {"command": "sh", "args": ["-c", script]} });
-        let (schemas, failures) = tool_schemas(&servers);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(schemas[0]["function"]["name"], "browser_navigate");
+        let listed = discover_now(&servers);
+        assert!(listed.failures.is_empty(), "{:?}", listed.failures);
+        assert_eq!(listed.schemas[0]["function"]["name"], "browser_navigate");
         let out = call_tool(&servers, "browser_navigate", &json!({})).unwrap();
         assert_eq!(out, "navigated");
     }
@@ -1312,8 +1441,9 @@ done
             "a": {"command": "sh", "args": ["-c", script]},
             "b": {"command": "sh", "args": ["-c", script]},
         });
-        let (schemas, _) = tool_schemas(&servers);
-        let names: Vec<&str> = schemas
+        let listed = discover_now(&servers);
+        let names: Vec<&str> = listed
+            .schemas
             .iter()
             .filter_map(|s| s["function"]["name"].as_str())
             .collect();
@@ -1340,12 +1470,12 @@ done
         let cfg = json!({"command": "sh", "args": ["-c", script]});
         let servers = json!({ "fake": cfg });
 
-        let (schemas, failures) = tool_schemas(&servers);
-        assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(schemas.len(), 1, "{schemas:?}");
+        let listed = discover_now(&servers);
+        assert!(listed.failures.is_empty(), "{:?}", listed.failures);
+        assert_eq!(listed.schemas.len(), 1, "{:?}", listed.schemas);
         // Unique across the enabled connectors, so it is exposed bare.
-        assert_eq!(schemas[0]["function"]["name"], "echo");
-        assert!(schemas[0]["function"]["description"]
+        assert_eq!(listed.schemas[0]["function"]["name"], "echo");
+        assert!(listed.schemas[0]["function"]["description"]
             .as_str()
             .unwrap()
             .contains("Echo text"));

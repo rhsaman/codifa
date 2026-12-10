@@ -9,14 +9,14 @@ export const uid = (): string => `${Date.now().toString(36)}-${Math.random().toS
  *  in every persisted snapshot. Active history is never touched by this cap.
  *
  *  A `system` row is NOT counted and NOT dropped: it is the summary that stands
- *  in for the rows it folded, so it is the only surviving record of them. It is
+ *  in for the rows it compacted, so it is the only surviving record of them. It is
  *  also the OLDEST compacted row in a compacted chat, which made this cap delete
  *  exactly the message that was supposed to replace the deleted history (traced
- *  `mx0decuo-o3ulnxft`: 50 of 63 rows folded, every `system` row folded with
+ *  `mx0decuo-o3ulnxft`: 50 of 63 rows compacted, every `system` row compacted with
  *  them, so each new turn rebuilt a ~20K wire and the context "kept shrinking"). */
 export const MAX_COMPACTED_PER_CHAT = 50
 
-/** Whether this row is expendable once the chat has folded a lot. */
+/** Whether this row is expendable once the chat has compacted a lot. */
 function isDroppableCompacted(m: ChatMessage): boolean {
   return !!m.compacted && m.role !== 'system'
 }
@@ -89,17 +89,17 @@ function seedDigestLines(messages: ChatMessage[], budget: number): string[] {
 export function forkSeedMessage(src: Chat, forkIndex: number): ChatMessage {
   const upto = src.messages.slice(0, forkIndex + 1)
   // Only what the model would actually have seen: compacted messages are the
-  // ones an earlier summarizer already folded away, so quoting them again (on
+  // ones an earlier summarizer already compacted away, so quoting them again (on
   // top of the summary that replaced them) would double-count old context.
   let lines = seedDigestLines(
     upto.filter((m) => !m.compacted && !m.modeSwitch),
     FORK_SEED_MAX_CHARS,
   )
-  // Forking from INSIDE folded history: the fork point sits among compacted
+  // Forking from INSIDE compacted history: the fork point sits among compacted
   // messages and the summary that replaced them is appended AFTER the fork
   // point (compaction always appends at the end of the chat), so the filter
   // above empties the digest and the seed would claim "(no earlier context)"
-  // while the whole task context is locked away. Fall back to the raw folded
+  // while the whole task context is locked away. Fall back to the raw compacted
   // turns — the only context that exists BEFORE the fork point, with no
   // summary in range to double-count against.
   if (lines.length === 0) {
@@ -117,7 +117,7 @@ export function forkSeedMessage(src: Chat, forkIndex: number): ChatMessage {
       `[Forked from \u00ab${header}\u00bb \u2014 compacted context up to the fork point]\n` +
       (body || '(no earlier context)') +
       '\n[End of forked context \u2014 continue from here.]',
-    // Deliberately NOT `compacted`: that flag means "folded into a summary, so
+    // Deliberately NOT `compacted`: that flag means "compacted into a summary, so
     // keep it OFF the wire" (isWireHistoryMessage), and this seed IS the wire
     // context the fork runs on. As a plain `system` message it travels like any
     // other system turn, and the send path sorts it to the FRONT of the history

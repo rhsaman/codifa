@@ -1564,7 +1564,7 @@
   background: var(--warning);
 }
 
-.trace-panel-dot.kind-fold {
+.trace-panel-dot.kind-compact {
   background: var(--success);
 }
 
@@ -1658,7 +1658,7 @@
   border-color: color-mix(in srgb, var(--warning) 45%, var(--border));
 }
 
-.trace-kind-badge.kind-fold {
+.trace-kind-badge.kind-compact {
   color: var(--success);
   border-color: color-mix(in srgb, var(--success) 45%, var(--border));
 }

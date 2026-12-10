@@ -53,9 +53,9 @@ function budgetedSettledHistory(
  *  `RECAP_TOTAL_CHARS`, and a whole turn shares a pool derived from the window
  *  (`recap_pool_chars`) so a rebuilt wire is not thinner than the live one. */
 const RECAP_TOTAL_CHARS = 20_000
-const RECAP_TURN_MIN_CHARS = 120_000
-const RECAP_TURN_CEILING_CHARS = 800_000
-const RECAP_WINDOW_DIVISOR = 4
+const RECAP_TURN_MIN_CHARS = 60_000
+const RECAP_TURN_CEILING_CHARS = 400_000
+const RECAP_WINDOW_DIVISOR = 8
 /** Mirrors RECAP_LEDGER_CHARS / RECAP_LEDGER_TURN_CHARS: the identity-only
  *  ledger the backend still renders once the detail pool is spent. */
 const RECAP_LEDGER_CHARS = 2_000
@@ -308,6 +308,25 @@ export function computeContextUsed(
   // No usage yet: the local estimate (system prompt + every non-compacted
   // exchange) approximates the context that will be sent this turn.
   return estimateContextTokens(chat, systemPrompt, contextWindow, historyLimit)
+}
+
+/** The context window the BACKEND reported for the latest billed request.
+ *
+ *  `Usage.context_window` is the window the mid-turn trigger actually divided
+ *  by (after a learned provider cap), and the renderer's own map can advertise
+ *  a larger number. Dividing the meter by the map while the trigger divided by
+ *  the backend's window showed a comfortable ~17% at the exact moment a
+ *  compact fired. 0 = no usage event has reported a window yet, so the caller
+ *  falls back to its map.
+ */
+export function reportedContextWindow(chat: Chat | null): number {
+  const msgs = chat?.messages ?? []
+  let last: TokenUsage | null = null
+  for (const m of msgs) {
+    if (m.role !== "assistant" || m.compacted) continue
+    if (m.usage) last = m.usage
+  }
+  return last?.contextWindow ?? 0
 }
 
 /** Default context window when neither models.dev nor the provider reports one.

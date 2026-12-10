@@ -33,7 +33,6 @@ mod caps;
 mod checkpoint;
 mod context;
 mod events;
-mod fold;
 mod project_rules;
 mod prompt;
 mod schemas;
@@ -56,7 +55,6 @@ use turn::*;
 // reproduce the ORIGINAL public surface of `agent` — nothing new is exposed.
 use caps::*;
 use context::*;
-use fold::*;
 use prompt::*;
 use schemas::*;
 pub(crate) use shell_safety::{is_mutating_command, shell_targets, terminal_commands};
@@ -72,7 +70,10 @@ use vision::*;
 
 pub use events::AgentEvent;
 #[allow(unused_imports)] // original API surface, preserved verbatim
-pub use steer::{SteerMessage, is_turn_running, forget_chat, deliver_answer, push_steer, cancel_steer};
+pub use steer::{
+    SteerMessage, is_turn_running, forget_chat, deliver_answer, push_steer, cancel_steer,
+    grant_desktop_chat, chat_has_desktop_grant,
+};
 pub use trust::{add_trusted_folder, add_trusted_host};
 use shell_safety::*;
 pub use types::{AgentRequest, ToolCaps, caps_for_mode, plugin_store_roots};

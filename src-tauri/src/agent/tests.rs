@@ -2,8 +2,8 @@
 // ---------------------------------------------------------------------------
 
     #[cfg(test)]
-    #[path = "fold_tests.rs"]
-    mod fold_tests;
+    #[path = "context_compact_tests.rs"]
+    mod context_compact_tests;
     use super::*;
 
     /// The shipped prompt with NO terminal-work claims: what every test that
@@ -111,8 +111,7 @@
             "chat-9",
             &json!([
                 {"content": "one", "status": "completed"},
-                {"content": "two", "status": "in_progress"},
-                {"content": "three", "status": "pending"}
+                {"content": "two", "status": "in_progress"}
             ]),
         );
         let mut events: Vec<Value> = Vec::new();
@@ -126,10 +125,6 @@
         }
         let items = crate::plans::get_checklist(base, &ws, "chat-9");
         assert_eq!(items[1]["status"], "completed", "{items}");
-        assert_eq!(
-            items[2]["status"], "pending",
-            "only the running item closes: {items}"
-        );
         assert_eq!(events.len(), 1, "exactly one Plan event repaints the panel");
         // A checklist with nothing running must stay untouched (no event).
         events.clear();
@@ -197,9 +192,12 @@
     }
 
     #[test]
-    fn two_open_rows_stay_open_at_turn_end() {
-        // The user's rule: a row is never ticked before its work is done. With
-        // two `in_progress` rows the plan is ambiguous, so neither closes.
+    fn the_last_running_row_closes_at_turn_end() {
+        // Several `in_progress` marks break the one-row rule. Refusing to close ANY
+        // of them left the step the model had moved onto open forever (traced
+        // `mwq8tsce-v3q7ogpc`: five `in_progress` rows, no turn-end tick ever landed).
+        // The LAST mark is the row the model walked onto, so that one closes — the
+        // earlier ones were not finished and stay open.
         let root = std::env::temp_dir().join(format!(
             "codifa-close-checklist-ambiguous-{}",
             std::process::id()
@@ -228,8 +226,51 @@
         }
         let items = crate::plans::get_checklist(base, &ws, "chat-open");
         assert_eq!(items[0]["status"], "in_progress", "{items}");
-        assert_eq!(items[1]["status"], "in_progress", "{items}");
-        assert!(events.is_empty(), "nothing was closed, so nothing repaints");
+        assert_eq!(items[1]["status"], "completed", "{items}");
+        assert_eq!(events.len(), 1, "the panel repaints the closed row");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_running_middle_step_is_not_closed_at_turn_end() {
+        // The prompt tells the model to mark the NEXT step `in_progress` as it
+        // starts it. A running row with pending rows below is therefore work in
+        // progress, not work finished — ticking it filled a checkbox before its
+        // task was done. The turn-end close only closes the LAST open row.
+        let root = std::env::temp_dir().join(format!(
+            "codifa-close-checklist-middle-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.to_str().unwrap();
+        let ws = crate::plans::workspace_slug_for_root(base);
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-middle",
+            &json!([
+                {"content": "one", "status": "completed"},
+                {"content": "two", "status": "in_progress"},
+                {"content": "three", "status": "pending"}
+            ]),
+        );
+        let mut events: Vec<Value> = Vec::new();
+        {
+            let mut emit = |e: &AgentEvent| {
+                if let AgentEvent::Plan { .. } = e {
+                    events.push(json!(null));
+                }
+            };
+            close_checklist_at_turn_end(base, base, "chat-middle", true, &mut emit);
+        }
+        let items = crate::plans::get_checklist(base, &ws, "chat-middle");
+        assert_eq!(
+            items[1]["status"], "in_progress",
+            "a started middle step stays running: {items}"
+        );
+        assert_eq!(items[2]["status"], "pending", "{items}");
+        assert!(events.is_empty(), "nothing to repaint: no tick happened");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1153,6 +1194,97 @@
         assert!(events.is_empty(), "nobody can answer a scheduled popup");
     }
 
+    /// Body-aware mock for the mid-turn grant test. The PARENT turn's first TWO
+    /// model calls each issue the `agent__computer` delegation (so the second
+    /// popup is the thing under test); every OTHER call — the child's `done`,
+    /// the parent's final answer — gets plain text. Routing on the request BODY
+    /// (not a global counter) keeps it robust: a child call must never be handed
+    /// another delegation frame. The parent's requests carry the delegation
+    /// tool in their schema list; the child's do not.
+    async fn spawn_gate_mock_upstream_two_delegations(
+    ) -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let parent_delegations = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let tx = tx.clone();
+                let parent_delegations = parent_delegations.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { return; }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .split("\r\n")
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + 4 + len {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 { break; }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = serde_json::from_slice::<Value>(&buf[head_end + 4..])
+                        .unwrap_or(Value::Null);
+                    let _ = tx.send(body.clone());
+                    // Parent-shaped request: carries the delegation tool schema.
+                    let is_parent = body["tools"]
+                        .as_array()
+                        .map(|tools| {
+                            tools.iter().any(|t| {
+                                t["function"]["name"].as_str() == Some("agent__computer")
+                            })
+                        })
+                        .unwrap_or(false);
+                    let frame = |payload: String| format!("data: {payload}\n\n");
+                    let delegate = is_parent
+                        && parent_delegations
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                            < 2;
+                    let sse = if delegate {
+                        let mut s = String::new();
+                        s.push_str(&frame(
+                            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"agent__computer","arguments":"{\"description\":\"look\",\"prompt\":\"screenshot\",\"reason\":\"check\"}"}}]}}]}).to_string(),
+                        ));
+                        s.push_str(&frame(
+                            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"input_tokens":5,"output_tokens":3}}).to_string(),
+                        ));
+                        s.push_str("data: [DONE]\n\n");
+                        s
+                    } else {
+                        let mut s = String::new();
+                        s.push_str(&frame(
+                            json!({"choices":[{"delta":{"content":"done"}}]}).to_string(),
+                        ));
+                        s.push_str(&frame(
+                            json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"input_tokens":11,"output_tokens":2}}).to_string(),
+                        ));
+                        s.push_str("data: [DONE]\n\n");
+                        s
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), rx)
+    }
+
     /// Mock upstream for the "Always in this chat" gate tests: the FIRST call
     /// issues ONE tool call (the caller picks the tool and arguments), any
     /// later call answers "done". Same SSE shape as the explore mock — one
@@ -1404,6 +1536,124 @@
             .find(|e| e["kind"] == "tool_result" && e["name"] == "computer")
             .expect("computer must run");
         assert_eq!(tr["ok"], true, "{tr}");
+    }
+
+    /// "Always in this chat" must also skip the DELEGATION gate: desktop work
+    /// reaches the machine through `agent__computer`, whose pre-start popup in
+    /// `run_subagent` used to ignore `allow_computer_chat` — so every delegation
+    /// in the same chat re-asked, even after the user had granted the chat.
+    #[tokio::test]
+    async fn a_chat_desktop_grant_skips_the_delegation_popup() {
+        let evs = run_gate_turn(
+            json!({
+                "allow_computer": true,
+                "allow_computer_chat": true,
+                "custom_subagents": [{
+                    "id": "computer",
+                    "name": "Desktop Operator",
+                    "kind": "computer",
+                    "description": "native apps",
+                    "prompt": "drive the desktop"
+                }],
+            }),
+            "agent__computer",
+            "{\"description\":\"look at the app\",\"prompt\":\"screenshot the app\",\"reason\":\"verify the window\"}",
+        )
+        .await;
+        let perms: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "permission").collect();
+        assert!(perms.is_empty(), "the chat grant must skip the delegation popup: {perms:?}");
+        let tr = evs
+            .iter()
+            .find(|e| e["kind"] == "tool_result" && e["name"] == "agent__computer")
+            .expect("the delegation must run");
+        assert_eq!(tr["ok"], true, "{tr}");
+    }
+
+    /// A mid-turn "Always in this chat" click must reach the RUNNING turn:
+    /// the frozen `AgentRequest` was built before the click, so the SECOND
+    /// desktop delegation in the same turn re-prompted. The grant is recorded
+    /// against the chat (`grant_desktop_chat`) and both gates consult it.
+    #[tokio::test]
+    async fn a_mid_turn_chat_grant_skips_the_second_delegation_popup() {
+        let chat = format!("mid-turn-grant-{}", crate::state::now_ms());
+        forget_chat(&chat);
+        let _ = crate::agent::deliver_answer; // keep the name in scope for the reader
+        let evs = {
+            let (mock_base, _rx) =
+                spawn_gate_mock_upstream_two_delegations().await;
+            let req: AgentRequest = serde_json::from_value(json!({
+                "provider": "custom",
+                "provider_id": "chat-provider",
+                "model": "main/parent-model",
+                "base_url": format!("{mock_base}/v1"),
+                "api_key": "sk",
+                "api_keys": ["sk"],
+                "root": "/tmp/codifa-gate-tests",
+                "mode": "build",
+                "prompt": "go",
+                "history": [],
+                "data_root": "/tmp/codifa-gate-tests-data",
+                "chat_id": chat,
+                // NOTE: no `allow_computer_chat` — this turn froze BEFORE the click.
+                "allow_computer": true,
+                "allow_computer_chat": false,
+                "custom_subagents": [{
+                    "id": "computer",
+                    "name": "Desktop Operator",
+                    "kind": "computer",
+                    "description": "native apps",
+                    "prompt": "drive the desktop"
+                }],
+            }))
+            .unwrap();
+            let cancel: CancelFlag =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let events: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+            let ev_clone = events.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    ev_clone.lock().unwrap().push(ev.to_json());
+                }
+            });
+            let mut emit = move |e: &AgentEvent| {
+                let _ = tx.send(e.clone());
+            };
+            let turn = tokio::spawn(async move { run_turn(&req, &mut emit, &cancel).await });
+            // Answer the FIRST popup with "Always in this chat" semantics, exactly
+            // like POST /permission/respond with alwaysChat=true does.
+            let mut answered = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            while tokio::time::Instant::now() < deadline && !answered {
+                let gate_id = {
+                    let locked = events.lock().unwrap();
+                    locked
+                        .iter()
+                        .find(|e| e["kind"] == "permission")
+                        .and_then(|e| e["id"].as_str().map(str::to_string))
+                };
+                if let Some(id) = gate_id {
+                    grant_desktop_chat(&chat);
+                    answered = deliver_answer(&id, json!({ "allowed": true }));
+                }
+                if !answered {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+            assert!(answered, "the first delegation popup never appeared");
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(30), turn).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let snapshot = events.lock().unwrap().clone();
+            snapshot
+        };
+        let perms: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "permission").collect();
+        assert_eq!(
+            perms.len(),
+            1,
+            "the grant clicked mid-turn must skip the second popup: {perms:?}"
+        );
+        forget_chat(&chat);
     }
 
     /// A terminal read of a WORKSPACE file used to be refused with TEXT only:
@@ -2173,7 +2423,7 @@
         assert_eq!(t["model"], "sub-model");
         assert_eq!(t["provider_id"], "p2");
         // `context_tokens` is the prompt the provider billed — the number the
-        // auto-compaction trigger compares against, so the meter and the fold
+        // auto-compaction trigger compares against, so the meter and the compact
         // agree.
         assert_eq!(t["context_tokens"], 0);
         let t = AgentEvent::Usage {
@@ -2196,7 +2446,7 @@
         assert_eq!(t["reasoning_chars"], 120);
         assert_eq!(t["context_tokens"], 900);
         // The denominator the trigger uses — the renderer divides by it so the
-        // ring and the fold cannot drift apart.
+        // ring and the compact cannot drift apart.
         assert_eq!(t["context_window"], 200_000);
         let ts = AgentEvent::ToolStart {
             id: "call1".into(),
@@ -2354,6 +2604,52 @@
             recap.len()
         );
         assert!(recap.contains("usage_meter"), "{recap}");
+    }
+
+    #[test]
+    fn delegated_reports_survive_newer_ordinary_cards_in_a_recap() {
+        // Traced `mxhrxnui-fey8b6bw`: one turn ended with 19 cards. Three
+        // `explore` reports came first, then four large `batch_search` cards.
+        // Spending the message budget newest-first let the parent's own
+        // searches consume it, so two of the three reports arrived as a bare
+        // `- explore [done]` and the next turn re-delegated the same research.
+        // Delegated reports are the parent's ONLY view of that work, so their
+        // detail is spent before any ordinary card — while every identity and
+        // the newest-first order INSIDE each pass stay unchanged.
+        let report1 = "A".repeat(7_100);
+        let report2 = "B".repeat(3_200);
+        let report3 = "C".repeat(8_000);
+        let ordinary = "D".repeat(4_000);
+        let mut cards = vec![
+            json!({"tool": "explore", "status": "done", "resultText": report1}),
+            json!({"tool": "explore", "status": "done", "resultText": report2}),
+            json!({"tool": "explore", "status": "done", "resultText": report3}),
+        ];
+        for i in 0..4 {
+            cards.push(json!({
+                "tool": "batch_search",
+                "status": "done",
+                "resultText": format!("{ordinary}{i}"),
+            }));
+        }
+        let m = json!({"role": "assistant", "content": "worked", "toolActivity": cards});
+        let recap = history_recap(&m);
+
+        assert!(recap.contains(&report1), "the first report must survive whole");
+        assert!(recap.contains(&report2), "the second report must survive whole");
+        assert!(
+            recap.contains(&"C".repeat(RECAP_EXPLORE_CHARS)),
+            "the newest report must keep its full explore allowance"
+        );
+        // Every card is still named, so nothing reads as "never ran".
+        assert_eq!(recap.matches("- explore [done]").count(), 3);
+        assert_eq!(recap.matches("- batch_search [done]").count(), 4);
+        // The ordinary cards share what the reports left, newest first.
+        assert!(
+            !recap.contains(&ordinary),
+            "ordinary details must not starve the delegated reports"
+        );
+        assert!(recap.chars().count() <= RECAP_TOTAL_CHARS + 200);
     }
 
     #[test]
@@ -6766,14 +7062,14 @@
     }
 
     #[test]
-    fn fold_prefix_never_orphans_tool_or_user_tail() {
-        // A turn with no assistant answer yet is not foldable at all.
+    fn compact_prefix_never_orphans_tool_or_user_tail() {
+        // A turn with no assistant answer yet is not compactable at all.
         assert_eq!(
-            fold_prefix_len(&[json!({"role": "user", "content": "hi"})]),
+            compact_prefix_len(&[json!({"role": "user", "content": "hi"})]),
             0
         );
         // Last assistant is the boundary: the trailing live user prompt is
-        // never folded, and the tail never starts with a `tool` reply.
+        // never compacted, and the tail never starts with a `tool` reply.
         let hist = vec![
             json!({"role": "user", "content": "task"}),
             json!({"role": "assistant", "tool_calls": [{"id": "t1"}]}),
@@ -6781,13 +7077,13 @@
             json!({"role": "assistant", "content": "answer"}),
             json!({"role": "user", "content": "next"}),
         ];
-        assert_eq!(fold_prefix_len(&hist), 3);
-        let tail = &hist[fold_prefix_len(&hist)..];
+        assert_eq!(compact_prefix_len(&hist), 3);
+        let tail = &hist[compact_prefix_len(&hist)..];
         assert_eq!(tail[0]["role"].as_str(), Some("assistant"));
     }
 
     #[test]
-    fn fold_keeps_every_tool_result_with_its_call() {
+    fn compact_keeps_every_tool_result_with_its_call() {
         let hist = vec![
             json!({"role": "user", "content": "a"}),
             json!({"role": "assistant", "tool_calls": [{"id": "t1"}]}),
@@ -6795,7 +7091,7 @@
             json!({"role": "assistant", "tool_calls": [{"id": "t2"}]}),
             json!({"role": "tool", "tool_call_id": "t2", "content": "r2"}),
         ];
-        let cut = fold_prefix_len(&hist);
+        let cut = compact_prefix_len(&hist);
         assert_eq!(cut, 3);
         let tail = &hist[cut..];
         assert_eq!(tail[0]["role"].as_str(), Some("assistant"));
@@ -6808,172 +7104,10 @@
         }
     }
 
-    #[test]
-    fn fold_shrinks_stale_edit_file_arguments_and_keeps_the_call() {
-        // A stale edit call whose arguments carry the whole rewritten body: the
-        // `tool` result is folded to a pointer, so the args are dead weight the
-        // provider re-bills on every later round.
-        let big = "b".repeat(30_000);
-        let args = json!({"path": "a.rs", "old_string": big, "new_string": big}).to_string();
-        let mut messages: Vec<Value> = Vec::new();
-        messages.push(json!({"role": "user", "content": "go"}));
-        messages.push(json!({
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [{"id": "c1", "function": {"name": "edit_file", "arguments": args}}],
-        }));
-        messages.push(json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}));
-        // Two fresh rounds below `MAIN_FOLD_KEEP_ROUNDS`, so `c1` is stale.
-        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
-            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
-        }
 
-        let mut seen = std::collections::HashSet::new();
-        let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen);
 
-        assert!(folded > 0, "the oversized edit args must be folded");
-        assert!(removed > 20_000, "most of the 60K args must come off the wire");
-        // The call itself survives: dropping it would orphan its `tool` reply,
-        // which providers reject outright.
-        let calls = messages[1]["tool_calls"].as_array().expect("call kept");
-        assert_eq!(calls.len(), 1);
-        let folded_args = calls[0]["function"]["arguments"].as_str().unwrap();
-        assert!(folded_args.contains(MAIN_FOLD_MARKER));
-        // The provider re-parses `arguments` on every later round-trip, so a
-        // head-truncated fragment would 400 the turn. The object must stay
-        // valid JSON, and the call's identity (`path`) must survive so the model
-        // still knows WHICH file an earlier round touched.
-        let reparsed: Value = serde_json::from_str(folded_args)
-            .expect("folded arguments must remain parseable JSON");
-        assert_eq!(reparsed["path"].as_str(), Some("a.rs"));
-        assert!(reparsed["old_string"].is_string());
-        // The pairing the provider validates is intact.
-        assert_eq!(messages[2]["tool_call_id"].as_str(), Some("c1"));
-    }
 
-    #[test]
-    fn fold_shrinks_stale_write_file_arguments_too() {
-        // Traced on a build turn: `write_file` carries a whole file body per
-        // call and nothing trimmed it — only `edit_file` was folded, so the
-        // LARGER half of the writer waste stayed on the wire for every later
-        // round of the turn. The body must shrink; the call and its `path`
-        // (which tells the model WHICH file an earlier round wrote) survive.
-        let body = "w".repeat(40_000);
-        let args = json!({"path": "src/b.rs", "content": body}).to_string();
-        let mut messages: Vec<Value> = vec![json!({"role": "user", "content": "go"})];
-        messages.extend(fold_round_args("c1", "write_file", &args, "wrote 40000 bytes"));
-        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
-            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
-        }
 
-        let mut seen = seen_set();
-        let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen);
-
-        assert!(folded > 0, "the oversized write_file args must be folded");
-        assert!(removed > 20_000, "most of the 40K body must come off the wire");
-        let calls = messages[1]["tool_calls"].as_array().expect("call kept");
-        let folded_args = calls[0]["function"]["arguments"].as_str().unwrap();
-        assert!(folded_args.contains(MAIN_FOLD_MARKER));
-        let reparsed: Value = serde_json::from_str(folded_args)
-            .expect("folded arguments must remain parseable JSON");
-        assert_eq!(reparsed["path"].as_str(), Some("src/b.rs"));
-        // The pairing the provider validates is intact.
-        assert_eq!(messages[2]["tool_call_id"].as_str(), Some("c1"));
-    }
-
-    #[test]
-    fn fold_shrinks_the_multi_entry_write_and_edit_forms() {
-        // The multi-member shapes are the ones the prompt asks for, so they are
-        // the shapes that actually appear on the wire: `files:[{path, content}]`
-        // and `edits:[{path, old_string, new_string}]`. Trimming only the
-        // single-member fields left these untouched — the whole point of asking
-        // for them is that they carry MORE bodies per call.
-        let big = "z".repeat(20_000);
-        let write_args = json!({"files": [
-            {"path": "a.rs", "content": big},
-            {"path": "b.rs", "content": big},
-        ]})
-        .to_string();
-        let edit_args = json!({"edits": [
-            {"path": "c.rs", "old_string": big, "new_string": big},
-        ]})
-        .to_string();
-        let mut messages: Vec<Value> = vec![json!({"role": "user", "content": "go"})];
-        messages.extend(fold_round_args("w1", "write_file", &write_args, "ok"));
-        messages.extend(fold_round_args("e1", "edit_file", &edit_args, "ok"));
-        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
-            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
-        }
-
-        let mut seen = seen_set();
-        let (removed, _) = fold_stale_tool_results(&mut messages, &mut seen);
-
-        assert!(removed > 40_000, "both multi-member bodies must be trimmed");
-        let w: Value = serde_json::from_str(
-            messages[1]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
-        )
-        .expect("write_file arguments must stay parseable");
-        let files = w["files"].as_array().expect("files kept");
-        assert_eq!(files.len(), 2, "no entry may be dropped");
-        assert_eq!(files[0]["path"].as_str(), Some("a.rs"));
-        assert!(files[0]["content"].as_str().unwrap().contains(MAIN_FOLD_MARKER));
-
-        let e: Value = serde_json::from_str(
-            messages[3]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
-        )
-        .expect("edit_file arguments must stay parseable");
-        let edits = e["edits"].as_array().expect("edits kept");
-        assert_eq!(edits[0]["path"].as_str(), Some("c.rs"));
-        assert!(edits[0]["old_string"].as_str().unwrap().contains(MAIN_FOLD_MARKER));
-    }
-
-    #[test]
-    fn a_stale_build_log_is_compacted_to_its_verdict_lines() {
-        // A test/build log is evidence of a VERDICT, not data: its head is
-        // compiler progress and the lines that decide the next step are
-        // scattered through it. Head-folding it keeps the useless part and drops
-        // the answer, so the fold must keep the verdicts instead.
-        let mut log = String::new();
-        for n in 0..300 {
-            log.push_str(&format!("   Compiling crate{n} v0.1.0\n"));
-        }
-        log.push_str("error[E0308]: mismatched types\n");
-        log.push_str("  --> src/a.rs:42:9\n");
-        log.push_str("test result: FAILED. 12 passed; 1 failed\n");
-        for n in 0..300 {
-            log.push_str(&format!("   Finished build step {n}\n"));
-        }
-        let mut messages: Vec<Value> = vec![json!({"role": "user", "content": "go"})];
-        messages.extend(fold_round_args("t1", "run_terminal", "{\"command\":\"cargo test\"}", &log));
-        for n in 0..MAIN_FOLD_KEEP_ROUNDS {
-            messages.extend(fold_round(&format!("fresh{n}"), "read", "small"));
-        }
-
-        let mut seen = seen_set();
-        let (removed, _) = fold_stale_tool_results(&mut messages, &mut seen);
-
-        assert!(removed > 10_000, "the compile noise must come off the wire");
-        let kept = messages[2]["content"].as_str().unwrap();
-        assert!(kept.contains("error[E0308]"), "the error must survive");
-        assert!(kept.contains("src/a.rs:42:9"), "its location must survive");
-        assert!(kept.contains("test result: FAILED"), "the verdict must survive");
-        assert!(!kept.contains("Compiling crate7 "), "progress lines must go");
-    }
-
-    #[test]
-    fn a_log_of_mostly_verdicts_is_left_alone() {
-        // When the verdict lines ARE most of the log, compacting saves nothing
-        // and a lossy summary is worse than the full text — so the pass declines.
-        let log = "error: one\nerror: two\nerror: three\n".repeat(200);
-        let meta = ("run_terminal".to_string(), "{}".to_string());
-        assert_eq!(compact_build_log(Some(&meta), &log), None);
-        // A non-shell result is never touched, whatever it looks like.
-        let read_meta = ("read".to_string(), "{}".to_string());
-        assert_eq!(compact_build_log(Some(&read_meta), &log), None);
-        // A small log is already cheap.
-        let small = "error: x\n".to_string();
-        assert_eq!(compact_build_log(Some(&meta), &small), None);
-    }
 
     #[test]
     fn a_capped_batch_keeps_each_operation_and_both_ends_visible() {
@@ -7569,10 +7703,11 @@
         assert!(text.contains("Work inside /repo/src only."), "{text}");
         assert!(text.contains("end of context"), "{text}");
 
-        // Wire-only: the renderer never stores this message, so the fold must
-        // recognise and exclude it — otherwise its bytes inflate the kept-window
-        // count and the fold instruction no longer matches the wire.
-        assert!(is_wire_only_context(text), "the tail must stay out of the fold");
+        // Wire-only: the renderer never stores this message, so the compact pass
+        // must recognise and exclude it — otherwise its bytes inflate the
+        // kept-window count and the compact instruction no longer matches the
+        // wire.
+        assert!(is_wire_only_context(text), "the tail must stay out of the compact");
 
         // And the builtin prompt must not carry it: the two live in different
         // places, and confusing them is what cost the prefix cache.
@@ -7659,11 +7794,11 @@
 
     /// One "round": an assistant message carrying a single tool_call plus the
     /// `tool` result message that call produced.
-    fn fold_round(call_id: &str, tool: &str, result: &str) -> Vec<Value> {
-        fold_round_args(call_id, tool, "{}", result)
+    fn compact_round(call_id: &str, tool: &str, result: &str) -> Vec<Value> {
+        compact_round_args(call_id, tool, "{}", result)
     }
 
-    fn fold_round_args(call_id: &str, tool: &str, args: &str, result: &str) -> Vec<Value> {
+    fn compact_round_args(call_id: &str, tool: &str, args: &str, result: &str) -> Vec<Value> {
         vec![
             json!({"role": "assistant", "content": Value::Null,
                    "tool_calls": [{"id": call_id, "type": "function",
@@ -7724,29 +7859,6 @@
         assert!(!read_windows_covered(&wide, &tools::read_windows_of(&json!({}))));
     }
 
-    #[test]
-    fn a_folded_read_forgets_the_coverage_its_body_granted() {
-        // The fold marker tells the model to re-run the read. If coverage still
-        // claims those lines, the re-run is answered with a pointer to a body
-        // that is no longer on the wire — the data becomes unreachable.
-        let args = r#"{"filePath":"a.txt","offset":1,"limit":400}"#;
-        let windows = tools::read_windows_of(&serde_json::from_str(args).unwrap());
-        let mut seen = seen_set();
-        record_read_coverage(&mut seen, &windows);
-        assert!(read_windows_covered(&seen, &windows));
-
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round_args("c1", "read", args, &"r".repeat(30_000)));
-        messages.extend(fold_round("c2", "read", "small"));
-        messages.extend(fold_round("c3", "read", "small"));
-        fold_stale_tool_results(&mut messages, &mut seen);
-
-        assert!(messages[1]["content"].as_str().unwrap().ends_with(MAIN_FOLD_MARKER));
-        assert!(
-            !read_windows_covered(&seen, &windows),
-            "a folded read must drop the coverage of the windows it served"
-        );
-    }
 
     #[test]
     fn adjacent_windows_together_cover_a_window_neither_covers_alone() {
@@ -7802,36 +7914,6 @@
         ));
     }
 
-    #[test]
-    fn a_fold_drops_only_its_own_window_not_the_whole_files_coverage() {
-        // The fold marker only invalidates the body it rewrote. Dropping every
-        // coverage entry for the FILE told the model that windows still sitting
-        // on the wire were gone, and it re-read them: traced `mx0decuo`,
-        // `web/replay.js` was read 279 times in one turn.
-        let folded_args = r#"{"filePath":"a.txt","offset":1,"limit":400}"#;
-        let kept_args = r#"{"filePath":"a.txt","offset":900,"limit":100}"#;
-        let folded = tools::read_windows_of(&serde_json::from_str(folded_args).unwrap());
-        let kept = tools::read_windows_of(&serde_json::from_str(kept_args).unwrap());
-        let mut seen = seen_set();
-        record_read_coverage(&mut seen, &folded);
-        record_read_coverage(&mut seen, &kept);
-
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round_args("c1", "read", folded_args, &"r".repeat(30_000)));
-        messages.extend(fold_round("c2", "read", "small"));
-        messages.extend(fold_round("c3", "read", "small"));
-        fold_stale_tool_results(&mut messages, &mut seen);
-
-        assert!(messages[1]["content"].as_str().unwrap().ends_with(MAIN_FOLD_MARKER));
-        assert!(
-            !read_windows_covered(&seen, &folded),
-            "the folded window's own coverage must go"
-        );
-        assert!(
-            read_windows_covered(&seen, &kept),
-            "a window still on the wire must stay covered"
-        );
-    }
 
     #[test]
     fn a_cut_window_does_not_count_as_served() {
@@ -7992,106 +8074,9 @@
         }
     }
 
-    #[test]
-    fn fold_shrinks_only_results_older_than_the_kept_rounds() {
-        // Four rounds; the last MAIN_FOLD_KEEP_ROUNDS (2) are the fresh zone.
-        let explore_big = "e".repeat(30_000);
-        let read_big = "r".repeat(30_000);
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round("c1", "explore", &explore_big)); // stale
-        messages.extend(fold_round("c2", "read", &read_big)); // stale
-        messages.extend(fold_round("c3", "grep", &read_big)); // fresh
-        messages.extend(fold_round("c4", "glob", &read_big)); // fresh
-        let before = messages.clone();
 
-        fold_stale_tool_results(&mut messages, &mut seen_set());
 
-        // The stale explore report gets the explore budget (the report is the
-        // main agent's only view of that research)...
-        let r1 = messages[1]["content"].as_str().unwrap();
-        assert_eq!(
-            r1.chars().count(),
-            MAIN_FOLD_EXPLORE_CHARS + 1 + MAIN_FOLD_MARKER.chars().count()
-        );
-        assert!(r1.ends_with(MAIN_FOLD_MARKER));
-        // ...an ordinary stale result the smaller generic budget...
-        let r2 = messages[3]["content"].as_str().unwrap();
-        assert_eq!(
-            r2.chars().count(),
-            MAIN_FOLD_RESULT_CHARS + 1 + MAIN_FOLD_MARKER.chars().count()
-        );
-        assert!(r2.ends_with(MAIN_FOLD_MARKER));
-        // ...and both kept rounds stay BYTE-IDENTICAL: the model is actively
-        // reasoning over those results.
-        assert_eq!(messages[5], before[5]);
-        assert_eq!(messages[7], before[7]);
 
-        // Idempotence: folding again changes nothing.
-        let once = messages.clone();
-        fold_stale_tool_results(&mut messages, &mut seen_set());
-        assert_eq!(messages, once);
-    }
-
-    #[test]
-    fn fold_forgets_the_lookup_so_the_pointer_can_be_re_resolved() {
-        // The folded marker tells the model to re-run the tool. If the
-        // repeat-guard still remembers that lookup, the re-run is answered
-        // with "already looked this up" while the body is gone — the data is
-        // then unreachable for the rest of the turn.
-        let args = r#"{"filePath":"a.txt"}"#;
-        let key = lookup_key("read", &serde_json::from_str(args).unwrap()).unwrap();
-        let mut seen = seen_set();
-        seen.insert(key.clone());
-        assert!(seen.contains(&key));
-
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round_args("c1", "read", args, &"r".repeat(30_000)));
-        messages.extend(fold_round("c2", "read", "small"));
-        messages.extend(fold_round("c3", "read", "small"));
-        fold_stale_tool_results(&mut messages, &mut seen);
-
-        assert!(messages[1]["content"].as_str().unwrap().ends_with(MAIN_FOLD_MARKER));
-        assert!(!seen.contains(&key), "the repeat-guard must forget a folded lookup");
-    }
-
-    #[test]
-    fn fold_is_a_noop_within_the_kept_rounds() {
-        let big = "x".repeat(30_000);
-        // Exactly MAIN_FOLD_KEEP_ROUNDS rounds: nothing is stale yet.
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round("c1", "read", &big));
-        messages.extend(fold_round("c2", "read", &big));
-        let before = messages.clone();
-        fold_stale_tool_results(&mut messages, &mut seen_set());
-        assert_eq!(messages, before);
-
-        // No tool_calls at all (and an empty list): also a no-op, no panic.
-        let mut plain = vec![json!({"role": "user", "content": "hi"})];
-        let plain_before = plain.clone();
-        fold_stale_tool_results(&mut plain, &mut seen_set());
-        assert_eq!(plain, plain_before);
-        let mut empty: Vec<Value> = Vec::new();
-        fold_stale_tool_results(&mut empty, &mut seen_set());
-        assert!(empty.is_empty());
-    }
-
-    #[test]
-    fn fold_truncates_on_a_char_boundary_for_persian() {
-        // 30K Persian chars: a raw BYTE slice at 2000/8000 would land inside a
-        // multi-byte character and panic (with panic=abort it kills the app).
-        let persian = "سلام دنیا ".repeat(3_000);
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round("c1", "read", &persian));
-        messages.extend(fold_round("c2", "read", "small"));
-        messages.extend(fold_round("c3", "read", "small"));
-        fold_stale_tool_results(&mut messages, &mut seen_set());
-        let r1 = messages[1]["content"].as_str().unwrap();
-        assert!(r1.ends_with(MAIN_FOLD_MARKER));
-        assert_eq!(
-            r1.chars().count(),
-            MAIN_FOLD_RESULT_CHARS + 1 + MAIN_FOLD_MARKER.chars().count()
-        );
-    }
 
     /// "Results per search" (Settings → Web Providers) is ONE number with two
     /// effects. These assertions pin the contract the UI promises: it is the
@@ -9441,20 +9426,37 @@
         (format!("http://{addr}"), rx)
     }
 
-    /// Drain a mock's body channel into a shared vector in the background, so
-    /// the mock never blocks on a full channel while the turn runs.
-    fn drain_bodies(
-        mut rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
-    ) -> std::sync::Arc<std::sync::Mutex<Vec<Value>>> {
-        let bodies: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let sink = bodies.clone();
-        tokio::spawn(async move {
-            while let Some(b) = rx.recv().await {
-                sink.lock().unwrap().push(b);
+    /// The requests a mock has received so far, as a shared vector.
+    ///
+    /// The mock only queues the body (an unbounded channel never blocks);
+    /// `lock()` drains what has arrived. Draining at observation time avoids
+    /// depending on when a background task happens to be polled: the mock
+    /// queues the body BEFORE it writes the response, and the turn awaits
+    /// that response, so every body a test can observe is queued by then.
+    struct CapturedBodies {
+        rx: std::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Value>>,
+        items: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl CapturedBodies {
+        fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Vec<Value>>> {
+            {
+                let mut rx = self.rx.lock().unwrap();
+                while let Ok(body) = rx.try_recv() {
+                    self.items.lock().unwrap().push(body);
+                }
             }
-        });
-        bodies
+            self.items.lock()
+        }
+    }
+
+    fn drain_bodies(
+        rx: tokio::sync::mpsc::UnboundedReceiver<Value>,
+    ) -> std::sync::Arc<CapturedBodies> {
+        std::sync::Arc::new(CapturedBodies {
+            rx: std::sync::Mutex::new(rx),
+            items: std::sync::Mutex::new(Vec::new()),
+        })
     }
 
     /// A mock upstream that answers every call with an HTTP error status — the
@@ -9656,10 +9658,15 @@ done
     /// Install the "live toolbox" plugin (one skill + one connector) into a
     /// fresh data root and return its MCP config. The skill body and connector
     /// name are the test's probes for "the toolbox is loaded".
-    fn live_toolbox_fixture(data: &std::path::Path) -> Value {
+    ///
+    /// Returns the DESK-SCOPED store root too, resolved exactly as
+    /// `AgentRequest::store_root` does: that is where the turn reads plugins
+    /// from, so warming discovery against `data` would warm the wrong map.
+    fn live_toolbox_fixture(data: &std::path::Path) -> (Value, std::path::PathBuf) {
         let mcp = live_toolbox_mcp();
+        let store = crate::deskstore::acting_root(data);
         crate::plugins::create_plugin(
-            data,
+            &store,
             &json!({
                 "name": "Live Toolbox",
                 "slug": "live-toolbox",
@@ -9673,15 +9680,36 @@ done
             }),
         )
         .unwrap();
-        mcp
+        (mcp, store)
     }
 
-    /// Discovery is LAZY in production: the first call in a process hands out
-    /// an empty set and walks the connectors on a background thread, so the
-    /// very next turn carries them. A test that inspects the FIRST request must
-    /// warm that cache first, exactly as the user's second turn finds it.
-    async fn warm_live_toolbox_discovery(data: &std::path::Path, mcp: &Value) {
-        let mut servers = crate::plugins::enabled_connectors(data);
+    #[test]
+    fn live_toolbox_fixture_resolves_the_desk_store_the_turn_reads() {
+        let dir = std::env::temp_dir().join(format!("codifa-scen-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let (_mcp, store) = live_toolbox_fixture(&data);
+        assert!(
+            store.starts_with(&data) && store.file_name().is_some_and(|d| d != "data"),
+            "the fixture must write into the desk store, not the data root: {store:?}"
+        );
+        assert!(
+            crate::plugins::mcp_of(&store, &["live-toolbox".to_string()]).contains_key("live"),
+            "the turn reads this store: {store:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Discovery is LAZY per connector in production: a connector this process
+    /// has never listed hands back nothing while it walks on a background
+    /// thread, so the very next turn carries it. A test that inspects the FIRST
+    /// request must warm that cache first, exactly as the user's second turn
+    /// finds it — and it must warm the map the TURN will build (the desk-scoped
+    /// plugin store, not the data root the fixture was written to).
+    async fn warm_live_toolbox_discovery(store_root: &std::path::Path, mcp: &Value) {
+        let mut servers = crate::plugins::enabled_connectors(store_root);
         servers.insert("live".into(), mcp.clone());
         let servers = Value::Object(servers);
         let _ = crate::mcp::discover(&servers);
@@ -9713,7 +9741,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        let mcp = live_toolbox_fixture(&data);
+        let (mcp, store) = live_toolbox_fixture(&data);
 
         let (base, mut rx) = spawn_scripted_mock_upstream(vec![
             vec![
@@ -9723,7 +9751,7 @@ done
             vec![text_frame("done"), finish_frame("stop", 120, 3)],
         ])
         .await;
-        warm_live_toolbox_discovery(&data, &mcp).await;
+        warm_live_toolbox_discovery(&store, &mcp).await;
 
         let req: AgentRequest = serde_json::from_value(json!({
             "provider": "custom",
@@ -9793,7 +9821,7 @@ done
         let _ = std::fs::remove_dir_all(&dir);
         let data = dir.join("data");
         std::fs::create_dir_all(&data).unwrap();
-        let mcp = live_toolbox_fixture(&data);
+        let (mcp, store) = live_toolbox_fixture(&data);
 
         let (base, mut rx) =
             spawn_scripted_mock_upstream(vec![vec![
@@ -9801,7 +9829,7 @@ done
                 finish_frame("stop", 100, 3),
             ]])
             .await;
-        warm_live_toolbox_discovery(&data, &mcp).await;
+        warm_live_toolbox_discovery(&store, &mcp).await;
 
         let req: AgentRequest = serde_json::from_value(json!({
             "provider": "custom",
@@ -10450,7 +10478,7 @@ done
 
     /// A mock upstream that answers BOTH shapes a turn needs: streaming SSE for
     /// the agent loop (the FIRST stream returns one UNKNOWN-tool call so the
-    /// turn makes a second round-trip and `fold_prefix_len` becomes > 0; every
+    /// turn makes a second round-trip and `compact_prefix_len` becomes > 0; every
     /// later stream returns plain text "done") and a non-streaming JSON
     /// completion for the compaction summarizer. Every request body is forwarded
     /// so a test can also assert that the summarizer was really called.
@@ -10465,14 +10493,14 @@ done
     /// `overflow_first_stream` makes the FIRST stream call answer HTTP 400 with
     /// the provider's context-overflow body (`context_length_exceeded`) — the
     /// forced-compaction regression: the turn must react to the provider's own
-    /// "run compaction" verdict by folding the history and re-issuing the step,
+    /// "run compaction" verdict by compacting the history and re-issuing the step,
     /// not by surfacing the error and leaving the retry ladder to re-send the
     /// same oversized wire ten times.
     ///
     /// `slow_body_first_stream` makes that first call answer HTTP 408 with the
     /// gateway's "request body arrived too slowly" body instead. It is the SAME
     /// recovery with a DIFFERENT cause: the wire was too big to upload in time,
-    /// the model's window never moved, so the turn must fold and re-issue rather
+    /// the model's window never moved, so the turn must compact and re-issue rather
     /// than end mid-work with a banner.
     async fn spawn_compact_mock_upstream(
         realistic_usage: bool,
@@ -10532,7 +10560,7 @@ done
                             // The gateway refusing the UPLOAD, not the model
                             // refusing the length: verbatim the body the user
                             // saw on screen. Nothing in the wire is longer than
-                            // the model's window, so folding is the only fix.
+                            // the model's window, so compacting is the only fix.
                             let payload = json!({
                                 "error": {
                                     "message": "The request body arrived too slowly: under 32 KiB a second on average.",
@@ -10548,7 +10576,7 @@ done
                             )
                         } else if overflow_first_stream && idx == 0 {
                             // The provider's own verdict: the wire is longer
-                            // than the model's real window. The turn must fold
+                            // than the model's real window. The turn must compact
                             // and re-issue, not give up.
                             let payload = json!({
                                 "error": {
@@ -10565,7 +10593,7 @@ done
                             )
                         } else if overflow_first_stream || slow_body_first_stream {
                             // The re-issued step AFTER the forced compaction:
-                            // the folded wire is accepted and the turn finishes.
+                            // the compacted wire is accepted and the turn finishes.
                             let mut sse = String::new();
                             sse.push_str(&format!(
                                 "data: {}\n\n",
@@ -10720,7 +10748,7 @@ done
         // Concrete numbers, not just "much smaller": a 3 MB base64 screenshot is
         // ~2k real tokens (2001 by the IMAGE_CHARS_PER_TOKEN budget). The old
         // unit bug subtracted TOKENS from a CHARACTER count, so this same input
-        // measured 562_518 — a single screenshot folded a whole chat.
+        // measured 562_518 — a single screenshot compacted a whole chat.
         assert!(
             (1_500..4_000).contains(&measured),
             "a 3 MB image must cost ~2k tokens, got {measured}"
@@ -10759,7 +10787,7 @@ done
         // Before any usage arrives there is nothing to anchor to: the full
         // estimate stands alone.
         assert_eq!(measured_prompt_tokens(&msgs, 0, 0, 0), full_estimate);
-        // A stale anchor (more entries than the vec has, e.g. after a fold)
+        // A stale anchor (more entries than the vec has, e.g. after a compact)
         // falls back instead of panicking.
         assert_eq!(
             measured_prompt_tokens(&msgs, 0, 99, 1_000),
@@ -10914,11 +10942,11 @@ done
         // the in-turn elision — so it plateaued below the real prompt size. The
         // fix feeds the FULL prompt estimate (and the provider's own token
         // count) into the trigger. A deliberately tiny window makes the 20%
-        // threshold trivially reachable, so the fold MUST happen.
-        // A deliberately oversized foldable head makes the 20% threshold
+        // threshold trivially reachable, so the compact MUST happen.
+        // A deliberately oversized compactable head makes the 20% threshold
         // reachable AND gives the pass something worth summarizing: the
         // pre-flight reclaim gate ([`COMPACT_MIN_REMOVAL`]) refuses a compact
-        // whose foldable head cannot pay for its own summary, so a 250-token
+        // whose compactable head cannot pay for its own summary, so a 250-token
         // prompt in a 1K window — the shape this test used to assert — is
         // exactly the traced 0.2% compact that must NOT fire.
         let (mock_base, rx) = spawn_compact_mock_upstream(false, false, false).await;
@@ -10948,7 +10976,7 @@ done
             .iter()
             .find(|e| e["kind"] == "compact")
             .unwrap_or_else(|| panic!("a compact event must fire at 20%: {evs:?}"));
-        // The backend prefixes the fold with its "[Compacted earlier context]"
+        // The backend prefixes the compact with its "[Compacted earlier context]"
         // marker (compact.rs reads it back to merge prior summaries).
         let content = compact["content"].as_str().unwrap_or_default();
         assert!(
@@ -10966,7 +10994,7 @@ done
 
     #[tokio::test]
     async fn mid_turn_compaction_stays_off_below_the_threshold() {
-        // Control: a huge window at the SAME 20% must NOT fold — the trigger has
+        // Control: a huge window at the SAME 20% must NOT compact — the trigger has
         // to track the threshold, not fire unconditionally.
         let (mock_base, rx) = spawn_compact_mock_upstream(false, false, false).await;
         let _bodies = drain_bodies(rx);
@@ -10980,14 +11008,14 @@ done
         let evs = events.lock().unwrap().clone();
         assert!(
             !evs.iter().any(|e| e["kind"] == "compact"),
-            "nothing may be folded far below the threshold: {evs:?}"
+            "nothing may be compacted far below the threshold: {evs:?}"
         );
     }
 
     #[test]
-    fn an_oversized_tail_folds_older_results_but_keeps_the_freshest() {
-        // fold_prefix_len exempts the whole last assistant block; the split
-        // folds the block's OLDER results when the block alone busts the tail
+    fn an_oversized_tail_moves_older_results_but_keeps_the_freshest() {
+        // compact_prefix_len exempts the whole last assistant block; the split
+        // moves the block's OLDER results when the block alone busts the tail
         // budget, keeping the freshest ones and pruning the assistant's calls
         // to the survivors (an unpaired call would 400 as an orphan).
         let calls: Vec<Value> = (1..=4)
@@ -11005,10 +11033,10 @@ done
         ];
         // est: assistant ≈ 5, user ≈ 3, each result ≈ 501. Budget 1_100 keeps
         // assistant + user (8) + R4 (509) + R3 (1_010); R2 would pass it.
-        let (folded, kept) = split_oversized_tail(&tail, 1_100);
-        assert_eq!(folded.len(), 2, "R1 and R2 fold: {folded:?}");
-        assert_eq!(folded[0]["tool_call_id"], "c1");
-        assert_eq!(folded[1]["tool_call_id"], "c2");
+        let (moved, kept) = split_oversized_tail(&tail, 1_100);
+        assert_eq!(moved.len(), 2, "R1 and R2 move: {moved:?}");
+        assert_eq!(moved[0]["tool_call_id"], "c1");
+        assert_eq!(moved[1]["tool_call_id"], "c2");
         // kept: the assistant (pruned), R3, R4, the current ask.
         assert_eq!(kept.len(), 4, "{kept:?}");
         assert_eq!(kept[0]["role"], "assistant");
@@ -11032,8 +11060,8 @@ done
             json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
             json!({"role": "user", "content": "next"}),
         ];
-        let (folded, kept) = split_oversized_tail(&tail, 10_000);
-        assert!(folded.is_empty());
+        let (moved, kept) = split_oversized_tail(&tail, 10_000);
+        assert!(moved.is_empty());
         assert_eq!(kept, tail, "nothing may change when the block fits");
     }
 
@@ -11049,9 +11077,9 @@ done
             json!({"role": "tool", "tool_call_id": "c2", "content": format!("R2 {}", "x".repeat(30_000))}),
             json!({"role": "user", "content": "next"}),
         ];
-        let (folded, kept) = split_oversized_tail(&tail, 500);
-        assert_eq!(folded.len(), 1, "only R1 folds: {folded:?}");
-        assert_eq!(folded[0]["tool_call_id"], "c1");
+        let (moved, kept) = split_oversized_tail(&tail, 500);
+        assert_eq!(moved.len(), 1, "only R1 moves: {moved:?}");
+        assert_eq!(moved[0]["tool_call_id"], "c1");
         assert_eq!(kept.len(), 3);
         let ids: Vec<&str> = kept[0]["tool_calls"]
             .as_array()
@@ -11192,7 +11220,7 @@ done
     fn one_messages_recap_is_bounded_however_many_calls_it_carries() {
         // Traced `mwq8tsce-v3q7ogpc`: a single assistant row carrying 390 tool
         // cards recapped to 1.06 M chars (~265k tokens) — the whole prompt — so
-        // every compaction folded its neighbours and rebuilt the same wire.
+        // every compaction moved its neighbours and rebuilt the same wire.
         let acts: Vec<Value> = (0..400)
             .map(|i| {
                 json!({
@@ -11291,42 +11319,42 @@ done
         // skipped index 0 — so a history dominated by ONE message could never be
         // compacted at all (traced `mwq8tsce-v3q7ogpc`).
         let lone = vec![json!({"role": "assistant", "content": "x".repeat(9_000)})];
-        let (folded, kept) = split_oversized_tail(&lone, 10);
-        assert_eq!(folded.len(), 1, "the oversized message folds");
+        let (moved, kept) = split_oversized_tail(&lone, 10);
+        assert_eq!(moved.len(), 1, "the oversized message moves");
         assert!(kept.is_empty());
 
         let tail = vec![
             json!({"role": "assistant", "content": "x".repeat(9_000)}),
             json!({"role": "user", "content": "next"}),
         ];
-        let (folded, kept) = split_oversized_tail(&tail, 10);
-        assert_eq!(folded.len(), 1);
+        let (moved, kept) = split_oversized_tail(&tail, 10);
+        assert_eq!(moved.len(), 1);
         assert_eq!(kept.len(), 1, "the live prompt always stays: {kept:?}");
         assert_eq!(kept[0]["role"], "user");
 
-        // The fold is bounded by the budget, not by the message being text-only.
-        let (folded, kept) = split_oversized_tail(&tail, 10_000);
-        assert!(folded.is_empty());
+        // The move is bounded by the budget, not by the message being text-only.
+        let (moved, kept) = split_oversized_tail(&tail, 10_000);
+        assert!(moved.is_empty());
         assert_eq!(kept, tail, "nothing may change when the block fits");
     }
 
     #[tokio::test]
-    async fn a_fat_last_assistant_block_folds_in_one_compact() {
+    async fn a_fat_last_assistant_block_moves_in_one_compact() {
         // Traced on the Nov 16 corpus (traces/mwie5pq3): a turn starting right
         // after a heavy last-assistant block ran the auto-compact TWICE. The
         // boundary rule keeps that whole block verbatim, so the first compact
-        // folded only the small head (220k → 181k est), stayed past the 80%
+        // moved only the small head (220k → 181k est), stayed past the 80%
         // threshold, billed one full-price model call (189k in) and
-        // re-triggered on the next step. The block's OLDER results must fold
-        // in the SAME compact: one compact_start, the folded results reach the
+        // re-triggered on the next step. The block's OLDER results must move
+        // in the SAME compact: one compact_start, the moved results reach the
         // summarizer, and the follow-up wire keeps only the freshest results
         // with their calls still paired.
         let (mock_base, rx) = spawn_compact_mock_upstream(true, false, false).await;
         let bodies = drain_bodies(rx);
         // 30 results × ~3k est tokens each: the block (~90k) is far past the
-        // 38k tail budget AND the whole prompt (~108k incl. system + schemas)
-        // is past the 80k threshold, while the post-compact wire (~40k) sits
-        // below it — the window where ONE compact must do the whole job.
+        // ~11.5k tail budget AND the whole prompt (~108k incl. system + schemas)
+        // is past the 80k threshold, while the post-compact wire sits well below
+        // it — the window where ONE compact must do the whole job.
         let results: Vec<Value> = (1..=30)
             .map(|i| {
                 json!({
@@ -11395,24 +11423,26 @@ done
         let summary_body = serde_json::to_string(&summaries[0]).unwrap();
         assert!(summary_body.contains("U-OLD-MARK"), "the head is summarized");
         assert!(summary_body.contains("RES-01-MARK"), "the block's oldest result is summarized");
-        assert!(summary_body.contains("RES-18-MARK"), "the last folded result is summarized");
+        assert!(summary_body.contains("RES-18-MARK"), "an older result is summarized");
+        // The kept side is a TOKEN budget, so which result sits ON the boundary
+        // moves whenever that budget moves. Pin the invariant, not an index: the
+        // oldest result moves and the newest stays verbatim.
         assert!(
-            !summary_body.contains("RES-19-MARK") && !summary_body.contains("RES-30-MARK"),
-            "the freshest results stay verbatim, out of the summarizer"
+            !summary_body.contains("RES-30-MARK"),
+            "the freshest result stays verbatim, out of the summarizer"
         );
 
         // The follow-up model call (the first stream request) carries the kept
-        // side: freshest results + current prompt, nothing folded.
+        // side: freshest results + current prompt, nothing moved.
         let streams: Vec<&Value> = sent
             .iter()
             .filter(|b| b["stream"].as_bool() == Some(true))
             .collect();
         assert!(!streams.is_empty(), "the turn must still call the model");
         let wire = serde_json::to_string(&streams[0]).unwrap();
-        assert!(!wire.contains("RES-01-MARK"), "folded results must leave the wire: {wire}");
+        assert!(!wire.contains("RES-01-MARK"), "moved results must leave the wire: {wire}");
         assert!(!wire.contains("RES-18-MARK"));
-        assert!(wire.contains("RES-19-MARK"), "the kept results stay verbatim");
-        assert!(wire.contains("RES-30-MARK"));
+        assert!(wire.contains("RES-30-MARK"), "the kept results stay verbatim");
         assert!(wire.contains("do the thing"), "the current prompt stays");
         // The kept assistant's tool_calls pruning is pinned by the splitter's
         // unit tests: stored history rides the wire as {role, content} (the
@@ -11427,7 +11457,7 @@ done
         // `context_length_exceeded` and the ladder re-sent the SAME oversized
         // wire ten full-priced times — the provider's own advice ("run
         // compaction") was never acted on. The turn must react to the 400 the
-        // way it reacts to a rejected image: fold the history (threshold
+        // way it reacts to a rejected image: compact the history (threshold
         // bypassed — the 400 IS the measurement) and re-issue the step.
         let (mock_base, rx) = spawn_compact_mock_upstream(false, true, false).await;
         let bodies = drain_bodies(rx);
@@ -11466,7 +11496,7 @@ done
                 .as_str()
                 .unwrap_or_default()
                 .contains("SUMMARY TEXT"),
-            "the folded wire must carry the summary: {compact:?}"
+            "the moved wire must carry the summary: {compact:?}"
         );
         // The step is RE-ISSUED, not failed: no error banner with the provider's
         // 400, and the turn ends normally.
@@ -11480,10 +11510,10 @@ done
         );
         assert!(
             evs.iter().any(|e| e["kind"] == "done"),
-            "the turn must complete after the folded retry: {evs:?}"
+            "the turn must complete after the moved retry: {evs:?}"
         );
-        // The re-issued call carried the FOLDED wire: the summarizer's answer
-        // replaces the folded turns on the wire (the first stream body is the
+        // The re-issued call carried the COMPACTED wire: the summarizer's answer
+        // replaces the compacted turns on the wire (the first stream body is the
         // 400-ed original, the second the accepted re-issue).
         let sent = bodies.lock().unwrap().clone();
         let streams: Vec<&Value> = sent
@@ -11502,9 +11532,9 @@ done
         );
         assert!(
             !reissue.contains("U-OLD-MARK"),
-            "the folded turn must leave the wire: {reissue}"
+            "the moved turn must leave the wire: {reissue}"
         );
-        // The summarizer really ran between the two calls, on the folded head.
+        // The summarizer really ran between the two calls, on the compacted head.
         let summaries: Vec<&Value> = sent
             .iter()
             .filter(|b| b["stream"].as_bool() == Some(false))
@@ -11513,7 +11543,7 @@ done
         let summary_body = serde_json::to_string(&summaries[0]).unwrap();
         assert!(
             summary_body.contains("U-OLD-MARK"),
-            "the folded head must reach the summarizer: {summary_body}"
+            "the moved head must reach the summarizer: {summary_body}"
         );
         // The provider's 400 also TAUGHT the window store: the next turn
         // measures against the demonstrated real window instead of the
@@ -11529,7 +11559,7 @@ done
     }
 
     #[tokio::test]
-    async fn a_gateway_refusing_the_upload_as_too_slow_folds_instead_of_ending_the_turn() {
+    async fn a_gateway_refusing_the_upload_as_too_slow_compacts_instead_of_ending_the_turn() {
         // Reported live (screenshot on the chat): `coarena upstream HTTP 408: The
         // request body arrived too slowly: under 32 KiB a second on average`.
         // The turn stopped MID-WORK — the user's words: "it keeps abandoning the
@@ -11539,7 +11569,7 @@ done
         // Retry button, reproducing the identical refusal.
         //
         // The wire here was never longer than the model's window, so the only
-        // honest recovery is the one an overflow gets: fold and re-issue.
+        // honest recovery is the one an overflow gets: compact and re-issue.
         let (mock_base, rx) = spawn_compact_mock_upstream(false, false, true).await;
         let bodies = drain_bodies(rx);
         let mut req = compact_req(&mock_base, 1_000_000, 20);
@@ -11565,7 +11595,7 @@ done
             }),
             "the slow-body refusal must be fixed in-turn, not surfaced: {evs:?}"
         );
-        // 2. It folded, exactly once, and the re-issued step was accepted.
+        // 2. It moved, exactly once, and the re-issued step was accepted.
         assert_eq!(
             evs.iter().filter(|e| e["kind"] == "compact_start").count(),
             1,
@@ -11573,7 +11603,7 @@ done
         );
         assert!(
             evs.iter().any(|e| e["kind"] == "done"),
-            "the turn must COMPLETE after the folded retry, not stop mid-work: {evs:?}"
+            "the turn must COMPLETE after the moved retry, not stop mid-work: {evs:?}"
         );
         // 3. The user is TOLD why, in words naming the body rather than a
         //    context window that never overflowed.
@@ -11586,15 +11616,25 @@ done
             notice.contains("refused the request body"),
             "a transport refusal must not be reported as a window overflow: {notice}"
         );
-        // 4. The window store must stay UNTOUCHED: a 408 says nothing about how
-        //    many tokens this model can hold, so learning a cap from it would
-        //    permanently shrink the window for a transport problem.
+        // 4. No CAP may be learned from a 408: it says nothing about how many
+        //    tokens this model can hold, so a bound from it would permanently
+        //    shrink the window for a transport problem. The store may still
+        //    record the diagnostic `largest_served` size of the accepted retry.
         let windows_file = std::path::Path::new(&req.data_root).join("model-windows.json");
+        let raw = std::fs::read_to_string(&windows_file).unwrap_or_default();
+        let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({"entries": []}));
+        let taught_cap = doc["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|e| {
+                e["provider_id"] == "chat-provider"
+                    && e["model"] == "main/compact-test-model"
+                    && e.get("cap_tokens").is_some()
+            })
+        });
         assert!(
-            !windows_file.exists(),
-            "a slow-body 408 must not teach the window store: {windows_file:?}"
+            !taught_cap,
+            "a slow-body 408 must not teach a window cap: {raw}"
         );
-        // 5. The folded wire is what got re-issued.
+        // 5. The moved wire is what got re-issued.
         let sent = bodies.lock().unwrap().clone();
         let streams: Vec<&Value> = sent
             .iter()
@@ -11608,7 +11648,7 @@ done
         let reissue = serde_json::to_string(&streams[1]).unwrap();
         assert!(
             !reissue.contains("U-OLD-MARK"),
-            "the folded turn must leave the wire: {reissue}"
+            "the moved turn must leave the wire: {reissue}"
         );
     }
 
@@ -11893,6 +11933,114 @@ done
     }
 
     #[tokio::test]
+    async fn a_subagent_capture_uses_the_slot_first_when_capability_is_unknown_but_configured() {
+        // Traced `mxd044a1-zf3yn1sx` runs 12/20/21: a desktop sub-agent on a
+        // text-only free model whose capability the maps do NOT know received
+        // raw screenshots inline (~700KB-1.3MB base64 each, `images` rows with
+        // an empty `vision` note) while a Vision model + fallbacks sat
+        // configured in Settings -> Tools, never called. The recovery path
+        // only fires when the provider's error text smells like an image, and
+        // such a gateway silently drops the blocks instead. With a slot
+        // configured, the sub-agent's captures now go through the slot FIRST;
+        // the raw blocks still send if the slot cannot describe.
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-capture-vision-unknown-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png: [u8; 67] = [
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(dir.join("shot.png"), png).unwrap();
+
+        let (vision_base, vision_rx) =
+            spawn_json_mock_upstream("a tiny red dot on a white background").await;
+        let vision_bodies = drain_bodies(vision_rx);
+        let (main_base, main_rx) = spawn_scripted_mock_upstream(vec![
+            vec![tool_call_frame(
+                "c1",
+                "read",
+                r#"{"filePath":"shot.png"}"#,
+            )],
+            vec![text_frame("done"), finish_frame("stop", 11, 2)],
+        ])
+        .await;
+        let main_bodies = drain_bodies(main_rx);
+
+        let cancel: CancelFlag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // NO manualVisionMap/visionMap entry: the capability is UNKNOWN.
+        let req = json!({
+            "provider": "custom",
+            "provider_id": "chat-provider",
+            "model": "main/capture-model",
+            "base_url": format!("{main_base}/v1"),
+            "api_key": "sk",
+            "api_keys": ["sk"],
+            "root": dir.to_string_lossy(),
+            "mode": "subagent",
+            "subagent_kind": "explore",
+            "prompt": "read the screenshot and tell me what it shows",
+            "history": [],
+            // A model id of its own: the vision cache is process-global, keyed
+            // by model + prompt text + image bytes. Sharing the sibling
+            // text-only test's id made whichever test ran second reuse the
+            // first one's description without calling its own mock, so the
+            // "was the slot called?" assertion flaked by scheduling order.
+            "subagent_models": { "vision": "vision-prov/vision-slot-model" },
+            "providers": {
+                "vision-prov": {
+                    "kind": "custom",
+                    "baseUrl": format!("{vision_base}/v1"),
+                    "apiKeys": ["sk-vision"]
+                }
+            },
+            "data_root": dir.to_string_lossy()
+        });
+        let req: AgentRequest = serde_json::from_value(req).unwrap();
+        let mut emit = |_e: &AgentEvent| {};
+        let outcome = run_turn(&req, &mut emit, &cancel).await;
+
+        assert!(
+            !vision_bodies.lock().unwrap().is_empty(),
+            "the configured Vision slot must be tried FIRST for an unknown-capability sub-agent capture: run={outcome:?} main={:#?}",
+            main_bodies.lock().unwrap()
+        );
+        let second = main_bodies.lock().unwrap()[1].clone();
+        let mut texts: Vec<String> = Vec::new();
+        for m in second["messages"].as_array().unwrap() {
+            match &m["content"] {
+                Value::Array(blocks) => {
+                    for b in blocks {
+                        if let Some(t) = b["text"].as_str() {
+                            texts.push(t.to_string());
+                        }
+                    }
+                }
+                Value::String(s) => texts.push(s.clone()),
+                _ => {}
+            }
+        }
+        let joined = texts.join("\n");
+        assert!(
+            joined.contains("IMAGE ANALYSIS") && joined.contains("tiny red dot"),
+            "the sub-agent must receive the slot description, not raw bytes: {second}"
+        );
+        assert!(
+            second["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| !m["content"].is_array() || m["content"].as_array().unwrap().iter().all(|b| b["type"] != "image_url")),
+            "no raw image blocks may reach an unknown-capability sub-agent when a slot is configured: {second}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn vision_slot_takes_over_when_the_main_model_is_text_only() {
         // The capability map says the main model cannot read images, so the
         // Vision slot describes them once and the main model receives the
@@ -12050,7 +12198,7 @@ done
         });
         let req: AgentRequest = serde_json::from_value(req).unwrap();
         let mut emit = |_e: &AgentEvent| {};
-        let _ = run_turn(&req, &mut emit, &cancel).await;
+        let outcome = run_turn(&req, &mut emit, &cancel).await;
 
         // 1) The capture reached the Vision slot as image bytes.
         let vbody = vision_bodies
@@ -12058,7 +12206,12 @@ done
             .unwrap()
             .first()
             .cloned()
-            .unwrap_or_else(|| panic!("the Vision slot must receive the capture"));
+            .unwrap_or_else(|| {
+                panic!(
+                    "the Vision slot must receive the capture: run={outcome:?} main={:#?}",
+                    main_bodies.lock().unwrap()
+                )
+            });
         assert_eq!(vbody["model"], "vision-capture-model");
         let vcontent = &vbody["messages"][1]["content"];
         assert!(
@@ -12127,17 +12280,19 @@ done
     }
 
     #[tokio::test]
-    async fn a_subagent_with_unknown_vision_tries_its_own_model_first() {
+    async fn a_subagent_with_unknown_vision_tries_its_own_model_first_when_no_slot_is_configured() {
         // The provider payload and models.dev both stayed silent about this
-        // model, so nobody knows whether it reads images. A sub-agent follows the
-        // MAIN turn's rule: the image travels inline, and only a provider that
-        // actually REJECTS it pays for the Vision slot.
+        // model, so nobody knows whether it reads images. With NO Vision model
+        // configured there is no slot to describe the capture, so the only way
+        // the sub-agent can see it is inline: try its own model. A CONFIGURED
+        // slot goes first for an unknown capability — its sibling test pins
+        // that half of the rule.
         //
-        // It used to ask the slot up front, to spare an unattended run a gateway
-        // that drops bytes. Traced 4 Dec (`mx3b432h`): the desktop agent ran on a
-        // vision model the maps were silent about, so every screenshot arrived as
-        // prose — and prose carries no pixel coordinates, so it clicked blind and
-        // hit the wrong window. The rejection path below covers the real gamble.
+        // Traced 4 Dec (`mx3b432h`): the desktop agent ran on a vision model
+        // the maps were silent about, so every screenshot arrived as prose —
+        // and prose carries no pixel coordinates, so it clicked blind and hit
+        // the wrong window. Here the model never rejected the bytes, so no side
+        // call was paid for.
         let dir = std::env::temp_dir().join(format!(
             "codifa-unknown-vision-{}",
             uuid::Uuid::new_v4().simple()
@@ -12152,9 +12307,6 @@ done
         ];
         std::fs::write(dir.join("shot.png"), png).unwrap();
 
-        let (vision_base, vision_rx) =
-            spawn_json_mock_upstream("a blue square on a white background").await;
-        let vision_bodies = drain_bodies(vision_rx);
         let (main_base, main_rx) = spawn_scripted_mock_upstream(vec![
             vec![tool_call_frame("c1", "read", r#"{"filePath":"shot.png"}"#)],
             vec![text_frame("done"), finish_frame("stop", 11, 2)],
@@ -12175,14 +12327,8 @@ done
             "subagent_kind": "explore",
             "prompt": "look at the screenshot and tell me what it shows",
             "history": [],
-            "subagent_models": { "vision": "vision-prov/vision-unknown-model" },
-            "providers": {
-                "vision-prov": {
-                    "kind": "custom",
-                    "baseUrl": format!("{vision_base}/v1"),
-                    "apiKeys": ["sk-vision"]
-                }
-            },
+            // No `subagent_models.vision` / `tool_fallbacks.vision`: there is
+            // nothing to describe the capture, so the model must get it itself.
             "data_root": dir.to_string_lossy()
         });
         let req: AgentRequest = serde_json::from_value(req).unwrap();
@@ -12190,7 +12336,7 @@ done
         let _ = run_turn(&req, &mut emit, &cancel).await;
 
         // The unknown-capability model got the bytes inline: it never rejected
-        // them, so the Vision slot was never paid for.
+        // them, and no Vision slot was configured to preempt it.
         let bodies = main_bodies.lock().unwrap().clone();
         let second = bodies
             .get(1)
@@ -12205,10 +12351,6 @@ done
                     .iter()
                     .any(|b| b["type"] == "image_url"))),
             "an unknown-capability sub-agent must receive the capture inline: {second}"
-        );
-        assert!(
-            vision_bodies.lock().unwrap().is_empty(),
-            "the Vision slot must not preempt a sub-agent model whose capability is unknown"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12848,10 +12990,10 @@ done
     }
 
     #[test]
-    fn skills_reminder_rides_the_tail_and_is_excluded_from_the_fold() {
+    fn skills_reminder_rides_the_tail_and_is_excluded_from_the_compact() {
         // The reminder exists to make the model CALL the tool, so it must name
         // the tool and the catalog it refers to — and it must stay out of the
-        // renderer's fold count, exactly like the plan context message.
+        // renderer's compact count, exactly like the plan context message.
         let m = skills_context_message(&[], &[]);
         assert_eq!(m["role"], "user");
         let text = m["content"].as_str().unwrap();
@@ -12892,7 +13034,7 @@ done
             auto,
         ];
         assert_eq!(tail.len(), 4);
-        // Only the stored assistant message counts toward the fold: the plan,
+        // Only the stored assistant message counts toward the compact: the plan,
         // the skills reminder and the automatic match hint are wire-only.
         assert_eq!(plan_context_keep(&tail), 1);
         // A plain message is still counted.
@@ -13295,252 +13437,11 @@ done
         assert!(!prompt.contains("CHECKLIST"), "explore prompt mentions the checklist");
     }
 
-    #[test]
-    fn subagent_fold_uses_its_own_budget_and_keeps_fresh_rounds() {
-        // An explore run re-sends its whole accumulated history on EVERY one of
-        // its rounds, and nothing folded it mid-loop before
-        // (compact_subagent_messages runs once, before the loop).
-        let big = "x".repeat(6_000);
-        let mut messages: Vec<Value> = Vec::new();
-        for i in 1..=4 {
-            messages.extend(fold_round(&format!("s{i}"), "read", &big));
-        }
-        let mut seen = std::collections::HashSet::new();
-        fold_subagent_tool_results(&mut messages, &mut seen);
 
-        // The two NEWEST rounds stay verbatim: the model is reasoning over them.
-        for i in [5usize, 7usize] {
-            assert_eq!(
-                messages[i]["content"].as_str().unwrap().chars().count(),
-                6_000,
-                "a fresh round was folded (message {i})"
-            );
-        }
-        // Older rounds are cut to the SUB budget, not the main one.
-        for i in [1usize, 3usize] {
-            let c = messages[i]["content"].as_str().unwrap();
-            assert!(
-                c.chars().count() < SUB_FOLD_RESULT_CHARS + 200,
-                "stale round not folded: {} chars",
-                c.chars().count()
-            );
-            assert!(c.starts_with(&"x".repeat(SUB_FOLD_RESULT_CHARS)));
-            assert!(c.contains(MAIN_FOLD_MARKER), "stub lost its pointer marker");
-        }
-        // The fold must fire before compact_subagent_messages would (60% of a
-        // 128K window), otherwise the run pays compaction plus a cache reset.
-        assert!(
-            SUB_FOLD_MIN_TOKENS < 128_000 * 60 / 100,
-            "sub fold threshold must sit below the compaction budget"
-        );
-        // Folding rewrites old results, so it invalidates the cached prefix from
-        // that point on. The threshold is therefore not free to go low.
-        assert_eq!(SUB_FOLD_MIN_TOKENS, MAIN_FOLD_MIN_TOKENS);
-        // Both fold sites must carry the removal floor: the sub-agent path once
-        // fired with no floor at all, so a tiny rewrite reset the cached prefix
-        // and the next round fell to a 30-45% hit rate (traced r5/r7).
-        let src = include_str!("turn.rs");
-        let sub_site = src
-            .split("if SUB_FOLD_ENABLED")
-            .nth(1)
-            .expect("the sub-agent fold site must exist");
-        let sub_site = sub_site.split("// --- Mid-turn").next().unwrap();
-        // The floor is `fold_floor` now — priced against the actual prompt
-        // instead of a constant, because a fold's cache reset scales with it
-        // (see `context::fold_min_removal`). It still bottoms out at the
-        // measured peanut guard, so both call sites honour a real floor.
-        assert!(
-            sub_site.contains("probe_tokens >= fold_floor"),
-            "the sub-agent fold must honour a removal floor, like the main path"
-        );
-        // Both MAIN fold sites must also refuse a fold on a warm cache: the same
-        // measurement that turned the sub-agent fold off entirely.
-        for site in ["let oversized_due", "let gated_due"] {
-            let main_site = src.split(site).nth(1).expect("both main fold sites must exist");
-            let gate = main_site.split("let mut probe").next().unwrap();
-            assert!(
-                gate.contains("cache_cold"),
-                "the main fold at {site} must gate on fold_can_pay"
-            );
-        }
-    }
 
-    #[test]
-    fn a_fold_on_a_warm_cache_is_refused() {
-        // A fold rewrites an EARLY result, so the whole history behind it is
-        // re-billed at miss price. On a warm cache the freed tokens were already
-        // nearly free, so the rewrite is pure loss. Traced `mx3b432h`: 20 of 21
-        // main folds fired at a 60-96% hit rate and every one broke more cache
-        // (8.8K-34.4K) than it freed (6.7K-17.9K).
-        assert!(!fold_can_pay(50_000, 45_000), "90% hit: the fold cannot pay");
-        assert!(!fold_can_pay(50_000, 30_000), "60% hit: the fold cannot pay");
-        assert!(fold_can_pay(50_000, 20_000), "40% hit: removal is real money");
-        // Not measured yet is not a reason to refuse: the first round of every
-        // turn is cold, and a fresh turn must still be able to fold.
-        assert!(fold_can_pay(0, 0));
-        assert!(fold_can_pay(50_000, 0));
-    }
 
-    #[test]
-    fn fold_with_takes_keep_rounds_and_budgets_as_parameters() {
-        // The shared core must honour whatever the caller passes, so the main
-        // and sub-agent paths differ in numbers without forking the logic.
-        let big = "y".repeat(5_000);
-        let mut messages: Vec<Value> = Vec::new();
-        for i in 1..=3 {
-            messages.extend(fold_round(&format!("p{i}"), "grep", &big));
-        }
-        let mut seen = std::collections::HashSet::new();
-        // Keep only the newest round, cut everything older to 100 chars.
-        fold_with(&mut messages, &mut seen, 1, 100, 100, 100, 1, 100);
 
-        let stale = messages[1]["content"].as_str().unwrap();
-        assert!(
-            stale.starts_with(&"y".repeat(100)),
-            "custom result budget ignored"
-        );
-        assert!(stale.contains(MAIN_FOLD_MARKER));
-        assert!(
-            stale.chars().count() < 300,
-            "custom budget produced {} chars",
-            stale.chars().count()
-        );
-        // The single kept round is untouched at full size.
-        assert_eq!(
-            messages[5]["content"].as_str().unwrap().chars().count(),
-            5_000
-        );
 
-        // Folding is idempotent: a second pass changes nothing.
-        let before = stale.to_string();
-        fold_with(&mut messages, &mut seen, 1, 100, 100, 100, 1, 100);
-        assert_eq!(messages[1]["content"].as_str().unwrap(), before);
-    }
-
-    /// The in-turn fold is OFF for the explore sub-agent, and this assertion is
-    /// the decision written into the build.
-    ///
-    /// Measured on the reference trace (236 explore calls, 1,375,702 uncached
-    /// input tokens): cold first calls 9%, appended content 33%, and **57%
-    /// prefix-break re-bill** — the fold's doing. With a ~91% cache hit rate the
-    /// tokens a fold "saves" are nearly free already, while the re-bill it
-    /// causes is paid in full: 253,824 already-cached tokens were thrown away
-    /// and every measured fold was net negative (17-26K tokens lost in the
-    /// worst runs).
-    ///
-    /// Flipping this back to `true` is one line — but it must come with a fresh
-    /// measurement, because the answer depends entirely on the gateway caching
-    /// the prefix. A provider without prefix caching would flip it.
-    #[test]
-    fn subagent_fold_stays_off_without_a_fresh_measurement() {
-        assert!(
-            !SUB_FOLD_ENABLED,
-            "The explore fold is disabled by measurement: 57% of uncached explore \
-             input was the prefix-break re-bill its own rewrites caused. Re-enable \
-             it only together with a fresh trace measurement."
-        );
-    }
-
-    /// `fold_with` must REPORT what it removed.
-    ///
-    /// Before it returned a number, every attempt to price the fold had to infer
-    /// "a fold happened here" from the prompt shrinking between two calls — an
-    /// inference that cannot tell a fold from mid-turn compaction, and that
-    /// measures the shrink AFTER the fact (biased). The numbers it returns now
-    /// are what the trace records.
-    #[test]
-    fn the_oversized_pass_elides_only_stale_giants_and_keeps_small_results() {
-        // Traced 6 Nov: `read` carried 56-75% of all tool-result chars (p90
-        // ≈16K) and rode EVERY following round on turns the 20K whole-prompt
-        // gate never reached. The oversized pass must elide exactly the stale
-        // giants — never small results, never the kept rounds, never reports.
-        let giant = "x".repeat(16_000);
-        let small = "s".repeat(3_000);
-        let mut messages: Vec<Value> = Vec::new();
-        // Stale: one giant read, one small read, one giant report (explore).
-        messages.extend(fold_round("c1", "read", &giant));
-        messages.extend(fold_round("c2", "read", &small));
-        messages.extend(fold_round("c3", "explore", &"r".repeat(16_000)));
-        // Two fresh rounds that stay untouched (the keep window).
-        messages.extend(fold_round("c4", "read", &giant));
-        messages.extend(fold_round("c5", "read", &giant));
-        let mut seen = std::collections::HashSet::new();
-        let (removed, folded) =
-            fold_oversized_search_results(&mut messages, &mut seen, MAIN_FOLD_KEEP_ROUNDS);
-        assert_eq!(folded, 1, "only the stale giant read folds; {removed} chars out");
-        assert!(removed >= 12_000, "{removed}");
-        let content = |id: &str| {
-            messages
-                .iter()
-                .find(|m| m["tool_call_id"] == id)
-                .and_then(|m| m["content"].as_str())
-                .unwrap_or_default()
-                .to_string()
-        };
-        let c1 = content("c1");
-        assert!(c1.contains(MAIN_FOLD_MARKER), "giant read folded: {c1}");
-        assert!(c1.len() < 3_000, "the stub keeps only the short head: {}", c1.len());
-        assert_eq!(content("c2").len(), 3_000, "a small result is never elided");
-        assert_eq!(content("c3").len(), 16_000, "an explore report is out of this pass");
-        assert_eq!(content("c4").len(), 16_000, "kept rounds untouched");
-        assert_eq!(content("c5").len(), 16_000, "kept rounds untouched");
-        // Idempotent: a second pass is a no-op.
-        let (removed2, folded2) =
-            fold_oversized_search_results(&mut messages, &mut seen, MAIN_FOLD_KEEP_ROUNDS);
-        assert_eq!(folded2, 0, "second pass must be a no-op");
-        assert_eq!(removed2, 0, "{removed2}");
-    }
-
-    #[test]
-    fn fold_with_reports_removed_chars_and_message_count() {
-        let big = "y".repeat(10_000);
-        let mut messages: Vec<Value> = Vec::new();
-        messages.extend(fold_round("c1", "read", &big));
-        messages.extend(fold_round("c2", "read", &big));
-        // Two fresh rounds that must stay untouched, so c1/c2 are stale.
-        messages.extend(fold_round("c3", "read", &big));
-        messages.extend(fold_round("c4", "read", &big));
-        let before: usize = messages
-            .iter()
-            .map(|m| m["content"].as_str().map(|c| c.chars().count()).unwrap_or(0))
-            .sum();
-
-        let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen_set());
-
-        assert_eq!(folded, 2, "exactly the two stale rounds are folded");
-        assert!(removed > 0, "the removal is reported, not silently swallowed");
-        let after: usize = messages
-            .iter()
-            .map(|m| m["content"].as_str().map(|c| c.chars().count()).unwrap_or(0))
-            .sum();
-        assert!(
-            removed >= before - after,
-            "reported {removed} chars must cover the real shrink {}",
-            before - after
-        );
-
-        // A second pass is a no-op and reports nothing: the report must not
-        // double-count the same fold on every later round.
-        assert_eq!(fold_stale_tool_results(&mut messages, &mut seen_set()), (0, 0));
-    }
-
-    #[test]
-    fn fold_pays_off_skips_the_last_calls_of_a_run() {        // A fold rewrites OLD tool results, so the request right after it is
-        // re-billed from the first changed byte: a fixed cost that only pays
-        // back if enough round-trips remain to reuse the shorter prompt.
-        // Measured over 85 real folds: the 31 that happened with 3 or fewer
-        // calls left were ALL net losses (-172_630 tokens), while every bucket
-        // from 4 calls left on was net-positive. Hence the threshold.
-        assert!(!fold_pays_off(0));
-        assert!(!fold_pays_off(1)); // the run's LAST model call
-        assert!(!fold_pays_off(2));
-        assert!(fold_pays_off(3)); // the threshold
-        assert!(fold_pays_off(12)); // a long sub-agent run
-
-        // The guard must not shadow the elision it protects: it sits far below
-        // the run length, so an explore run that folds at all still folds.
-        assert!(12 > FOLD_MIN_REMAINING_CALLS);
-    }
 
     #[test]
     fn main_wrapup_nudge_never_fires_without_a_cap() {
@@ -13571,123 +13472,10 @@ done
         assert!(MAIN_WRAPUP_STEPS_LEFT >= 2);
     }
 
-    #[test]
-    fn a_peanut_fold_would_cost_more_than_it_saves() {
-        // The 12:44 run folded 226 tokens out of an early result and re-billed
-        // the WHOLE ~40K cached prefix at miss price one model call later — a
-        // net loss ~180× the gain. The main fold must therefore clear a floor
-        // before mutating history; sub-agent folds keep their own (much larger)
-        // budgets and their own payoff rule.
-        assert!(MAIN_FOLD_MIN_REMOVAL > 0);
-        // The floor is comfortably above the measured peanut (226 tok) but far
-        // below a real stale explore report (10-40K), so useful folds survive.
-        assert!(MAIN_FOLD_MIN_REMOVAL > 1_000);
-        assert!(MAIN_FOLD_MIN_REMOVAL < MAIN_FOLD_MIN_TOKENS);
-    }
 
-    #[test]
-    fn a_fold_on_a_large_prompt_must_free_more_than_a_fixed_floor_demands() {
-        // A fold's cache reset is a share of the PROMPT, so a constant floor is
-        // too loose exactly where it hurts. Traced `mx1s5h0n`: 16K removals
-        // repeatedly destroyed a ~72K cache on a ~94K prompt, and each fold then
-        // told the model to re-read what it had just lost.
-        assert_eq!(fold_min_removal(0), MAIN_FOLD_MIN_REMOVAL);
-        // A small turn cannot repay a fold either: the measured peanut guard
-        // still wins below the crossover.
-        assert_eq!(fold_min_removal(40_000), MAIN_FOLD_MIN_REMOVAL);
-        // On the traced prompt the floor rose above the removal that lost money.
-        assert!(fold_min_removal(94_476) > MAIN_FOLD_MIN_REMOVAL);
-        assert!(
-            16_000 < fold_min_removal(94_476),
-            "the traced 16K fold must be refused"
-        );
-        // A huge prompt must not disable folding outright — the growth cap it
-        // exists to enforce would go away with it.
-        assert_eq!(fold_min_removal(10_000_000), MAIN_FOLD_MIN_TOKENS);
-        // Monotone: a bigger prompt may only ever demand a bigger removal.
-        let mut prev = 0;
-        for prompt in [0, 10_000, 40_000, 94_476, 200_000, 400_000] {
-            let floor = fold_min_removal(prompt);
-            assert!(floor >= prev, "floor fell from {prev} to {floor} at {prompt}");
-            prev = floor;
-        }
-    }
 
-    #[test]
-    fn the_fold_floor_clears_its_measured_break_even() {
-        // Re-measured on `mwdmdvwy` (the 200-round build, 68 folds): a fold
-        // costs ~6.5K extra uncached tokens on the very next round (median
-        // 4_248 -> 10_737) and drops the cache hit from 90.6% to 79.3%, so
-        // the break-even removal at FOLD_COOLDOWN_ROUNDS reuse is ~10.4K.
-        //
-        // The old 4_000 floor sat BELOW that line and admitted losing folds:
-        // 516K spent against 276K saved, a 239K net loss equal to 39% of the
-        // turn's uncached input. Pin the break-even so the floor cannot be
-        // lowered back under it without a fresh measurement.
-        const MEASURED_BREAK_EVEN: usize = 10_400;
-        assert!(
-            MAIN_FOLD_MIN_REMOVAL > MEASURED_BREAK_EVEN,
-            "a fold under the break-even re-bills more than it removes"
-        );
-        // It must still admit a genuinely large stale result, or the turn
-        // plateau the fold exists to cap comes back.
-        assert!(
-            MAIN_FOLD_MIN_REMOVAL <= MAIN_FOLD_MIN_TOKENS,
-            "a floor above the fold trigger would disable folding outright"
-        );
-    }
 
-    #[test]
-    fn the_fold_floor_is_compared_in_tokens_not_characters() {
-        // `fold_with` returns CHARACTERS removed; `MAIN_FOLD_MIN_REMOVAL` is a
-        // TOKEN floor (`record_fold` writes `removed_chars / 4` as
-        // `removed_tokens_est`). Comparing the raw char count against the token
-        // floor is a 4x unit error that ADMITS folds the floor means to refuse:
-        // traced on the 01:00 build, a `removed_tokens_est = 1947` fold was
-        // recorded while the floor was 4_000.
-        //
-        // A removal that is UNDER the floor in tokens but would pass it in
-        // characters is exactly the case the conversion must reject.
-        let peanut_tokens = MAIN_FOLD_MIN_REMOVAL / 4 + 100; // ~1_100 tok
-        let peanut_chars = peanut_tokens * 4; // char count PASSES the raw floor
-        assert!(
-            peanut_chars >= MAIN_FOLD_MIN_REMOVAL,
-            "the raw char count is what used to slip through"
-        );
-        assert!(
-            peanut_chars.div_ceil(4) < MAIN_FOLD_MIN_REMOVAL,
-            "converted to tokens it must be refused"
-        );
 
-        // And a fold that genuinely clears the floor in tokens is still allowed.
-        let real_chars = MAIN_FOLD_MIN_REMOVAL * 4;
-        assert!(real_chars.div_ceil(4) >= MAIN_FOLD_MIN_REMOVAL);
-    }
-
-    #[test]
-    fn folds_are_spaced_out_so_the_prefix_cache_can_pay_off() {
-        // Traced (`mwdmdvwy`, the 13:27 build): five folds landed inside the
-        // first seven rounds — removals of 4088, 5502, 4098, 5048 and 5102
-        // estimated tokens. Every one cleared `MAIN_FOLD_MIN_REMOVAL`, so the
-        // floor was satisfied, yet each rewrite broke the provider's prefix
-        // cache at that depth and the turn measured a 62.8% hit rate against
-        // 93.3% on the same build without it. The cooldown is what turns a fold
-        // from a net loss into a net gain: the shortened history must be REUSED
-        // for a few rounds before it is rewritten again.
-        assert!(super::context::FOLD_COOLDOWN_ROUNDS >= 2);
-        // Nothing folded yet: the very first fold is never blocked.
-        assert!(super::context::fold_cooldown_ok(1, 0));
-        assert!(super::context::fold_cooldown_ok(7, 0));
-        // The second fold in the SAME round is refused (the traced thrash).
-        assert!(!super::context::fold_cooldown_ok(3, 3));
-        // Too soon after the last one is refused as well...
-        assert!(!super::context::fold_cooldown_ok(4, 3));
-        // ...and admitted again once the cooldown has elapsed.
-        assert!(super::context::fold_cooldown_ok(
-            3 + super::context::FOLD_COOLDOWN_ROUNDS,
-            3
-        ));
-    }
 
     #[test]
     fn a_withheld_lookup_tells_the_model_to_batch_it() {

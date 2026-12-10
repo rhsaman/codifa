@@ -887,15 +887,34 @@ export function BrowserPanel({
     const host = stageRef.current;
     if (!host) return;
     const { w: paneW, h: paneH } = stageContentSize(host);
-    if (paneW <= 0) return;
+    // A pane that has not laid out yet reports h=0 (or a stub height); fitting
+    // to it would pin the viewport at the minimum and letterbox the frame in
+    // the real pane. Wait for the ResizeObserver above to record the real box
+    // and fit then (see the pane-driven effect below).
+    if (paneW <= 0 || paneH <= 0) return;
     const cur = sizeRef.current;
     const targetW = fitWidthTarget(paneW);
-    const targetH = paneH > 0 ? fitHeightTarget(paneH) : cur.h;
+    const targetH = fitHeightTarget(paneH);
     if (targetW !== cur.w || targetH !== cur.h) {
       void applySize(targetW, targetH, false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, fitToPane, fitKey]);
+
+  // Whenever the recorded pane box finally becomes real (the panel remounted
+  // into a hidden size-0 container, then the layout settled tall), re-fit in
+  // follow mode. The ResizeObserver debounces splitter drags; this fires only
+  // on the stale→real transition and is a no-op once the sizes agree.
+  useEffect(() => {
+    if (!fitToPane || !active || pane.w <= 0 || pane.h <= 0) return;
+    const cur = sizeRef.current;
+    const targetW = fitWidthTarget(pane.w);
+    const targetH = fitHeightTarget(pane.h);
+    if (targetW !== cur.w || targetH !== cur.h) {
+      void applySize(targetW, targetH, false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pane.h, fitToPane, active]);
 
   // End a ruler drag even when the pointer is released outside the ruler.
   useEffect(() => {

@@ -17,7 +17,7 @@ const TABS: Array<[TraceTab, string]> = [
   ["llm", "LLM"],
   ["prompt", "Prompts"],
   ["tool", "Tools"],
-  ["fold", "Folds"],
+  ["compact", "Compacts"],
 ];
 
 /** Only top-level tool calls count as tools so the Tools tab matches chat cards. Chat shows one card per tool invocation, while the trace stream holds a separate tool_result entry per call, so tool_result must not be counted or listed in the Tools tab. Sub-agent calls (detail.sub) are nested under the parent card in chat, so they are excluded as well. */
@@ -31,7 +31,7 @@ export function isSubToolTrace(entry: TraceEntry): boolean {
 
 /** Pure tab counts for tests: All counts every entry, Tools counts only top-level tool calls (sub-agent trace views include their own sub tools). */
 export function getTraceTabCounts(entries: TraceEntry[], includeSub = false): Record<string, number> {
-  const c: Record<string, number> = { all: entries.length, llm: 0, prompt: 0, tool: 0, fold: 0 };
+  const c: Record<string, number> = { all: entries.length, llm: 0, prompt: 0, tool: 0, compact: 0 };
   for (const e of entries) {
     const raw = e.kind as string;
     if (raw === "tool") {
@@ -78,9 +78,9 @@ export function traceRowTitle(entry: TraceEntry): string {
   if ((entry.summary || "").trim()) return entry.summary;
   if (entry.kind === "llm") return `${entry.model || "llm"} · ${entry.tokens?.total ?? 0} tokens`;
   if (entry.kind === "prompt") return `prompt · ${(entry.prompt || "").length} chars`;
-  if ((entry.kind as string) === "fold") {
+  if ((entry.kind as string) === "compact") {
     const d = (entry.detail as Record<string, unknown> | undefined) || {};
-    return `fold · ${d.folded ?? "?"} result(s), ${d.removed_chars ?? 0} chars out`;
+    return `compact · ${d.moved_messages ?? "?"} message(s), ${d.before_tokens_est ?? "?"} → ${d.after_tokens_est ?? "?"} tokens est`;
   }
   if (entry.kind === "tool" || (entry.kind as string) === "tool_result") {
     const name = String((entry.detail as Record<string, unknown> | undefined)?.name || entry.model || "tool");
@@ -728,7 +728,7 @@ export function TracePanel(props?: {
     llm: number;
     prompt: number;
     tool: number;
-    fold: number;
+    compact: number;
   } | null>(null);
   // Entries the active filter can still reveal above what is loaded.
   const [serverTotal, setServerTotal] = useState(0);

@@ -1890,6 +1890,13 @@ function applyChatBody(body: Chat, prepend = false): void {
         // page; keeping the first (older) copy preserves chronological order.
         const existing = new Set(c.messages.map((m) => m.id))
         messages = [...cleanPage.filter((m) => !existing.has(m.id)), ...c.messages]
+      } else if (c.messages.some((m) => m.streaming || m.retry?.reconnecting === true)) {
+        // A live turn OWNS the transcript. The body just read was written before
+        // its latest tokens (and before the turn settled), and the persisted copy
+        // of a mid-stream message is stamped `interrupted` — swapping the live
+        // bubble for that stale copy is what showed a finished answer as cut off.
+        // Keep the in-memory copy; the read that follows the settled turn wins.
+        messages = c.messages
       }
       const bodyStart = pageStart
       const bodyTotal =
@@ -1906,10 +1913,11 @@ function applyChatBody(body: Chat, prepend = false): void {
         hydrated: true,
         pendingAsk: c.pendingAsk ?? null,
         pendingPermission: c.pendingPermission ?? null,
-        // An "Always in this chat" grant given MID-TURN must not be clobbered
-        // by a history page read from a body written before the click: the
-        // in-memory copy is at least as fresh as the disk one, so it wins.
-        chatGrants: c.chatGrants ?? body.chatGrants ?? null,
+        // Grants are OR-merged, never replaced: a mid-turn click landed only
+        // in memory, an earlier grant may exist only on disk — either copy
+        // missing a flag must not erase the other copy's. `??` alone lost the
+        // disk grant whenever memory held a partial object.
+        chatGrants: mergeChatGrants(c.chatGrants, body.chatGrants),
         draft: c.draft,
         scrollPos: c.scrollPos ?? body.scrollPos ?? null,
         updatedAt: Math.max(c.updatedAt ?? 0, body.updatedAt ?? 0),
@@ -1930,7 +1938,7 @@ function applyChatBody(body: Chat, prepend = false): void {
  *  the turn settles, and `writeChatsNow` persists it as a side effect of that
  *  same in-memory body. Dropping it would silently lose the turn's output. */
 function chatIsStreaming(c: Chat): boolean {
-  return c.messages.some((m) => m.streaming)
+  return c.messages.some((m) => m.streaming || m.retry?.reconnecting === true)
 }
 
 /**
@@ -6179,29 +6187,9 @@ export const useStore = create<State>((set, get) => ({
 
   setChatGrant: (chatId, patch) => {
     set((s) => ({
-      chats: s.chats.map((c) => {
-        if (c.id !== chatId) return c
-        const prev = c.chatGrants ?? {}
-        const folders = [...(prev.folders ?? [])]
-        for (const f of patch.folders ?? []) {
-          if (!folders.includes(f)) folders.push(f)
-        }
-        const hosts = [...(prev.hosts ?? [])]
-        for (const h of patch.hosts ?? []) {
-          if (!hosts.includes(h)) hosts.push(h)
-        }
-        return {
-          ...c,
-          chatGrants: {
-            desktop: (prev.desktop ?? false) || (patch.desktop ?? false),
-            outsideAll: (prev.outsideAll ?? false) || (patch.outsideAll ?? false),
-            confirm: (prev.confirm ?? false) || (patch.confirm ?? false),
-            media: (prev.media ?? false) || (patch.media ?? false),
-            folders,
-            hosts,
-          },
-        }
-      }),
+      chats: s.chats.map((c) =>
+        c.id === chatId ? { ...c, chatGrants: mergeChatGrants(c.chatGrants, patch) } : c,
+      ),
     }))
     persistSoon()
   },
@@ -6380,9 +6368,9 @@ export const useStore = create<State>((set, get) => ({
     // turn that wrote it. `compactChat` appends the summary at the END of the
     // list, so a retry that cuts back to the user prompt deleted it — every
     // failed-then-retried turn lost its own checkpoint, leaving the next turn
-    // nothing but the unfolded tail (traced `mwp490e2-yh5oyvri`: two summaries
-    // on disk, both marked folded, none alive). Keeping it here is consistent:
-    // a tail cut never touches the folded HEAD the summary stands in for.
+    // nothing but the uncompacted tail (traced `mwp490e2-yh5oyvri`: two summaries
+    // on disk, both marked compacted, none alive). Keeping it here is consistent:
+    // a tail cut never touches the compacted HEAD the summary stands in for.
     const surviving = target.messages
       .slice(idx)
       .filter((m) => m.role === 'system' && !m.modeSwitch)
@@ -6406,7 +6394,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   compactChat: (id, summary, keep = 0) => {
-    // Folding an unloaded transcript would compact an empty message list and
+    // Compacting an unloaded transcript would compact an empty message list and
     // write that emptiness back over the real body file. A PAGED window is
     // just as bad: summarizing only the visible tail would drop every older
     // turn from the new summary. Callers hydrate the full body first.
@@ -6416,7 +6404,7 @@ export const useStore = create<State>((set, get) => ({
       chats: s.chats.map((c) => {
         if (c.id !== id) return c
         const nonSys = c.messages.filter((m) => m.role !== 'system')
-        // Keep the last `keep` messages verbatim; fold everything older into the
+        // Keep the last `keep` messages verbatim; compact everything older into the
         // summary. `keep` is the EXACT number of recent turns to preserve (the
         // backend reports it for auto-compact; the manual /compact path passes
         // 1 — opencode-style, only the last message survives verbatim). The
@@ -6427,20 +6415,20 @@ export const useStore = create<State>((set, get) => ({
         const compactedIds = new Set(
           nonSys.slice(0, recentStart).map((m) => m.id),
         )
-        // Never fold a message that is STILL STREAMING: the summary must land
+        // Never compact a message that is STILL STREAMING: the summary must land
         // BEFORE the live reply so the rest of the stream renders after the
         // checkpoint (a steer message added mid-stream would otherwise push the
         // streaming reply above the summary and the tail would contradict it).
         for (const m of c.messages) {
           if (m.streaming) compactedIds.delete(m.id)
         }
-        // On a repeated /compact, also fold any PREVIOUS system summary so only
+        // On a repeated /compact, also compact any PREVIOUS system summary so only
         // the newest summary renders as the prominent block (the old ones stay
-        // in the scrollback like any other folded message).
+        // in the scrollback like any other compacted message).
         for (const m of c.messages) {
           if (m.role === 'system') compactedIds.add(m.id)
         }
-        // Folded messages KEEP their per-turn usage so their token badge stays
+        // Compacted messages KEEP their per-turn usage so their token badge stays
         // visible (the context meter ignores them — it only scans non-compacted
         // messages). The preserved tail, however, has its usage CLEARED: that
         // usage is the PRE-compact input+output of the last exchange, and
@@ -6489,7 +6477,7 @@ export const useStore = create<State>((set, get) => ({
         // is also where it renders (the user wants the checkpoint below the
         // reply, not above it). Mid-turn, the inline segment above already
         // anchors its VISUAL position — this push just keeps it present in the
-        // flat list for folding/history purposes. Array order here is fine
+        // flat list for compaction/history purposes. Array order here is fine
         // either way: the backend pulls a prior summary out of the history
         // wherever it sits (see `summary_body` in compact.rs) and merges it, so
         // it never gets swallowed into the verbatim tail.
@@ -6636,6 +6624,52 @@ export const useStore = create<State>((set, get) => ({
     get().persist()
   },
 }))
+
+export type ChatGrantsPatch = {
+  desktop?: boolean
+  outsideAll?: boolean
+  folders?: string[]
+  hosts?: string[]
+  confirm?: boolean
+  media?: boolean
+}
+
+/**
+ * Merge two "Always in this chat" grant sets the same way `setChatGrant` ORs a
+ * patch in: boolean flags OR, folders/hosts union (order-preserving, deduped).
+ * Used both for a click patch and for reconciling the in-memory chat with a
+ * freshly read disk body — where the OLD `??` pick silently dropped whichever
+ * copy happened to lack a flag. Returns null when neither side grants anything.
+ */
+export function mergeChatGrants(
+  a: ChatGrantsPatch | null | undefined,
+  b: ChatGrantsPatch | null | undefined,
+): NonNullable<Chat['chatGrants']> | null {
+  const folders: string[] = []
+  for (const f of [...(a?.folders ?? []), ...(b?.folders ?? [])]) {
+    if (f && !folders.includes(f)) folders.push(f)
+  }
+  const hosts: string[] = []
+  for (const h of [...(a?.hosts ?? []), ...(b?.hosts ?? [])]) {
+    if (h && !hosts.includes(h)) hosts.push(h)
+  }
+  const merged = {
+    desktop: !!(a?.desktop || b?.desktop),
+    outsideAll: !!(a?.outsideAll || b?.outsideAll),
+    confirm: !!(a?.confirm || b?.confirm),
+    media: !!(a?.media || b?.media),
+    folders,
+    hosts,
+  }
+  const empty =
+    !merged.desktop &&
+    !merged.outsideAll &&
+    !merged.confirm &&
+    !merged.media &&
+    folders.length === 0 &&
+    hosts.length === 0
+  return empty ? null : merged
+}
 
 /**
  * Force-persist the store NOW, ignoring the streaming guard. Called on app

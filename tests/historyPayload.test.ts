@@ -2,7 +2,7 @@
 // history must carry ONLY what the Rust backend reads (agent.rs
 // `history_recap`), otherwise every turn re-serializes megabytes of inline
 // image data URLs, per-message thinking and full tool output for nothing.
-import { isWireHistoryMessage, projectHistoryMessage } from '../src/lib/historyPayload.ts'
+import { isWireHistoryMessage, projectHistoryMessage, wireHistoryMessages } from '../src/lib/historyPayload.ts'
 import type { ChatMessage } from '../src/types.ts'
 
 let failed = 0
@@ -179,29 +179,38 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
 }
 
 {
-  console.log('── a folded summary still reaches the model ──')
-  // `compactChat` folds every older `system` row when it appends a newer
-  // summary, so a summary that is now superseded carries compacted:true. It is
-  // still the checkpoint standing in for the folded turns: dropping it handed
-  // the next turn only the unfolded tail, which is the reported "context
-  // shrinks after every turn".
-  const folded = base({ role: 'system', content: 'SUMMARY OF OLDER TURNS', compacted: true })
-  check('a compacted summary is kept', isWireHistoryMessage(folded))
+  console.log('── only the newest checkpoint reaches the wire ──')
+  // `compactChat` marks every older `system` row compacted when it appends a
+  // newer summary, so the stored chat keeps a CHAIN of checkpoints. Each later
+  // summary already contains what the earlier ones said; re-sending the whole
+  // chain is what stacked ~30 summaries (259K chars) on every request in
+  // `mxd044a1-zf3yn1sx`. The newest checkpoint must still survive even when it
+  // carries `compacted: true` (the `mwp490e2` guard).
+  const older = base({ id: 's1', role: 'system', content: 'OLD SUMMARY', compacted: true })
+  const newest = base({ id: 's2', role: 'system', content: 'NEWEST SUMMARY', compacted: true })
+  check('a superseded summary is not a wire message', !isWireHistoryMessage(older))
   check(
     'a compacted mode-switch notice is still dropped',
     !isWireHistoryMessage(base({ role: 'system', content: '[Mode switched to Ask]', modeSwitch: true, compacted: true })),
   )
 
   const stored: ChatMessage[] = [
-    folded,
+    older,
     base({ id: 'u1', role: 'user', content: 'first ask', compacted: true }),
     base({ id: 'a1', role: 'assistant', content: 'first reply', compacted: true }),
+    newest,
     base({ id: 'u2', role: 'user', content: 'second ask' }),
     base({ id: 'a2', role: 'assistant', content: 'second reply' }),
   ]
-  const wire = stored.filter(isWireHistoryMessage)
-  check('the folded turns stay off the wire', wire.length === 3, wire.length)
-  check('the summary is the head of that wire', wire[0]?.content === 'SUMMARY OF OLDER TURNS')
+  const wire = wireHistoryMessages(stored)
+  check('only the newest checkpoint is on the wire', wire.filter((m) => m.role === 'system').length === 1)
+  check('it is the newest checkpoint', wire[0]?.content === 'NEWEST SUMMARY')
+  check('compacted turns stay off the wire', !wire.some((m) => m.id === 'u1' || m.id === 'a1'))
+  check('the live tail survives', wire.some((m) => m.id === 'u2') && wire.some((m) => m.id === 'a2'))
+  check(
+    'without any summary the ordinary user/assistant rows remain',
+    wireHistoryMessages([base({ role: 'user' }), base({ role: 'assistant' })]).length === 2,
+  )
 }
 
 if (failed) {

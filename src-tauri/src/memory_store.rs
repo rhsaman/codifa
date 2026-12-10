@@ -224,10 +224,6 @@ pub fn auto_recall(r:&Path,q:&str,s:&Scope,limit:usize)->Result<Vec<Value>,Strin
         all.truncate(limit.max(1));Ok(all)
     })
 }
-#[cfg(test)]
-pub fn trim_for_test(r:&Path,s:&Scope,cap:usize)->Result<(),String>{
-    let(sc,b,o)=s.parts();crate::db::with_conn(r,|c|{c.execute("DELETE FROM memories WHERE id IN (SELECT id FROM memories WHERE scope=?1 AND business_id=?2 AND owner_id=?3 ORDER BY created_at DESC LIMIT -1 OFFSET ?4)",params![sc,b,o,cap])?;Ok(())})
-}
 pub fn save_knowledge(r:&Path,b:&str,k:&str,text:&str,source:&str)->Result<String,String>{
     let t=trim_content(text);if t.is_empty(){return Err("knowledge text is empty".into())}
     let k=if ["policy","qa","fact"].contains(&k){k}else{"fact"};let mid=id();let ts=now();

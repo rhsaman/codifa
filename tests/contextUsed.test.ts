@@ -1,5 +1,5 @@
 import './_globals.ts'
-import { computeContextUsed, estimateContextChars, CHARS_PER_TOKEN } from '../src/lib/context.ts'
+import { computeContextUsed, estimateContextChars, reportedContextWindow, CHARS_PER_TOKEN } from '../src/lib/context.ts'
 import type { Chat } from '../src/types.ts'
 
 function check(name: string, cond: any, extra?: any) {
@@ -170,6 +170,25 @@ console.log('۵) subset provider: backend sends real cache_read but total_tokens
   ])
   // total_tokens (150) wins — cache is NOT added back (would be 190 if it were).
   check('used = total_tokens (150, cache NOT double-counted for subset)', computeContextUsed(chat, 'sys', 200000) === 150, computeContextUsed(chat, 'sys', 200000))
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+console.log('۶) the ring divides by the window the BACKEND measured, not the map:')
+{
+  // A provider can advertise 1M while the backend learned a tighter cap (a real
+  // 400). Using the map for the ring denominator showed a comfortable 17% at
+  // the exact moment mid-turn compaction fired.
+  const chat = mkChat([
+    { role: 'user', content: 'hi' },
+    {
+      role: 'assistant',
+      content: 'ok',
+      usage: { inputTokens: 80_000, outputTokens: 100, totalTokens: 80_100, contextTokens: 80_000, contextWindow: 200_000 },
+    },
+  ])
+  check('reports the backend window', reportedContextWindow(chat) === 200_000, reportedContextWindow(chat))
+  // No usage yet: 0, so the caller keeps its map.
+  check('no usage → 0 (caller falls back to its map)', reportedContextWindow(mkChat([])) === 0)
 }
 
 console.log((globalThis as any).__FAILED ? '\n✗ برخی تستها شکست خوردند' : '\n✓ همه تستها پاس شدند')

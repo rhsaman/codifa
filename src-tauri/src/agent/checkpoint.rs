@@ -79,12 +79,23 @@ fn same_user_turn(doc: &Value, prompt: &str) -> bool {
     if want.is_empty() {
         return false;
     }
+    let head = |s: &str| -> String { s.chars().take(PROMPT_MATCH_CHARS).collect() };
+    // The snapshot's OWN registered prompt is the identity that survives a
+    // compact: a rebuilt wire begins with the `[Compacted earlier context]`
+    // summary, so the first user message is no longer the user's request.
+    if let Some(stored) = doc.get("turn_prompt").and_then(Value::as_str) {
+        let stored = stored.trim();
+        if !stored.is_empty() && head(stored) == head(want) {
+            return true;
+        }
+    }
+    // Snapshots written before `turn_prompt` existed still identify themselves
+    // by their first user message (the pre-compact wire's prompt).
     let have = snapshot_user_prompt(doc);
     let have = have.trim();
     if have.is_empty() {
         return false;
     }
-    let head = |s: &str| -> String { s.chars().take(PROMPT_MATCH_CHARS).collect() };
     head(have) == head(want)
 }
 
@@ -107,67 +118,24 @@ pub(crate) fn snapshot_scope(mode: &str, chat_id: &str, turn_key: &str) -> Optio
     Some(chat_id.to_string())
 }
 
-/// The exact list a round must snapshot for a later retry.
+/// Serialize one snapshot document.
 ///
-/// In-turn elision (`fold_stale_tool_results`) rewrites OLD tool results into
-/// short stubs before the model reads them, on the promise that the SAME round
-/// reuses the smaller prompt. When that round fails instead (provider error,
-/// hang, Stop) the elided content was never consumed — so snapshotting the
-/// elided list would make the loss permanent: the retry can never see a body
-/// the failed attempt paid for and never used.
-///
-/// Traced on chat `mwjqvq59`: every retry resumed a list ~4.5K tokens SMALLER
-/// than the attempt that produced it (input 76_790 -> 75_113 -> 69_514 while
-/// the message count GREW 153 -> 155 -> 161). That is the reported "context
-/// shrinks after a retry and the agent forgets what it was doing".
-///
-/// `pre` is the round's list BEFORE elision, `elided` what it actually sent
-/// (same messages, smaller bodies). The retry resuming `pre` re-folds for its
-/// own cost, which is exactly what a fresh attempt of the same round does.
-///
-/// That holds for ELISION only. A mid-turn COMPACT is a different thing: it was
-/// paid for, its summary went to the renderer, and the turn continues on the
-/// rebuilt list — so the baseline moves with it (see `rebase_after_compact`).
-pub(crate) fn snapshot_for_retry(pre: &[Value], elided: &[Value]) -> Vec<Value> {
-    // Elision rewrites bodies in place, never adds or drops messages: a length
-    // change would mean the two lists are not the same round.
-    debug_assert_eq!(
-        pre.len(),
-        elided.len(),
-        "a round's pre-elision and sent lists must describe the same messages"
-    );
-    pre.to_vec()
-}
-
-/// Move a round's retry baseline onto the wire a mid-turn COMPACT committed.
-///
-/// Elision is a per-attempt saving and must be undone for a retry; compaction is
-/// the opposite — a paid rewrite the user already sees (the summary was emitted
-/// to the renderer as a chat message) and the list the turn continues from. A
-/// snapshot left on the PRE-compact list therefore cannot resume the turn: the
-/// retry rebuilds the same fold input and buys the summarizer call a second
-/// time. Traced `mwq8tsce-v3q7ogpc`: ONE fold re-ran three times, each run
-/// reporting the identical 59_323 removed chars (44K summarizer tokens wasted
-/// across the corpus).
-///
-/// `kept_tail` is how many messages the rebuilt wire kept verbatim. Their BODIES
-/// come from `pre` — the list as it stood before this round's elision — so a
-/// retry still sees results the failed attempt never read. Index 0 (the system
-/// prompt) is preserved untouched: rewriting it would drop the cached prefix.
-/// Returns false when the lists cannot line up (a caller-side invariant this
-/// must never assume), so the caller can fall back to the rebuilt wire itself.
-pub(crate) fn rebase_after_compact(pre: &mut Vec<Value>, summary: &Value, kept_tail: usize) -> bool {
-    if kept_tail == 0 || pre.len() < kept_tail + 1 {
-        return false;
-    }
-    let start = pre.len() - kept_tail;
-    let head = std::mem::replace(&mut pre[0], Value::Null);
-    let rest: Vec<Value> = pre.drain(start..).collect();
-    pre.clear();
-    pre.push(head);
-    pre.push(summary.clone());
-    pre.extend(rest);
-    true
+/// The snapshot is the EXACT wire the round sent, system prompt first. A retry
+/// resumes those bytes unchanged, so nothing an attempt produced is lost.
+pub(crate) fn encode_snapshot(
+    chat_id: &str,
+    fingerprint: &str,
+    turn_prompt: &str,
+    messages: &[Value],
+) -> String {
+    json!({
+        "chat_id": chat_id,
+        "fingerprint": fingerprint,
+        "turn_prompt": turn_prompt,
+        "updated_at": now_secs(),
+        "messages": messages,
+    })
+    .to_string()
 }
 
 /// Folder under the data root holding one snapshot per chat.
@@ -192,8 +160,8 @@ re-take the screenshot or re-read the image file if you still need it]";
 /// file, so the PICTURES are what a size-capped save gives up — never the
 /// messages.
 ///
-/// Traced `mwvqj4fi-gxvihd9j`: the cap tripped twice, `save_preferring` removed
-/// the file, and the retry rebuilt from the flat `history` projection — 63
+/// Traced `mwvqj4fi-gxvihd9j`: the cap tripped twice, the snapshot was dropped
+/// and the retry rebuilt from the flat `history` projection — 63
 /// messages / 186_273 input tokens came back as 41 / 157_158, so the agent had to
 /// redo work it had already finished.
 fn elide_snapshot_images(messages: &mut [Value]) -> usize {
@@ -280,6 +248,10 @@ pub(crate) struct TurnCheckpoint {
     /// `history` projection, and the context visibly shrank on every failure —
     /// the reported "retry makes the context smaller" bug.
     fingerprint: String,
+    /// Head of the user request this turn was started with. Carried separately
+    /// because compaction replaces the wire's first user message with its
+    /// summary, which must not become the turn's identity.
+    prompt: String,
 }
 
 impl TurnCheckpoint {
@@ -292,7 +264,15 @@ impl TurnCheckpoint {
                 .join(format!("{}.json", crate::skills::safe_file(chat_id, "chat"))),
             chat_id: chat_id.to_string(),
             fingerprint: fingerprint(turn_key),
+            prompt: String::new(),
         }
+    }
+
+    /// Record the turn's user request so a resume can recognise it after a
+    /// compact has put the summary where the prompt used to be.
+    pub(crate) fn with_prompt(mut self, prompt: &str) -> Self {
+        self.prompt = prompt.trim().chars().take(PROMPT_MATCH_CHARS).collect();
+        self
     }
 
     /// The snapshot's wire messages, when it belongs to this turn and is fresh.
@@ -356,36 +336,22 @@ impl TurnCheckpoint {
     }
 
     /// Replace the snapshot with `messages` (the full wire list, system first).
-    pub(crate) fn save(&self, messages: &[Value]) {
-        self.save_preferring(messages, messages);
-    }
-
-    /// Save `preferred`, or `fallback` when `preferred` alone exceeds the cap.
     ///
-    /// The two lists describe the SAME messages: `preferred` keeps the bodies an
-    /// in-turn elision had already folded away and `fallback` is what was sent.
     /// The cap exists so a turn carrying tens of megabytes of tool output does
     /// not rewrite that much JSON on every round — NOT to forbid a resume.
-    /// Skipping the write instead left the PREVIOUS round's file on disk, and the
-    /// next attempt then resumed a context older and smaller than the wire that
-    /// failed, with nothing in the trace to explain where the messages went.
-    pub(crate) fn save_preferring(&self, preferred: &[Value], fallback: &[Value]) {
-        if preferred.is_empty() {
+    /// Skipping the write instead left the PREVIOUS round's file on disk, and
+    /// the next attempt then resumed a context older and smaller than the wire
+    /// that failed. When the cap is tripped, inline pictures are what a snapshot
+    /// gives up: a retry can re-take them, while a dropped message is lost.
+    pub(crate) fn save(&self, messages: &[Value]) {
+        if messages.is_empty() {
             return;
         }
-        let mut body = Self::encode(&self.chat_id, &self.fingerprint, preferred);
-        if body.len() > MAX_SNAPSHOT_BYTES && fallback.len() == preferred.len() {
-            body = Self::encode(&self.chat_id, &self.fingerprint, fallback);
-        }
+        let mut body = Self::encode(&self.chat_id, &self.fingerprint, &self.prompt, messages);
         if body.len() > MAX_SNAPSHOT_BYTES {
-            let source = if fallback.len() == preferred.len() {
-                fallback
-            } else {
-                preferred
-            };
-            let mut light = source.to_vec();
+            let mut light = messages.to_vec();
             if elide_snapshot_images(&mut light) > 0 {
-                body = Self::encode(&self.chat_id, &self.fingerprint, &light);
+                body = Self::encode(&self.chat_id, &self.fingerprint, &self.prompt, &light);
             }
         }
         if body.len() > MAX_SNAPSHOT_BYTES {
@@ -421,14 +387,8 @@ impl TurnCheckpoint {
         let _ = std::fs::remove_file(&self.path);
     }
 
-    fn encode(chat_id: &str, fingerprint: &str, messages: &[Value]) -> String {
-        json!({
-            "chat_id": chat_id,
-            "fingerprint": fingerprint,
-            "updated_at": now_secs(),
-            "messages": messages,
-        })
-        .to_string()
+    fn encode(chat_id: &str, fingerprint: &str, turn_prompt: &str, messages: &[Value]) -> String {
+        encode_snapshot(chat_id, fingerprint, turn_prompt, messages)
     }
 }
 

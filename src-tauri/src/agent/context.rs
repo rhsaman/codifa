@@ -7,7 +7,7 @@ use super::*;
 /// follow-up message paid another full-context round-trip just to continue the
 /// same task, and the work was left half-finished. The same happened to browser
 /// sub-agents on a 12-step cap. Both loops are bounded by the model itself (it
-/// stops calling tools), by the Stop button, and by the history fold/compaction
+/// stops calling tools), by the Stop button, and by the history compaction
 /// that keeps the prompt inside the context window — never by an arbitrary
 /// round count. Do not reintroduce a sub-agent step budget.
 ///
@@ -16,15 +16,15 @@ use super::*;
 /// `usize::MAX`, so the nudge never fires and cannot ask a working agent to
 /// stop early.
 pub(super) const MAIN_WRAPUP_STEPS_LEFT: usize = 5;
-/// Mid-turn auto-compaction: how many times ONE turn may fold its history.
-/// A single turn can run MAX_STEPS tool calls, so a fold has to be possible
+/// Mid-turn auto-compaction: how many times ONE turn may compact its history.
+/// A single turn can run MAX_STEPS tool calls, so a pass has to be possible
 /// while the agent works — but more than a handful would mean the summarizer
 /// itself is thrashing.
 pub(super) const MAX_COMPACTIONS_PER_TURN: usize = 4;
 /// The context window a manual `/chat/compact` measures against: the renderer's
 /// number when it has one, otherwise the provider's own metadata, otherwise
 /// [`DEFAULT_CONTEXT_WINDOW`]. Never a private literal — an 8k window here meant
-/// the verbatim tail was budgeted at ~3.2k tokens, so a manual compact folded
+/// the verbatim tail was budgeted at ~3.2k tokens, so a manual compact moved
 /// almost the entire history.
 pub(crate) fn resolve_compact_window(
     providers: &std::collections::HashMap<String, Value>,
@@ -89,6 +89,16 @@ pub(crate) fn provider_context_window(
 /// report. So the backend tries the same maps the renderer uses, then
 /// [`DEFAULT_CONTEXT_WINDOW`].
 pub(super) fn effective_context_window(req: &AgentRequest) -> usize {
+    // The advertised number is believed AS-IS. Do NOT shrink it to some
+    // multiple of the largest prompt served so far: a chat whose
+    // `compactAtPercent` is below 25 can never serve a prompt within a quarter
+    // of the advertised window BY CONSTRUCTION — the trigger fires long before
+    // that — so a `served * 2` (or any other served-derived) clamp confirms
+    // itself and ratchets down on every pass. Traced `mxcw4bwd-3swwmsy8`: the
+    // window fell 1M → 748k → 502k → 80k and the last compacts kept 4-7
+    // messages, destroying the history the user was working in. Only a real
+    // provider rejection may shrink the window; `learned_window_cap` below is
+    // that teacher.
     let resolved = if req.context_window > 0 {
         req.context_window as usize
     } else {
@@ -123,25 +133,80 @@ pub(super) fn effective_context_window(req: &AgentRequest) -> usize {
 pub(super) const COMPACT_MAX_OUTPUT: usize = 4096;
 /// Smallest prompt reduction a mid-turn auto-compact must be able to achieve
 /// before its summarizer call is paid for — as a CEILING: the effective floor is
-/// [`COMPACT_MIN_REMOVAL`] scaled down to 2% of the model's window, because a
-/// 14K reclaim can never be reached on a small-window model (and refusing there
+/// [`COMPACT_MIN_REMOVAL`] scaled down to an eighth of the model's window, because
+/// a 14K reclaim can never be reached on a small-window model (and refusing there
 /// would leave the turn to hard-fail on a provider 400 instead of compacting).
 ///
 /// Traced (`mwdmdvwy-cezc1s12`, the 00:26 build): of the mid-turn compacts in
 /// that session three reclaimed under 20% of the prompt and the worst reclaimed
 /// 455 tokens out of ~245K — 0.2%. That one fired at step 1 on a history that
-/// was ALREADY a compact summary: `fold_prefix_len` found a single foldable
+/// was ALREADY a compact summary: `compact_prefix_len` found a single compactable
 /// message, the summarizer was billed a full-price ~245K-token side call, and
 /// the rebuilt wire came back the same size, so the trigger re-fired on the next
 /// step until `MAX_COMPACTIONS_PER_TURN` ran out. A reclaim estimate taken
-/// BEFORE the call keeps that whole dance from being paid for. The ceiling is
-/// the same one the in-turn elision uses ([`MAIN_FOLD_MIN_REMOVAL`]): below it,
-/// the summary plus the cache reset it forces costs more than it saves.
+/// BEFORE the call keeps that whole dance from being paid for. Below the
+/// measured reclaim floor, the summary costs more than it saves.
 pub(super) const COMPACT_MIN_REMOVAL: usize = 14_000;
 /// The reclaim floor for a model whose window is `ctx` tokens.
+///
+/// The divisor scales the floor DOWN on a small window and must never push it
+/// down on a large one. At `/50` a 200k window got a 4_000 floor — 2% of the
+/// prompt — so a compact that freed almost nothing cleared the gate and paid a
+/// full-price summarizer call for it. At `/8` every window from 112k up gets the
+/// real [ `COMPACT_MIN_REMOVAL` ], and a small one still gets its proportionate
+/// share (1k tokens free at an 8k window).
 pub(super) fn compact_reclaim_floor(ctx: usize) -> usize {
-    COMPACT_MIN_REMOVAL.min(ctx / 50)
+    COMPACT_MIN_REMOVAL.min(ctx / 8)
 }
+/// The prompt size a compact pass cannot rebuild below, in tokens: the fixed
+/// per-request head (`system` prompt + tool schemas), the verbatim tail this
+/// build keeps ([`crate::compact::recent_tail_budget`]) and the summary the
+/// summarizer is allowed to write ([`COMPACT_MAX_OUTPUT`]).
+pub(super) fn compact_rebuild_floor(fixed_tokens: usize, tail_budget: usize) -> usize {
+    fixed_tokens
+        .saturating_add(tail_budget)
+        .saturating_add(COMPACT_MAX_OUTPUT)
+}
+
+/// The prompt size the mid-turn trigger actually fires at.
+///
+/// The user's `compactAtPercent` is a floor, not the whole answer: a trigger set
+/// BELOW [`compact_rebuild_floor`] fires again on the very wire the pass just
+/// produced. Traced `mxd044a1-zf3yn1sx`: a per-chat 21% setting on a 200k window
+/// is a 42_000 trigger while a rebuild cost ~46_000, so every pass left the wire
+/// over its own trigger and the next step re-armed — four compacts in one turn,
+/// each billing a full-price summarizer call. Honoring the setting as tightly as
+/// the rebuild allows is the only satisfiable reading of it; a window too small
+/// to hold a rebuild gets a trigger above itself, so the threshold stops firing
+/// instead of thrashing (a provider 400 still arms the forced pass).
+pub(super) fn compact_threshold(
+    ctx: usize,
+    percent: u64,
+    fixed_tokens: usize,
+    tail_budget: usize,
+) -> usize {
+    let wanted = ctx * percent.clamp(1, 99) as usize / 100;
+    wanted.max(compact_rebuild_floor(fixed_tokens, tail_budget))
+}
+
+/// Whether a NON-forced pass may arm again after one rebuilt the wire to
+/// `after_tokens`.
+///
+/// A threshold that lands just above the rebuilt wire re-arms on the very next
+/// tool result, so every step pays a full-price summary call. Traced
+/// `mxcw4bwd-3swwmsy8`: steps 2 and 3 compacted 154k and 98k lists that the
+/// previous pass had just produced. The turn must GROW by the reclaim floor
+/// before another pass is worth it — the same amount the pass is required to
+/// free — so each summary is backed by enough new work to pay for itself.
+/// `after_tokens == 0` means this turn has not committed a compact yet.
+pub(super) fn compact_may_rearm(
+    measured: usize,
+    after_tokens: usize,
+    reclaim_floor: usize,
+) -> bool {
+    after_tokens == 0 || measured >= after_tokens.saturating_add(reclaim_floor)
+}
+
 /// Per-attempt deadline for the summarizer. Compact is a side call inside the
 /// turn and `llm::complete` now honors this budget, so a hung provider fails the
 /// attempt instead of freezing the very turn it is trying to shrink.
@@ -493,9 +558,9 @@ pub(super) const EDIT_DIFF_TRAILER: &str =
 pub(super) const EXPLORE_REPORT_CAP: usize = 40_000;
 
 /// Per-result budget when a sub-agent runs out of steps and its gathered tool
-/// results are folded into a report (see run_turn). A grep/read result IS the
+/// results are moved into a report (see run_turn). A grep/read result IS the
 /// finding, so this is far larger than a UI echo cap.
-pub(super) const SUBAGENT_FOLD_RESULT_CHARS: usize = 4_000;
+pub(super) const SUBAGENT_REPORT_RESULT_CHARS: usize = 4_000;
 
 /// Slice of a tool's stored prose result (`resultText`) echoed into the history
 /// recap for ordinary tools. This recap is the ONLY copy of a past result a
@@ -503,7 +568,7 @@ pub(super) const SUBAGENT_FOLD_RESULT_CHARS: usize = 4_000;
 /// every turn, and that projection (`historyPayload.ts`) carries the same slice.
 /// At 400 chars a read/grep finding arrived as a one-line teaser, so the next
 /// turn could not answer from it and re-ran the lookup — the reported "context
-/// keeps shrinking" loop. Sized like SUBAGENT_FOLD_RESULT_CHARS: a result IS
+/// keeps shrinking" loop. Sized like SUBAGENT_REPORT_RESULT_CHARS: a result IS
 /// the finding.
 pub(super) const RECAP_RESULT_CHARS: usize = 4_000;
 /// Same slice for an explore/task report. That report is the main agent's ONLY
@@ -529,7 +594,11 @@ pub(super) const RECAP_RESULT_ROW_CHARS: usize = 1_000;
 /// at the end cannot re-render an earlier one. A per-turn budget walked from the
 /// newest message would instead re-render the whole history on every turn and
 /// throw the cache away. Messages past the budget contribute their prose only.
-pub(super) const RECAP_TURN_CHARS: usize = 120_000;
+///
+/// Sized to a quarter of the window's characters (floor 60K): past that the
+/// rebuild restates old tool output the model can request again, and the extra
+/// bytes are what pushed a freshly compacted chat back to the compact trigger.
+pub(super) const RECAP_TURN_CHARS: usize = 60_000;
 
 /// Share of the model's window ONE turn's rebuilt recap may claim, as a divisor.
 ///
@@ -541,10 +610,10 @@ pub(super) const RECAP_TURN_CHARS: usize = 120_000;
 /// the same transcript, and the drop read as "the context shrank between turns".
 /// Deriving the pool from the window keeps the two wires in the same ballpark, so
 /// a turn is not silently cheaper than the work it already paid for.
-const RECAP_WINDOW_DIVISOR: usize = 4;
+const RECAP_WINDOW_DIVISOR: usize = 8;
 /// Ceiling for the derived pool. Past this a rebuild spends more on restating old
 /// tool output than the conversation is worth.
-pub(super) const RECAP_TURN_CEILING: usize = 800_000;
+pub(super) const RECAP_TURN_CEILING: usize = 400_000;
 
 /// Characters of recap one turn may spend against `window_tokens`.
 pub(super) fn recap_pool_chars(window_tokens: usize) -> usize {
@@ -569,7 +638,7 @@ pub(super) const RECAP_LEDGER_TURN_CHARS: usize = 40_000;
 /// above bound a single entry, not the message: an `assistant` row can carry
 /// hundreds of tool cards, and every one of them is re-billed on every later
 /// turn. Traced `mwq8tsce-v3q7ogpc`, one message with 390 cards recapped to
-/// 1.06 M chars (~265k tokens) — the entire prompt — so every compaction folded
+/// 1.06 M chars (~265k tokens) — the entire prompt — so every compaction compacted
 /// its neighbours and rebuilt the same oversized wire until the provider 400-ed.
 pub(super) const RECAP_TOTAL_CHARS: usize = 20_000;
 
@@ -578,9 +647,10 @@ pub(super) const RECAP_TOTAL_CHARS: usize = 20_000;
 /// The pool is spent in transcript order, so an unbounded first message starves
 /// every turn after it: traced `mwvqj4fi`, 278 cards in one row ate the whole
 /// pool and the newest turns arrived as tool NAMES with no results, so the model
-/// redid work it had already finished. A quarter still leaves three quarters for
-/// the newer turns that seed the next step.
-pub(super) const RECAP_MESSAGE_SHARE_DIVISOR: usize = 4;
+/// redid work it had already finished. Half still leaves the other half for the
+/// newer turns that seed the next step, while keeping the newest message's
+/// allowance at the same absolute size the old quarter-of-a-larger-pool gave it.
+pub(super) const RECAP_MESSAGE_SHARE_DIVISOR: usize = 2;
 /// Slice of a call's serialized `args` kept on its card. The arguments say WHICH
 /// file/query a call already covered, so a recap without them made the next
 /// step repeat the same lookup.
@@ -595,225 +665,6 @@ pub(super) const RECAP_PRESERVED_CHARS: usize = 4_000;
 /// itself never pushes a capped recap past [`RECAP_TOTAL_CHARS`].
 const RECAP_ELISION_NOTE_CHARS: usize = 160;
 
-/// In-turn elision: rounds this fresh are NEVER touched by fold_stale_tool_results.
-pub(super) const MAIN_FOLD_KEEP_ROUNDS: usize = 2;
-/// In-turn elision: per-result budget for a stale explore report (the report is
-/// the main agent's only view of that research; 8K mirrors RECAP_EXPLORE_CHARS).
-pub(super) const MAIN_FOLD_EXPLORE_CHARS: usize = 8_000;
-/// In-turn elision: per-result budget for a stale ordinary tool result (2K
-/// mirrors what a targeted re-read costs, so pointing beats re-sending).
-pub(super) const MAIN_FOLD_RESULT_CHARS: usize = 2_000;
-/// In-turn elision: fold only once the wire history (system excluded) is
-/// estimated past this many tokens. Fresh conversations and short turns must
-/// not pay any elision cost.
-pub(super) const MAIN_FOLD_MIN_TOKENS: usize = 20_000;
-
-/// In-turn elision: the SMALLEST removal worth its prefix-cache break.
-///
-/// Folding rewrites an early tool result, so the provider's prefix cache
-/// breaks at that depth and everything after it re-bills at miss price. The
-/// 12:44 run measured the floor: a 226-token removal re-billed a ~40K-token
-/// cached prefix.
-///
-/// RE-MEASURED on `mwdmdvwy` (the 200-round build, 68 folds):
-///   - median uncached tokens on an ordinary round ..............  4_248
-///   - median uncached on the round right after a fold ......... 10_737
-///   - median cache hit: ordinary 90.6%  ->  after fold 79.3%
-///     i.e. a fold costs a persistent ~11-point hit and ~6_496 extra
-///     uncached tokens on the very next round.
-///   - break-even removal at that price and FOLD_COOLDOWN_ROUNDS reuse
-///     comes out at ~10_400 tokens.
-///
-/// The old 4_000 floor therefore ADMITTED folds that provably lost: summing
-/// removal against the measured re-bill, the 68 folds cost ~516K tokens to
-/// save ~276K — a net loss of ~239K, i.e. 39% of the whole turn's uncached
-/// input. Sweeping the floor over those same folds shows the net crossing
-/// zero at 14_000 and staying positive above it, so the floor is set there:
-/// it still admits the genuinely large removals (19-23K on this trace) while
-/// refusing every peanut fold. Smaller removals are not lost — the stale
-/// results stay in history and clear this floor on a later round, or the
-/// turn ends and pays nothing.
-pub(super) const MAIN_FOLD_MIN_REMOVAL: usize = 14_000;
-/// Results older than this many rounds shrink to `FOLD_OLD_STUB_CHARS` — the
-/// second-pass stub shrink that caps the long-turn plateau (see fold_with):
-/// traced (mwbmxr0r) a 151-round turn plateaued at ~103K input/round with
-/// hundreds of 2000-char stubs in the wire.
-pub(super) const FOLD_OLD_BOUNDARY_ROUNDS: usize = 6;
-/// The short pointer an OLD result keeps (see FOLD_OLD_BOUNDARY_ROUNDS).
-pub(super) const FOLD_OLD_STUB_CHARS: usize = 200;
-/// Results older than this many rounds shrink to `FOLD_OLD_STUB_CHARS` — the
-/// second-pass stub shrink that caps the long-turn plateau (see fold_with):
-/// traced (mwbmxr0r) a 151-round turn plateaued at ~103K input/round with
-/// hundreds of 2000-char stubs in the wire.
-/// A tool result this size alone is foldable without the turn-size gate:
-/// traced 6 Nov, `read` results (n=344) averaged 5.4K chars with a p90 of
-/// ~16K (~4K tokens) — 75% of every tool-result character the model received.
-/// 8K chars ≈ 2K tokens is comfortably above the ordinary small result a
-/// short turn must keep verbatim.
-pub(super) const FOLD_OVERSIZED_RESULT_CHARS: usize = 8_000;
-/// In-turn elision: marker appended to a folded tool-result stub. The model
-/// reads it as a pointer (re-run with narrower args), not as data loss.
-pub(super) const MAIN_FOLD_MARKER: &str = "[… result elided to save context. Only its beginning is kept — re-run the tool with a narrower pattern/range/file to see the rest again]";
-
-/// Sub-agent in-turn elision: rounds this fresh are never touched. Same value
-/// as the main agent — the model is actively reasoning over those results.
-pub(super) const SUB_FOLD_KEEP_ROUNDS: usize = 2;
-/// Sub-agent in-turn elision: per-result budget for a stale tool result. The
-/// explore window is a fraction of the main one, so the budgets are too — and
-/// unlike the main agent the sub-agent OWNS read/grep, so a targeted re-read
-/// always recovers the body (the pointer is guaranteed resolvable).
-pub(super) const SUB_FOLD_RESULT_CHARS: usize = 4_000;
-/// Sub-agent in-turn elision: fold only past this estimated wire size.
-///
-/// Deliberately the SAME as the main threshold, not lower. Folding rewrites
-/// OLD tool results, and an automatic prefix cache is a longest-prefix match:
-/// changing an early message invalidates every cached token after it. Traces
-/// show a median intra-run growth of only 7-10K tokens (short runs keep a
-/// 65-80% cache hit), while the runaway runs reach 30-90K — those are the ones
-/// worth the cache reset. A lower threshold would tax every short run for
-/// almost nothing.
-pub(super) const SUB_FOLD_MIN_TOKENS: usize = 20_000;
-
-/// In-turn elision economics: do not fold once a run has fewer than this many
-/// model calls left.
-///
-/// Folding rewrites OLD tool results, and an automatic prefix cache is a
-/// longest-prefix match — so the request immediately after a fold is re-billed
-/// from the first changed byte. Measured on real traces over 85 folds: the call
-/// after a fold drops from an 89% cache hit to 61.7%, a fixed loss of roughly
-/// `0.28 × prompt tokens`. That only pays back if enough round-trips REMAIN to
-/// reuse the shorter prompt.
-///
-/// Net value of one fold, bucketed by the calls left after it (measured):
-///     0-3 left : 31 folds, 0/31 profitable, **-172_630 tokens**
-///     4-7 left : 32 folds, +12_778 total
-///     8-15 left: 21 folds, +27_768 total
-///     16+ left :  1 fold,  +1_583
-/// A fold in the last three calls is therefore a pure loss, so it is skipped.
-/// This does NOT weaken the elision: on the same traces the fold still takes
-/// uncached explore input from 14.57M down to 5.56M (2.62x), and every fold of
-/// the 54 measured in the 4+-calls-left buckets is kept.
-pub(super) const FOLD_MIN_REMAINING_CALLS: usize = 3;
-/// In-turn elision: rounds that must pass after one fold before the next may run.
-///
-/// The token floor alone did not stop THRASHING. Traced (`mwdmdvwy`, the first
-/// turn on the 13:26 build): five folds fired inside the first seven rounds
-/// (removals of 4088, 5502, 4098, 5048, 5102 estimated tokens). Every one cleared
-/// `MAIN_FOLD_MIN_REMOVAL`, so the floor was satisfied — but each rewrite breaks
-/// the provider's prefix cache at that depth, and the next round's fresh results
-/// re-crossed the floor immediately. The turn measured a 62.8% cache hit rate
-/// against 93.3% on the same build without the thrashed turn, so the folds cost
-/// more than they saved. A cooldown lets the shortened history be REUSED for a
-/// few rounds before it is rewritten again, which is the only way a fold can pay
-/// for its own cache reset.
-pub(super) const FOLD_COOLDOWN_ROUNDS: usize = 3;
-
-/// Whether enough rounds have passed since the last fold (see
-/// [`FOLD_COOLDOWN_ROUNDS`]). `last_fold_step == 0` means nothing was folded yet.
-pub(super) fn fold_cooldown_ok(step: usize, last_fold_step: usize) -> bool {
-    last_fold_step == 0 || step.saturating_sub(last_fold_step) >= FOLD_COOLDOWN_ROUNDS
-}
-
-/// Whether the explore sub-agent folds stale tool results mid-run.
-///
-/// MEASURED `false`, and the measurement is the whole argument. An in-place
-/// fold REWRITES the content of an old tool message; a prefix cache is a
-/// longest-prefix match, so the cache falls back to the system prompt + tool
-/// schemas and the entire history behind the fold is re-billed.
-///
-/// On the reference trace (236 explore calls, 1,375,702 uncached input):
-///   cold first calls      124,974  ( 9%)  unavoidable
-///   appended content      462,864  (33%)  the model actually read it
-///   prefix-break re-bill  787,864  (57%)  the fold's doing
-///
-/// The folds behind that freed about 20K chars of history while throwing away
-/// 253,824 already-cached tokens (the cache fell to ~4.5K = system + schemas on
-/// every fold). Later calls hit the cache ~91% of the time, so the tokens a
-/// fold “saves” are nearly free already: folding trades an expensive re-bill
-/// for a worthless saving. Every measured fold was net negative — worst cases
-/// (run 8, run 70, run 150) lost 17-26K tokens each.
-///
-/// Keeping it ON also costs QUALITY: the marker replaces real tool output with
-/// a pointer the model has to spend a call to re-read. With it OFF the run's
-/// prompt simply keeps growing, but each tool result is billed once and then
-/// served from cache — cheaper AND lossless.
-///
-/// The code is kept (not deleted) so the decision stays visible and reversible:
-/// a gateway without prefix caching would flip it back.
-pub(super) const SUB_FOLD_ENABLED: bool = false;
-
-/// Whether an in-turn fold still pays for its prefix-cache reset — see
-/// `FOLD_MIN_REMAINING_CALLS` for the measurement behind the threshold.
-///
-/// `calls_left` includes the model call about to be made, so a run on its last
-/// step has `calls_left == 1`. A pure function of the loop counter, so the rule
-/// is testable without running a turn.
-pub(super) fn fold_pays_off(calls_left: usize) -> bool {
-    calls_left >= FOLD_MIN_REMAINING_CALLS
-}
-
-/// The share of the prompt a fold's cache reset re-bills at miss price.
-///
-/// A prefix cache is a longest-prefix match, so rewriting an EARLY tool result
-/// re-bills everything behind it. Averaged over 85 traced folds the hit rate
-/// fell from 89% to 61.7% (≈ 0.28 × prompt), but the worst traced case is much
-/// harsher and it is the one that matters: in `mx1s5h0n` a fold took
-/// `cache_read` from 86_561 to 14_687 — 71_874 re-billed tokens, 0.75 × the
-/// 94_476-token prompt — to free 16K. A floor that only covers the average
-/// admits folds that lose 56K each.
-pub(super) const FOLD_CACHE_LOSS_PERCENT: usize = 75;
-
-/// The smallest removal that still pays for the cache reset it forces.
-///
-/// The break-even is NOT a constant: the loss scales with the prompt, so a
-/// fixed floor is simultaneously too strict on a small turn and far too loose
-/// on a large one. `MAIN_FOLD_MIN_REMOVAL` alone admitted every fold of the
-/// `mx1s5h0n` turn, where ~16K removals repeatedly destroyed a ~72K cache.
-///
-/// Worse than the byte cost, each of those folds also told the model to re-read
-/// the body it had just lost (and dropped that window's coverage), so the
-/// re-read put the bytes back and the next fold stripped them again — the
-/// self-sustaining "it keeps searching and never finishes" loop. Pricing the
-/// reset against the ACTUAL prompt is what stops it: a fold that cannot repay
-/// its own cache break never fires.
-///
-/// Amortised over the rounds a cooldown lets the shorter wire be reused. Never
-/// below [`MAIN_FOLD_MIN_REMOVAL`] (the measured peanut guard) and never above
-/// [`MAIN_FOLD_MIN_TOKENS`] (the growth cap folding exists to enforce, so a
-/// huge prompt cannot disable folding outright).
-pub(super) fn fold_min_removal(prompt_tokens: usize) -> usize {
-    let break_even = prompt_tokens * FOLD_CACHE_LOSS_PERCENT / (100 * FOLD_COOLDOWN_ROUNDS);
-    break_even
-        .max(MAIN_FOLD_MIN_REMOVAL)
-        .min(MAIN_FOLD_MIN_TOKENS)
-}
-
-/// Highest cache-hit rate at which a fold can still pay for itself.
-///
-/// An in-place fold rewrites an EARLY tool result, and a prefix cache is a
-/// longest-prefix match, so the whole history behind the rewrite is re-billed at
-/// miss price. When the previous round was mostly served from cache, the tokens
-/// the fold "frees" were already nearly free: the rewrite buys nothing and pays
-/// the full re-bill. This is the measurement that turned the explore sub-agent's
-/// fold OFF outright (`SUB_FOLD_ENABLED`); here it gates the main agent instead,
-/// because a COLD prompt (a fresh turn, or one that already blew its cache) still
-/// folds profitably — there the removal is real money.
-///
-/// Traced `mx3b432h`: 20 of 21 main folds fired with a 60-96% cache hit, and in
-/// EVERY one the cache break (8.8K-34.4K tokens) exceeded the prompt reduction
-/// (6.7K-17.9K) — a net loss on all 20. Each also told the model to re-read the
-/// body it had just lost, which is where the 543 same-run re-reads came from.
-pub(super) const FOLD_MAX_CACHE_HIT_PERCENT: usize = 50;
-
-/// Whether the last round's cache is cold enough for a fold to pay (see
-/// [`FOLD_MAX_CACHE_HIT_PERCENT`]). Either number at `0` means "not measured
-/// yet", and the fold is allowed: the first round of a turn is always cold.
-pub(super) fn fold_can_pay(prompt_tokens: usize, cache_read: usize) -> bool {
-    if prompt_tokens == 0 || cache_read == 0 {
-        return true;
-    }
-    cache_read * 100 / prompt_tokens < FOLD_MAX_CACHE_HIT_PERCENT
-}
 
 /// The main agent's wrap-up nudge, delivered once a few steps before a cap.
 ///
@@ -848,65 +699,6 @@ pub(super) fn main_wrapup_message(
          a clear summary of what was completed and what remains. Only call a tool if it is \
          essential to leave the work in a consistent state.",
     )
-}
-
-/// Record one in-turn fold in the trace.
-///
-/// A fold used to leave NO trace at all (the only evidence was the marker text
-/// inside a tool message), so every attempt to price it had to infer "a fold
-/// happened here" from the prompt shrinking between two calls. That inference
-/// cannot tell a fold from compaction and cannot measure the trade-off that
-/// decides whether folding is worth anything: the prefix-cache re-bill it
-/// causes (once, at the fold point) against the smaller prompt it buys on every
-/// call after it.
-///
-/// Written as its own `kind: "fold"` row so the numbers travel with the run id
-/// and can be joined against the `llm` rows before and after it.
-///
-/// `calls_left` is the number of model calls remaining INCLUDING the one about
-/// to be made, which is exactly what decides the payoff. `None` means the role
-/// has no step cap, so no payoff horizon exists to report.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn record_fold(
-    trace: &crate::trace::TraceStore,
-    role: &str,
-    step: usize,
-    call_no: usize,
-    calls_left: Option<usize>,
-    before_tokens: usize,
-    removed_chars: usize,
-    folded: usize,
-) {
-    // A fold that touched nothing is not an event: it would only add noise to
-    // the trace and to every later sum.
-    if folded == 0 {
-        return;
-    }
-    // `None` means the role has no step cap (the main agent runs to completion),
-    // so there is no "calls left" to report. Storing the raw `usize::MAX - step`
-    // sentinel printed `18446744073709551602 call(s) left` in the trace, which
-    // read like an underflow bug and hid the real fold numbers behind it.
-    trace.record(crate::trace::TraceEntry {
-        kind: "fold".into(),
-        summary: format!(
-            "{role} fold: {folded} result(s), {removed_chars} chars out, {} left",
-            match calls_left {
-                Some(n) => format!("{n} call(s)"),
-                None => "unbounded calls".to_string(),
-            }
-        ),
-        detail: Some(serde_json::json!({
-            "role": role,
-            "step": step + 1,
-            "call": call_no,
-            "calls_left": calls_left,
-            "before_tokens": before_tokens,
-            "removed_chars": removed_chars,
-            "removed_tokens_est": removed_chars.div_ceil(4),
-            "folded": folded,
-        })),
-        ..Default::default()
-    });
 }
 
 /// UI-echo budget for one tool result. The echo is stored as `resultText`, the
@@ -1044,13 +836,25 @@ pub(super) fn bounded_trace_text(full: &str, tail: &str, cap: usize) -> String {
 struct RecapEntry {
     identity: String,
     detail: String,
+    /// A delegated child's report (`explore`/`task`).
+    ///
+    /// Its detail is the parent's ONLY view of the research it already paid a
+    /// sub-agent for. `render_recap` spends these before any ordinary result,
+    /// because the newest cards in a turn are usually the parent's own
+    /// searches: recency alone let four of them consume the whole message
+    /// budget while the explore reports rendered as a bare `- explore [done]`,
+    /// and the next turn re-delegated the same work.
+    delegation: bool,
 }
 
 /// Render a message's tool cards within [`RECAP_TOTAL_CHARS`].
 ///
 /// Every card's identity is rendered; the DETAIL is spent from the remaining
-/// budget starting at the NEWEST card, because the freshest calls are the ones
-/// the next step continues from.
+/// budget in two passes: delegated reports (`explore`/`task`) first, then every
+/// other card. Within each pass the NEWEST card goes first, because the freshest
+/// calls are the ones the next step continues from. Delegation results lead
+/// because they are the parent's only copy of a sub-agent's findings — a turn's
+/// own newest searches must not starve them out of the message budget.
 ///
 /// The output is a pure function of the message — the same card list renders to
 /// the same bytes on every later turn, which is what keeps the provider's cached
@@ -1072,7 +876,30 @@ fn render_recap(entries: &[RecapEntry], cap: usize) -> String {
     }
     let mut left = budget - identity_chars;
     let mut details: Vec<String> = vec![String::new(); entries.len()];
+    // Pass 1: delegated reports, newest first. They are the main agent's only
+    // view of research it already paid a child for; an ordinary card must never
+    // take the bytes they need.
     for i in (skip..entries.len()).rev() {
+        if !entries[i].delegation {
+            continue;
+        }
+        if left == 0 {
+            break;
+        }
+        let chars = entries[i].detail.chars().count();
+        if chars <= left {
+            details[i].push_str(&entries[i].detail);
+            left -= chars;
+        } else {
+            details[i] = entries[i].detail.chars().take(left).collect();
+            left = 0;
+        }
+    }
+    // Pass 2: ordinary cards, newest first, with whatever the reports left.
+    for i in (skip..entries.len()).rev() {
+        if entries[i].delegation {
+            continue;
+        }
         if left == 0 {
             break;
         }
@@ -1153,9 +980,10 @@ fn recap_entry(a: &Value, detail_cap: usize, explore_cap: usize) -> Option<Recap
     // verbatim for prose-only tools). Without this the recap showed the explore
     // CALL but not a single finding, so the main agent re-delegated research it
     // had already paid for.
+    let delegation = is_delegation(tool);
     if let Some(text) = a.get("resultText").and_then(Value::as_str) {
         if !text.trim().is_empty() {
-            let cap = if is_delegation(tool) {
+            let cap = if delegation {
                 explore_cap
             } else {
                 detail_cap
@@ -1166,11 +994,15 @@ fn recap_entry(a: &Value, detail_cap: usize, explore_cap: usize) -> Option<Recap
             ));
         }
     }
-    Some(RecapEntry { identity, detail })
+    Some(RecapEntry {
+        identity,
+        detail,
+        delegation,
+    })
 }
 
-/// Fold a history message's non-prose state into its content so the model can
-/// see what already happened.
+/// Project a history message's non-prose state into its content so the model
+/// can see what already happened.
 ///
 /// The frontend keeps the durable record of a turn on the message object
 /// (`toolActivity`, `preservedToolSummary`, `plan`) and sends only `role` +
@@ -1315,4 +1147,486 @@ them:\n{}]",
         }
     }
     parts.concat()
+}
+
+// --- Context and compaction accounting ------------------------------------
+
+/// Rough token estimate for a slice of wire messages (~4 chars per token, the
+/// same heuristic compact.rs uses). Only `content` is measured: it is the only
+/// field that grows with tool output, which is what overflows the window.
+///
+/// This is a HISTORY-only measure — it deliberately omits the system prompt and
+/// the tool schemas (both fixed per-request costs that do not grow with the
+/// conversation). Use `estimate_prompt_tokens` when the question is "how full is
+/// the context window", and this when the question is "has the history grown
+/// enough to be worth compacting" (the mid-turn compaction trigger, which only
+/// cares about tool output).
+pub(super) fn estimate_wire_tokens(messages: &[Value]) -> usize {
+    messages.iter().map(estimate_message_tokens).sum()
+}
+
+/// Wire tokens one message costs, counting EVERYTHING the provider bills.
+///
+/// `content` alone is not the cost. Traced on a 38-round build turn, the wire
+/// was billed at 89_201 tokens from the first step while the sum of every
+/// `content` on it was ~29K: an `assistant` message also carries
+/// `tool_calls[].function.arguments`, and for `edit_file` that is the WHOLE
+/// `old_string` + `new_string` body — 44_784 chars measured over one turn, none
+/// of it visible to a `content`-only reader. The old estimate therefore reported
+/// a wire that was less than a third of the real one, which is why the compact
+/// trigger believed a 76K-token history was a 29K one and its own
+/// `before_tokens` stayed flat at 76-88K while the provider billed 89-113K.
+pub(super) fn estimate_message_tokens(m: &Value) -> usize {
+    let mut chars = m["content"].as_str().map(str::len).unwrap_or(0);
+    if let Some(calls) = m.get("tool_calls").and_then(|t| t.as_array()) {
+        for c in calls {
+            // The name is a handful of bytes; the arguments are the payload.
+            // `arguments_text` (not `.as_str()`) because a gateway may send the
+            // arguments as a whole object, which `.as_str()` reads as ZERO bytes
+            // — that under-counted the history and left the compact trigger
+            // believing a fatter prompt than it measured.
+            chars += c["function"]["name"].as_str().map(str::len).unwrap_or(0);
+            chars += super::turn::arguments_text(c).len();
+        }
+    }
+    chars.div_ceil(4)
+}
+
+/// The prompt size the auto-compaction trigger compares against the threshold.
+///
+/// `provider` is the prompt the provider billed for the round-trip that
+/// described `messages[..upto]` (0 = none reported yet). Everything the turn has
+/// appended since then is estimated locally, so the number follows the REAL
+/// prompt instead of a serde-JSON character count that also bills inline base64
+/// images as text — the old `max(provider, local_estimate)` therefore compacted
+/// the context far below the user's threshold as soon as a screenshot was attached.
+///
+/// The provider's number already contains the fixed per-request cost (system
+/// prompt + tool schemas), so the delta must NOT add it a second time: it
+/// measures the appended `content` only. Before the first usage of a turn there
+/// is nothing to anchor to, so the full local estimate stands alone.
+pub(super) fn measured_prompt_tokens(
+    messages: &[Value],
+    tools_chars: usize,
+    upto: usize,
+    provider: usize,
+) -> usize {
+    if provider == 0 || upto == 0 || upto > messages.len() {
+        return estimate_prompt_tokens(messages, tools_chars);
+    }
+    provider + estimate_wire_tokens(&messages[upto..])
+}
+
+/// Estimate the FULL prompt the next request will carry, the way a provider
+/// bills it: the system prompt (`messages[0]`), the whole wire history
+/// (including per-message overhead and tool-call arguments) and the serialized
+/// tool schemas. `estimate_wire_tokens` alone misses the fixed overhead — on a
+/// long turn that made the mid-turn compaction trigger plateau below the real
+/// prompt size, so it never fired even when the context meter was well past the
+/// threshold. This is only the FALLBACK for the first model call of a turn and
+/// for providers that report no usage; the trigger prefers the provider's own
+/// `prompt_tokens` (ground truth) once a round-trip has happened.
+pub(super) fn estimate_prompt_tokens(messages: &[Value], tools_chars: usize) -> usize {
+    // Whole serialized prompt at ~4 chars/token. Counting the raw JSON (not just
+    // `content`) compacts in the per-message envelope and the tool-call arguments
+    // for free, and is safe to overcount slightly: overcounting only makes the
+    // compact happen a touch earlier, which is the safe direction.
+    //
+    // Inline base64 images are the exception, and they are why this estimate can
+    // no longer drive the trigger on its own: one attached screenshot is
+    // megabytes of base64 that the model does NOT receive as text (it goes over
+    // the wire as image blocks and is billed by area/patch, orders of magnitude
+    // below its character count). Counting it as text made this estimate report
+    // millions of "tokens" and compact the context far below the user's threshold.
+    // `image_data_chars` subtracts what the serialized JSON spends on images.
+    let wire_chars: usize = serde_json::to_string(messages)
+        .map(|s| s.chars().count())
+        .unwrap_or(0);
+    wire_chars
+        .saturating_sub(image_data_chars(messages))
+        .saturating_add(tools_chars)
+        .div_ceil(4)
+}
+
+/// Rough token cost of the image blocks inside `messages`, for a prompt the
+/// model receives as images rather than as text.
+///
+/// Every image block carries a data URL. An image is billed by area and
+/// resolution (a screenshot is ~1-2k tokens), roughly proportional to its
+/// COMPRESSED byte size — never to the base64 CHARACTER count (which is ~4/3 of
+/// the bytes, and which the caller charges at 4 chars/token, i.e. ~
+/// bytes/3 tokens: hundreds of times the real cost). Returning the EXCESS the
+/// serialized JSON is charged for such blocks keeps the number right to within a
+/// factor of ~2, which is all the threshold comparison needs.
+///
+/// The excess is expressed in CHARACTERS, because that is the unit
+/// `estimate_prompt_tokens` subtracts in — returning tokens here made a 3 MB
+/// screenshot still bill ~563k tokens instead of ~2k (the subtraction removed
+/// one unit instead of four per real token), which compacted the context far below
+/// the user's threshold.
+pub(super) const IMAGE_CHARS_PER_TOKEN: usize = 1500;
+
+pub(super) fn image_data_chars(messages: &[Value]) -> usize {
+    fn json_chars(v: &Value) -> usize {
+        serde_json::to_string(v)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    }
+    fn walk(value: &Value, total: &mut usize) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, total);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values() {
+                    match item.as_str() {
+                        Some(s) if s.starts_with("data:image") => {
+                            // What the estimator will charge for this block …
+                            let charged_chars = json_chars(item);
+                            // … versus what the model really bills: ~1 image token
+                            // per IMAGE_CHARS_PER_TOKEN characters of the data URL,
+                            // converted back to characters (the caller divides by 4).
+                            let real_tokens = s
+                                .chars()
+                                .count()
+                                .div_ceil(IMAGE_CHARS_PER_TOKEN)
+                                .max(200);
+                            *total += charged_chars.saturating_sub(real_tokens * 4);
+                        }
+                        _ => walk(item, total),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut total = 0;
+    for msg in messages {
+        walk(msg, &mut total);
+    }
+    total
+}
+
+
+/// Length of the prefix of `history` (messages WITHOUT the system prompt) that a
+/// mid-turn compaction may summarize — 0 when nothing is safely compactable.
+pub(super) fn compact_prefix_len(history: &[Value]) -> usize {
+    let mut cut = history.len();
+    while cut > 0 && history[cut - 1]["role"].as_str() == Some("user") {
+        cut -= 1;
+    }
+    while cut > 0 && history[cut - 1]["role"].as_str() != Some("assistant") {
+        cut -= 1;
+    }
+    if cut == 0 {
+        0
+    } else {
+        cut - 1
+    }
+}
+
+/// [`compact_prefix_len`] widened to a TOKEN budget: the newest work is kept
+/// verbatim as long as it fits, instead of only the last assistant block.
+///
+/// The structural boundary alone is right for pairing but wrong for memory: a
+/// turn with many rounds has a two-message last block, so a compact handed
+/// every earlier round to the summarizer while most of its verbatim budget sat
+/// unused. Traced `mx3b432h-qoj8p5qx`: `tail_budget: 49_561`, `kept_messages:
+/// 2`, `moved_messages: 44` — 42 rounds became one ~4K summary, and the model
+/// then re-read the files that summary had swallowed (561 re-reads in that
+/// trace). Keeping what the budget allows is free: the summarizer is billed
+/// once either way, and every round kept verbatim is a round the model does not
+/// have to redo.
+///
+/// Every returned cut sits on an `assistant` entry, so the kept side stays a
+/// valid wire (each `tool` result keeps the call that produced it).
+///
+/// Returns the index the verbatim tail starts at — `0` when nothing fits.
+pub(super) fn compact_prefix_len_within(history: &[Value], budget: usize) -> usize {
+    let structural = compact_prefix_len(history);
+    if structural == 0 || budget == 0 {
+        return structural;
+    }
+    let mut cut = structural;
+    let mut kept = estimate_wire_tokens(&history[cut..]);
+    while cut > 0 {
+        // The previous assistant boundary at or before `cut` — a `tool` result
+        // can never open the kept side without its call.
+        let mut prev = cut;
+        while prev > 0 && history[prev - 1]["role"].as_str() != Some("assistant") {
+            prev -= 1;
+        }
+        if prev == 0 {
+            break;
+        }
+        let candidate = prev - 1;
+        let add = estimate_wire_tokens(&history[candidate..cut]);
+        if kept + add > budget {
+            break;
+        }
+        kept += add;
+        cut = candidate;
+    }
+    cut
+}
+
+/// Split the EXEMPTED tail block when the block alone is the bulk of the prompt.
+///
+/// [`compact_prefix_len`] keeps the whole last assistant block verbatim (its
+/// message, its tool results, the trailing user turns) so every `tool` reply
+/// stays with the call that produced it. That exemption is also why one
+/// auto-compact ran TWICE (traced Nov 16, `traces/mwie5pq3`): a turn starting
+/// right after a heavy block (~172k tokens of results) compacted only the small
+/// head (220k → 181k est), stayed past the trigger threshold, billed one
+/// full-price model call (189k in) and re-triggered on the very next step —
+/// the second compact moved exactly the block the first had to leave alone.
+///
+/// The block's OLDER results are not in-flight data: the newest ones stay
+/// verbatim up to `budget` (the manual path's tail fraction — the SAME number
+/// [`crate::compact::recent_tail_budget`] keeps), the rest move into the
+/// summarizer's `older`, and the kept assistant's `tool_calls` are pruned to
+/// the results that survived. A call whose result moved into the summary would 400
+/// as an orphan — when results move, the call list shrinks with them (same
+/// contract as `clean_tail` on the manual path).
+///
+/// `tail[0]` is the assistant (`compact_prefix_len` guarantees the tail STARTS at
+/// one). The assistant itself is never moved and the trailing user messages —
+/// the live prompt — always stay, so the kept side is always a valid wire: it
+/// starts at an assistant entry and keeps every surviving call paired with its
+/// result. The NEWEST result is kept even when it alone exceeds `budget`,
+/// matching the manual tail walk's first-message rule: it is what the next
+/// model call acts on.
+///
+/// Returns `(older, kept)`: `older` are the leading messages that move into
+/// the summarizer's `older` (chronological order), `kept` the verbatim
+/// remainder. An empty `older` means the block already fits — the pair is
+/// then the input unchanged.
+pub(super) fn split_oversized_tail(tail: &[Value], budget: usize) -> (Vec<Value>, Vec<Value>) {
+    if tail.len() < 2 {
+        // A LONE message that alone overruns the budget is still compactable: it is
+        // the whole tail, so compacting it leaves nothing to pair with and the
+        // summary simply replaces it. Returning it whole was the hole traced on
+        // `mwq8tsce-v3q7ogpc`, where one assistant message carried the bulk of a
+        // 327k-token prompt and four compactions rebuilt the same wire.
+        if estimate_message_tokens(&tail[0]) > budget {
+            return (tail.to_vec(), Vec::new());
+        }
+        return (Vec::new(), tail.to_vec());
+    }
+    // Trailing user messages are the live prompt: unconditional keep.
+    let mut users = 0usize;
+    while users < tail.len() - 1
+        && tail[tail.len() - 1 - users]["role"].as_str() == Some("user")
+    {
+        users += 1;
+    }
+    let tools_end = tail.len() - users;
+    // Backward walk over the tool region: the NEWEST result is always kept,
+    // older ones while they fit the budget. The walk never reaches the
+    // assistant (index 0): it breaks at the first message that does not fit,
+    // and index 0 is only visited when everything fit.
+    let mut kept_tokens = estimate_message_tokens(&tail[0])
+        + tail[tools_end..]
+            .iter()
+            .map(estimate_message_tokens)
+            .sum::<usize>();
+    let mut keep_from = tools_end;
+    for i in (1..tools_end).rev() {
+        let est = estimate_message_tokens(&tail[i]);
+        if keep_from != tools_end && kept_tokens + est > budget {
+            break;
+        }
+        kept_tokens += est;
+        keep_from = i;
+    }
+    let older: Vec<Value> = tail[1..keep_from].to_vec();
+    if older.is_empty() {
+        // No tool region to walk (`tools_end == 1`: every result the assistant
+        // called for already left the wire) and the assistant itself is over
+        // budget. Moving it orphans nothing — the trailing user turns are the
+        // live prompt and stay — while leaving it keeps the wire oversized.
+        if tools_end == 1 && estimate_message_tokens(&tail[0]) > budget {
+            return (vec![tail[0].clone()], tail[tools_end..].to_vec());
+        }
+        return (Vec::new(), tail.to_vec());
+    }
+    // Prune the kept assistant's tool_calls to the results that survived, so
+    // no kept call points at a result only the summary now holds.
+    let kept_ids: std::collections::HashSet<&str> = tail[keep_from..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    let mut kept: Vec<Value> = Vec::with_capacity(tail.len() - keep_from);
+    let mut anchor = tail[0].clone();
+    if let Some(calls) = anchor.get("tool_calls").and_then(|t| t.as_array()).cloned() {
+        let survivors: Vec<Value> = calls
+            .iter()
+            .filter(|tc| tc["id"].as_str().is_some_and(|id| kept_ids.contains(id)))
+            .cloned()
+            .collect();
+        if survivors.len() != calls.len() {
+            let obj = anchor.as_object_mut().expect("assistant is an object");
+            if survivors.is_empty() {
+                obj.remove("tool_calls");
+            } else {
+                obj.insert("tool_calls".to_string(), Value::Array(survivors));
+            }
+        }
+    }
+    kept.push(anchor);
+    kept.extend(tail[keep_from..].iter().cloned());
+    (older, kept)
+}
+
+/// Net prompt tokens one mid-turn auto-compact can reclaim — the pre-flight
+/// check `turn.rs` applies before paying for the summarizer.
+///
+/// The rebuild is `system + summary + kept tail`, so the saving is exactly what
+/// moves into `older` (the summarized head plus the tail results
+/// [`split_oversized_tail`] gave up) minus the summary that replaces it, whose
+/// wire cost is bounded by [`COMPACT_MAX_OUTPUT`]. A history that is already a
+/// summary therefore reclaims ~0 and must not be compacted again: traced
+/// `mwdmdvwy-cezc1s12`, one such pass saved 455 of 245K tokens while billing a
+/// full-price summarizer call, and every following step re-triggered it.
+pub(super) fn compact_reclaim_tokens(older: &[Value], moved_from_tail: &[Value]) -> usize {
+    estimate_wire_tokens(older)
+        .saturating_add(estimate_wire_tokens(moved_from_tail))
+        .saturating_sub(COMPACT_MAX_OUTPUT)
+}
+
+/// Whether a compact that measured `before` and rebuilt `after` actually paid
+/// for itself, judged by the SAME floor the pre-flight check applies.
+///
+/// A provider-declared overflow bypasses that floor on the way in (the 400 is
+/// the measurement), so this is the check that stops the turn from re-arming a
+/// pass already known to be fruitless: traced `mwq8tsce-v3q7ogpc`, three forced
+/// passes freed 15 tokens in total, billed three summarizer calls and ended on
+/// the provider's usage cap instead of an honest error.
+pub(super) fn compact_paid_off(before: usize, after: usize, floor: usize) -> bool {
+    after.saturating_add(floor) <= before
+}
+
+/// Compact the explore sub-agent's message list independently of the main
+/// agent's history (user request: explore context/autocompact must be
+/// separate). Mirrors compact.rs but with a smaller budget: the sub-agent
+/// only needs its recent tool results + the report it is building.
+pub(super) fn compact_subagent_messages(messages: &mut Vec<Value>, ctx: usize) {
+    // Rough token estimate: ~4 chars per token (same heuristic as compact.rs).
+    let est = |m: &Value| -> usize { m["content"].as_str().map(|c| c.len().div_ceil(4)).unwrap_or(0) };
+    let total: usize = messages.iter().map(&est).sum();
+    // Keep ~60% of the context window usable; compact when over.
+    let budget = ctx.saturating_sub(2048).max(4096) * 60 / 100;
+    if total <= budget {
+        return;
+    }
+    // Keep the system prompt (index 0) and the last few messages verbatim;
+    // summarize the middle into one user message.
+    let mut start = messages.len() - 4.min(messages.len().saturating_sub(1));
+    // Never orphan a tool message: if the tail would START with a `tool`
+    // reply whose assistant tool_calls got compacted away, extend the tail
+    // back until it starts with a non-tool message (providers reject orphans).
+    while start > 1 && messages[start]["role"].as_str() == Some("tool") {
+        start -= 1;
+    }
+    let head = messages[0].clone();
+    let mid: Vec<Value> = messages[1..start].to_vec();
+    let tail: Vec<Value> = messages[start..].to_vec();
+    let mut summary = String::from("[Earlier research compacted] Key findings so far:\n");
+    for m in &mid {
+        let c = m["content"].as_str().unwrap_or_default();
+        if c.len() > 400 {
+            // Char-boundary-safe cut — byte slicing mid-char panics on Persian.
+            let mut end = 400;
+            while end > 0 && !c.is_char_boundary(end) {
+                end -= 1;
+            }
+            summary.push_str(&format!("- {}…\n", &c[..end]));
+        } else if !c.is_empty() {
+            summary.push_str(&format!("- {c}\n"));
+        }
+    }
+    *messages = vec![
+        head,
+        json!({"role": "user", "content": summary}),
+    ];
+    messages.extend(tail);
+}
+
+/// Shared cancel flag for spawned sub-agent tasks: flipping the parent's
+/// flag (Stop button) aborts every concurrent explore too.
+pub(super) type CancelFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// True when a string contains a redirection whose TARGET is a real file.
+///
+/// `du -sh ~ 2>/dev/null` writes to a device node: nothing in the workspace
+/// changes, so it is a READ. Treating every `>` as a write (the first version of
+/// this gate) refused the very inspection a read-only mode exists for — the
+/// user hit exactly that. Numeric prefixes (`2>`) need no special case: the
+/// scan starts right after the operator, so the token that follows is the
+/// target either way.
+pub(super) fn redirects_to_a_file(s: &str) -> bool {
+    // Quote-aware scan. MEASURED on a live read-only turn: `unzip -p x.docx
+    // word/document.xml | sed 's/<[^>]*>//g'` — the normal way to read a Word
+    // body — was refused as a workspace WRITE because the `>` inside the sed
+    // REGEX was read as a redirect. A `>` in a quoted argument is text the
+    // command interprets, never the shell's redirection.
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    while i < chars.len() {
+        let c = chars[i];
+        // A backslash escapes the next character outside single quotes (a
+        // quoted regex keeps its own backslashes, matching shell rules).
+        if c == '\\' && quote != Some('\'') {
+            i += 2;
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                i += 1;
+                continue;
+            }
+            None => {}
+        }
+        if c != '>' {
+            i += 1;
+            continue;
+        }
+        // `>>` appends and `>|` overrides noclobber; the target follows both.
+        let mut j = i + 1;
+        while j < chars.len() && (chars[j] == '>' || chars[j] == '|') {
+            j += 1;
+        }
+        while j < chars.len() && chars[j].is_whitespace() {
+            j += 1;
+        }
+        let start = j;
+        while j < chars.len() && !chars[j].is_whitespace() {
+            j += 1;
+        }
+        let word: String = chars[start..j].iter().collect();
+        let word = word.trim_matches(['"', '\'']);
+        // An empty target is a dangling operator; `&` is a descriptor move; a
+        // `/dev/*` node absorbs the stream without touching the workspace.
+        if !word.is_empty()
+            && !word.starts_with('&')
+            && !word.starts_with("/dev/")
+            && !always_allowed_target(word)
+        {
+            return true;
+        }
+        i = j;
+    }
+    false
 }

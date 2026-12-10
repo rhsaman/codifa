@@ -211,7 +211,7 @@ pub struct AgentRequest {
     /// the renderer has always sent this (the Python graph consumed it), and
     /// the native loop now honours it MID-TURN: once a turn's wire history
     /// outgrows `context_window * compact_at_percent / 100`, the older half is
-    /// folded into a running summary instead of waiting for the next turn.
+    /// compacted into a running summary instead of waiting for the next turn.
     #[serde(default = "default_compact_percent")]
     pub compact_at_percent: u64,
     /// Per-slot sub-agent models, used to route the summarizer through the

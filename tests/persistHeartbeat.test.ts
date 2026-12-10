@@ -7,6 +7,7 @@
 //        --packages=external --outfile=test/.tmp-hb.mjs --external:electron \
 //        && node test/.tmp-hb.mjs
 
+
 const storeCalls: Array<[string, unknown]> = []
 ;(globalThis as any).window = {
   addEventListener: () => {},
@@ -34,7 +35,7 @@ const storeCalls: Array<[string, unknown]> = []
 let fakeNow = 1_000_000
 Date.now = () => fakeNow
 
-const { useStore } = await import('../src/lib/store.ts')
+const { useStore, mergeChatGrants } = await import('../src/lib/store.ts')
 
 let failed = 0
 function check(name: string, cond: boolean, extra?: unknown) {
@@ -134,6 +135,24 @@ console.log('4) گرنت چت پس از تغییر ذخیره میشود:')
   await new Promise((resolve) => setTimeout(resolve, 150))
   const persisted = lastChatsPayload()?.find((c: any) => c.id === chatId)
   check('گرنت دسکتاپ در چت ذخیره شد', persisted?.chatGrants?.desktop === true, persisted?.chatGrants)
+}
+
+console.log('4b) mergeChatGrants: گرنت حافظه و دیسک هر دو می‌مانند (باگ ??):')
+{
+  // گرنت دسکتاپ فقط روی دیسک است؛ حافظه یک آبجکت جزئیِ بدون desktop دارد
+  // (مثلاً بعد از grant پوشه). انتخاب ?? قبلی، گرنت دیسک را پاک می‌کرد.
+  const merged = mergeChatGrants({ folders: ['/tmp/x'] }, { desktop: true })
+  check('desktop از دیسک ماند', merged?.desktop === true, merged)
+  check('folders از حافظه ماند', merged?.folders?.includes('/tmp/x') === true, merged)
+  // برعکس: گرنت مید-ترن فقط در حافظه است، بدنهٔ دیسک قدیمی‌تر است.
+  const merged2 = mergeChatGrants({ desktop: true }, { folders: ['/tmp/y'] })
+  check('desktop مید-ترن ماند', merged2?.desktop === true, merged2)
+  check('folders دیسک ماند', merged2?.folders?.includes('/tmp/y') === true, merged2)
+  // union بدون تکرار و خالی→null
+  const merged3 = mergeChatGrants({ hosts: ['a@b'] }, { hosts: ['a@b', 'c@d'] })
+  check('hosts بدون تکرار union شدند', JSON.stringify(merged3?.hosts) === JSON.stringify(['a@b', 'c@d']), merged3)
+  check('بدون هیچ گرنت → null', mergeChatGrants(null, undefined) === null)
+  check('patch خالی گرنت موجود را پاک نمی‌کند', mergeChatGrants({ desktop: true }, {})?.desktop === true)
 }
 
 console.log('5) updateMessage هنگام streaming → heartbeat (maybePersistMidStream):')

@@ -286,6 +286,7 @@ pub async fn transcribe(
 /// This is the diagnosis hook a live test prints when a voice note misbehaves.
 #[doc(hidden)]
 #[cfg(test)]
+#[allow(dead_code)] // Driven by hand from a live test, so nothing in the tree calls it.
 pub async fn diagnose_ladder(data_root: &Path, desk: &str, bytes: &[u8]) -> Vec<String> {
     let settings = settings_of(data_root, desk);
     let ladder = stt_ladder(&settings);

@@ -300,7 +300,7 @@ impl TraceKind {
     }
 }
 
-/// Counts over the whole log: `[all, llm, prompt, tool, tool_without_sub, fold]`.
+/// Counts over the whole log: `[all, llm, prompt, tool, tool_without_sub, compact]`.
 type TraceCounts = [usize; 6];
 
 /// Slice one page out of the log and count the whole log's kinds.
@@ -326,10 +326,10 @@ fn trace_page(
         match k.kind.as_str() {
             "llm" => counts[1] += 1,
             "prompt" => counts[2] += 1,
-            // An in-turn fold. Counted separately because it is the event that
-            // resets the prefix cache: seeing how often it fires is the whole
-            // point of recording it.
-            "fold" => counts[5] += 1,
+            // A mid-turn compaction. Counted separately because it is the
+            // event that resets the prefix cache: seeing how often it fires is
+            // the whole point of recording it.
+            "compact" => counts[5] += 1,
             "tool" => {
                 counts[3] += 1;
                 if !k.is_sub() {
@@ -448,7 +448,7 @@ fn matching_total(counts: &TraceCounts, kind: &str, include_sub: bool) -> usize 
         "" => counts[0],
         "llm" => counts[1],
         "prompt" => counts[2],
-        "fold" => counts[5],
+        "compact" => counts[5],
         "tool" => {
             if include_sub {
                 counts[3]
@@ -494,7 +494,7 @@ pub async fn traces_list(
             "all": counts[0],
             "llm": counts[1],
             "prompt": counts[2],
-            "fold": counts[5],
+            "compact": counts[5],
             "tool": if q.sub { counts[3] } else { counts[4] },
         },
     }))

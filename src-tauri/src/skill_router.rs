@@ -653,7 +653,7 @@ fn attached_plugin_catalog_section(root: &str, plugins: &[String], max: usize) -
 }
 
 /// Leading line of the automatic skill-match context message. Kept byte-stable
-/// so `is_wire_only_context` can recognise it after a fold.
+/// so `is_wire_only_context` can recognise it after a compact.
 pub const AUTO_MATCH_HEAD: &str = "=== INSTALLED SKILLS THAT MATCH THIS REQUEST ===";
 
 /// Automatic skill→plugin matches for one request, rendered as a trailing

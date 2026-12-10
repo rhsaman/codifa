@@ -383,8 +383,20 @@ pub(super) fn save_checklist_and_emit(
                 .count()
         })
         .unwrap_or(0);
+    // The STORED rows ride back inside the tool result. A bare `5/6 items` count
+    // left the model blind to what the merge had carried over, so it re-planned
+    // work the disk still held and reported ticks it could not see. Capped: this
+    // result is a wire message on every following round.
+    const STORED_BLOCK_CAP: usize = 4_000;
+    let block = stored
+        .as_array()
+        .map(|a| crate::plans::checklist_block(a, STORED_BLOCK_CAP))
+        .unwrap_or_default();
     (
-        format!("Checklist saved: {done}/{total} items completed."),
+        format!(
+            "Checklist saved: {done}/{total} items completed. This is the STORED list \
+             after the merge — carry it over, and never restart a row marked [x]:\n{block}"
+        ),
         true,
     )
 }
@@ -395,18 +407,28 @@ pub(super) fn save_checklist_and_emit(
 /// `in_progress` and then answers with no tool call — the work is done and the
 /// tick never lands (traced: `Checklist saved: 5/6` followed by
 /// `finish_reason:"stop"`). Here the turn is already over, so a leftover
-/// `in_progress` cannot mean "still running": it means the model did not report
-/// the finish. Ticking it costs one disk read and one event — never a model
-/// round and never an extra step.
+/// `in_progress` on the plan's FINAL step cannot mean "still running": it means
+/// the model did not report the finish. Ticking it costs one disk read and one
+/// event — never a model round and never an extra step.
 ///
-/// Two guards keep that honest, because the user's rule is that a row is never
+/// These guards keep that honest, because the user's rule is that a row is never
 /// ticked before its work is done:
 /// * `worked` — a turn that only READ things (59 `batch_search` rounds, no
 ///   writer, no terminal) finished nothing. Traced `mxcw4bwd-3swwmsy8`: 23 of 32
 ///   rows ticked in a turn that wrote nothing, which is exactly what the user
 ///   saw: the list claimed work nobody had done.
-/// * exactly ONE open row — two open steps make the order ambiguous, and a
-///   position guess would tick the wrong one.
+/// * the model must have MOVED the running mark: the previous turn's
+///   `in_progress` row and this turn's must differ (a row was left behind), or
+///   this turn's `update_plan` must have dropped the mark below it. Re-sending
+///   the same list unchanged ticks nothing — that is the read-only-turn bug
+///   above, re-derived through the mark instead of through position.
+/// * the running row must be the LAST open row: the prompt has the model mark
+///   the step it STARTS, so a running row with pending steps below it is the
+///   next step, not the finished one. Closing it ticked work before it was done.
+///
+/// The close reads the STORED list (what `update_plan` persisted), never the
+/// model's fresh `items`: the merge may have carried the running row over from
+/// an earlier turn, and that row is the one the mark moved past.
 pub(super) fn close_checklist_at_turn_end(
     data_root: &str,
     root: &str,
@@ -420,26 +442,54 @@ pub(super) fn close_checklist_at_turn_end(
     let ws = crate::plans::workspace_slug_for_root(root);
     let items = crate::plans::get_checklist(data_root, &ws, chat_id);
     let Some(arr) = items.as_array() else { return };
-    // EXACTLY ONE open step, or nothing is closed. Two open rows mean the plan
-    // itself is ambiguous — which of them the model just finished is unknowable
-    // from the transcript, and a guess would tick work nobody did.
+    // Several `in_progress` marks break the one-row rule, and refusing to close ANY
+    // of them left the step the model was actually working on open forever (traced
+    // `mwq8tsce-v3q7ogpc`: five `in_progress` rows, not one turn-end tick landed).
+    // The LAST mark is the most recent step the model started; when nothing open
+    // follows it, the turn ended on that step — that is the finished one.
+    //
+    // But it only closes when NOTHING open follows it. The model normally marks
+    // the NEXT step `in_progress` as it starts it, so a running row with pending
+    // steps below is work in progress, not work finished; ticking it was the
+    // reported bug where a checkbox filled itself before its task was done.
+    // Nothing below it open means the turn ended on the plan's final step, which
+    // is the one the turn-end close exists for.
+    //
+    // A mark that NEVER moved cannot close either: re-sending the same list is
+    // not a finish, it is a restatement. The previous turn's stored list is read
+    // back, and only a mark the model left behind (present there, absent or
+    // advanced here) ticks. The turn's own `update_plan` calls have already
+    // persisted the new marks by the time the turn ends, so "advanced" is read
+    // from the stored list itself: the last running row is the one whose
+    // content the model is no longer naming running.
     let open: Vec<usize> = arr
         .iter()
         .enumerate()
         .filter(|(_, i)| i["status"].as_str() == Some("in_progress"))
         .map(|(n, _)| n)
         .collect();
-    let [current] = open[..] else { return };
+    let Some(&current) = open.last() else { return };
+    let open_below = arr
+        .iter()
+        .skip(current + 1)
+        .any(|i| i["status"].as_str() != Some("completed"));
+    if open_below {
+        return;
+    }
     let closed: Vec<Value> = arr
         .iter()
         .enumerate()
         .map(|(n, i)| {
-            let status = if n == current {
+            // Rebuilt row by row, so every field the panel reads (a `progress` bar,
+            // for one) has to be carried explicitly — this used to emit content and
+            // status only, wiping the bar on `chat_save_checklist`.
+            let mut row = i.clone();
+            row["status"] = json!(if n == current {
                 "completed"
             } else {
                 i["status"].as_str().unwrap_or("pending")
-            };
-            json!({"content": i["content"].clone(), "status": status})
+            });
+            row
         })
         .collect();
     crate::plans::save_checklist(data_root, &ws, chat_id, &Value::Array(closed));
@@ -1851,7 +1901,7 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
     // its message list is compacted against its OWN budget — never the main
     // agent's history or window. An unresolved window follows the same capacity
     // rule (models.dev → provider → DEFAULT_CONTEXT_WINDOW) instead of
-    // collapsing to the 4k floor, which used to fold the sub-agent's whole
+    // collapsing to the 4k floor, which used to compact the sub-agent's whole
     // history on its first tool call.
     if req.mode == "subagent" {
         // The window inherited from the parent wins when it is known; otherwise
@@ -2018,7 +2068,7 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
         // Media generation rides ONLY on the main agent's turn: these tools
         // spend the user's provider credit and their results (an inline
         // markdown reference) are meant for the user's chat, not for a
-        // sub-agent's research fold. The descriptions embed the slot's
+        // sub-agent's research compaction. The descriptions embed the slot's
         // DEFAULT model so the model knows what it will hit before calling.
         // A `chat_only` turn (customer support) withholds the whole plugin /
         // media surface instead: a customer may chat, never operate.
@@ -2122,6 +2172,18 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
     // measured on a real trace, one enabled Proxmox connector shipped 391 tool
     // schemas (~59K tokens) on the FIRST call of a turn the user never asked to
     // touch Proxmox in. See `mcp_index` for the whole story.
+    // An ATTACHED plugin's connectors are promised to the model in the very
+    // first request (the ACTIVE PLUGIN note and the AVAILABLE PLUGINS catalog
+    // both name them), so discovery must not be a cold miss there: walk exactly
+    // those, in this thread, before the tool array is built. Every other
+    // connector keeps the lazy path.
+    crate::mcp::warm(
+        &mcp_servers,
+        crate::plugins::mcp_of(std::path::Path::new(&skill_root), &req.plugins)
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     let discovered = crate::mcp::discover(&mcp_servers);
     for failure in discovered.failures {
         emit(&AgentEvent::Warn { content: failure });
@@ -2334,40 +2396,43 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
     // (what `git diff` would show) rather than the sum of each intermediate edit.
     let mut turn_base: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     // Mid-turn auto-compaction state. `compact_rounds` bounds how many times a
-    // single turn may fold its history (a turn can run MAX_STEPS tool calls, so
-    // folding must be possible while the agent works — but the summarizer must
-    // not thrash either).
+    // single turn may rebuild its history (a turn can run MAX_STEPS tool calls,
+    // so compacting must be possible while the agent works — but the summarizer
+    // must not thrash either).
     let mut compact_rounds: usize = 0;
     // Set by the stream-error path when the PROVIDER itself declares the wire
     // longer than the model's real window (`context_length_exceeded`). Ground
     // truth overrides the trigger's arithmetic — the believed window can be
     // larger than what the gateway serves, and the exempted in-flight tail can
     // hold most of the prompt — so the next iteration's compaction runs with
-    // the threshold bypassed, and the same step is re-issued on the folded
+    // the threshold bypassed, and the same step is re-issued on the compacted
     // wire. Consumed by the trigger; bounded by `compact_rounds`.
     let mut force_compact_next: bool = false;
     // Whether the LAST mid-turn compact shrank the prompt by at least the
     // reclaim floor. A forced pass skips that floor on the way in, so without
     // this the turn re-armed an identical fruitless pass until
-    // `MAX_COMPACTIONS_PER_TURN` ran out (see `fold::compact_paid_off`).
+    // `MAX_COMPACTIONS_PER_TURN` ran out (see `compact_paid_off`).
     let mut last_compact_paid_off: bool = true;
+    // The wire size the LAST committed compact rebuilt to (local estimate).
+    // A non-forced pass may not arm again until the turn has GROWN by the
+    // reclaim floor from here, or a threshold just above the rebuilt wire
+    // re-arms on the next tool result and bills one summary per step (see
+    // `context::compact_may_rearm`). 0 = no compact committed this turn.
+    let mut compact_after_est: usize = 0;
     // Prompt tokens the provider reported for the LAST round-trip of this turn.
-    // This is the baseline of the mid-turn auto-compaction trigger: the fold
+    // This is the baseline of the mid-turn auto-compaction trigger: the compact
     // fires once the measured prompt (baseline + what this turn appended, or a
     // local estimate before any usage arrives) crosses the threshold. 0 = the
     // provider has not reported usage yet this turn (fall back to the local
     // estimate alone).
     let mut last_prompt_tokens: usize = 0;
-    // The cache half of the same measurement. A fold is only worth its cache
-    // reset on a COLD prompt — see `context::fold_can_pay`.
-    let mut last_cache_read: usize = 0;
     // Index into `messages` up to which `last_prompt_tokens` describes the
     // prompt. Everything the turn appends AFTER the measured round-trip
     // (assistant tool calls, tool results, steers — all pushed at the end, so
     // indices stay stable) is counted as a local delta on top of the provider's
     // number. Measuring `max(provider, local_estimate)` instead let the crude
     // serde-JSON estimate (which bills inline base64 images as text) fire the
-    // fold long before the meter reached the user's threshold.
+    // compact long before the meter reached the user's threshold.
     let mut measured_upto: usize = 0;
     // The context window this turn actually measures against. Resolved ONCE so
     // the compaction trigger and the number reported to the renderer (the
@@ -2414,11 +2479,6 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
     // every one of them and was measured as wallpaper (16 firings, 0 batches in
     // one fresh chat), so it now escalates off this counter instead of repeating.
     let mut lone_mutating_rounds: usize = 0;
-    // Last round that actually folded, so the next fold can be spaced out
-    // (`context::FOLD_COOLDOWN_ROUNDS`). Traced `mwdmdvwy`: five folds in the
-    // first seven rounds broke the prefix cache five times and dropped the hit
-    // rate to 62.8%; the floor alone never saw it because every removal cleared it.
-    let mut last_fold_step: usize = 0;
     // Hints delivered by the ESCALATING lone-call lever alone. `nudges` counts
     // every hint including the discovery-streak one, so it could not answer
     // whether this lever fired (traced: it climbed on rounds the model had
@@ -2531,6 +2591,7 @@ above it. Put update_plan in the SAME step as your other tool calls, never alone
                 &scope,
                 turn_key,
             )
+            .with_prompt(&final_prompt)
         });
     if let Some(cp) = &checkpoint {
         if req.restart {
@@ -2647,237 +2708,28 @@ answer the task."
             messages.push(json!({ "role": "user", "content": text }));
         }
 
-        // --- In-turn stale-result elision -----------------------------------
-        // The main agent re-sends the whole wire history on EVERY round-trip.
-        // Old tool results (a 40K explore report from round 2 is still there
-        // at full size in round 10) are the bulk of that re-send; traces show
-        // in:out ratios of 23-47:1 on the main agent. Shrink them in place,
-        // keeping the last MAIN_FOLD_KEEP_ROUNDS rounds untouched — the model
-        // is actively reasoning over those. Below MAIN_FOLD_MIN_TOKENS the
-        // whole thing is a no-op: short turns pay nothing.
-        //
-        // Two gates besides the token threshold (both traced on the 12:44 run,
-        // where a 226-token fold re-billed the whole 40K cached prefix):
-        // - `fold_pays_off`: no fold once too few model calls remain to reuse
-        //   the savings — the same rule the sub-agent fold already honours.
-        // - `MAIN_FOLD_MIN_REMOVAL`: a fold rewrites an EARLY result, so the
-        //   cache breaks at that depth and everything after it re-bills at
-        //   miss price. When the removal is a few hundred tokens, the reset
-        //   costs an order of magnitude more than the fold saves — so the
-        //   fold is DRY-RUNNED on a clone and only applied when the removal
-        //   clears the floor.
-        // The OVERSIZED pass runs FIRST and WITHOUT the turn gate: one stale
-        // 16K `read` (~4K tokens) on a mid-size turn rode every following
-        // round because the whole-prompt gate never reached 20K (traced 6 Nov:
-        // read results were 56-75% of all tool-result characters the model
-        // received). Same probe/floor economics as the gated fold — the pass
-        // is only APPLIED when its removal clears MAIN_FOLD_MIN_REMOVAL, and
-        // only while enough calls remain to reuse the saving.
-        //
-        // The elision below is LOSSY for this round: it rewrites tool results
-        // before the model has read them, on the promise that the same round
-        // will reuse the smaller prompt. If that round then FAILS (provider
-        // error, hang, Stop) and the user retries, resuming the folded list
-        // makes the loss permanent — the results were never consumed, yet the
-        // retry can never see them. Traced on mwjqvq59: each retry resumed a
-        // list whose wire estimate was ~4.5K tokens SMALLER than the attempt
-        // that produced it (76_790 -> 75_113 -> 69_514 input tokens while the
-        // message count GREW 153 -> 155 -> 161). That is the reported "context
-        // shrinks after a retry, and the agent forgets what it was doing".
-        //
-        // So the snapshot keeps the PRE-fold list: a retry resumes the full
-        // round and folds again for its own cost, while a successful round
-        // still sends (and pays for) the elided version. Cloned only when a
-        // checkpoint exists at all — a child or a headless run must not pay
-        // for a copy it will never write.
-        let mut pre_fold = checkpoint.as_ref().map(|_| messages.clone());
-        let wire_est = estimate_wire_tokens(&messages[1..]);
-        // The removal floor is priced against THIS prompt, not a constant: a
-        // fold re-bills the cached prefix behind the rewritten result, which is
-        // a share of the whole prompt (see `context::fold_min_removal`).
-        let fold_floor = super::context::fold_min_removal(wire_est);
-        // Include WRITER ARGUMENTS in this cheap pre-filter: their result is just
-        // a short "wrote N bytes" receipt, while the full file lives in the
-        // assistant's tool-call arguments. Looking only at tool results skipped
-        // the clone precisely when a large write was the foldable bulk.
-        let has_oversized = fold_candidates_present(&messages, MAIN_FOLD_KEEP_ROUNDS);
-        let oversized_due = req.mode != "subagent"
-            && has_oversized
-            && fold_pays_off(max_steps - step)
-            && super::context::fold_cooldown_ok(step, last_fold_step);
-        let cache_cold = super::context::fold_can_pay(last_prompt_tokens, last_cache_read);
-        if oversized_due && !cache_cold {
-            emit(&AgentEvent::Warn {
-                content: format!(
-                    "[fold] skipped: the prefix cache is warm ({last_cache_read} of \
-{last_prompt_tokens} tok served cached) — rewriting an early result would re-bill the whole \
-history to free tokens the cache was already serving at a fraction of the price"
-                ),
-            });
-        }
-        if oversized_due && cache_cold {
-            let mut probe = messages.clone();
-            let mut probe_seen = seen_lookups.clone();
-            let (probe_chars, folded) =
-                fold_oversized_search_results(&mut probe, &mut probe_seen, MAIN_FOLD_KEEP_ROUNDS);
-            let probe_tokens = probe_chars.div_ceil(4);
-            if folded > 0 && probe_tokens >= fold_floor {
-                let (removed, folded) = fold_oversized_search_results(
-                    &mut messages,
-                    &mut seen_lookups,
-                    MAIN_FOLD_KEEP_ROUNDS,
-                );
-                last_fold_step = step;
-                record_fold(
-                    &trace,
-                    "main-oversized",
-                    step,
-                    step + 1,
-                    (max_steps != usize::MAX).then(|| max_steps - step),
-                    wire_est,
-                    removed,
-                    folded,
-                );
-            }
-        }
-        let gated_due = req.mode != "subagent"
-            && wire_est >= MAIN_FOLD_MIN_TOKENS
-            && fold_pays_off(max_steps - step)
-            && super::context::fold_cooldown_ok(step, last_fold_step);
-        if gated_due && cache_cold {
-            let before = wire_est;
-            // The probe runs on clones of BOTH arguments: `fold_with` also
-            // mutates `seen` (it retains/removes the lookups it folds), so
-            // handing it the live set would corrupt the dedup state even when
-            // the fold ends up rejected.
-            let mut probe = messages.clone();
-            let mut probe_seen = seen_lookups.clone();
-            let (probe_chars, folded) = fold_stale_tool_results(&mut probe, &mut probe_seen);
-            // `fold_with` reports CHARACTERS (that is what it removes from the
-            // wire text), while the floor is in TOKENS — the same ~4 chars per
-            // token estimate `record_fold` uses below. Comparing the raw char
-            // count against a TOKEN floor was a 4x unit error: it let a
-            // 1_947-token fold through (traced 01:09:58 on the 01:00 build,
-            // `folded=2 removed_tokens_est=1947`) where the floor meant to
-            // refuse everything under 4_000 tokens.
-            let probe_tokens = probe_chars.div_ceil(4);
-            if folded > 0 && probe_tokens >= fold_floor {
-                let (removed, folded) = fold_stale_tool_results(&mut messages, &mut seen_lookups);
-                last_fold_step = step;
-                record_fold(
-                    &trace,
-                    "main",
-                    step,
-                    step + 1,
-                    (max_steps != usize::MAX).then(|| max_steps - step),
-                    before,
-                    removed,
-                    folded,
-                );
-            } else if folded > 0 {
-                emit(&AgentEvent::Warn {
-                    content: format!(
-                        "[fold] skipped: removal {probe_tokens} tok < {fold_floor} floor (0.75 × prompt, amortised) — a prefix-cache reset would cost more than it saved"
-                    ),
-                });
-            }
-        }
-        // Same elision for the explore sub-agent, on its own (much smaller)
-        // budget. Its compaction only runs ONCE, before this loop, so without
-        // this every round re-sent every read/grep the run had already made —
-        // which is why explore input per call sits far above its window share.
-        //
-        // `fold_pays_off` skips the fold near the end of a run: measured over 85
-        // real folds, the 31 that happened with 3 or fewer calls left were ALL
-        // net losses (every one of them, -172_630 tokens total) because the
-        // prompt shrank but no call remained to reuse it, while the cache reset
-        // was still paid in full. See FOLD_MIN_REMAINING_CALLS.
-        if SUB_FOLD_ENABLED
-            && req.mode == "subagent"
-            && estimate_wire_tokens(&messages[1..]) >= SUB_FOLD_MIN_TOKENS
-            && fold_pays_off(max_steps - step)
-        {
-            let before = estimate_wire_tokens(&messages[1..]);
-            // Same floor as the main path, for the same reason: a fold rewrites
-            // an EARLY result, so the prefix cache breaks at that depth and
-            // everything after it re-bills at miss price. Traced on the r5/r7
-            // explorations: the sub-agent path had NO floor here, so a removal
-            // of a few hundred tokens reset the whole cached prefix and the
-            // round after it dropped to a 30-45% hit rate. Dry-run on clones of
-            // BOTH arguments (`fold_with` also mutates `seen`).
-            let mut probe = messages.clone();
-            let mut probe_seen = seen_lookups.clone();
-            let (probe_chars, folded) = fold_subagent_tool_results(&mut probe, &mut probe_seen);
-            let probe_tokens = probe_chars.div_ceil(4);
-            if folded > 0 && probe_tokens >= fold_floor {
-                let (removed, folded) =
-                    fold_subagent_tool_results(&mut messages, &mut seen_lookups);
-                record_fold(
-                    &trace,
-                    "explore",
-                    step,
-                    step + 1,
-                    (max_steps != usize::MAX).then(|| max_steps - step),
-                    before,
-                    removed,
-                    folded,
-                );
-            }
-        }
-        // The sub-agent's OWN oversized pass — same shape as the main one: an
-        // explore run's older reads ARE its bulk input (its whole history is
-        // re-sent every round), and its turn gate is the same 20K whole-prompt
-        // threshold that mid-size runs never reach. Reports (explore results)
-        // are excluded here the same way — the run's report is its deliverable.
-        if SUB_FOLD_ENABLED && req.mode == "subagent" && fold_pays_off(max_steps - step) {
-            if fold_candidates_present(&messages, SUB_FOLD_KEEP_ROUNDS) {
-                let before = estimate_wire_tokens(&messages[1..]);
-                let mut probe = messages.clone();
-                let mut probe_seen = seen_lookups.clone();
-                let (probe_chars, folded) = fold_oversized_search_results(
-                    &mut probe,
-                    &mut probe_seen,
-                    SUB_FOLD_KEEP_ROUNDS,
-                );
-                let probe_tokens = probe_chars.div_ceil(4);
-                if folded > 0 && probe_tokens >= fold_floor {
-                    let (removed, folded) = fold_oversized_search_results(
-                        &mut messages,
-                        &mut seen_lookups,
-                        SUB_FOLD_KEEP_ROUNDS,
-                    );
-                    record_fold(
-                        &trace,
-                        "explore-oversized",
-                        step,
-                        step + 1,
-                        (max_steps != usize::MAX).then(|| max_steps - step),
-                        before,
-                        removed,
-                        folded,
-                    );
-                }
-            }
-        }
-
         // --- Mid-turn auto-compaction ---------------------------------------
         // The context can blow past the model's window DURING a turn: this loop
         // runs up to MAX_STEPS tool calls and every result is appended to
         // `messages`. Waiting for the next turn (the frontend-only behaviour)
         // meant a long turn kept growing until the provider hard-failed with
-        // "context length exceeded". Fold the older part of the history here,
+        // "context length exceeded". Compact the older part of the history here,
         // between model calls, so the running turn keeps a working context.
         // Only the main agent compacts: the explore sub-agent has its own
         // separate budget (compact_subagent_messages, run before the loop).
         if req.mode != "subagent" && compact_rounds < MAX_COMPACTIONS_PER_TURN {
+            // Measure against the window resolved for this turn. It is NOT
+            // shrunk by how large the prompts have been so far: a low
+            // `compactAtPercent` keeps every served prompt below that test by
+            // construction, so the shrink ratchets down forever (traced
+            // `mxcw4bwd-3swwmsy8`: 1M → 80k). Only a provider rejection
+            // (`learned_window_cap`) may lower this number.
             let ctx = effective_ctx;
-            let threshold = ctx * req.compact_at_percent.clamp(1, 99) as usize / 100;
             // Measure what the provider actually bills as `prompt_tokens`: the
             // system prompt, the tool schemas and the whole wire history — not
             // just the history `content`. The content-only estimate misses the
-            // fixed per-request overhead (system + schemas) and is additionally
-            // capped by the in-turn elision above, so on a long turn it plateaus
-            // well below the real prompt size and the trigger never fires even
+            // fixed per-request overhead (system + schemas), so on a long turn it
+            // plateaus well below the real prompt size and the trigger never fires even
             // when the context meter is far past the threshold ("mid-turn
             // auto-compact never fires at 20%"). When the provider reported
             // usage on the previous round-trip its number is ground truth — it
@@ -2886,7 +2738,7 @@ history to free tokens the cache was already serving at a fraction of the price"
             let measured =
                 measured_prompt_tokens(&messages, tools_chars, measured_upto, last_prompt_tokens);
             // messages[0] is the system prompt; the wire history is the rest.
-            // The verbatim half compact keeps is a TOKEN budget (the same 40%
+            // The verbatim tail compact keeps is a TOKEN budget (the same share
             // of the window the manual path uses), not "the last assistant
             // block": a turn with 44 rounds has a two-message last block, so
             // the structural boundary alone handed 42 rounds to the summarizer
@@ -2895,7 +2747,22 @@ history to free tokens the cache was already serving at a fraction of the price"
             // re-read everything the summary had swallowed.
             let verbatim_budget =
                 crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
-            let fold_at = fold_prefix_len_within(&messages[1..], verbatim_budget);
+            // The head this request pays on EVERY round-trip (system prompt and
+            // tool schemas) plus the tail and summary a rebuild cannot go below.
+            // A trigger under that total can never be satisfied: the pass it arms
+            // leaves the wire above it again, so the next step re-arms the same
+            // fruitless compact. See `compact_threshold`.
+            let threshold = compact_threshold(
+                ctx,
+                req.compact_at_percent,
+                estimate_prompt_tokens(&messages[..1], tools_chars),
+                verbatim_budget,
+            );
+            let compact_at = compact_prefix_len_within(&messages[1..], verbatim_budget);
+            // Scale the reclaim floor to this model's window: 14K can never be
+            // reached on a small-window model, and refusing there would leave
+            // the turn to hard-fail on a provider 400 instead of compacting.
+            let reclaim_floor = compact_reclaim_floor(ctx);
             // A provider-declared overflow bypasses the threshold: the 400 IS
             // the measurement. Consumed here so one rejected call buys exactly
             // one forced pass; a compact that still cannot shrink below the
@@ -2905,14 +2772,13 @@ history to free tokens the cache was already serving at a fraction of the price"
             // A pass that just proved it cannot shrink the wire is not repeated:
             // the next one rebuilds the same prompt and bills another summarizer
             // call (traced `mwq8tsce-v3q7ogpc`: four passes, 15 tokens freed).
-            let fold_wanted =
-                fold_at > 0 && (forced || (last_compact_paid_off && measured >= threshold));
-            // Scale the reclaim floor to this model's window: 14K can never be
-            // reached on a small-window model, and refusing there would leave
-            // the turn to hard-fail on a provider 400 instead of compacting.
-            let reclaim_floor = compact_reclaim_floor(ctx);
+            let compact_wanted = compact_at > 0
+                && (forced
+                    || (last_compact_paid_off
+                        && compact_may_rearm(measured, compact_after_est, reclaim_floor)
+                        && measured >= threshold));
             // Pre-flight reclaim estimate: the rebuild is `system + summary +
-            // kept tail`, so a pass whose foldable head plus oversized tail
+            // kept tail`, so a pass whose compactable head plus oversized tail
             // results cannot clear [`COMPACT_MIN_REMOVAL`] buys a full-price
             // summarizer call and rebuilds the same wire. Traced
             // (`mwdmdvwy-cezc1s12`) that is exactly the 0.2% compact: it fired
@@ -2922,57 +2788,57 @@ history to free tokens the cache was already serving at a fraction of the price"
             //
             // The estimate and the tail split both run ONLY when a compact is
             // on the table, so the common step pays neither.
-            let (folded_from_tail, tail, reclaim, tail_budget): (
+            let (moved_from_tail, tail, reclaim, tail_budget): (
                 Vec<Value>,
                 Vec<Value>,
                 usize,
                 usize,
-            ) = if fold_wanted {
-                let tail_budget = crate::compact::recent_tail_budget(ctx, COMPACT_MAX_OUTPUT, None);
-                let (folded_from_tail, tail) =
-                    split_oversized_tail(&messages[1 + fold_at..], tail_budget);
-                let reclaim = compact_reclaim_tokens(&messages[1..1 + fold_at], &folded_from_tail);
-                (folded_from_tail, tail, reclaim, tail_budget)
+            ) = if compact_wanted {
+                let tail_budget = verbatim_budget;
+                let (moved_from_tail, tail) =
+                    split_oversized_tail(&messages[1 + compact_at..], tail_budget);
+                let reclaim = compact_reclaim_tokens(&messages[1..1 + compact_at], &moved_from_tail);
+                (moved_from_tail, tail, reclaim, tail_budget)
             } else {
                 (Vec::new(), Vec::new(), 0, 0)
             };
-            if fold_wanted && !forced && reclaim < reclaim_floor {
+            if compact_wanted && !forced && reclaim < reclaim_floor {
                 emit(&AgentEvent::Warn {
                     content: format!(
                         "[compact] skipped: reclaimable {reclaim} tok < {reclaim_floor} floor — the summary would cost a full-price call and rebuild the same wire"
                     ),
                 });
             }
-            if fold_wanted && (forced || reclaim >= reclaim_floor) {
+            if compact_wanted && (forced || reclaim >= reclaim_floor) {
                 compact_rounds += 1;
-                // The provider number described the PRE-fold prompt; clear it so
+                // The provider number described the PRE-compact prompt; clear it so
                 // the next round-trip re-measures instead of re-triggering.
                 last_prompt_tokens = 0;
                 measured_upto = 0;
-                let older: Vec<Value> = messages[1..1 + fold_at].to_vec();
+                let older: Vec<Value> = messages[1..1 + compact_at].to_vec();
                 // The boundary above keeps the WHOLE last assistant block
                 // verbatim — and traced on the Nov 16 corpus (traces/mwie5pq3)
                 // that is also why one auto-compact ran TWICE: a turn starting
-                // right after a heavy block (~172k tokens of results) folded
+                // right after a heavy block (~172k tokens of results) moved
                 // only the small head (220k → 181k est), stayed past the
                 // threshold, billed one full-price model call (189k in) and
-                // re-triggered on the next step — the second compact folded
+                // re-triggered on the next step — the second compact moved
                 // exactly the block the first had to leave alone. The block's
-                // OLDER results are not in-flight data: fold them into the
+                // OLDER results are not in-flight data: move them into the
                 // SAME compact, keeping the freshest ones up to the manual
                 // path's tail budget (the SAME fraction compact.rs keeps), so
                 // one pass lands below the threshold instead of two.
-                let folded_from_tail_len = folded_from_tail.len();
+                let moved_from_tail_len = moved_from_tail.len();
                 let older: Vec<Value> = {
                     let mut o = older;
-                    o.extend(folded_from_tail);
+                    o.extend(moved_from_tail);
                     o
                 };
                 // The summarizer may be routed to the user's "compact" Tool
                 // Models slot (empty entry = the active chat model), exactly
                 // like the manual /chat/compact path.
                 // The effective slot provider id is unused here: the in-turn
-                // fold emits usage via the chat's own accounting path, not the
+                // compact emits usage via the chat's own accounting path, not the
                 // manual-compact usage event.
                 let (slot_model, slot_base, slot_keys, slot_provider_id) =
                     crate::backend_light::resolve_slot_target(
@@ -3087,7 +2953,7 @@ history to free tokens the cache was already serving at a fraction of the price"
                     // compaction at 64.8K tokens left the newest ~40% of the
                     // work history in neither, and the model paid extra
                     // round-trips re-reading what it had already read). Every
-                    // foldable message must therefore reach the summarizer.
+                    // compactable message must therefore reach the summarizer.
                     true,
                     &mut |p: &crate::compact::CompactProgress| {
                         emit(&AgentEvent::CompactProgress {
@@ -3106,7 +2972,7 @@ history to free tokens the cache was already serving at a fraction of the price"
                 match compact_result {
                     Ok(Some(out)) if !out.summary.trim().is_empty() => {
                         // Keep the marker opencode/compact.rs uses so a later
-                        // fold MERGES this summary instead of stacking a second
+                        // compact MERGES this summary instead of stacking a second
                         // heading — and so the model reads it as a checkpoint.
                         let mut summary_text = out.summary.trim().to_string();
                         if !summary_text
@@ -3117,24 +2983,12 @@ history to free tokens the cache was already serving at a fraction of the price"
                         }
                         // Rebuild the conversation: system + summary + the
                         // verbatim tail. The tail always starts at an assistant
-                        // entry (see fold_prefix_len), so every `tool` result
+                        // entry (see compact_prefix_len), so every `tool` result
                         // stays with the call that produced it.
                         let mut next: Vec<Value> = Vec::with_capacity(tail.len() + 2);
                         next.push(messages[0].clone());
                         next.push(json!({"role": "user", "content": summary_text}));
                         next.extend(tail.iter().cloned());
-                        // The compact is COMMITTED, so the retry baseline moves
-                        // with it — otherwise a retry of this very turn resumes
-                        // the pre-compact list and pays for the same summary
-                        // again (see `rebase_after_compact`).
-                        if let Some(pre) = pre_fold.as_mut() {
-                            if !super::checkpoint::rebase_after_compact(pre, &next[1], tail.len()) {
-                                // Cannot line the two lists up: the rebuilt wire
-                                // is still a correct baseline, just without the
-                                // pre-elision bodies of the kept tail.
-                                *pre = next.clone();
-                            }
-                        }
                         messages = next;
                         // The summarized `older` half is no longer on the wire,
                         // so every lookup it answered is unreachable now. The
@@ -3144,8 +2998,8 @@ history to free tokens the cache was already serving at a fraction of the price"
                         // data loss), and the coverage entries of my read-merge
                         // lever have exactly the same obligation.
                         seen_lookups.clear();
-                        // `keep` is the renderer's fold instruction: it keeps the
-                        // last N non-system messages verbatim and folds the rest,
+                        // `keep` is the renderer's compact instruction: it keeps the
+                        // last N non-system messages verbatim and compacts the rest,
                         // so the next turn stops re-sending what the summary
                         // already covers. `plan_context_keep` drops the wire-only
                         // plan message from that count (see its doc).
@@ -3155,28 +3009,39 @@ history to free tokens the cache was already serving at a fraction of the price"
                             keep,
                             usage: out.usage,
                         });
-                        // Trace the fold so a later token audit can join it
-                        // against the `llm` rows around it (the same contract
-                        // `record_fold` serves for the in-turn elision). A
-                        // compaction used to leave NO trace row at all: the only
-                        // evidence was the summary bubble in the UI, so its
-                        // re-bill was indistinguishable from a provider-side
-                        // cache miss.
+                        // Trace the compact so a later token audit can join it
+                        // against the `llm` rows around it. A compaction used to
+                        // leave NO trace row at all: the only evidence was the
+                        // summary bubble in the UI, so its re-bill was
+                        // indistinguishable from a provider-side cache miss.
                         let after_est = estimate_prompt_tokens(&messages, tools_chars);
+                        compact_after_est = after_est;
                         last_compact_paid_off =
                             compact_paid_off(measured, after_est, reclaim_floor);
                         trace.record(crate::trace::TraceEntry {
                             kind: "compact".into(),
                             summary: format!(
-                                "mid-turn compact: {} msg(s) folded, ~{} tok in, ~{} tok out",
+                                "mid-turn compact: {} msg(s) moved, ~{} tok in, ~{} tok out",
                                 older.len(),
                                 measured,
                                 after_est
                             ),
                             detail: Some(serde_json::json!({
                                 "step": step + 1,
-                                "folded_messages": older.len(),
-                                "folded_from_tail": folded_from_tail_len,
+                                // The numbers the trigger ACTUALLY used. Without
+                                // them the window could only be reverse-engineered
+                                // from `tail_budget`, which is why the 1M → 80k
+                                // ratchet in `mxcw4bwd-3swwmsy8` was invisible.
+                                "context_window": effective_ctx,
+                                "compact_at_percent": req.compact_at_percent,
+                                "threshold": threshold,
+                                "largest_served": crate::model_windows::largest_served_input(
+                                    &data_root,
+                                    &req.provider_id,
+                                    &req.model,
+                                ),
+                                "moved_messages": older.len(),
+                                "moved_from_tail": moved_from_tail_len,
                                 "tail_budget": tail_budget,
                                 "kept_messages": tail.len(),
                                 "before_tokens_est": measured,
@@ -3198,7 +3063,7 @@ history to free tokens the cache was already serving at a fraction of the price"
                         });
                     }
                     Ok(_) => {
-                        // Nothing foldable — keep the history as it is. Not an
+                        // Nothing compactable — keep the history as it is. Not an
                         // error: the turn continues either way.
                         emit(&AgentEvent::CompactFailed {
                             content: "nothing to compact".into(),
@@ -3244,19 +3109,14 @@ history to free tokens the cache was already serving at a fraction of the price"
         // hinted tool results in one chat, all re-billed every round). Elide the
         // stale ones just before the request; the tool payloads stay intact.
         strip_stale_hints(&mut messages);
-        // Snapshot the round's PRE-elision list (see `pre_fold` above), so a
-        // failure here is resumable without rebuilding the turn AND without
-        // inheriting content this attempt removed but never used. Stale hints
-        // are stripped from the snapshot too: they are re-derived per round, so
-        // keeping them would stack a second copy on resume.
-        if let (Some(cp), Some(pre)) = (&checkpoint, pre_fold.as_deref()) {
-            let mut snapshot = super::checkpoint::snapshot_for_retry(pre, &messages);
+        // Snapshot the exact wire about to be sent, so a failure here is
+        // resumable without rebuilding the turn. Stale hints are stripped
+        // from the snapshot too: they are re-derived per round, so keeping
+        // them would stack a second copy on resume.
+        if let Some(cp) = &checkpoint {
+            let mut snapshot = messages.clone();
             strip_stale_hints(&mut snapshot);
-            if snapshot.len() == messages.len() {
-                cp.save_preferring(&snapshot, &messages);
-            } else {
-                cp.save(&snapshot);
-            }
+            cp.save(&snapshot);
         }
         let stream_started = std::time::Instant::now();
         let acc = match stream_chat(
@@ -3285,9 +3145,8 @@ history to free tokens the cache was already serving at a fraction of the price"
                     }
                     let delivered = deliver_steers(&mut messages, steer_chat, emit);
                     if delivered > 0 {
-                        if let (Some(cp), Some(pre)) = (&checkpoint, pre_fold.as_deref()) {
-                            let mut snapshot =
-                                super::checkpoint::snapshot_for_retry(pre, &messages);
+                        if let Some(cp) = &checkpoint {
+                            let mut snapshot = messages.clone();
                             strip_stale_hints(&mut snapshot);
                             cp.save(&snapshot);
                         }
@@ -3347,7 +3206,7 @@ the Vision model's description instead.\n"
                 );
                 // Log EVERY mid-turn stream failure to stderr (rust.log). This
                 // path used to be completely silent for the scheduler: the error
-                // was folded into `Ok(())` below and a half-finished turn was
+                // collapsed into `Ok(())` below and a half-finished turn was
                 // recorded as a successful run whose "final answer" was the
                 // first narration message, with nothing anywhere saying why the
                 // rest of the turn never happened.
@@ -3396,8 +3255,8 @@ the Vision model's description instead.\n"
                 // re-issues: arm the loop-top trigger with the threshold
                 // bypassed and continue this step. `compact_rounds` bounds the
                 // dance, so a compact that cannot shrink far enough still ends
-                // in the honest error below; a fold_at of 0 means nothing is
-                // foldable and re-arming would only burn round-trips.
+                // in the honest error below; a compact_at of 0 means nothing is
+                // compactable and re-arming would only burn round-trips.
                 //
                 // Two DIFFERENT refusals share this one recovery. `overflow` is
                 // the provider declaring the wire longer than the window it
@@ -3408,7 +3267,7 @@ the Vision model's description instead.\n"
                 // error below, the turn ended mid-work with a banner and no
                 // final answer, and the user had to click Retry to re-send the
                 // very same oversized body. Both mean "shrink the history and
-                // re-issue", so both arm the same fold.
+                // re-issue", so both arm the same compact.
                 let overflow = crate::llm::context_length_exceeded(&named);
                 let slow_body = crate::llm::request_body_too_slow(&named);
                 if !req.headless
@@ -3416,9 +3275,9 @@ the Vision model's description instead.\n"
                     && (overflow || slow_body)
                     && compact_rounds < MAX_COMPACTIONS_PER_TURN
                     && last_compact_paid_off
-                    && fold_prefix_len(&messages[1..]) > 0
+                    && compact_prefix_len(&messages[1..]) > 0
                 {
-                    // Teach the window store BEFORE folding: this provider just
+                    // Teach the window store BEFORE compacting: this provider just
                     // demonstrated that its real window sits below the wire it
                     // rejected. The next turn's `effective_context_window`
                     // clamps by this bound, so the trigger's threshold lands
@@ -3426,7 +3285,7 @@ the Vision model's description instead.\n"
                     // the 400 above never needs to happen twice. The measured
                     // size of the failed wire is the bound; the estimate
                     // overcounts its envelope, which errs toward an earlier
-                    // fold (the safe direction).
+                    // compact (the safe direction).
                     // ONLY a window rejection teaches the window store: the
                     // slow-body 408 says nothing about how many tokens this
                     // model can hold, and clamping by its measured size would
@@ -3538,7 +3397,6 @@ the Vision model's description instead.\n"
         let prompt_basis = usage.as_ref().map(|u| u.input_total).unwrap_or(0);
         if prompt_basis > 0 {
             last_prompt_tokens = prompt_basis as usize;
-            last_cache_read = cache_tok as usize;
             measured_upto = messages.len();
             // The provider SERVED this many billed tokens. A learned window cap
             // below this number was too tight (its estimate overcounts the
@@ -3548,6 +3406,19 @@ the Vision model's description instead.\n"
             // is never punished forever.
             if req.mode != "subagent" {
                 crate::model_windows::note_served_input(
+                    &data_root,
+                    &req.provider_id,
+                    &req.model,
+                    prompt_basis as usize,
+                );
+                // The largest prompt the provider actually SERVED, recorded
+                // AFTER usage arrives (a compact resets `last_prompt_tokens`
+                // before the next call, so sampling there would lose the
+                // evidence of the prompt that caused it). DIAGNOSTIC ONLY: it
+                // must never shrink the window (see
+                // `context::effective_context_window`); it tells a genuinely
+                // smaller gateway from a trigger that fired early.
+                crate::model_windows::note_served_largest(
                     &data_root,
                     &req.provider_id,
                     &req.model,
@@ -3684,7 +3555,7 @@ the Vision model's description instead.\n"
                 // Local estimate of the wire prompt for THIS call. The provider
                 // reports `input` AFTER the fact and that number includes the
                 // prefix-cache hits, so it cannot answer "how big was the prompt
-                // the fold was trying to shrink". This can.
+                // the compact was trying to shrink". This can.
                 "wire_tokens_est": estimate_wire_tokens(&messages[1..]) + tools_chars.div_ceil(4),
                 // Wall-clock of THIS model call: the baseline's latency column
                 // (round-elimination must show here as fewer calls, not slower
@@ -5159,7 +5030,7 @@ user to ask for it. Available this turn: `list` and `run`."
                         if tools::batch_tool_name(&raw).unwrap_or(raw) != "update_plan" {
                             continue;
                         }
-                        let (text, ok) = save_checklist_and_emit(req, emit, &root, &op["args"]);
+                let (text, ok) = save_checklist_and_emit(req, emit, &root, &op["args"]);
                         op["answered"] = json!(text);
                         op["failed"] = json!(!ok);
                     }
@@ -5248,7 +5119,10 @@ user to ask for it. Available this turn: `list` and `run`."
                     // every turn, so the conversation never re-prompts. The
                     // composer switch alone (allow_computer) still asks per
                     // task — only the explicit chat grant skips the popup.
+                    // `chat_has_desktop_grant` covers a grant clicked mid-turn:
+                    // this turn's frozen `req` cannot see it yet.
                     || req.allow_computer_chat
+                    || crate::agent::chat_has_desktop_grant(&req.chat_id)
                 {
                     true
                 } else {
@@ -5366,9 +5240,9 @@ Do NOT call browser_* directly: call `agent__{owner}` with a description and the
                 // An identical load is pure waste: the toolbox / skill body is
                 // already in the context above (a full `instagram-api-less`
                 // toolbox is ~9K chars, and traced runs loaded it again inside
-                // a sub-agent). The key lives in `seen_lookups`, so a FOLD that
-                // elides the earlier result removes it too — the model can
-                // always re-read text it can no longer see. A `query` search is
+                // a sub-agent). The key lives in `seen_lookups`, so compacting the
+                // earlier result removes it too — the model can always re-read
+                // text it can no longer see. A `query` search is
                 // not keyed: it is a cheap lookup whose result may differ.
                 let load_key = lookup_key(name, &args);
                 if load_key
@@ -6790,17 +6664,28 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
             //
             // `Some(true)` = the model reads images: send them inline.
             // `Some(false)` = text-only: the Vision slot is mandatory.
-            // `None` = unknown: try the model FIRST, exactly like a main turn.
+            // `None` = unknown: the model goes first when NO Vision model is
+            // configured — and the slot goes first when one IS, because
+            // `looks_like_image_error` is the only thing that would learn the
+            // model cannot read, and gateways routinely fail that test: a
+            // free tier silently DROPS the image blocks and answers from the
+            // text alone (no error at all), or rejects with a wording no
+            // keyword list matches. Traced `mxd044a1-zf3yn1sx` runs 12/20/21:
+            // a desktop sub-agent on text-only free models received raw
+            // screenshots inline (`images` rows with an empty `vision` note,
+            // ~700KB-1.3MB base64 each) while a Vision model and fallbacks sat
+            // configured in Settings -> Tools, never called.
             //
-            // A sub-agent used to ask the slot on an unknown capability, on the
-            // theory that an unattended run must not gamble on a gateway that
-            // drops bytes. Traced 4 Dec (`mx3b432h`): the desktop agent ran on a
-            // vision model the maps were silent about, so every screenshot
-            // arrived as prose — and prose cannot carry the pixel coordinates a
-            // desktop click needs, so it aimed blind and hit the wrong window.
-            // The gamble is unnecessary: when the provider really cannot read
-            // the image it REJECTS the request, and the loop below retries the
-            // same call through the Vision slot (`looks_like_image_error`).
+            // The slot-first gamble keeps the raw-image fallback: only a
+            // DESCRIBED capture reaches the model, and if the slot cannot
+            // describe it the raw blocks still send. So an unknown-capability
+            // model that really reads images loses nothing but one side call,
+            // and a text-only one stops paying megabytes of base64 it cannot
+            // see — the failure that made `mx3b432h` aim blind cannot recur
+            // here, because that run's model was reachable and the slot was
+            // silent about it; with a slot configured the description is the
+            // only path that still carries the shot summary (coordinates are
+            // stated in TEXT by `shot_summary`, which always rides along).
             let mut urls = urls;
             let mut described = false;
             // How the vision pass resolved, for the trace row below: raw images
@@ -6813,7 +6698,24 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
             let shot_cap = crate::commands::image_max_dim(&cfg.provider);
             let mut vision_note = String::new();
             let vision = model_supports_vision(&req.providers, &req.provider_id, &cfg.model);
-            let try_slot = vision == Some(false);
+            // Slot-first when the capability is UNKNOWN and a Vision model (or
+            // any of its fallbacks) is configured: the recovery below only
+            // fires when the provider's error text smells like an image, and
+            // a gateway that silently drops image blocks never produces one.
+            // The slot-first path keeps the raw blocks whenever it cannot
+            // describe, so nothing is lost for a model that really reads them.
+            let vision_slot_configured = req
+                .subagent_models
+                .get("vision")
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+                || req
+                    .tool_fallbacks
+                    .get("vision")
+                    .map(|v| v.iter().any(|s| !s.trim().is_empty()))
+                    .unwrap_or(false);
+            let try_slot = vision == Some(false)
+                || (vision.is_none() && vision_slot_configured && req.mode == "subagent");
             if !urls.is_empty() && try_slot {
                 let summary = if step_shots.is_empty() {
                     "Image(s) read by the agent.".to_string()
@@ -6842,7 +6744,8 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         described = true;
                         vision_note = "described by the Vision slot".into();
                     }
-                    VisionOutcome::NotConfigured if vision == Some(false) => {
+                    VisionOutcome::NotConfigured if vision == Some(false)
+                        || (vision.is_none() && vision_slot_configured) => {
                         blocks.push(json!({
                             "type": "text",
                             "text": format!(
@@ -6854,7 +6757,8 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                         described = true;
                         vision_note = "omitted: no Vision model configured".into();
                     }
-                    VisionOutcome::Failed { .. } if vision == Some(false) => {
+                    VisionOutcome::Failed { .. } if vision == Some(false)
+                        || (vision.is_none() && vision_slot_configured) => {
                         blocks.push(json!({
                             "type": "text",
                             "text": format!(
@@ -7098,7 +7002,7 @@ tool-call support."
                     // Forward the deltas to the turn's own stream: this closure
                     // is a LOCAL accumulator, not the turn sink above, so
                     // without this the forced report never reached `emit` —
-                    // the parent ladder folded nothing and reported the raw
+                    // the parent ladder merged nothing and reported the raw
                     // tool entries instead of the answer that was just written.
                     forced.push_str(&delta);
                     emit(&AgentEvent::Text {
@@ -7154,7 +7058,7 @@ tool-call support."
             // search hits the parent asked for, and it re-delegated the same
             // question. The whole report is capped by EXPLORE_REPORT_CAP, the
             // same budget a normal report gets.
-            let mut end = SUBAGENT_FOLD_RESULT_CHARS.min(c.len());
+            let mut end = SUBAGENT_REPORT_RESULT_CHARS.min(c.len());
             while end > 0 && !c.is_char_boundary(end) {
                 end -= 1;
             }

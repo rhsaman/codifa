@@ -1579,7 +1579,7 @@
         // Raw Anthropic usage: input EXCLUDES the cache fields. The inclusive
         // billed input is input + read + write — the plan's own fixture
         // (2_000 + 18_000 + 1_000 = 21_000) is what the compaction trigger
-        // must compare against MAIN_FOLD_MIN_TOKENS.
+        // must compare against its threshold.
         let u = NormalizedUsage::from_payload(&json!({
             "input_tokens": 2_000u64,
             "output_tokens": 150u64,

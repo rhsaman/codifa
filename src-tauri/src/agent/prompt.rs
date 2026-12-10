@@ -375,10 +375,11 @@ one step — call update_plan BEFORE the first action with the COMPLETE list —
 problem the user reported, never two in one — items short and imperative in the user's \
 language, TOP TO BOTTOM in the order the work must happen (the list is the PLAN, not a log of \
 what was tried: never append a step below a finished plan, never reorder a ticked row), then \
-keep it current (mark the next item in_progress as you start it, and pass \
-\"progress\" 0-100 on a long step). A ROW IS TICKED ONLY WHEN YOU SAY SO: pass \
-\"status\": \"completed\" for a step you really finished — position alone never ticks \
-anything, and a turn that only looked around closes nothing. A call whose only effect is that \
+keep it current (ONE row is `in_progress` at a time: when you start the next step, mark the row you just finished `completed` in the SAME call — an `in_progress` left above a started step is a finished step whose tick never shows — and pass \
+\"progress\" 0-100 on a long step). A ROW IS TICKED BY YOUR STATEMENT, never by its \
+position: pass \
+\"status\": \"completed\" for a step you really finished — a turn that only looked around \
+closes nothing, and a list that names no `in_progress` row at all closes nothing either. A call whose only effect is that \
 tick is a wasted round: a tool call costs a full provider round, so send update_plan only \
 when the LIST itself changes (new rows, a narrowed list, a finished row) and always in the SAME \
 step as your next tool calls — never as a lone call. An unfinished row is never dropped: a \

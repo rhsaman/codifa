@@ -245,50 +245,209 @@ fn clean_checklist(items: &Value) -> Vec<Value> {
     let Some(items) = items.as_array() else {
         return Vec::new();
     };
-    items
-        .iter()
-        .filter_map(|it| {
-            let content = it
-                .get("content")
-                .and_then(|c| c.as_str())
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(200)
-                .collect::<String>();
-            if content.is_empty() {
-                return None;
+    let mut out: Vec<Value> = Vec::with_capacity(items.len());
+    let mut keys: Vec<String> = Vec::with_capacity(items.len());
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for it in items {
+        let content = it
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(200)
+            .collect::<String>();
+        if content.is_empty() {
+            continue;
+        }
+        let status = it
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("pending")
+            .trim()
+            .to_lowercase();
+        let status = match status.as_str() {
+            "completed" | "complete" | "done" | "finished" | "closed" | "resolved" | "true"
+            | "x" | "✓" => "completed",
+            "in_progress" | "in-progress" | "inprogress" | "running" | "started" | "doing"
+            | "active" | "wip" => "in_progress",
+            _ => "pending",
+        };
+        let key = row_key(&content);
+        // `progress` is part of the row the panel renders (a bar from 0-100), so
+        // dropping it here silently lost the bar on every save.
+        let progress = it.get("progress").and_then(Value::as_f64);
+        let row = match progress {
+            Some(p) => json!({"content": content, "status": status, "progress": p}),
+            None => json!({"content": content, "status": status}),
+        };
+        // ONE row per step — and not just an identical one. The model re-states a
+        // step with a word added every time it rewrites its list, and the merge
+        // then kept BOTH: traced `mxd044a1-zf3yn1sx`, 26 near-identical pairs in
+        // 126 rows, so the agent kept seeing "to do" for work already finished.
+        let hit = at
+            .get(&key)
+            .copied()
+            .or_else(|| keys.iter().position(|k| same_step(k, &key)));
+        match hit {
+            // The DONE copy wins a collision. Dropping it is how a tick the model
+            // had just reported disappeared: the finished step came back reworded
+            // right after its own `in_progress` copy in the same list.
+            Some(pos) => {
+                if status == "completed" {
+                    out[pos] = row;
+                    keys[pos] = key.clone();
+                    at.insert(key, pos);
+                }
             }
-            let status = it
-                .get("status")
-                .and_then(|s| s.as_str())
-                .unwrap_or("pending")
-                .trim()
-                .to_lowercase();
-            let status = match status.as_str() {
-                "completed" | "complete" | "done" | "finished" | "closed" | "resolved" | "true"
-                | "x" | "✓" => "completed",
-                "in_progress" | "in-progress" | "inprogress" | "running" | "started" | "doing"
-                | "active" | "wip" => "in_progress",
-                _ => "pending",
-            };
-            Some(json!({"content": content, "status": status}))
-        })
-        .collect()
+            None => {
+                at.insert(key.clone(), out.len());
+                keys.push(key);
+                out.push(row);
+            }
+        }
+    }
+    out
 }
 
-/// Cap on a merged checklist: the carried rows are what truncation drops, never
-/// a row the model just wrote.
+/// Cap on the OPEN rows a merge carries forward.
+///
+/// Only HISTORY is capped. Every row the model just wrote is kept exactly as
+/// sent, so an `update_plan` call can never lose the row it just ticked — the
+/// old cap cut from the front of the merged list, where the fresh rows sit, and
+/// pinned the finished count at [`CHECKLIST_DONE_KEEP`] while every new tick was
+/// silently deleted. The carried backlog is what truncation drops: stale
+/// unfinished rows past this budget, then the oldest finished ones.
 pub const CHECKLIST_MAX_ITEMS: usize = 40;
 
+/// How many FINISHED carried rows survive a merge.
+///
+/// A ticked row is the record of work already paid for, so it must not vanish —
+/// but keeping every finished row forever turned the plan into a log that could
+/// only grow. Traced `mxd044a1-zf3yn1sx`: the model sent 4-6 rows per turn and the
+/// merge carried all of its own finished ones back, reaching 143 rows whose
+/// 8-16K-char block was re-sent on every round of every turn — the reason that
+/// chat's context filled so fast and the agent kept redoing finished work. The
+/// NEWEST carried ticks are kept, so the ticks next to the work in hand survive;
+/// the older archaeology is dropped. Rows in the current `update_plan` payload
+/// never count against this budget.
+pub const CHECKLIST_DONE_KEEP: usize = 20;
+
 fn checklist_key(it: &Value) -> String {
-    it["content"]
-        .as_str()
-        .unwrap_or_default()
+    row_key(it["content"].as_str().unwrap_or_default())
+}
+
+
+
+/// Identity of a step, normalized so the model's re-wordings meet.
+///
+/// Case, whitespace AND trailing `file:line-range` references are dropped, so a
+/// step re-stated with a fresh line number is the SAME step (keeping the
+/// reference let one instruction sit twice: `web/app.css:687-706` beside
+/// `web/app.css:659-680`), and `fold_for_match` removes the Persian spelling
+/// differences (ZWNJ, Arabic yeh/kaf) that otherwise split one step in two.
+fn row_key(content: &str) -> String {
+    let joined = content
         .split_whitespace()
+        .filter(|w| !is_location_token(w))
         .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+        .join(" ");
+    let folded = crate::memory_store::fold_for_match(&joined);
+    if folded.trim().is_empty() {
+        joined.to_lowercase()
+    } else {
+        folded
+    }
+}
+
+/// Whether two step keys name the SAME piece of work in different words.
+///
+/// A byte-equal key is only the easy case: the model writes «تست قفل‌کننده برای
+/// مالکیت پیل لودر» and later «نوشتن تست قفل‌کننده برای مالکیت پیل لودر», and
+/// without this both rows ride the list forever — one ticked, one open — so the
+/// agent keeps re-planning work it already did (traced `mxd044a1-zf3yn1sx`: 26
+/// such pairs in one 126-row list).
+///
+/// Deliberately narrow, because merging two real steps DROPS one of them:
+/// * the same words in another order are one step;
+/// * one row whose words are all contained in the other, adding at most two, is a
+///   restatement — that is how the model re-writes a step;
+/// * two rows that merely share most of their words are NOT merged: «... در موبایل»
+///   and «... در دسکتاپ» are two different jobs.
+fn same_step(a: &str, b: &str) -> bool {
+    if a == b {
+        return !a.is_empty();
+    }
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let wa: std::collections::HashSet<&str> = a.split_whitespace().collect();
+    let wb: std::collections::HashSet<&str> = b.split_whitespace().collect();
+    // Two-word rows are too short to compare at all: «رفع A» and «رفع B» would
+    // look like one step and quietly merge two different ones.
+    if wa.len() < 3 || wb.len() < 3 {
+        return false;
+    }
+    if wa == wb {
+        return true;
+    }
+    let (small, big) = if wa.len() <= wb.len() {
+        (&wa, &wb)
+    } else {
+        (&wb, &wa)
+    };
+    small.is_subset(big) && big.len().saturating_sub(small.len()) <= 2
+}
+
+/// Render rows as the `- [x] …` block the model reads.
+///
+/// The block rides the wire twice: as a trailing context message on every round
+/// and inside the `update_plan` result. An uncapped 143-row history cost 16_243
+/// chars of `plan_chars` in a single round (traced `mxd044a1-zf3yn1sx`). An OPEN
+/// row is never elided — a step the model cannot see is a step it redoes — only
+/// finished ones, and the closing line says they are still done.
+pub fn checklist_block(items: &[Value], cap: usize) -> String {
+    let mut lines = String::new();
+    let mut elided = 0usize;
+    for it in items {
+        let status = it["status"].as_str().unwrap_or("pending");
+        let mark = match status {
+            "completed" => "x",
+            "in_progress" => "~",
+            _ => " ",
+        };
+        let content = it["content"].as_str().unwrap_or_default();
+        let line = match it["progress"].as_f64() {
+            Some(p) => format!("- [{mark}] {content} ({p:.0}%)\n"),
+            None => format!("- [{mark}] {content}\n"),
+        };
+        if status == "completed" && lines.len() + line.len() > cap {
+            elided += 1;
+            continue;
+        }
+        lines.push_str(&line);
+    }
+    if elided > 0 {
+        lines.push_str(&format!(
+            "- … {elided} earlier finished step(s) elided to keep this block small \
+             (they ARE done — never redo or re-verify them)\n"
+        ));
+    }
+    lines
+}
+
+/// A `path:line` / `path:line-line` reference — the part of a step that changes
+/// every time a file moves, and must not decide row identity.
+fn is_location_token(word: &str) -> bool {
+    let Some((_, tail)) = word.rsplit_once(':') else {
+        return false;
+    };
+    let tail = tail.trim_matches(|c: char| c == ')' || c == '(' || c == '،' || c == ',');
+    if tail.is_empty() || !tail.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    tail.chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == '–')
 }
 
 fn write_checklist(data_root: &str, workspace: &str, chat_id: &str, rows: Vec<Value>) {
@@ -301,10 +460,17 @@ fn write_checklist(data_root: &str, workspace: &str, chat_id: &str, rows: Vec<Va
 
 /// Persist the live checklist next to plan.md (mirrors state_db.save_checklist).
 ///
-/// Verbatim write: this is the path the Todos panel and the turn-end close use,
-/// where the caller already holds the full list and a removal must stick.
+/// Verbatim snapshot: this is the path the Todos panel and the turn-end close use,
+/// where the caller already holds the full list and a removal must stick. The
+/// merge is the only place that budgets history, so a tick written here can never
+/// be dropped by a cap.
 pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
-    write_checklist(data_root, workspace, chat_id, clean_checklist(items));
+    write_checklist(
+        data_root,
+        workspace,
+        chat_id,
+        clean_checklist(items),
+    );
 }
 
 /// Merge a model-written list into the stored one instead of replacing it.
@@ -316,54 +482,176 @@ pub fn save_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &V
 /// that is still unfinished survives a list that no longer names it; only a
 /// `completed` row may disappear from it.
 ///
-/// Ticks are NOT inferred here. This function used to close every `pending` row
-/// ABOVE the single `in_progress` one, on the theory that the model had "walked
-/// past" it. Traced `mxcw4bwd-3swwmsy8`: a redesign turn that ran 59 read-only
-/// `batch_search` rounds and wrote NOTHING had 23 of its 32 rows ticked —
-/// `Checklist saved: 0/17` → `0/23` → `23/32` with the model never marking one
-/// row done. The user's complaint was exact: nothing was done, yet the list said
-/// it was. A tick records work already paid for, so it comes only from the
-/// model's own statement (or the turn-end close, which checks that the turn
-/// actually wrote something).
+/// The exception is a FINISHED plan followed by new work: when every stored row
+/// is `completed` and the model's list contains an open one, the stored rows are
+/// thrown away instead of carried. That is the user's rule — the ticks of the
+/// old plan vanish the moment the agent plans the next batch — and it also stops
+/// the completed-key propagation from ticking new work that merely resembles an
+/// old step.
+///
+/// Ticks come from the MODEL's own statement, never from a row's POSITION. This
+/// function used to close every `pending` row ABOVE the single `in_progress` one,
+/// on the theory that the model had "walked past" it. Traced `mxcw4bwd-3swwmsy8`:
+/// a redesign turn that ran 59 read-only `batch_search` rounds and wrote NOTHING
+/// had 23 of its 32 rows ticked — `Checklist saved: 0/17` → `0/23` → `23/32` with
+/// the model never marking one row done. The user's complaint was exact: nothing
+/// was done, yet the list said it was.
+///
+/// What IS read from the list is the model's `in_progress` MARK: a row it marked
+/// running last turn and marks neither running nor done now has been moved past,
+/// which is the model saying it finished that step (see
+/// [`rows_the_model_moved_past`]).
 pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &Value) {
-    let mut merged = clean_checklist(items);
-    let fresh_len = merged.len();
-    if let Some(prev) = get_checklist(data_root, workspace, chat_id).as_array() {
-        let completed_keys: std::collections::HashSet<String> = prev
-            .iter()
-            .filter(|it| it["status"] == "completed")
-            .map(checklist_key)
-            .filter(|key| !key.is_empty())
-            .collect();
-        for it in &mut merged {
-            if completed_keys.contains(&checklist_key(it)) {
-                it["status"] = Value::String("completed".to_string());
-            }
-        }
-        carry_rows_at_their_plan_position(&mut merged, prev);
+    let fresh = clean_checklist(items);
+    let prev = clean_checklist(&get_checklist(data_root, workspace, chat_id));
+    if prev.is_empty() {
+        write_checklist(data_root, workspace, chat_id, fresh);
+        return;
     }
-    // The cap may only ever drop an UNFINISHED carried row. A `completed` row is
-    // the record of work already paid for, and truncating it is what made ticks
-    // vanish: the old cap was `CHECKLIST_MAX_ITEMS + completed_count`, where that
-    // count only saw rows CARRIED from the previous list — so a finished row the
-    // model RESTATED (ticked by the loop above) bought no budget and fell off the
-    // end. Traced `mwvqj4fi-gxvihd9j`: `41/42` -> `35/40` -> `0/40` on 40+ row
-    // lists with NO row ever going back to pending, i.e. the ticks were dropped,
-    // not undone, and the agent then redid the work they recorded.
-    let keep_budget = CHECKLIST_MAX_ITEMS.max(fresh_len);
-    let mut open = 0usize;
-    let mut kept: Vec<Value> = Vec::with_capacity(merged.len());
-    for it in merged {
-        if it["status"].as_str() == Some("completed") {
-            kept.push(it);
+
+    // A finished plan plus new work is a NEW plan: the ticked rows from the old
+    // one disappear the moment the model plans the next batch. Without this they
+    // rode the list forever below the new steps, and the completed-key
+    // propagation below could tick a new row that merely resembled an old one —
+    // a tick for work nobody had done.
+    let prev_all_done = prev
+        .iter()
+        .all(|r| r["status"].as_str() == Some("completed"));
+    let fresh_has_open = fresh
+        .iter()
+        .any(|r| r["status"].as_str() != Some("completed"));
+    if prev_all_done && fresh_has_open {
+        write_checklist(data_root, workspace, chat_id, fresh);
+        return;
+    }
+
+    let mut completed_keys: std::collections::HashSet<String> = prev
+        .iter()
+        .filter(|it| it["status"] == "completed")
+        .map(checklist_key)
+        .filter(|key| !key.is_empty())
+        .collect();
+    completed_keys.extend(rows_the_model_moved_past(&prev, &fresh));
+    // Only the CARRIED rows are budgeted. The rows the model just wrote are
+    // never truncated, so the tick it just reported always survives, and a
+    // finished carried row only falls when the history is longer than the keep
+    // budget.
+    let open_fresh = fresh
+        .iter()
+        .filter(|r| r["status"].as_str() != Some("completed"))
+        .count();
+    let open_budget = CHECKLIST_MAX_ITEMS.saturating_sub(open_fresh);
+    let mut merged = fresh;
+    // Applied AFTER the carry as well, so a row that was running and left the
+    // list entirely still lands ticked instead of coming back as running.
+    carry_rows_at_their_plan_position(&mut merged, &prev, open_budget);
+    for it in &mut merged {
+        let key = checklist_key(it);
+        if completed_keys.contains(&key) || completed_keys.iter().any(|k| same_step(k, &key)) {
+            it["status"] = Value::String("completed".to_string());
+        }
+    }
+    // The same rule when the LAST old steps and the NEW plan arrive in one call:
+    // if every stored row is now finished and the update also adds open work, the
+    // old plan's rows are history and go away now — they must not sit above the
+    // new plan for another N turns. Open rows are never dropped: a new row that
+    // merely resembles an old finished one stays in the plan.
+    let prev_all_done_now = prev.iter().all(|p| {
+        merged
+            .iter()
+            .any(|m| same_row(m, p) && m["status"].as_str() == Some("completed"))
+    });
+    let has_new_open = merged.iter().any(|m| {
+        m["status"].as_str() != Some("completed") && !prev.iter().any(|p| same_row(p, m))
+    });
+    if prev_all_done_now && has_new_open {
+        merged.retain(|m| {
+            m["status"].as_str() != Some("completed") || !prev.iter().any(|p| same_row(p, m))
+        });
+    }
+    write_checklist(data_root, workspace, chat_id, merged);
+}
+
+/// Rows whose work the model has ANNOUNCED as finished by moving the
+/// `in_progress` mark past them.
+///
+/// This reads the model's own STATEMENT, not a row's position: the turn before
+/// said "this row is running", and this turn either drops that mark or starts a
+/// LATER row running — both mean the model is done with it. Without that signal a
+/// step could only ever close by the model naming it `completed` or by the
+/// turn-end close, and both are missed in practice: the prompt tells it to mark
+/// the next item as it starts it, so the finished row is simply left behind and
+/// the checklist stops tracking progress (the reported bug: a step ends and
+/// nothing ticks).
+///
+/// The guards keep it honest, because a tick records work already paid for:
+/// * nothing is inferred while the new list names NO running row — the model may
+///   be rewriting the plan mid-step;
+/// * a list whose running marks did not change says nothing about progress, and
+///   re-sending it ticks nothing (traced `mxcw4bwd-3swwmsy8`: 23 of 32 rows
+///   ticked in a turn that wrote not a single file);
+/// * a row still running only counts as passed when a LATER row was NEWLY
+///   started — direction is what makes it "moved past" rather than "ambiguous".
+fn rows_the_model_moved_past(
+    prev: &[Value],
+    fresh: &[Value],
+) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let running_now: Vec<(usize, String)> = fresh
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["status"].as_str() == Some("in_progress"))
+        .map(|(i, r)| (i, checklist_key(r)))
+        .collect();
+    if running_now.is_empty() {
+        return out;
+    }
+    let running_before: std::collections::HashSet<String> = prev
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("in_progress"))
+        .map(checklist_key)
+        .collect();
+    // Match by step identity, not exact key: the model rewords the running row
+    // almost every call, and treating the reworded copy as a NEW running row
+    // both robbed the real progress signal and let the old `in_progress` key tick
+    // the reworded row as "passed" on the very turn it was started.
+    let matches_before = |key: &str| {
+        running_before
+            .iter()
+            .any(|b| b == key || same_step(b, key))
+    };
+    let started_later: Vec<usize> = running_now
+        .iter()
+        .filter(|(_, k)| !matches_before(k))
+        .map(|(i, _)| *i)
+        .collect();
+    for (i, key) in &running_now {
+        if !matches_before(key) || key.is_empty() {
             continue;
         }
-        if open < keep_budget {
-            open += 1;
-            kept.push(it);
+        if started_later.iter().any(|&j| j > *i) {
+            out.insert(key.clone());
         }
     }
-    write_checklist(data_root, workspace, chat_id, kept);
+    for key in &running_before {
+        if key.is_empty() {
+            continue;
+        }
+        let still_running = running_now
+            .iter()
+            .any(|(_, k)| k == key || same_step(k, key));
+        if !still_running {
+            out.insert(key.clone());
+        }
+    }
+    out
+}
+
+/// Whether a stored row and a live row name the same step.
+fn same_row(a: &Value, b: &Value) -> bool {
+    let ka = checklist_key(a);
+    let kb = checklist_key(b);
+    ka == kb || same_step(&ka, &kb)
 }
 
 /// Re-insert every carried row at the position it held in the stored list.
@@ -373,23 +661,65 @@ pub fn merge_checklist(data_root: &str, workspace: &str, chat_id: &str, items: &
 /// sat above rows from five turns ago. Traced `mwq8tsce-v3q7ogpc`: 51 rows, 21
 /// ticked, ordered by arrival instead of by plan.
 ///
-/// A carried row goes immediately after the row that PRECEDED it in the stored
-/// list and survived into the merged one, so a plan narrowed to its remaining
-/// steps keeps those steps exactly where the model had put them.
-fn carry_rows_at_their_plan_position(merged: &mut Vec<Value>, prev: &[Value]) {
-    let mut anchor: Option<usize> = None;
-    for row in prev {
-        let key = checklist_key(row);
-        if key.is_empty() {
+/// A carried row goes immediately BEFORE the first row that follows it in the
+/// stored list and survived into the merged one, so a plan narrowed to its
+/// remaining steps keeps those steps exactly where the model had put them.
+///
+/// The anchor is matched by NORMALIZED identity, not exact key: the model
+/// rewords a step almost every call, and an exact-key lookup found nothing, so
+/// every carried row was appended and the list grew a new copy of the old plan
+/// each turn.
+///
+/// A row with NOTHING below it surviving — the model reworded the whole list —
+/// goes to the END. It is older than every row the model is working from, so it
+/// belongs after them, never above: inserting those at index 0 is what buried a
+/// live plan under a 23-row block of stale ticks (traced `mxcw4bwd-3swwmsy8`,
+/// whose model rewrote all 39 rows in fresh words, no key matched, and the two
+/// `in_progress` rows were pushed to the bottom of the panel).
+///
+/// Carrying is BUDGETED: at most `open_budget` stale unfinished rows and the
+/// newest [`CHECKLIST_DONE_KEEP`] finished ones. The rows the model just wrote
+/// are already in `merged` and never count against either budget, so a fresh
+/// tick can never be the row that falls off the list.
+fn carry_rows_at_their_plan_position(
+    merged: &mut Vec<Value>,
+    prev: &[Value],
+    open_budget: usize,
+) {
+    let done_total = prev
+        .iter()
+        .filter(|r| r["status"].as_str() == Some("completed"))
+        .count();
+    let mut drop_done = done_total.saturating_sub(CHECKLIST_DONE_KEEP);
+    let mut open_carried = 0usize;
+    for (i, row) in prev.iter().enumerate() {
+        if checklist_key(row).is_empty() {
             continue;
         }
-        if let Some(pos) = merged.iter().position(|r| checklist_key(r) == key) {
-            anchor = Some(pos);
+        if merged.iter().any(|r| same_row(r, row)) {
             continue;
         }
-        let at = anchor.map(|p| p + 1).unwrap_or(0);
-        merged.insert(at, row.clone());
-        anchor = Some(at);
+        if row["status"].as_str() == Some("completed") {
+            // The stored list is in plan order, so its last finished rows are
+            // the ones nearest the work in hand; the earliest fall first.
+            if drop_done > 0 {
+                drop_done -= 1;
+                continue;
+            }
+        } else {
+            if open_carried >= open_budget {
+                continue;
+            }
+            open_carried += 1;
+        }
+        let next_kept = prev[i + 1..]
+            .iter()
+            .find(|cand| merged.iter().any(|r| same_row(r, cand)))
+            .and_then(|cand| merged.iter().position(|r| same_row(r, cand)));
+        match next_kept {
+            Some(pos) => merged.insert(pos, row.clone()),
+            None => merged.push(row.clone()),
+        }
     }
 }
 

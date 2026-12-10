@@ -1773,12 +1773,20 @@ export async function respondPermission(
   allowed: boolean,
   note?: string,
   chatId?: string,
+  alwaysChat = false,
 ): Promise<boolean> {
   const body: Record<string, unknown> = { id, allowed }
   const trimmed = note?.trim()
   if (trimmed) {
     body.note = trimmed
     if (chatId) body.chatId = chatId
+  }
+  // "Always in this chat" must reach the RUNNING backend turn too (its frozen
+  // request only learns about the grant on the NEXT turn): the backend records
+  // it against the chat so later delegations in this same turn skip the popup.
+  if (alwaysChat && chatId) {
+    body.alwaysChat = true
+    body.chatId = chatId
   }
   return postAnswer('/permission/respond', body)
 }
@@ -2644,7 +2652,7 @@ export async function getChatTraces(
   taskId?: string,
   page?: { limit?: number; before?: number; sub?: boolean },
 ): Promise<TracePage | { error: string }> {
-  if (!chatId) return { traces: [], total: 0, counts: { all: 0, llm: 0, prompt: 0, tool: 0, fold: 0 } }
+  if (!chatId) return { traces: [], total: 0, counts: { all: 0, llm: 0, prompt: 0, tool: 0, compact: 0 } }
   const params = new URLSearchParams()
   if (kind) params.set('kind', kind)
   if (taskId) params.set('task_id', taskId)
@@ -2671,7 +2679,7 @@ export async function getChatTraces(
       llm: out.counts?.llm ?? 0,
       prompt: out.counts?.prompt ?? 0,
       tool: out.counts?.tool ?? 0,
-      fold: out.counts?.fold ?? 0,
+      compact: out.counts?.compact ?? 0,
     },
   }
 }

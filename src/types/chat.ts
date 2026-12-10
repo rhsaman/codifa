@@ -114,6 +114,11 @@ export interface TokenUsage {
   outputTokens: number
   totalTokens: number
   contextTokens?: number
+  /** The window the BACKEND measured this request against (after any learned
+   *  provider cap), reported on the usage event. The renderer's map can be
+   *  larger; the context ring must divide by this same number or it shows a
+   *  comfortable percentage while the trigger is already firing. */
+  contextWindow?: number
   reasoningTokens?: number
   cacheReadTokens?: number
   cacheWriteTokens?: number
@@ -281,7 +286,7 @@ export interface ChatMessage {
      *  `error`/`interrupted` fields. */
     action?: "compact-retry"
   } | null
-  /** True once this message has been folded into a compact summary (kept in the
+  /** True once this message has been compacted into a summary (kept in the
    *  UI as a greyed, collapsible entry but NOT re-sent to the model). */
   compacted?: boolean
   modeSwitch?: boolean

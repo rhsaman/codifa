@@ -38,7 +38,10 @@ pub const ACTIONS: &[(&str, &str)] = &[
         // the real DOM (browser_click/browser_type) and reading plain JS values.
         "Run plain JavaScript in the page and return its value. It runs in page scope: React, JSX and the app's own imports are NOT available, so never hand-build elements here — drive the real DOM with browser_click/browser_type/browser_fill_form and use this only to read values or check computed style.",
     ),
-    ("browser_wait_for", "Wait for text to appear/disappear, or a number of seconds."),
+    (
+        "browser_wait_for",
+        "Wait for text to appear/disappear, for a JS condition (`expression`, e.g. `window.__ready === true`) to become true, or a number of seconds (`time`). A ready-flag check belongs in `expression`, not `text` — `text` only matches rendered page copy.",
+    ),
     ("browser_console_messages", "Console logs and uncaught exceptions."),
     ("browser_network_requests", "Requests the page made, with status codes."),
     ("browser_find", "Search the page text and return the matching snippets."),
@@ -126,8 +129,9 @@ pub(super) fn action_props(action: &str) -> Value {
         "wait_for" => json!({
             "text": {"type": "string"},
             "text_gone": {"type": "string"},
+            "expression": {"type": "string", "description": "JS condition that must become truthy, e.g. window.__ready === true"},
             "time": {"type": "number"},
-            "timeout": {"type": "integer"}
+            "timeout": {"type": "integer", "description": "seconds (a value over 120 is read as milliseconds)"}
         }),
         "console_messages" => json!({
             "level": {"type": "string", "description": "info|warning|error"},

@@ -2,7 +2,7 @@ import type { AskSection, Chat, SearchResultItem } from './chat.ts'
 
 
 /** یک ورودی لاگ چت جاری برای پنل Trace (لایا / LLM / پرامپت / ابزار) — مثل لنگ‌اسمیت. */
-export type TraceKind = 'llm' | 'prompt' | 'tool' | 'fold'
+export type TraceKind = 'llm' | 'prompt' | 'tool' | 'compact'
 
 /** یک صفحه از لاگ Trace + شمارش کل لاگ برای نشان‌های تب‌ها.
  *
@@ -11,7 +11,7 @@ export type TraceKind = 'llm' | 'prompt' | 'tool' | 'fold'
 export interface TracePage {
   traces: TraceEntry[]
   total: number
-  counts: { all: number; llm: number; prompt: number; tool: number; fold: number }
+  counts: { all: number; llm: number; prompt: number; tool: number; compact: number }
 }
 
 export interface TraceEntry {
@@ -100,7 +100,7 @@ export interface SidecarEvent {
    *  trace header say how many steps a run spanned. */
   step?: number
   /** Number of recent turns the backend preserved verbatim on a 'compact'
-   *  event, so the frontend folds exactly the same older turns. */
+   *  event, so the frontend compacts exactly the same older turns. */
   keep?: number
   /** `compact_progress`: which phase the summarizer is in (`preparing` /
    *  `summarizing` / `merging`) — lets the banner name what is happening. */
@@ -200,6 +200,10 @@ export interface SidecarEvent {
   output_tokens?: number
   total_tokens?: number
   context_tokens?: number
+  /** usage: the window the BACKEND measured that request against (after a
+   *  learned provider cap). The renderer's ring divides by this when present,
+   *  so its percentage cannot drift from the compaction trigger. */
+  context_window?: number
   /** INCLUSIVE billed input: the cache share is inside it for every provider
    *  (see llm::NormalizedUsage) — the cost math subtracts read+write. */
   cache_read_tokens?: number

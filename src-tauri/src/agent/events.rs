@@ -86,7 +86,7 @@ pub enum AgentEvent {
         sub: bool,
         /// The size of the prompt the provider just billed, INCLUSIVE of the
         /// cache share — the SAME number the mid-turn auto-compaction trigger
-        /// uses as its baseline, so the renderer's context meter and the fold
+        /// uses as its baseline, so the renderer's context meter and the compact
         /// agree: the ring reaches 100% exactly when compaction fires. 0 = the
         /// provider reported no usage (the renderer then keeps its own
         /// estimate).

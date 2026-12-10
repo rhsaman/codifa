@@ -45,6 +45,7 @@ fn saves_and_restores_the_wire_messages() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+
 /// An identical system prompt must be LEFT ALONE. Rewriting index 0 with equal
 /// bytes still churns nothing today, but a future prompt builder that emits the
 /// same text with different key order would silently drop the cached prefix —
@@ -235,28 +236,59 @@ fn oversized_tool_results_are_preserved_for_retry() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The size cap must never degrade into a STALE resume: a round whose
-/// pre-elision list is too big still gets its SENT list written, so the retry
-/// continues the round that failed instead of an older, smaller one. Both lists
-/// describe the same messages — only the bodies differ.
+
+/// A mid-turn compact rebuilds the wire; the snapshot stores THAT wire, so a
+/// retry resumes the summary instead of buying the same summarizer call again.
 #[test]
-fn an_oversized_preferred_list_falls_back_to_the_sent_round() {
-    let root = scratch("cap-fallback");
-    let cp = TurnCheckpoint::new(&root, "chat-cap", "p");
-    let pre = vec![
+fn a_compacted_wire_is_snapshotted_verbatim() {
+    let root = scratch("compact-wire");
+    let cp = TurnCheckpoint::new(&root, "chat-compact", "turn-1");
+    let rebuilt = vec![
         wire("system", "you are an agent"),
-        wire("user", "p"),
-        wire("tool", &"x".repeat(MAX_SNAPSHOT_BYTES + 1024)),
+        wire("user", "[Compacted earlier context]\n\ndid the thing"),
+        wire("assistant", "working"),
+        json!({"role": "tool", "tool_call_id": "call-1", "content": "kept evidence"}),
     ];
-    let sent = vec![
+    cp.save(&rebuilt);
+    assert_eq!(cp.load().unwrap(), rebuilt);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The traced `mxhqw3un-hj8wzr25` drop: after a mid-turn compact the wire's
+/// first user message is the summary, so a retry under a new turn id compared
+/// the summary with the real prompt, declared "other turn", and rebuilt the
+/// 147k-token turn from flat history as 50k. The prompt stored beside the
+/// snapshot identifies the turn independently of the wire's shape.
+#[test]
+fn a_compacted_turn_resumes_under_a_new_turn_id() {
+    let root = scratch("compact-resume");
+    let prompt = "fix the context drop on retry";
+    let rebuilt = vec![
         wire("system", "you are an agent"),
-        wire("user", "p"),
-        wire("tool", "folded away"),
+        wire("user", "[Compacted earlier context]\n\ndid the thing"),
+        wire("assistant", "working"),
+        json!({"role": "tool", "tool_call_id": "call-1", "content": "kept evidence"}),
     ];
-    cp.save_preferring(&pre, &sent);
-    let restored = cp.load().expect("the elided round is still resumable");
-    assert_eq!(restored.len(), sent.len());
-    assert_eq!(restored[2]["content"], "folded away");
+    TurnCheckpoint::new(&root, "chat-cr", "msg-1")
+        .with_prompt(prompt)
+        .save(&rebuilt);
+
+    let retried = TurnCheckpoint::new(&root, "chat-cr", "msg-2");
+    assert!(
+        matches!(
+            retried.load_outcome_for(prompt),
+            LoadOutcome::Resumed(_)
+        ),
+        "the stored prompt must identify the turn after a compact"
+    );
+    let other = TurnCheckpoint::new(&root, "chat-cr", "msg-3");
+    assert!(
+        !matches!(
+            other.load_outcome_for("unrelated work"),
+            LoadOutcome::Resumed(_)
+        ),
+        "an unrelated turn must not inherit a compacted snapshot"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -401,36 +433,6 @@ fn a_matching_checkpoint_resumes_after_a_long_retry_gap() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The reported bug: an attempt folds stale tool results, then FAILS before
-/// the model ever reads them, and the retry resumes the folded list — so the
-/// content is gone for good and the agent "forgets what it was doing". The
-/// snapshot must carry the PRE-fold bodies; elision is a per-attempt saving,
-/// never a permanent edit to the conversation.
-#[test]
-fn a_retry_resumes_the_bodies_the_failed_attempt_never_read() {
-    let full_body = "x".repeat(6_000);
-    // What the round started with: the whole result, as the tool returned it.
-    let pre = vec![
-        wire("system", "you are an agent"),
-        wire("user", "do the thing"),
-        json!({"role": "tool", "tool_call_id": "call-1", "content": full_body}),
-    ];
-    // What the round actually SENT: the same message, folded to a stub.
-    const STUB: &str = "[folded: an earlier tool result, re-read the file to see it again]";
-    let mut elided = pre.clone();
-    elided[2] = json!({
-        "role": "tool",
-        "tool_call_id": "call-1",
-        "content": STUB,
-    });
-
-    let snapshot = snapshot_for_retry(&pre, &elided);
-    assert_eq!(snapshot.len(), pre.len());
-    // The body survives the retry: this is the whole point.
-    assert_eq!(snapshot[2]["content"].as_str().unwrap().len(), 6_000);
-    // …and the fold stub did NOT leak into the resumed list.
-    assert_ne!(snapshot[2]["content"].as_str().unwrap(), STUB);
-}
 
 /// An empty list is not a resumable turn (and is never written).
 #[test]
@@ -512,48 +514,4 @@ fn a_subagent_retry_continues_its_own_wire_list() {
     assert_eq!(parent.load().unwrap().len(), 2);
     assert_eq!(cp.load().unwrap().len(), built.len());
     let _ = std::fs::remove_dir_all(&root);
-}
-
-/// The reported re-bill: ONE mid-turn compact ran three times on the same block
-/// because the retry baseline stayed on the PRE-compact list, so every retry
-/// rebuilt the same fold input and bought the summarizer call again (traced
-/// `mwq8tsce-v3q7ogpc`: identical `removed_chars = 59_323` on all three passes).
-/// After a committed compact the baseline is the wire the turn continues from.
-#[test]
-fn a_compacted_round_snapshots_the_rebuilt_wire_not_the_fold_input() {
-    let big = "x".repeat(6_000);
-    // The round as it started: system, the foldable head, then the kept tail.
-    let mut pre = vec![
-        wire("system", "you are an agent"),
-        wire("user", "folded into the summary"),
-        wire("assistant", "working"),
-        json!({"role": "tool", "tool_call_id": "call-1", "content": big}),
-    ];
-    let summary = wire("user", "[Compacted earlier context]\n\ndid the thing");
-
-    assert!(rebase_after_compact(&mut pre, &summary, 2));
-
-    // system + summary + the kept tail, and nothing of the folded head.
-    assert_eq!(pre.len(), 4);
-    assert_eq!(pre[0], wire("system", "you are an agent"));
-    assert_eq!(pre[1], summary);
-    assert_eq!(pre[2], wire("assistant", "working"));
-    // The kept result survives at its FULL pre-elision body: a retry must still
-    // see a result the failed attempt never read.
-    assert_eq!(pre[3]["content"].as_str().unwrap().len(), 6_000);
-    assert!(!pre.iter().any(|m| m["content"] == "folded into the summary"));
-}
-
-/// A baseline that cannot line up must say so instead of silently producing a
-/// list that is not the wire — the caller then snapshots the rebuilt wire.
-#[test]
-fn a_rebase_that_cannot_line_up_reports_false() {
-    let summary = wire("user", "summary");
-    let mut no_tail = vec![wire("system", "sys"), wire("user", "u")];
-    assert!(!rebase_after_compact(&mut no_tail, &summary, 0));
-    assert_eq!(no_tail.len(), 2, "a refused rebase must not mutate the list");
-
-    let mut too_short = vec![wire("system", "sys")];
-    assert!(!rebase_after_compact(&mut too_short, &summary, 5));
-    assert_eq!(too_short.len(), 1);
 }

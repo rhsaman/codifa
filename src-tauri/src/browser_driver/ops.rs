@@ -369,7 +369,16 @@ pub(super) fn op_navigate(d: &mut Driver, url: &str) -> Result<Value, String> {
     let before = d.conn.load_count.load(Ordering::Relaxed);
     let res = {
         let conn = &d.conn;
-        conn.call("Page.navigate", json!({"url": target}))?
+        // Page.navigate's reply can outlive the generic command timeout on a
+        // slow first load while the navigation itself proceeds — traced
+        // `mxcw4bwd-3swwmsy8` (`cdp Page.navigate timed out` on a page that
+        // loaded fine on retry). Give it the navigation budget instead of
+        // failing a call the page already answered by loading.
+        match conn.call_timeout("Page.navigate", json!({"url": target}), NAV_TIMEOUT) {
+            Ok(v) => v,
+            Err(e) if e.contains("timed out") => json!({}),
+            Err(e) => return Err(e),
+        }
     };
     if let Some(err) = res["errorText"].as_str() {
         if !err.is_empty() && err != "net::ERR_ABORTED" {
@@ -729,15 +738,45 @@ pub(super) fn op_press_key(d: &mut Driver, args: &Value) -> Result<Value, String
 /// `script`/`code`/`js` instead of the advertised `expression`; rejecting those
 /// cost a full round-trip each time in the traced run, so every spelling is
 /// accepted here.
-pub(super) fn evaluate_script(args: &Value) -> Option<&str> {
-    ["expression", "script", "code", "js", "javascript"]
-        .iter()
-        .find_map(|key| {
-            args.get(*key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+pub(super) fn evaluate_script(args: &Value) -> Option<String> {
+    fn from_obj(v: &Value) -> Option<String> {
+        if let Some(hit) = ["expression", "script", "code", "js", "javascript"]
+            .iter()
+            .find_map(|key| {
+                v.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        {
+            return Some(hit);
+        }
+        for key in ["arguments", "input", "body", "params"] {
+            match v.get(key) {
+                Some(inner @ Value::Object(_)) => {
+                    if let Some(hit) = from_obj(inner) {
+                        return Some(hit);
+                    }
+                }
+                Some(Value::String(s)) => {
+                    if let Ok(inner) = serde_json::from_str::<Value>(s.trim()) {
+                        if let Some(hit) = from_obj(&inner) {
+                            return Some(hit);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    match args {
+        Value::String(s) => serde_json::from_str::<Value>(s.trim())
+            .ok()
+            .and_then(|v| from_obj(&v)),
+        _ => from_obj(args),
+    }
 }
 
 /// True when the script already is an IIFE / arrow function body, i.e. wrapping
@@ -783,6 +822,89 @@ pub(super) fn wrap_top_level_return(script: &str) -> String {
     }
 }
 
+/// Runtime.evaluate treats a LEADING `{` as a BLOCK, not an object literal:
+/// `{ready: x}` dies with `SyntaxError: Unexpected token ':'` (traced
+/// `mxcw4bwd-3swwmsy8`: eleven evaluate rounds, at least five on exactly this),
+/// and a parenthesised object literal — a trailing expression, a `var` block
+/// ending in one — still needs no change. The balanced-brace scan proves the
+/// leading `{` spans the WHOLE snippet; only then is it a bare literal, so wrap
+/// it as `(...)`. A block whose braces balance (`{ let a = 1; a; }`) is left
+/// alone — it evaluates fine and its last expression is recovered below.
+fn looks_like_bare_object_literal(script: &str) -> bool {
+    let mut chars = script.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        if !c.is_whitespace() {
+            if c != '{' {
+                return false;
+            }
+            break;
+        }
+    }
+    let mut depth = 0i32;
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_non_ws = '\0';
+    for (i, c) in script.char_indices() {
+        if in_str.is_some() {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if Some(c) == in_str {
+                in_str = None;
+                prev_non_ws = c;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' | '`' => {
+                in_str = Some(c);
+                prev_non_ws = c;
+            }
+            '{' => {
+                depth += 1;
+                prev_non_ws = c;
+            }
+            '}' => {
+                let before_close = prev_non_ws;
+                depth -= 1;
+                if depth == 0 {
+                    // The opening brace closed: bare literal only when nothing
+                    // but an optional `;` follows, and the `}` was not a block
+                    // closer sitting after a `;`.
+                    let tail = script[i + c.len_utf8()..].trim();
+                    return (tail.is_empty() || tail == ";") && before_close != ';';
+                }
+                prev_non_ws = c;
+            }
+            _ => {
+                if !c.is_whitespace() {
+                    prev_non_ws = c;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A bare object literal gets parentheses; a snippet with a top-level `return`
+/// gets an IIFE. The two never compete: a bare literal has no `return` outside
+/// its braces at statement level (a method body inside it is nested).
+pub(super) fn normalize_evaluate_script(script: &str) -> String {
+    if already_wrapped(script) {
+        return script.to_string();
+    }
+    if looks_like_bare_object_literal(script) {
+        // A trailing `;` would land INSIDE the parens (`({a:1};)` is a syntax
+        // error of its own), so it comes off before wrapping.
+        let core = script.trim().trim_end_matches(';').trim();
+        if !core.is_empty() {
+            return format!("({core})");
+        }
+    }
+    wrap_top_level_return(script)
+}
+
 pub(super) fn op_evaluate(d: &mut Driver, args: &Value) -> Result<Value, String> {
     let expr = evaluate_script(args)
         .ok_or_else(|| {
@@ -790,7 +912,7 @@ pub(super) fn op_evaluate(d: &mut Driver, args: &Value) -> Result<Value, String>
                 .to_string()
         })?
         .to_string();
-    let expr = wrap_top_level_return(&expr);
+    let expr = normalize_evaluate_script(&expr);
     let value = d.eval(&expr, true).map_err(evaluate_error_hint)?;
     let rendered = match &value {
         Value::String(s) => s.clone(),
@@ -814,14 +936,52 @@ pub(super) fn op_evaluate(d: &mut Driver, args: &Value) -> Result<Value, String>
 /// symptom but never the cheaper path. The note names it, and only for the
 /// module-scope class of failure — a genuine page bug keeps its own error.
 pub(super) fn evaluate_error_hint(err: String) -> String {
-    const MODULE_SCOPE_SIGNALS: [&str; 5] = [
+    let lower = err.to_lowercase();
+    // Traced `mxcw4bwd-3swwmsy8`: five `SyntaxError: Unexpected token ':'` rounds
+    // (bare `{…}` snippets read as blocks) and two `Unexpected token ')'` rounds
+    // (an unclosed forEach) — the raw CDP line named neither the cause nor the fix,
+    // so the model kept re-sending near-identical snippets.
+    if lower.contains("unexpected token ':'") {
+        return format!(
+            "{err}\n\n[hint] In an evaluate expression a leading `{{` opens a BLOCK, not an \
+             object literal, so the `:` is unexpected. Wrap the literal in parentheses — \
+             `({{ready: ..., title: ...}})` — or build it in a var and end with the var: \
+             `var r = {{...}}; r;`"
+        );
+    }
+    if lower.contains("illegal return") {
+        return format!(
+            "{err}\n\n[hint] `return` is only legal inside a function body in an evaluate \
+             expression. End the snippet with the value instead: `var r = {{...}}; r;` \
+             (statements first, then the expression to return)."
+        );
+    }
+    if lower.contains("syntaxerror") && lower.contains("unexpected token") {
+        return format!(
+            "{err}\n\n[hint] Bracket mismatch in the snippet (a missing `}})` counts too): \
+             re-check that every `(` and `{{` has its closer, especially around \
+             forEach/map callbacks, then resend — shorter single-expression probes fail less."
+        );
+    }
+    if lower.contains("is not a function")
+        && !lower.contains("react")
+        && !lower.contains("h is not a function")
+    {
+        return format!(
+            "{err}\n\n[hint] That value is not a function on this page — it may not exist \
+             (yet), or it lives in module scope where evaluate cannot reach it. Probe with \
+             `typeof window.NAME`, wait_for it to appear, wait for the page to finish \
+             loading, or drive the real DOM (browser_snapshot → browser_click)."
+        );
+    }
+    const MODULE_SCOPE_SIGNALS: [&str; 6] = [
         "is not defined",
         "is not a function",
         "Cannot use import statement",
         "Unexpected token '<'",
         "jsx",
+        "react",
     ];
-    let lower = err.to_lowercase();
     if !MODULE_SCOPE_SIGNALS
         .iter()
         .any(|sig| lower.contains(&sig.to_lowercase()))
@@ -837,20 +997,115 @@ pub(super) fn evaluate_error_hint(err: String) -> String {
     )
 }
 
+/// The `wait_for` timeout in seconds. The schema advertises an integer and the
+/// model sends seconds — or, traced `mxcw4bwd-3swwmsy8`, the STRING `"15"` and the
+/// millisecond value `30000`. A string used to parse to nothing (10s default, so a
+/// ready flag set at 12s read as a timeout) and 30000 clamped to a full minute of
+/// polling; both spellings now mean what the model meant.
+pub(super) fn wait_timeout_dur(args: &Value) -> Duration {
+    let secs: f64 = match args.get("timeout") {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(10.0),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(10.0),
+        _ => 10.0,
+    };
+    let secs = if secs > 120.0 { secs / 1000.0 } else { secs };
+    Duration::from_secs_f64(secs.clamp(0.0, 60.0))
+}
+
+/// A `text` needle that is really JavaScript: the traced waits were
+/// `wait_for{text:"window.__ready === true"}` and `{text:"__ready"}` — a ready-flag
+/// check the old text-only loop could never satisfy (the flag is not page copy),
+/// so the call burned its whole timeout and reported a load failure for a page
+/// that was ready seconds earlier. Such needles get a condition probe FIRST;
+/// the plain text search still runs behind it.
+pub(super) fn looks_like_code_condition(text: &str) -> bool {
+    const MARKERS: [&str; 14] = [
+        "window.",
+        "document.",
+        "typeof ",
+        "===",
+        "!==",
+        "=>",
+        "querySelector",
+        "localStorage",
+        "sessionStorage",
+        "readyState",
+        "__ready",
+        "__probe",
+        "getComputedStyle",
+        "?.",
+    ];
+    MARKERS.iter().any(|m| text.contains(m))
+}
+
+/// `!!(snippet)` for a condition probe. A statement sequence (`var x = …; x > 1`)
+/// would lose its last expression inside parens, so the final segment becomes
+/// the return value of a guarded IIFE instead.
+pub(super) fn wait_condition_expr(snippet: &str) -> String {
+    let normalized = normalize_evaluate_script(snippet);
+    if normalized.trim_start().starts_with('(') {
+        return format!("!!({normalized})");
+    }
+    if let Some(pos) = normalized.rfind(';') {
+        let (prefix, last) = normalized.split_at(pos);
+        let last = last.trim_start_matches(';').trim();
+        let declaration = [
+            "var ", "let ", "const ", "return", "if", "for", "while", "function", "{",
+        ]
+        .iter()
+        .any(|kw| last.starts_with(kw));
+        if !last.is_empty() && !declaration {
+            return format!(
+                "(function(){{try{{{prefix};return !!({last})}}catch(e){{return false}}}})()"
+            );
+        }
+    }
+    format!("!!({normalized})")
+}
+
 pub(super) fn op_wait_for(d: &mut Driver, args: &Value) -> Result<Value, String> {
-    if let Some(secs) = args["time"].as_f64() {
+    let time_secs = match args.get("time") {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    if let Some(secs) = time_secs {
         let clamped = secs.clamp(0.0, 30.0);
         std::thread::sleep(Duration::from_secs_f64(clamped));
         return Ok(json!({"text": format!("Waited {clamped}s")}));
     }
     let text = args["text"].as_str().map(str::to_string);
     let gone = args["text_gone"].as_str().map(str::to_string);
-    if text.is_none() && gone.is_none() {
-        return Err("wait_for needs `text`, `text_gone` or `time`".to_string());
+    let condition = ["expression", "condition", "js", "script", "code", "predicate"]
+        .iter()
+        .find_map(|key| {
+            args.get(*key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|s| !s.trim().is_empty())
+        });
+    if text.is_none() && gone.is_none() && condition.is_none() {
+        return Err(
+            "wait_for needs `text`, `text_gone`, `expression` (a JS condition) or `time`"
+                .to_string(),
+        );
     }
-    let deadline = Instant::now() + Duration::from_secs(args["timeout"].as_u64().unwrap_or(10).min(60));
+    let deadline = Instant::now() + wait_timeout_dur(args);
+    let probe_true = |d: &Driver, snippet: &str| -> bool {
+        d.eval(&wait_condition_expr(snippet), false)
+            .map(|v| v.as_bool().unwrap_or(false))
+            .unwrap_or(false)
+    };
     loop {
+        if let Some(snippet) = &condition {
+            if probe_true(d, snippet) {
+                return Ok(json!({"text": format!("Condition met: {snippet}")}));
+            }
+        }
         if let Some(needle) = &text {
+            if looks_like_code_condition(needle) && probe_true(d, needle) {
+                return Ok(json!({"text": format!("Condition met: {needle}")}));
+            }
             let expr = format!(
                 "document.body?(document.body.innerText||'').indexOf({})>=0:false",
                 serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".into())
@@ -873,8 +1128,20 @@ pub(super) fn op_wait_for(d: &mut Driver, args: &Value) -> Result<Value, String>
             }
         }
         if Instant::now() >= deadline {
-            let what = text.or(gone).unwrap_or_default();
-            return Err(format!("timed out waiting for {what:?}"));
+            if let Some(snippet) = &condition {
+                return Err(format!("timed out waiting for condition {snippet:?}"));
+            }
+            let what = text.clone().or_else(|| gone.clone()).unwrap_or_default();
+            let mut note = String::new();
+            if let Some(needle) = &text {
+                if looks_like_code_condition(needle) {
+                    note = " (also evaluated as a JS condition and never became true — pass \
+                            conditions like `window.__ready === true` as `expression`, and \
+                            reserve `text` for copy that actually renders on the page)"
+                        .to_string();
+                }
+            }
+            return Err(format!("timed out waiting for {what:?}{note}"));
         }
         std::thread::sleep(Duration::from_millis(150));
     }

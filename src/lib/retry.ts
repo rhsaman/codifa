@@ -24,29 +24,49 @@ export function retryBackoffMs(attempt: number): number {
 }
 
 /**
- * Resolve the OWNING user message for a restart-from-scratch retry.
+ * Resolve the user message that OWNS a turn from one of its messages.
  *
- * - `id` on a user message → that message itself (empty content → null).
+ * - `id` on a user message → that message itself.
  * - `id` on a non-user message → the nearest preceding user message.
- * - unknown `id` or empty content → null (caller must do nothing).
+ * - unknown `id` → null.
  *
- * The caller must truncate to the RETURNED user message's id (never to the
- * raw `id`): truncating to an assistant `id` keeps the user prompt above,
- * and the follow-up send() would then append a second identical user bubble.
+ * The nearest PRECEDING user message is the turn's prompt even when steers
+ * arrived later: those append user bubbles BELOW the assistant bubble and are
+ * already part of the running wire. Retrying from the newest user bubble made
+ * the steer look like a new turn, so the backend checkpoint fingerprint missed
+ * and the turn was rebuilt from flat history — the traced "context shrank on
+ * retry" (chat `mxhqw3un-hj8wzr25`: 147k → 50k tokens).
+ *
+ * An empty prompt is allowed here (image/attachment-only turns):
+ * `resolveRestartUser` applies the extra restart-only content guard.
  */
-export function resolveRestartUser(
+export function owningUserMessage(
   messages: ChatMessage[],
   id: string,
 ): ChatMessage | null {
   const msg = messages.find((m) => m.id === id)
   if (!msg) return null
-  if (msg.role === 'user') return msg.content.trim() ? msg : null
+  if (msg.role === 'user') return msg
   const idx = messages.findIndex((m) => m.id === id)
-  const prev = [...messages.slice(0, idx)]
-    .reverse()
-    .find((m) => m.role === 'user')
-  if (!prev || !prev.content.trim()) return null
-  return prev
+  return (
+    [...messages.slice(0, idx)].reverse().find((m) => m.role === 'user') ?? null
+  )
+}
+
+/**
+ * Resolve the OWNING user message for a restart-from-scratch retry.
+ *
+ * The caller must truncate to the RETURNED user message's id (never to the
+ * raw `id`): truncating to an assistant `id` keeps the user prompt above,
+ * and the follow-up send() would then append a second identical user bubble.
+ * Returns null for unknown ids and for empty prompts (nothing to restart).
+ */
+export function resolveRestartUser(
+  messages: ChatMessage[],
+  id: string,
+): ChatMessage | null {
+  const owner = owningUserMessage(messages, id)
+  return owner && owner.content.trim() ? owner : null
 }
 
 export interface RetryTarget {

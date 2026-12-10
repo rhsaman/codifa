@@ -350,7 +350,18 @@ impl CdpConn {
         self.call_timeout(method, params, CDP_CALL_TIMEOUT)
     }
 
-    fn call_timeout(&self, method: &str, params: Value, ttl: Duration) -> Result<Value, String> {
+    /// One command with its own budget — `Page.navigate` gets the navigation
+    /// window instead of the generic command timeout (see `op_navigate`).
+    pub(super) fn call_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        ttl: Duration,
+    ) -> Result<Value, String> {
+        self.call_with_timeout(method, params, ttl)
+    }
+
+    fn call_with_timeout(&self, method: &str, params: Value, ttl: Duration) -> Result<Value, String> {
         let id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = std::sync::mpsc::channel();
         {

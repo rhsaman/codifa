@@ -137,7 +137,7 @@ Rules:
 - Respond in the same language as the conversation.
 "#;
 
-/// The marker the mid-turn caller puts in front of a folded summary.
+/// The marker the mid-turn caller puts in front of a compacted summary.
 const SUMMARY_MARKER: &str = "[Compacted earlier context]";
 
 /// The body of a context summary, when `m` is one — either a manual
@@ -183,10 +183,22 @@ pub(crate) fn estimate_tokens(text: &str) -> usize {
 /// its own tail split instead of deriving a second number — the same
 /// one-number rule `resolve_compact_window` already serves for the window
 /// itself (a private literal there once made the two paths disagree).
+/// Share of the usable window the verbatim tail keeps.
+///
+/// ONE number for both paths (manual `/chat/compact` and the mid-turn pass), so
+/// a retry can never land on a different cut than the attempt it resumes.
+const TAIL_BUDGET_PERCENT: usize = 12;
+
 pub(crate) fn recent_tail_budget(ctx: usize, max_output: usize, reserved: Option<usize>) -> usize {
     let usable = usable_tokens(ctx, max_output, reserved);
-    // opencode keeps roughly half the window for the verbatim tail.
-    usable * 40 / 100
+    // 40% was opencode's manual-compaction habit, and it made an in-turn pass
+    // nearly pointless: on a 200k window it kept 78_361 tokens verbatim, so the
+    // rebuilt wire landed at ~97k — still 48% of the window — and the trigger
+    // fired again ~15 steps later. Traced `mxcw4bwd-3swwmsy8`: FIVE compacts in
+    // one chat, each ~160k tokens in and ~97k out, compacting 10-12 messages out of
+    // 74. The tail is what the turn continues from, not a second copy of the
+    // history: at 12% there is room for the live rounds AND room to keep working.
+    usable * TAIL_BUDGET_PERCENT / 100
 }
 
 fn usable_tokens(ctx: usize, max_output: usize, reserved: Option<usize>) -> usize {
@@ -380,7 +392,7 @@ pub fn compact_chain<'a>(model: &'a LlmConfig, fallbacks: &'a [LlmConfig]) -> Ve
 /// covered only the oldest quarter — the newest ~40% of the work history was in
 /// neither (the model then re-read files it had already read, paying extra
 /// round-trips to recover what the tail selection had silently discarded).
-/// With `summarize_all` the whole foldable history is summarized instead:
+/// With `summarize_all` the whole compactable history is summarized instead:
 /// nothing is dropped silently, and the wire still shrinks to the summary.
 #[allow(clippy::too_many_arguments)]
 pub async fn compact_history_with_progress(
@@ -398,7 +410,7 @@ pub async fn compact_history_with_progress(
     progress_tick(on_progress, started, "preparing", 0, 0, model);
     // An unknown window must follow the same capacity rule as everything else
     // (models.dev → provider → DEFAULT_CONTEXT_WINDOW), not a private 8k literal:
-    // an 8192 window put the verbatim tail at ~3.2k tokens and folded nearly the
+    // an 8192 window put the verbatim tail at ~3.2k tokens and compacted nearly the
     // whole history, which is why a compact could look like it fired far too
     // early.
     let ctx = if ctx == 0 { crate::agent::DEFAULT_CONTEXT_WINDOW } else { ctx };
@@ -415,7 +427,7 @@ pub async fn compact_history_with_progress(
     for m in history {
         match summary_body(m) {
             // The newest summary wins: older ones (if a caller sends them) are
-            // already folded into it.
+            // already compacted into it.
             Some(body) => existing_summary = body,
             None => conversation.push(m.clone()),
         }
@@ -641,8 +653,27 @@ mod tests {
 
     #[test]
     fn tail_budget_is_fraction_of_window() {
-        assert_eq!(recent_tail_budget(10_000, 0, None), usable_tokens(10_000, 0, None) * 40 / 100);
+        assert_eq!(
+            recent_tail_budget(10_000, 0, None),
+            usable_tokens(10_000, 0, None) * TAIL_BUDGET_PERCENT / 100
+        );
         assert!(recent_tail_budget(10_000, 0, None) < 10_000);
+    }
+
+    #[test]
+    fn a_compact_leaves_room_for_the_turn_to_keep_working() {
+        // The traced chat ran on a 200k window: a 40% tail kept 78_361 tokens
+        // verbatim, so no compact could land below ~97k and the next one fired
+        // after ~15 steps — five summarizer calls per chat, each ~160k in.
+        let tail = recent_tail_budget(200_000, 4096, None);
+        assert!(
+            tail <= 25_000,
+            "a verbatim tail above an eighth of the window re-arms the next compact: {tail}"
+        );
+        assert!(
+            tail >= 10_000,
+            "the tail must still carry the live rounds the turn continues from: {tail}"
+        );
     }
 
     #[test]
@@ -1018,11 +1049,11 @@ mod tests {
     /// default tail selection the newest messages therefore reached NEITHER the
     /// summary NOR the wire (traced Oct 29: a compaction at 64.8K tokens left
     /// the newest ~40% of the work history in both places' complement). With
-    /// `summarize_all` every foldable message must reach the SUMMARIZER.
+    /// `summarize_all` every compactable message must reach the SUMMARIZER.
     #[tokio::test]
     async fn summarize_all_sends_the_whole_history_to_the_summarizer() {
-        // ~300 est tokens per message against a 2_000-token tail budget (40% of
-        // the 5_000 window): the default path keeps the newest SIX messages
+        // ~300 est tokens per message against a 600-token tail budget (12% of
+        // the 5_000 window): the default path keeps the newest ONE message
         // verbatim (out of the summarizer) while the head cap keeps the front
         // intact; summarize_all must hand EVERY message over.
         let msgs: Vec<Value> = (0..10)
@@ -1050,8 +1081,8 @@ mod tests {
         let default_body = captured.lock().unwrap().clone();
         assert!(default_body.contains("MARK-0"), "the head is summarized");
         assert!(
-            !default_body.contains("MARK-8") && !default_body.contains("MARK-9"),
-            "the default path keeps the newest messages out of the summarizer"
+            !default_body.contains("MARK-9"),
+            "the default path keeps the newest message out of the summarizer"
         );
 
         let captured_all = std::sync::Arc::new(std::sync::Mutex::new(String::new()));

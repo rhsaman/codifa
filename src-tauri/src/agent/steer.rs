@@ -52,6 +52,40 @@ pub fn is_turn_running(chat_id: &str) -> bool {
 }
 
 
+/// "Always in this chat" desktop grants clicked MID-TURN, keyed by chat_id.
+///
+/// The turn request (`AgentRequest.allow_computer_chat`) is frozen when the turn
+/// starts, so a grant given on a permission card can only reach later turns
+/// through the renderer re-sending it. Without this registry the SECOND desktop
+/// delegation inside the very turn that asked still re-prompted — the user had
+/// just answered "always in this chat". `deliver_answer` records the grant (see
+/// `chat_has_desktop_grant`); `forget_chat` clears it with the chat.
+pub(super) fn desktop_chat_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static GRANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    GRANTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Record an "Always in this chat" desktop grant for `chat_id` (idempotent).
+pub fn grant_desktop_chat(chat_id: &str) {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() {
+        return;
+    }
+    desktop_chat_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(chat_id.to_string());
+}
+
+/// Whether `chat_id` already holds a live "Always in this chat" desktop grant.
+pub fn chat_has_desktop_grant(chat_id: &str) -> bool {
+    desktop_chat_grants()
+        .lock()
+        .map(|g| g.contains(chat_id))
+        .unwrap_or(false)
+}
+
 /// Mid-turn steer inbox: chat_id -> messages typed while that turn is running.
 /// The loop interrupts only an in-flight model stream, then drains it into the
 /// SAME turn above the existing conversation. Prior tool results and any partial
@@ -119,6 +153,10 @@ pub(super) fn release_chat_gates(chat_id: &str) {
 /// Called when a chat is deleted: nothing will ever answer its popups again.
 pub fn forget_chat(chat_id: &str) {
     release_chat_gates(chat_id);
+    desktop_chat_grants()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(chat_id);
 }
 
 /// Deliver an answer to a waiting gate. False when no such gate is open (a

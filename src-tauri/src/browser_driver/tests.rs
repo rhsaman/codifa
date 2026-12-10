@@ -51,14 +51,25 @@
         // model had sent a perfectly good `script`. Every spelling is a valid
         // expression; rejecting one costs a full round-trip.
         assert_eq!(
-            evaluate_script(&json!({"expression": "1+1"})),
+            evaluate_script(&json!({"expression": "1+1"})).as_deref(),
             Some("1+1")
         );
-        assert_eq!(evaluate_script(&json!({"script": "document.title"})), Some("document.title"));
-        assert_eq!(evaluate_script(&json!({"code": " document.body.innerText "})), Some("document.body.innerText"));
-        assert_eq!(evaluate_script(&json!({"js": "location.href"})), Some("location.href"));
+        assert_eq!(evaluate_script(&json!({"script": "document.title"})).as_deref(), Some("document.title"));
+        assert_eq!(evaluate_script(&json!({"code": " document.body.innerText "})).as_deref(), Some("document.body.innerText"));
+        assert_eq!(evaluate_script(&json!({"js": "location.href"})).as_deref(), Some("location.href"));
         assert_eq!(evaluate_script(&json!({"expression": "   "})), None);
         assert_eq!(evaluate_script(&json!({})), None);
+        // Traced `mxcw4bwd-3swwmsy8`: three evaluate rounds arrived as `{}` after
+        // the gateway stringified (or nested) the argument object — the script
+        // was one level down, not absent.
+        assert_eq!(
+            evaluate_script(&json!("{\"script\":\"document.title\"}")).as_deref(),
+            Some("document.title")
+        );
+        assert_eq!(
+            evaluate_script(&json!({"arguments": "{\"expression\":\"1+1\"}"})).as_deref(),
+            Some("1+1")
+        );
     }
 
     #[test]
@@ -88,6 +99,65 @@
             wrap_top_level_return("[1].map(function(x){return x;})"),
             "[1].map(function(x){return x;})"
         );
+    }
+
+    #[test]
+    fn a_bare_object_literal_is_parenthesized_not_read_as_a_block() {
+        // Traced `mxcw4bwd-3swwmsy8`: five evaluate rounds died with
+        // `SyntaxError: Unexpected token ':'` on `{ready: ..., probe: ...}` —
+        // Runtime.evaluate reads a leading `{` as a block, so the literal needs
+        // parens. A real block keeps its shape (its braces balance and it ends
+        // in a statement, which the trailing-expression recovery handles).
+        assert_eq!(
+            normalize_evaluate_script("{ready: true, n: 1}"),
+            "({ready: true, n: 1})"
+        );
+        assert_eq!(
+            normalize_evaluate_script("{\n  ready: window.__ready,\n  title: document.title\n}"),
+            "({\n  ready: window.__ready,\n  title: document.title\n})"
+        );
+        // The trailing `;` must not land inside the parens.
+        assert_eq!(normalize_evaluate_script("{a: 1};"), "({a: 1})");
+        // A block is left alone: wrapping it would BREAK it.
+        assert_eq!(
+            normalize_evaluate_script("{ let a = 1; a; }"),
+            "{ let a = 1; a; }"
+        );
+        // A `var` block ending in a bare literal is a statement list, not a
+        // literal — untouched (its last expression is the value).
+        let block = "var h = document.body.innerHTML; var i = h.indexOf('x'); {found: i >= 0};";
+        assert_eq!(normalize_evaluate_script(block), block);
+        // Parenthesised literals and plain expressions stay as sent.
+        assert_eq!(normalize_evaluate_script("({a: 1})"), "({a: 1})");
+        assert_eq!(normalize_evaluate_script("document.title"), "document.title");
+    }
+
+    #[test]
+    fn wait_for_reads_the_timeout_and_condition_models_actually_send() {
+        // Traced `mxcw4bwd-3swwmsy8`: `{text:"__ready", timeout:"15"}` (string),
+        // `{text:"window.__ready === true", timeout:30000}` (milliseconds) —
+        // both timed out on a page that HAD become ready.
+        assert_eq!(wait_timeout_dur(&json!({"timeout": "15"})), Duration::from_secs(15));
+        assert_eq!(wait_timeout_dur(&json!({"timeout": 30000})), Duration::from_secs(30));
+        assert_eq!(wait_timeout_dur(&json!({"timeout": 45})), Duration::from_secs(45));
+        assert_eq!(wait_timeout_dur(&json!({})), Duration::from_secs(10));
+        assert_eq!(wait_timeout_dur(&json!({"timeout": 999})), Duration::from_secs(60));
+        // The ready-flag spellings are conditions, not page copy.
+        assert!(looks_like_code_condition("window.__ready === true"));
+        assert!(looks_like_code_condition("__ready"));
+        assert!(!looks_like_code_condition("Second chart ready"));
+        assert!(!looks_like_code_condition("BUY LIMIT"));
+        assert_eq!(
+            wait_condition_expr("window.__ready === true"),
+            "!!(window.__ready === true)"
+        );
+        assert_eq!(
+            wait_condition_expr("{ready: window.__ready}"),
+            "!!(({ready: window.__ready}))"
+        );
+        // A statements-then-value snippet keeps its last expression as the probe.
+        let probe = wait_condition_expr("var r = window.__ready; r === true");
+        assert!(probe.contains("return !!(r === true)"), "{probe}");
     }
 
     #[test]

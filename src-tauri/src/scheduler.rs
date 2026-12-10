@@ -1479,7 +1479,7 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
                 &rung.model,
             );
             // The final text is accumulated from the turn's own `text` events: the
-            // trace file has no `text` row at all (it records prompt/tool/llm/fold),
+            // trace file has no `text` row at all (it records prompt/tool/llm/compact),
             // so reading it back always produced an empty output.
             let mut text = String::new();
             let mut turn_errors: Vec<String> = Vec::new();

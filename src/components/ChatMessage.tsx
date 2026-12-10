@@ -369,7 +369,7 @@ export function renderSegments(
       return;
     }
     if (seg.kind === "compact") {
-      // A mid-turn auto-compact: fold the checkpoint in AT THE POINT it fired,
+      // A mid-turn auto-compact: place the checkpoint at the point it fired,
       // same treatment as an interleaved steer message above — the summary
       // message itself lives in the store (compactChat pushes it there too),
       // this segment just anchors where it renders.

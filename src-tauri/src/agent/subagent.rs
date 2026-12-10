@@ -923,8 +923,7 @@ pub(super) fn lookup_key(name: &str, args: &Value) -> Option<String> {
             ))
         }
         // One loaded toolbox / skill body is enough for a turn. The key lives
-        // in the SAME guard the fold consults, so when a fold elides the text
-        // the key is forgotten and the model may re-read it.
+        // in the SAME guard the read-merge lever consults.
         "load_plugin" => {
             let slug = s("slug");
             let skill = s("skill");
@@ -1170,7 +1169,7 @@ pub(super) fn discovery_streak_hint(mode: &str, streak: usize) -> Option<&'stati
     // The first boundary, then the late one, then a bounded cadence past it.
     if streak == STREAK_NUDGE_AT {
         return Some(
-            "[hint] This step is the 3rd round of locating/reading in a row, and every round re-sends the whole conversation. A question this broad — where something is wired up, how an area works — is exactly what ONE `explore` answers in a single round-trip. Send it ready to run: the question in one sentence, the paths/symbols you already found, and what the report must answer — e.g. explore(\"How does the fold pass decide which tool results to elide? Already found: fold.rs (fold_with), context.rs (MAIN_FOLD_KEEP_ROUNDS). Report each decision point with file:line.\"). Only keep looking here when the very next call answers what you need.",
+            "[hint] This step is the 3rd round of locating/reading in a row, and every round re-sends the whole conversation. A question this broad — where something is wired up, how an area works — is exactly what ONE `explore` answers in a single round-trip. Send it ready to run: the question in one sentence, the paths/symbols you already found, and what the report must answer — e.g. explore(\"How does mid-turn compaction decide which messages move into the summary? Already found: context.rs (compact_prefix_len, compact_threshold). Report each decision point with file:line.\"). Only keep looking here when the very next call answers what you need.",
         );
     }
     if streak >= STREAK_NUDGE_LATE && (streak - STREAK_NUDGE_LATE) % STREAK_NUDGE_EVERY == 0 {
@@ -1748,6 +1747,12 @@ pub(super) fn hint_lever(mode: &str, streak: usize, text: &str) -> HintLever {
 /// the latest items stay visible).
 pub(super) const PLAN_SECTION_CAP: usize = 6_000;
 
+/// Cap on the checklist block injected next to the plan. Same reasoning as
+/// [`PLAN_SECTION_CAP`]: the block is re-sent on every round of every turn, and a
+/// chat whose list reached 143 rows carried 8-16K chars of it each round (traced
+/// `mxd044a1-zf3yn1sx`). Open rows never lose their line — only finished history.
+pub(super) const CHECKLIST_SECTION_CAP: usize = 5_000;
+
 /// Wrap the plan/checklist section as a TRAILING context message, or `None`
 /// when there is nothing to inject.
 ///
@@ -1764,7 +1769,7 @@ pub(super) const PLAN_SECTION_CAP: usize = 6_000;
 ///
 /// Used both to BUILD that message and to RECOGNISE it when measuring the kept
 /// window (see the `Compact` emit): the message exists only on the wire — the
-/// renderer never stores it — so it must not inflate the renderer's fold
+/// renderer never stores it — so it must not inflate the renderer's compact
 /// instruction. A string check keeps it out of the provider payload entirely
 /// (an extra marker field on the message would ride along to the gateway).
 pub(super) const PLAN_CONTEXT_HEAD: &str =
@@ -1773,7 +1778,7 @@ pub(super) const PLAN_CONTEXT_HEAD: &str =
 /// Opening line of the trailing skills reminder message.
 ///
 /// Wire-only like the plan context: the renderer never stores it, so it must not
-/// count toward the fold instruction (see `plan_context_keep`).
+/// count toward the compact instruction (see `plan_context_keep`).
 pub(super) const SKILLS_CONTEXT_HEAD: &str =
     "=== REMINDER: load a matching plugin first (NOT a new request) ===";
 
@@ -1863,7 +1868,7 @@ pub(super) fn memory_recall_context_message(recalled: &[Value]) -> Option<Value>
 /// True for a message that exists ONLY on the wire (the renderer never stores
 /// it): the trailing plan/checklist context, the skills reminder, the plugin
 /// context and the step protocol. All are pushed after the user prompt to stay
-/// off the cached prefix, so the fold count must ignore all of them.
+/// off the cached prefix, so the compact count must ignore all of them.
 pub(super) fn is_wire_only_context(content: &str) -> bool {
     content.starts_with(PLAN_CONTEXT_HEAD)
         || content.starts_with(SUFFIX_CONTEXT_HEAD)
@@ -1875,12 +1880,13 @@ pub(super) fn is_wire_only_context(content: &str) -> bool {
         || content.starts_with(MEMORY_RECALL_HEAD)
 }
 
-/// Number of messages in a compaction tail that the RENDERER can actually fold.
+/// Number of messages in a compaction tail the RENDERER actually stores (and
+/// therefore keeps verbatim).
 ///
-/// Everything in the tail is stored by the renderer except the wire-only context
-/// messages (`is_wire_only_context`). Passing `tail.len()` straight through made
-/// the renderer keep one message too many verbatim — re-sending content the
-/// summary already covers.
+/// Everything in the tail is stored except the wire-only context messages
+/// (`is_wire_only_context`). Passing `tail.len()` straight through made the
+/// renderer keep one message too many verbatim — re-sending content the summary
+/// already covers.
 pub(super) fn plan_context_keep(tail: &[Value]) -> usize {
     tail.iter()
         .filter(|m| !m["content"].as_str().is_some_and(is_wire_only_context))
@@ -2104,24 +2110,13 @@ pub(super) fn plan_section(data_root: &str, workspace: &str, chat_id: &str, mode
     let checklist = crate::plans::get_checklist(data_root, workspace, chat_id);
     if let Some(items) = checklist.as_array() {
         if !items.is_empty() {
-            let mut lines = String::new();
-            for it in items {
-                let status = it["status"].as_str().unwrap_or("pending");
-                let mark = match status {
-                    "completed" => "x",
-                    "in_progress" => "~",
-                    _ => " ",
-                };
-                lines.push_str(&format!(
-                    "- [{mark}] {}\n",
-                    it["content"].as_str().unwrap_or_default()
-                ));
-            }
+            let lines = crate::plans::checklist_block(items, CHECKLIST_SECTION_CAP);
             out.push_str(&format!(
                 "\n\n=== CHECKLIST (from disk) ===\n{lines}\
                  Keep it current with update_plan as you finish items; never redo a \
                  completed one, and never drop an unfinished one — narrowing the list \
-                 carries those rows over automatically.\n"
+                 carries those rows over automatically. A block shorter than what you \
+                 sent is ELISION, not a lost tick: elided rows are still done.\n"
             ));
         }
     }
@@ -2529,8 +2524,16 @@ pub(super) async fn run_subagent(
     // schema requires it) so the popup says why the desktop is needed. An
     // approved child then runs its whole task without re-prompting: its
     // `allow_computer` below is set, and `req.mode == "subagent"` skips the
-    // per-action gate in `turn.rs`.
-    if kind == "computer" && parent.allow_computer {
+    // per-action gate in `turn.rs`. The ONE exception: the chat's own
+    // "Always in this chat" grant (`allow_computer_chat`) IS that approval,
+    // already given for this conversation — asking again here made every
+    // later delegation in the chat re-prompt. Headless runs never carry that
+    // grant, so they still deny below.
+    if kind == "computer"
+        && parent.allow_computer
+        && !parent.allow_computer_chat
+        && !crate::agent::chat_has_desktop_grant(&parent.chat_id)
+    {
         let reason = args["reason"]
             .as_str()
             .map(str::trim)
@@ -2845,7 +2848,7 @@ pub(super) async fn run_subagent(
         video_provider_id: parent.video_provider_id.clone(),
         video_model: parent.video_model.clone(),
         video_fallbacks: parent.video_fallbacks.clone(),
-        // A sub-agent never folds its own history mid-turn — it has a separate,
+        // A sub-agent never compacts its own history mid-turn — it has a separate,
         // much smaller budget (compact_subagent_messages, before its loop).
         compact_at_percent: parent.compact_at_percent,
         fallback_provider: String::new(),

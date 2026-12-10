@@ -211,7 +211,7 @@ pub(super) async fn compact_worker(
     };
     // The retry rungs this compaction may use after its own model fails. Which
     // one is handed to the summariser is decided by whether the caller sent a
-    // chat-model fallback (an interactive turn always does; the mid-turn fold
+    // chat-model fallback (an interactive turn always does; the mid-turn compact
     // and a headless scheduled run may not).
     let rungs: Vec<(String, String, Vec<String>, String, String)> = resolve_slot_chain(
         other_entry,

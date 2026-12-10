@@ -94,23 +94,23 @@
         assert_eq!(counts[0], 4);
     }
 
-    /// A `fold` row is its own kind: it must be counted, paged on its own tab,
-    /// and — crucially — `matching_total` must know it, or "load older" would
-    /// stop after the first page of folds.
+    /// A `compact` row is its own kind: it must be counted, paged on its own
+    /// tab, and — crucially — `matching_total` must know it, or "load older"
+    /// would stop after the first page of compactions.
     #[test]
-    fn trace_page_counts_and_pages_fold_rows() {
+    fn trace_page_counts_and_pages_compact_rows() {
         let lines = [
             r#"{"kind":"llm"}"#,
-            r#"{"kind":"fold"}"#,
+            r#"{"kind":"compact"}"#,
             r#"{"kind":"tool"}"#,
-            r#"{"kind":"fold"}"#,
+            r#"{"kind":"compact"}"#,
         ];
         let (all, counts) = trace_page(&lines, 10, 0, "", true);
         assert_eq!(counts, [4, 1, 0, 1, 1, 2]);
         assert_eq!(all.len(), 4);
-        assert_eq!(matching_total(&counts, "fold", false), 2);
-        let (folds, _) = trace_page(&lines, 1, 0, "fold", false);
-        assert_eq!(folds.len(), 1);
+        assert_eq!(matching_total(&counts, "compact", false), 2);
+        let (compacts, _) = trace_page(&lines, 1, 0, "compact", false);
+        assert_eq!(compacts.len(), 1);
     }
 
     /// A runaway trace log is trimmed from the OLDEST end, keeping whole lines

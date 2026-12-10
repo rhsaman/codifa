@@ -93,6 +93,15 @@ pub(super) async fn permission_respond(Json(body): Json<Value>) -> Response<Body
         return bad_request("id is required");
     }
     let allowed = body["allowed"].as_bool().unwrap_or(false);
+    // "Always in this chat": the grant must also reach the RUNNING turn (its
+    // frozen request cannot see the renderer-side click), so later desktop
+    // delegations in this same turn skip their popup. Renderer-side, the click
+    // already stored the grant on the chat for every later turn.
+    let always_chat = body["alwaysChat"].as_bool().unwrap_or(false);
+    let chat_id_for_grant = body["chatId"].as_str().unwrap_or("").trim().to_string();
+    if always_chat && allowed && !chat_id_for_grant.is_empty() {
+        crate::agent::grant_desktop_chat(&chat_id_for_grant);
+    }
     // A note typed on the card rides along: the answer is delivered first (the
     // tool loop resumes on it), then the note becomes the user's NEXT steer so
     // the model changes course — "no, use /tmp instead" — without the user

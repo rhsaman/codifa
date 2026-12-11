@@ -361,6 +361,52 @@ pub(super) fn navigate_url(args: &Value) -> Option<String> {
     }
 }
 
+/// The viewport a browser call asked for, resolved against the current size.
+///
+/// `width`/`height` are the documented shape; a nested `viewport:{width,
+/// height}` is accepted because models sometimes mirror the status payload.
+/// One axis alone keeps the other from `current`, so a width-only call does not
+/// silently snap the height back to a default.
+pub(super) fn requested_viewport(args: &Value, current: (u32, u32)) -> Option<(u32, u32)> {
+    let num = |v: &Value| v.as_u64().map(|n| n as u32);
+    let width = num(&args["width"]).or_else(|| num(&args["viewport"]["width"]));
+    let height = num(&args["height"]).or_else(|| num(&args["viewport"]["height"]));
+    match (width, height) {
+        (None, None) => None,
+        (w, h) => Some((w.unwrap_or(current.0), h.unwrap_or(current.1))),
+    }
+}
+
+/// Apply a viewport on the DRIVER's CDP session and record it as the tab's
+/// deliberate size, so the panel follows it instead of re-fitting the page.
+pub(super) fn apply_viewport(
+    d: &mut Driver,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), String> {
+    let width = width.clamp(200, 4096);
+    let height = height.clamp(200, 4096);
+    {
+        let conn = &d.conn;
+        conn.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}),
+        )?;
+    }
+    // The panel's sessions carry their own override; this stores the size and
+    // re-applies it there too, and flags it as explicit for the panel.
+    let _ = crate::browser::set_viewport(width, height, &d.chat, true);
+    Ok((width, height))
+}
+
+fn apply_viewport_args(d: &mut Driver, args: &Value) -> Result<Option<(u32, u32)>, String> {
+    let current = hooks::viewport(&d.chat).unwrap_or((1280, 800));
+    match requested_viewport(args, current) {
+        Some((w, h)) => apply_viewport(d, w, h).map(Some),
+        None => Ok(None),
+    }
+}
+
 pub(super) fn op_navigate(d: &mut Driver, url: &str) -> Result<Value, String> {
     let target = url.trim();
     if target.is_empty() {
@@ -1296,18 +1342,9 @@ pub(super) fn op_scroll(d: &mut Driver, args: &Value) -> Result<Value, String> {
 }
 
 pub(super) fn op_resize(d: &mut Driver, args: &Value) -> Result<Value, String> {
-    let width = args["width"].as_u64().unwrap_or(1280).clamp(200, 4096) as u32;
-    let height = args["height"].as_u64().unwrap_or(800).clamp(200, 4096) as u32;
-    {
-        let conn = &d.conn;
-        conn.call(
-            "Emulation.setDeviceMetricsOverride",
-            json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}),
-        )?;
-    }
-    // Keep the panel's own viewport in sync, so the ruler and the frames agree.
-    let chat = d.chat.clone();
-    let _ = crate::browser::set_viewport(width, height, &chat);
+    let current = hooks::viewport(&d.chat).unwrap_or((1280, 800));
+    let (width, height) = requested_viewport(args, current).unwrap_or((1280, 800));
+    let (width, height) = apply_viewport(d, width, height)?;
     Ok(json!({"text": format!("Viewport is now {width}x{height}")}))
 }
 
@@ -1527,8 +1564,12 @@ pub(super) fn op_tabs(d: &mut Driver, args: &Value) -> Result<Value, String> {
         "list" => {}
         "new" => {
             let url = args["url"].as_str().unwrap_or("about:blank");
+            // Open blank first so a requested size can be applied BEFORE the
+            // page commits. Creating the target with the URL loads at the
+            // browser default and only reflows once we attach, which made a
+            // width-dependent layout check meaningless.
             let conn = &d.conn;
-            let res = conn.call("Target.createTarget", json!({"url": url}))?;
+            let res = conn.call("Target.createTarget", json!({"url": "about:blank"}))?;
             let id = res["targetId"]
                 .as_str()
                 .ok_or_else(|| "createTarget returned no id".to_string())?
@@ -1537,7 +1578,21 @@ pub(super) fn op_tabs(d: &mut Driver, args: &Value) -> Result<Value, String> {
             hooks::set_target(&d.chat, &id);
             d.target = id;
             d.conn.enable_domains();
-            return Ok(json!({"text": format!("Opened a new tab on {url}")}));
+            let size = apply_viewport_args(d, args)?;
+            // Without an explicit size the new tab would keep the browser's
+            // default metrics, while the panel still reports this chat's
+            // stored size. Re-apply that size so both agree immediately.
+            if size.is_none() {
+                sync_viewport(d);
+            }
+            let size = size
+                .map(|(w, h)| format!(" at {w}x{h}"))
+                .unwrap_or_default();
+            if !url.trim().is_empty() && url != "about:blank" {
+                let conn = &d.conn;
+                conn.call("Page.navigate", json!({"url": url}))?;
+            }
+            return Ok(json!({"text": format!("Opened a new tab on {url}{size}")}));
         }
         "select" | "close" => {}
         other => return Err(format!("unknown tabs action: {other}")),
@@ -1589,6 +1644,10 @@ pub(super) fn op_tabs(d: &mut Driver, args: &Value) -> Result<Value, String> {
         hooks::set_target(&d.chat, &target);
         d.target = target;
         d.conn.enable_domains();
+        // Emulation is per SESSION: the selected tab's session otherwise
+        // starts at the browser default while the panel shows the chat's
+        // stored size.
+        sync_viewport(d);
         return Ok(json!({
             "text": format!("Switched to tab {index} — {}", d.url())
         }));
@@ -1745,7 +1804,12 @@ pub fn run(op: &str, args: &Value, chat_id: &str) -> Result<String, String> {
     let value = with_driver(&chat, |d| match op {
         "status" => op_status(d),
         "navigate" => match navigate_url(args) {
-            Some(url) => op_navigate(d, &url),
+            Some(url) => {
+                // Size BEFORE the load: a responsive page must lay out at the
+                // requested viewport on its FIRST paint, not reflow after.
+                apply_viewport_args(d, args)?;
+                op_navigate(d, &url)
+            }
             // Name the exact shape: the traced failure (`mxhrxnui-fey8b6bw`,
             // `mxhy38mf-y5spj41h`) was a model that wrote the address in its PROSE
             // and sent `{}`, then repeated it twice with no new information.

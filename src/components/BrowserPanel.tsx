@@ -185,6 +185,15 @@ export function BrowserPanel({
   // (follow mode toggled, session became active) take the reactive path.
   const mountFitApplied = useRef<boolean>(false);
   const sizeRef = useRef(viewport);
+  // Live mirror of the follow toggle for the polling callbacks, whose closure
+  // is created once on mount. An explicit size from the agent must be able to
+  // turn follow mode OFF without waiting for a React render.
+  const fitToPaneRef = useRef<boolean>(fitToPane);
+  fitToPaneRef.current = fitToPane;
+  // When the user turns follow mode back ON, the backend still reports the
+  // previous explicit size for a moment. Ignore that flag until the fit resize
+  // has landed, or the panel would flip itself straight back to fixed.
+  const explicitGraceUntil = useRef<number>(0);
   // Live mirrors for the polling interval: the interval closure is created
   // once on mount, so reading state directly would see stale values and
   // overwrite the omnibox while typing (or resurface errors over a frame).
@@ -208,6 +217,28 @@ export function BrowserPanel({
   function syncDrafts(w: number, h: number): void {
     setDraftW(String(w));
     setDraftH(String(h));
+  }
+
+  /** A size the agent (or the ruler) picked is a FIXED-SIZE intent: stop
+   *  following the pane, so the next layout change or remount cannot re-fit it
+   *  away. Called from the status/frame polls, which read the backend's
+   *  `explicit` flag. */
+  function keepExplicitSize(): void {
+    if (!fitToPaneRef.current) return;
+    if (Date.now() < explicitGraceUntil.current) return;
+    // A viewport POST of our own is still on the wire: its reply (and the
+    // poll that raced it) can still describe the PREVIOUS explicit size, so
+    // this is not evidence that someone else chose a size.
+    if (resizeInFlight.current > 0) return;
+    // A debounced pane fit may already be queued: letting it fire would POST
+    // the pane size and clear the agent's explicit flag a beat later.
+    if (fitTimer.current) {
+      window.clearTimeout(fitTimer.current);
+      fitTimer.current = null;
+    }
+    fitToPaneRef.current = false;
+    setFitToPane(false);
+    saveBrowserFit(fitKey, { fitToPane: false });
   }
 
   // True while the user is typing in a W/H input — incoming polls must not
@@ -297,6 +328,10 @@ export function BrowserPanel({
       if (st.viewport && typeof st.viewport.width === "number") {
         const w = st.viewport.width;
         const h = st.viewport.height;
+        // The agent chose this size on purpose (browser_navigate/resize): the
+        // panel must stop auto-fitting over it, or the next pane layout —
+        // including a chat-switch remount — would silently undo it.
+        if (st.viewport.explicit === true) keepExplicitSize();
         const prev = sizeRef.current;
         // Ignore the polled size while one of OUR viewport POSTs is on the
         // wire: the backend still reports the old size until it lands, and
@@ -337,6 +372,7 @@ export function BrowserPanel({
   function applyFrame(shot: Record<string, unknown>): void {
     if (typeof shot.image === "string" && shot.image) {
       if (shot.image !== imageRef.current) setImage(shot.image);
+      if (shot.explicit === true) keepExplicitSize();
       if (typeof shot.width === "number" && typeof shot.height === "number") {
         const prev = sizeRef.current;
         if (shot.width !== prev.w || shot.height !== prev.h) {
@@ -784,7 +820,7 @@ export function BrowserPanel({
     try {
       await sidecarFetch("/browser/viewport", {
         method: "POST",
-        body: JSON.stringify({ width, height }),
+        body: JSON.stringify({ width, height, explicit: manual }),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -824,7 +860,7 @@ export function BrowserPanel({
     // switched ON, so the page reflows the moment the toggle is pressed
     // instead of waiting for a pane resize.
     const applyFitNow = (w: number, h: number): void => {
-      if (!fitToPane || !active || w <= 0) return;
+      if (!fitToPaneRef.current || !active || w <= 0) return;
       const cur = sizeRef.current;
       const targetW = fitWidthTarget(w);
       const targetH = h > 0 ? fitHeightTarget(h) : cur.h;
@@ -839,7 +875,7 @@ export function BrowserPanel({
     const onResize = (): void => {
       const { w, h } = readPane();
       measure(w, h);
-      if (!fitToPane || !active || w <= 0) return;
+      if (!fitToPaneRef.current || !active || w <= 0) return;
       if (fitTimer.current) window.clearTimeout(fitTimer.current);
       fitTimer.current = window.setTimeout(() => {
         fitTimer.current = null;
@@ -1194,6 +1230,9 @@ export function BrowserPanel({
           disabled={!active}
           onClick={() => {
             setRulerHover(null);
+            // Turning follow mode ON is a deliberate override: ignore the
+            // backend's stale `explicit` flag until the fit resize lands.
+            if (!fitToPane) explicitGraceUntil.current = Date.now() + 2000;
             setFitToPane((v) => !v);
           }}
         >

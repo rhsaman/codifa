@@ -550,6 +550,60 @@ console.log('16) browser tab carries the url the agent opened (not about:blank):
   )
 }
 
+console.log('16b) openBrowser docks the tab in the pane (not only in state):')
+{
+  resetViewer()
+  const vt = () => useViewerTabs.getState()
+  const [c1] = chatInWs('/ws-a')
+  const browserId = `browser:${c1}`
+  // A resumed layout still paints another page in its only pane. Setting
+  // activeId alone left the browser invisible — the tab existed but the pane
+  // kept the old page, exactly the "agent opened the browser and I don't see
+  // it" report.
+  useViewerTabs.setState({
+    viewerTree: { kind: 'leaf', id: 'n1', chatId: 'schedule', size: 1 } as any,
+    focusedViewerId: 'schedule',
+    activeId: 'schedule',
+  })
+  vt().openBrowser(c1, 'https://example.com/first')
+  const tree = vt().viewerTree
+  check(
+    'browser is revealed in the pane',
+    !!tree && collectChatIds(tree).includes(browserId),
+    tree && collectChatIds(tree),
+  )
+  check('browser pane is focused', vt().focusedViewerId === browserId, vt().focusedViewerId)
+  check('browser is the active tab', vt().activeId === browserId, vt().activeId)
+
+  // A later browser_navigate re-opens the same tab and updates its page.
+  vt().openBrowser(c1, 'https://example.com/second')
+  const browsers = vt().tabs.filter((t) => t.kind === 'browser')
+  check('one browser tab per chat', browsers.length === 1, browsers.map((t) => t.id))
+  check(
+    'the newer page is stored in place',
+    browsers[0]?.browserUrl === 'https://example.com/second',
+    browsers[0]?.browserUrl,
+  )
+
+  // Revealing an existing tab without a URL (the first browser call of a new
+  // turn, after the user switched to a file) must not blank its page.
+  useViewerTabs.setState({
+    viewerTree: { kind: 'leaf', id: 'n1', chatId: 'schedule', size: 1 } as any,
+    focusedViewerId: 'schedule',
+  })
+  vt().openBrowser(c1)
+  check(
+    'revealing an existing browser tab keeps its page',
+    vt().tabs.find((t) => t.kind === 'browser')?.browserUrl === 'https://example.com/second',
+    vt().tabs.find((t) => t.kind === 'browser')?.browserUrl,
+  )
+  check(
+    'revealing an existing browser tab focuses its pane',
+    !!vt().viewerTree && collectChatIds(vt().viewerTree!).includes(browserId),
+    vt().viewerTree,
+  )
+}
+
 console.log('N) nextTerminalTabId — Ctrl+X [ / ] cycles terminal tabs in strip order:')
 {
   const { nextTerminalTabId } = await import('../src/lib/viewerTabs')

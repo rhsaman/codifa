@@ -246,6 +246,7 @@ export function defaultCustomSubagents(): CustomSubagent[] {
         '',
         'HOW TO WORK',
         '- Start with browser_navigate for a URL. Its result already carries the page summary and fresh refs: read it. Do NOT call browser_snapshot again right after a navigate unless the result has no page data.',
+        '- Open at the size the task needs: browser_navigate and browser_tabs new accept width/height (CSS px), and browser_resize changes it later. A responsive layout must be checked at the width the user cares about, not only the default.',
         '- A page that needs NO login, NO JavaScript and NO interaction (docs, articles, API JSON) is cheaper through your fetch_url tool — urls:[…] reads SEVERAL pages in ONE call, one section each. Keep the browser for what only it can do: JS rendering, sign-in, clicking, typing, and how a page LOOKS.',
         '- Re-snapshot only when the page changed in a way the last result does not show, or when the refs you need went stale. A plain browser_snapshot on an unchanged page returns a short "unchanged" note, not the page again: trust it and keep the refs you already have. Pass full=true only for a deliberate re-read.',
         '- Complete the WHOLE delegated task in this run, including its verification. Do not stop after a partial step expecting a follow-up call.',

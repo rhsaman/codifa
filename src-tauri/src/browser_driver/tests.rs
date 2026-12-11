@@ -355,6 +355,37 @@
     }
 
     #[test]
+    fn navigate_and_tabs_accept_a_viewport_size() {
+        // The agent must be able to CHOOSE the layout size when it opens a
+        // page: a responsive site checked at the default 1280x800 says nothing
+        // about the phone/desktop layout the task asked for.
+        let nav = action_props("navigate");
+        assert_eq!(nav["width"]["type"], "integer");
+        assert_eq!(nav["height"]["type"], "integer");
+        let tabs = action_props("tabs");
+        assert_eq!(tabs["width"]["type"], "integer");
+        assert_eq!(tabs["height"]["type"], "integer");
+
+        assert_eq!(
+            requested_viewport(&json!({"width": 1440, "height": 900}), (1280, 800)),
+            Some((1440, 900))
+        );
+        // Nested shape some models emit after reading `browser_status`.
+        assert_eq!(
+            requested_viewport(&json!({"viewport": {"width": 390, "height": 844}}), (1280, 800)),
+            Some((390, 844))
+        );
+        // One axis keeps the other from the current tab.
+        assert_eq!(
+            requested_viewport(&json!({"width": 390}), (1280, 800)),
+            Some((390, 800))
+        );
+        // No size named: leave the tab's own viewport untouched.
+        assert_eq!(requested_viewport(&json!({"url": "https://a/"}), (1280, 800)), None);
+        assert_eq!(requested_viewport(&json!({}), (1280, 800)), None);
+    }
+
+    #[test]
     fn the_tool_name_the_action_name_and_the_schema_agree() {
         // Three surfaces are generated from ACTIONS (tool name, `action_of`
         // suffix, schema properties). A row that one of them misses ships a tool

@@ -28,6 +28,7 @@ pub(super) fn ensure_tab(chat: &str) -> Result<Tab, String> {
     let tab = Tab {
         target_id,
         viewport: DEFAULT_VIEWPORT,
+        viewport_explicit: false,
         last_used: Instant::now(),
     };
     claim(chat, &tab.target_id);
@@ -100,10 +101,22 @@ pub(super) fn tab_usable(target_id: &str) -> bool {
 }
 
 /// True when a target's URL is not a real page yet (nothing for the panel to
-/// show). Used to decide whether the chat's own tab is worth keeping.
+/// show). Used to decide whether the chat's own tab is worth keeping, and to
+/// stop adoption from handing a chat Chromium's own start page.
 pub(super) fn is_blank_page_url(url: &str) -> bool {
     let u = url.trim();
-    u.is_empty() || u == "about:blank" || u.starts_with("devtools://")
+    u.is_empty()
+        || u == "about:blank"
+        || u == "about:newtab"
+        || u.starts_with("devtools://")
+        // Chromium's built-in pages are NOT "the chat's page". The automation
+        // browser starts on chrome://new-tab-page; letting adoption take it
+        // made a freshly docked panel show that blank start page while the
+        // agent was already driving a real tab (the reported half-rendered
+        // new-tab card).
+        || u.starts_with("chrome://new-tab-page")
+        || u.starts_with("chrome://newtab")
+        || u.starts_with("chrome-search://")
 }
 
 /// Do two URLs mean the same page (so navigating again would only reload it)?
@@ -237,9 +250,14 @@ pub(super) fn adopt(chat: &str) -> Option<Tab> {
         .as_ref()
         .map(|t| t.viewport)
         .unwrap_or(DEFAULT_VIEWPORT);
+    let viewport_explicit = registered
+        .as_ref()
+        .map(|t| t.viewport_explicit)
+        .unwrap_or(false);
     let tab = Tab {
         target_id,
         viewport,
+        viewport_explicit,
         last_used: Instant::now(),
     };
     claim(chat, &tab.target_id);
@@ -499,10 +517,14 @@ pub(super) fn reap_idle_tabs() {
 }
 
 /// Remember a tab's viewport so later polls report the same size.
-pub(super) fn store_viewport(chat: &str, size: (u32, u32)) {
+///
+/// `explicit` marks a deliberately chosen size (agent or user) so the panel
+/// can stop auto-fitting over it; `false` is the panel's follow-the-pane mode.
+pub(super) fn store_viewport(chat: &str, size: (u32, u32), explicit: bool) {
     if let Ok(mut tabs) = TABS.lock() {
         if let Some((_, tab)) = tabs.iter_mut().find(|(k, _)| k == chat) {
             tab.viewport = size;
+            tab.viewport_explicit = explicit;
         }
     }
 }

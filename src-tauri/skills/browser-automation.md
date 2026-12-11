@@ -102,7 +102,13 @@ The tools only exist while the **Browser** switch is on in the composer. If
 ## Viewport and media
 
 - `browser_scroll` with an optional `ref` and a `dx`/`dy` delta.
-- `browser_resize` when the layout is responsive-dependent.
+- `browser_navigate` takes optional `width`/`height` (CSS px, 200–4096) so a
+  responsive page opens at the size its layout needs. The size applies before
+  the load and stays for later calls; leave it out to keep the current one.
+- `browser_tabs` with action `new` accepts the same `width`/`height` for the
+  tab it opens.
+- `browser_resize` changes the viewport while working (the user's panel follows
+  the new size instead of re-fitting the page).
 - `browser_emulate_media` for dark mode, reduced motion, or print checks.
 
 ## When a tool reports a failure

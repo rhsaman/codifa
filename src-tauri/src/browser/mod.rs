@@ -81,6 +81,11 @@ struct Tab {
     /// fit-to-pane resizes STICK: every `/browser/status` and screenshot
     /// reports this size, and a poll can never reset the user's choice.
     viewport: (u32, u32),
+    /// True when the size was chosen OUTSIDE the panel's fit-to-pane rule
+    /// (the agent's browser_navigate/resize, or the user's ruler). The panel
+    /// reads this and switches itself from follow mode to fixed, so a
+    /// deliberate size is not re-fitted away on the next pane layout.
+    viewport_explicit: bool,
     /// When this tab was last looked at. Drives per-tab reaping (see
     /// `TAB_IDLE_TTL`): a chat whose panel was closed, or that the agent stopped
     /// driving, used to keep its whole renderer process until app exit.

@@ -4769,6 +4769,11 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     let watchdogAborted = false;
     let watchdogAutoRetried = 0;
     const toolRunning = { current: 0 };
+    // The FIRST browser call of a turn surfaces the panel even when a browser
+    // tab from an earlier session already exists (restored/hidden behind a file
+    // tab). Later calls only update its URL, so a user who switched to another
+    // view while the agent works is not yanked back on every click.
+    let browserShownThisTurn = false;
     useStore.getState().setStreaming(true, false);
 
     // Append a text slice to the message's segment list, merging into the
@@ -5336,9 +5341,24 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           const hasTab = browserVt.tabs.some(
             (t) => t.kind === "browser" && t.chatId === chat.id,
           );
-          if (!hasTab) browserVt.openBrowser(chat.id, pageUrl);
-          else if (pageUrl && pageUrl !== "about:blank")
+          // Track the page even when the pane is not being shown: the tab's
+          // stored URL is what a later mount launches/restores from.
+          if (pageUrl && pageUrl !== "about:blank") {
             browserVt.setBrowserUrl(chat.id, pageUrl);
+          }
+          if (!hasTab) {
+            browserVt.openBrowser(chat.id, pageUrl);
+            browserShownThisTurn = true;
+          } else if (
+            !browserShownThisTurn &&
+            useStore.getState().activeChatId === chat.id
+          ) {
+            // A restored browser tab can sit inactive behind a file: the first
+            // browser call of THIS turn brings it to the front when the user is
+            // already looking at this chat.
+            browserShownThisTurn = true;
+            browserVt.openBrowser(chat.id);
+          }
         }
         // Sub-agent tool calls (task/explore's internal read/grep/glob, or a
         // general sub-agent reusing the parent's tools) render NESTED inside

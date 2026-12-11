@@ -65,10 +65,15 @@ pub(super) async fn browser_install_status() -> Response<Body> {
     Json(crate::browser::install_status()).into_response()
 }
 
-pub(super) async fn browser_launch(Json(body): Json<Value>) -> Response<Body> {    let url = body["url"].as_str().unwrap_or("about:blank");
+pub(super) async fn browser_launch(Json(body): Json<Value>) -> Response<Body> {
+    let url = body["url"].as_str().unwrap_or("about:blank");
     let chat = chat_id_of(&body, &HashMap::new());
+    // An optional starting size (/browser/launch with width/height), so a
+    // caller can open the browser at the size the page needs.
+    let width = body["width"].as_u64().map(|v| v as u32);
+    let height = body["height"].as_u64().map(|v| v as u32);
     let url = url.to_string();
-    off(move || crate::browser::launch(&url, &chat)).await
+    off(move || crate::browser::launch(&url, &chat, width, height)).await
 }
 
 /// Navigate an ALREADY running session (the panel's address bar).
@@ -166,8 +171,12 @@ pub(super) async fn browser_key(Json(body): Json<Value>) -> Response<Body> {
 pub(super) async fn browser_viewport(Json(body): Json<Value>) -> Response<Body> {
     let w = body["width"].as_u64().unwrap_or(1280) as u32;
     let h = body["height"].as_u64().unwrap_or(800) as u32;
+    // The panel sends `explicit:false` for its own fit-to-pane resizes and
+    // `true` for a fixed size the user picked. An older panel that sends
+    // neither keeps the historical "deliberate size" meaning.
+    let explicit = body["explicit"].as_bool().unwrap_or(true);
     let chat = chat_id_of(&body, &HashMap::new());
-    off(move || crate::browser::set_viewport(w, h, &chat)).await
+    off(move || crate::browser::set_viewport(w, h, &chat, explicit)).await
 }
 
 pub(super) async fn browser_history(Json(body): Json<Value>) -> Response<Body> {

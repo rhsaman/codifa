@@ -8,7 +8,7 @@ pub fn status(chat_id: &str) -> Value {
             "ok": true,
             "active": false,
             "url": "",
-            "viewport": {"width": DEFAULT_VIEWPORT.0, "height": DEFAULT_VIEWPORT.1},
+            "viewport": {"width": DEFAULT_VIEWPORT.0, "height": DEFAULT_VIEWPORT.1, "explicit": false},
             "available": find_chromium().is_some(),
             "chat": chat,
             "cdp": Value::Null,
@@ -19,7 +19,11 @@ pub fn status(chat_id: &str) -> Value {
         "ok": true,
         "active": true,
         "url": url,
-        "viewport": {"width": tab.viewport.0, "height": tab.viewport.1},
+        "viewport": {
+            "width": tab.viewport.0,
+            "height": tab.viewport.1,
+            "explicit": tab.viewport_explicit,
+        },
         "available": true,
         "chat": chat,
         "cdp": alive_port().map(|p| format!("http://127.0.0.1:{p}")),
@@ -79,7 +83,12 @@ pub fn navigate_to(url: &str, chat_id: &str) -> Value {
 }
 
 /// Launch (or reuse) the chat's tab and optionally navigate it.
-pub fn launch(url: &str, chat_id: &str) -> Value {
+///
+/// `width`/`height` are the size the caller wants the page laid out at. They
+/// are OPTIONAL: an existing tab keeps the viewport the user or agent already
+/// chose. Re-applying `DEFAULT_VIEWPORT` here used to undo an agent-chosen size
+/// every time the panel attached, so the page jumped back to 1280×800.
+pub fn launch(url: &str, chat_id: &str, width: Option<u32>, height: Option<u32>) -> Value {
     let chat = normalize_chat(chat_id);
     let target = url.trim();
     let tab = match active_tab(&chat) {
@@ -89,6 +98,11 @@ pub fn launch(url: &str, chat_id: &str) -> Value {
             Err(e) => return json!({"ok": false, "error": e}),
         },
     };
+    // Apply an explicit size BEFORE the first load so the page lays out at the
+    // requested width instead of reflowing after it is already painted.
+    if let Some((w, h)) = requested_size(width, height, (tab.viewport.0, tab.viewport.1)) {
+        let _ = set_viewport(w, h, &chat, true);
+    }
     // A fresh tab starts on about:blank; only navigate when asked for a real
     // page (and not the one already showing).
     if !target.is_empty() && target != "about:blank" {
@@ -99,8 +113,21 @@ pub fn launch(url: &str, chat_id: &str) -> Value {
             }
         }
     }
-    let _ = set_viewport(DEFAULT_VIEWPORT.0, DEFAULT_VIEWPORT.1, &chat);
     status(&chat)
+}
+
+/// Resolve an optional width/height pair against the current size. A caller
+/// that names only one axis keeps the other one (no surprise jumps), and a
+/// caller that names neither gets `None` — launch then leaves the tab alone.
+pub(super) fn requested_size(
+    width: Option<u32>,
+    height: Option<u32>,
+    current: (u32, u32),
+) -> Option<(u32, u32)> {
+    match (width, height) {
+        (None, None) => None,
+        (w, h) => Some((w.unwrap_or(current.0), h.unwrap_or(current.1))),
+    }
 }
 
 /// Wait until the tab's document leaves the `loading` state (bounded).
@@ -441,7 +468,12 @@ pub fn scroll(dx: i64, dy: i64, chat_id: &str) -> Value {
 
 /// Resize the emulated viewport. The size is REMEMBERED on the tab so the
 /// panel's ruler and fit-to-pane resizes survive the next status poll.
-pub fn set_viewport(width: u32, height: u32, chat_id: &str) -> Value {
+///
+/// `explicit` says WHO chose it: true for the agent's browser_navigate/
+/// browser_resize or a user's fixed size, false when the panel is merely
+/// following its own pane. The panel reads the flag back and leaves follow mode
+/// when a deliberate size must not be re-fitted away.
+pub fn set_viewport(width: u32, height: u32, chat_id: &str, explicit: bool) -> Value {
     let chat = normalize_chat(chat_id);
     let Some(tab) = panel_tab(&chat) else {
         return json!({"ok": false, "error": "browser is not running"});
@@ -455,12 +487,12 @@ pub fn set_viewport(width: u32, height: u32, chat_id: &str) -> Value {
         false,
     ) {
         Ok(_) => {
-            store_viewport(&chat, (w, h));
+            store_viewport(&chat, (w, h), explicit);
             // A frame cached at the OLD size would be served next and drawn at
             // the new one (a half-filled, black-edged page). Drop it so the
             // panel's next poll seeds a fresh capture at the new size.
             drop_frame(&tab.target_id);
-            json!({"ok": true, "width": w, "height": h})
+            json!({"ok": true, "width": w, "height": h, "explicit": explicit})
         }
         Err(e) => json!({"ok": false, "error": e}),
     }

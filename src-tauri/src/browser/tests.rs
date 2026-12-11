@@ -104,7 +104,7 @@
             type_text("hi", "no-such-chat-xyz"),
             press_key("Enter", "no-such-chat-xyz"),
             scroll(0, 100, "no-such-chat-xyz"),
-            set_viewport(800, 600, "no-such-chat-xyz"),
+            set_viewport(800, 600, "no-such-chat-xyz", true),
             history("back", "no-such-chat-xyz"),
             search("x", "no-such-chat-xyz"),
             devtools_url("no-such-chat-xyz"),
@@ -121,7 +121,7 @@
     fn viewport_is_remembered_per_tab() {
         let chat = "browser-test-viewport";
         // No tab yet: there is nothing to attach a size to.
-        store_viewport(chat, (900, 600));
+        store_viewport(chat, (900, 600), true);
         assert!(existing_tab(chat).is_none());
 
         // With a tab present the size sticks, so the panel's ruler and
@@ -131,12 +131,62 @@
             Tab {
                 target_id: "T-viewport".to_string(),
                 viewport: DEFAULT_VIEWPORT,
+                viewport_explicit: false,
                 last_used: Instant::now(),
             },
         ));
-        store_viewport(chat, (900, 600));
-        assert_eq!(existing_tab(chat).unwrap().viewport, (900, 600));
+        store_viewport(chat, (900, 600), true);
+        let tab = existing_tab(chat).unwrap();
+        assert_eq!(tab.viewport, (900, 600));
+        assert!(tab.viewport_explicit);
+        // The panel's own fit-to-pane resize is not an explicit choice: it must
+        // clear the flag so a later remount keeps following the pane.
+        store_viewport(chat, (1024, 700), false);
+        let tab = existing_tab(chat).unwrap();
+        assert_eq!(tab.viewport, (1024, 700));
+        assert!(!tab.viewport_explicit);
         assert!(close_tab(chat));
+    }
+
+    #[test]
+    fn launch_only_changes_the_size_it_was_asked_for() {
+        // No size named: launch must leave the tab alone. Re-applying the
+        // default here was the "agent's size snaps back to 1280x800" bug.
+        assert_eq!(requested_size(None, None, (1440, 900)), None);
+        // One axis named keeps the other one instead of resetting it.
+        assert_eq!(
+            requested_size(Some(390), None, (1440, 900)),
+            Some((390, 900))
+        );
+        assert_eq!(
+            requested_size(None, Some(844), (1440, 900)),
+            Some((1440, 844))
+        );
+        assert_eq!(
+            requested_size(Some(390), Some(844), (1440, 900)),
+            Some((390, 844))
+        );
+    }
+
+    #[test]
+    fn chromium_start_pages_are_not_real_pages_to_adopt() {
+        // The automation browser starts on Chromium's own new-tab page. The
+        // panel adopted it as the chat's tab and showed that half-rendered
+        // card while the agent drove a real page in another tab.
+        for url in [
+            "",
+            "about:blank",
+            "about:newtab",
+            "devtools://devtools/bundled/inspector.html",
+            "chrome://new-tab-page/",
+            "chrome://newtab/",
+            "chrome-search://local-ntp/local-ntp.html",
+        ] {
+            assert!(is_blank_page_url(url), "{url}");
+        }
+        for url in ["http://127.0.0.1:8900/", "https://example.com/", "file:///tmp/a.html"] {
+            assert!(!is_blank_page_url(url), "{url}");
+        }
     }
 
     #[test]
@@ -241,6 +291,7 @@
         let mut fresh = Tab {
             target_id: "T1".to_string(),
             viewport: DEFAULT_VIEWPORT,
+            viewport_explicit: false,
             last_used: Instant::now(),
         };
         assert!(!tab_is_stale(&fresh));
@@ -279,6 +330,7 @@
         let idle = || Tab {
             target_id: "T1".to_string(),
             viewport: DEFAULT_VIEWPORT,
+            viewport_explicit: false,
             last_used: Instant::now() - TAB_IDLE_TTL - Duration::from_secs(1),
         };
         crate::agent::test_set_turn_running("chat-busy", true);
@@ -318,6 +370,7 @@
                 Tab {
                     target_id: target.to_string(),
                     viewport: DEFAULT_VIEWPORT,
+                    viewport_explicit: false,
                     last_used: Instant::now(),
                 },
             ));
@@ -331,7 +384,7 @@
             Some("T2".to_string())
         );
         // The tab's viewport is remembered per tab, not globally.
-        store_viewport("chat-a", (640, 480));
+        store_viewport("chat-a", (640, 480), false);
         assert_eq!(existing_tab("chat-a").unwrap().viewport, (640, 480));
         assert_eq!(existing_tab("chat-b").unwrap().viewport, DEFAULT_VIEWPORT);
         // Closing one chat releases only its own tab.
@@ -381,6 +434,7 @@
                 Tab {
                     target_id: "T-root".to_string(),
                     viewport: DEFAULT_VIEWPORT,
+                    viewport_explicit: false,
                     last_used: Instant::now(),
                 },
             ));

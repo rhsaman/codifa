@@ -7,7 +7,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("browser_status", "Current page URL and title."),
     (
         "browser_navigate",
-        "Open a URL in the agent's tab, wait for it to load, and return the page's summary (main text + key interactive elements with refs) — no separate snapshot call needed.",
+        "Open a URL in the agent's tab, wait for it to load, and return the page's summary (main text + key interactive elements with refs) — no separate snapshot call needed. Optional `width`/`height` set the page viewport for this navigation (and for the user's panel); leave them out to keep the current size.",
     ),
     (
         "browser_navigate_back",
@@ -46,12 +46,12 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("browser_network_requests", "Requests the page made, with status codes."),
     ("browser_find", "Search the page text and return the matching snippets."),
     ("browser_scroll", "Scroll the page (or a `ref`) by a pixel delta."),
-    ("browser_resize", "Set the emulated viewport size."),
+    ("browser_resize", "Set the emulated viewport size: `width` and `height` in CSS px (200–4096). The user's panel switches to that fixed size."),
     ("browser_emulate_media", "Emulate dark mode / reduced motion / forced colors."),
     ("browser_handle_dialog", "Accept or dismiss the page's next alert/confirm/prompt."),
     ("browser_file_upload", "Attach local files to a file input by `ref` or `selector`. The result carries the page afterwards with fresh refs."),
     ("browser_drag", "Drag from `ref` to `to_ref`. The result carries the page afterwards with fresh refs."),
-    ("browser_tabs", "List, open, switch or close tabs."),
+    ("browser_tabs", "List, open, switch or close tabs. `new` accepts `width`/`height` so a tab opens at the size its page needs."),
     (
         "browser_screenshot",
         "Capture the page as a JPEG picture of your own — the image is attached to the turn, so you SEE the page instead of reading about it. Use it for anything visual: layout, spacing, colors, contrast, a chart, an image, or a screenshot the user asked for. Pass fullPage=true to get the whole scroll height instead of the viewport. Take it AGAIN after a change to check the result with your own eyes.",
@@ -84,7 +84,11 @@ pub(super) fn is_known(op: &str) -> bool {
 /// Per-action parameters. Actions missing here take no arguments.
 pub(super) fn action_props(action: &str) -> Value {
     match action {
-        "navigate" => json!({"url": {"type": "string"}}),
+        "navigate" => json!({
+            "url": {"type": "string"},
+            "width": {"type": "integer", "description": "Optional viewport width in CSS px (200–4096), applied before the page loads. Omit to keep the current size."},
+            "height": {"type": "integer", "description": "Optional viewport height in CSS px (200–4096). Omit to keep the current size."}
+        }),
         "snapshot" => json!({
             "full": {"type": "boolean", "description": "true: the whole page text and every entry (12K chars). Default: a ~6K summary (main text, headings, main/dialog entries first)."}
         }),
@@ -148,7 +152,10 @@ pub(super) fn action_props(action: &str) -> Value {
             "dx": {"type": "integer"},
             "dy": {"type": "integer"}
         }),
-        "resize" => json!({"width": {"type": "integer"}, "height": {"type": "integer"}}),
+        "resize" => json!({
+            "width": {"type": "integer", "description": "Viewport width in CSS px (200–4096)."},
+            "height": {"type": "integer", "description": "Viewport height in CSS px (200–4096)."}
+        }),
         "screenshot" => json!({"fullPage": {"type": "boolean"}}),
         "emulate_media" => json!({
             "colorScheme": {"type": "string"},
@@ -174,7 +181,9 @@ pub(super) fn action_props(action: &str) -> Value {
         "tabs" => json!({
             "action": {"type": "string", "description": "list | new | select | close"},
             "index": {"type": "integer"},
-            "url": {"type": "string"}
+            "url": {"type": "string"},
+            "width": {"type": "integer", "description": "For action=new: viewport width in CSS px (200–4096)."},
+            "height": {"type": "integer", "description": "For action=new: viewport height in CSS px (200–4096)."}
         }),
         _ => json!({}),
     }

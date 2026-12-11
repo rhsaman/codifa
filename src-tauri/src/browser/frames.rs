@@ -155,6 +155,7 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
                     "image": image,
                     "width": tab.viewport.0,
                     "height": tab.viewport.1,
+                    "explicit": tab.viewport_explicit,
                 });
             }
         }
@@ -169,6 +170,7 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
                 "image": Value::Null,
                 "width": tab.viewport.0,
                 "height": tab.viewport.1,
+                "explicit": tab.viewport_explicit,
             });
         }
         // Register interest BEFORE re-peeking so a frame pushed between the
@@ -186,6 +188,7 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
                         "image": image,
                         "width": tab.viewport.0,
                         "height": tab.viewport.1,
+                        "explicit": tab.viewport_explicit,
                     });
                 }
             }

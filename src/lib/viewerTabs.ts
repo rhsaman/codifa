@@ -1232,11 +1232,27 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
       return next
     }),
 
-  openBrowser: (chatId, url) =>
-    set((s) => {
-      // One browser tab per chat; the panel shows the shared in-app browser.
-      const cid = chatId ?? currentChatId()
+  openBrowser: (chatId, url) => {
+    // One browser tab per chat; the panel shows the shared in-app browser.
+    const cid = chatId ?? currentChatId()
+    const owner = (cid ?? '').trim()
+    // "Show me the browser": the agent's first browser call docks its chat's
+    // tab, and when that chat sits in another window it is brought forward.
+    // Without this the tab existed in state while the user kept looking at a
+    // different chat and never saw the page the agent was working on.
+    if (owner) {
+      const st = useStore.getState()
+      if (
+        owner !== st.activeChatId &&
+        (st.openChatIds.includes(owner) || st.visibleChatIds.includes(owner))
+      ) {
+        st.focusWindow(owner)
+      }
+    }
+    return set((s) => {
       const id = viewerTabId('browser', cid)
+      const pageUrl = (url ?? '').trim()
+      const hasPage = !!pageUrl && pageUrl !== 'about:blank'
       const entry: ViewerTab = {
         id,
         kind: 'browser',
@@ -1244,15 +1260,29 @@ export const useViewerTabs = create<ViewerTabsState>((set, get) => ({
         title: 'Browser',
         // The agent's browser tool hands its `url` here (see Chat.tsx): the
         // panel then launches on the page the agent is really working with.
-        ...(url && url !== 'about:blank' ? { browserUrl: url } : {}),
+        ...(hasPage ? { browserUrl: pageUrl } : {}),
         createdAt: Date.now(),
       }
-      const tabs = capTabs(s.tabs.some((t) => t.id === id) ? s.tabs : [...s.tabs, entry])
+      const exists = s.tabs.some((t) => t.id === id)
+      const raw = exists
+        ? s.tabs.map((t) => (t.id === id && hasPage ? { ...t, browserUrl: pageUrl } : t))
+        : [...s.tabs, entry]
+      const tabs = capTabs(raw, id)
       const lastActiveByChat = cid ? { ...s.lastActiveByChat, [cid]: id } : s.lastActiveByChat
       const next = { tabs, activeId: id, paneOpen: true, lastActiveByChat }
+      // The panes paint ONLY tree leaves: without this a resumed/split tree
+      // kept the previous page on screen even though the agent's browser had
+      // just been docked (the "browser tab exists but I don't see it" report).
+      const revealed = revealViewerTab(s.viewerTree, id, s.focusedViewerId, new Set(tabs.map((t) => t.id)))
+      if (revealed?.tree && revealed.tree !== s.viewerTree) persistViewerTree(revealed.tree)
       persist(next.tabs, next.activeId)
-      return next
-    }),
+      return {
+        ...next,
+        viewerTree: revealed?.tree ?? s.viewerTree,
+        focusedViewerId: revealed?.focusedId ?? s.focusedViewerId,
+      }
+    })
+  },
   openFile: (path, line, root, chatId) => {
     // Generated/edited media routes to its OWN editor tab (timeline, region
     // select), not the code viewer: an mp4 in FileViewerPanel is a dead end.

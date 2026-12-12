@@ -1701,6 +1701,13 @@ the question yourself."
             // IMMEDIATELY and needs something to correct against.
             let ops = batch_ops(args)?;
             let mut out = String::new();
+            // An op that RAN is a success even when its answer is "no matches";
+            // only an error, a refusal or a malformed op is not. When NO op
+            // succeeds the whole call is an error (below), so the UI card and
+            // the trace row stop claiming `ok=true` for a batch that only
+            // produced `ERROR:` lines — the traced `args_placeholder` loop
+            // showed 60 green batch rows whose every op had failed.
+            let mut succeeded = 0usize;
             for (i, op) in ops.iter().enumerate() {
                 let raw_tool = op["tool"].as_str().unwrap_or_default().trim().to_string();
                 // A top-level call is alias-resolved before dispatch (see
@@ -1724,6 +1731,9 @@ the question yourself."
                 // in the result and never reaches the "not available" arm.
                 if let Some(answered) = op["answered"].as_str() {
                     out.push_str(&format!("\n=== {label} ===\n{answered}\n"));
+                    if !op["failed"].as_bool().unwrap_or(false) {
+                        succeeded += 1;
+                    }
                     continue;
                 }
                 if is_batch_tool(&tool) {
@@ -1749,7 +1759,36 @@ the question yourself."
                     out.push_str(&format!("\n=== {label} → REFUSED ===\n{reason}\n"));
                     continue;
                 }
-                let sub_args = op.get("args").cloned().unwrap_or_else(|| json!({}));
+                let sub_args = match op.get("args") {
+                    Some(a) => a.clone(),
+                    None => {
+                        // The model put its arguments under a key that is not
+                        // `args` and they could not be recovered (see
+                        // `op_infer`). Running `{}` here is what produced the
+                        // silent "empty pattern" loop: the model never saw its
+                        // arguments rejected, only that the search was empty.
+                        if let Some(keys) =
+                            op.get(super::op_infer::MALFORMED_ARGS_KEY).and_then(Value::as_array)
+                        {
+                            let names = keys
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(|k| format!("`{k}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            out.push_str(&format!(
+                                "\n=== {label} → REFUSED ===\nthis op has no usable `args` — \
+                                 its arguments sit under {names}. Resend ONLY this op as \
+                                 {{\"tool\":\"{tool}\",\"args\":{{…}}}} with that tool's normal \
+                                 argument names; the other ops in this batch already ran.\n"
+                            ));
+                            continue;
+                        }
+                        // No wrapper and no stray keys: a genuinely argument-less
+                        // op (`current_time`) is legitimate.
+                        json!({})
+                    }
+                };
                 out.push_str(&format!("\n=== {label} ===\n"));
                 // Same-depth recursion through the WITH variant so a terminal
                 // op's output still streams live through `on_tail`.
@@ -1763,9 +1802,18 @@ the question yourself."
                     chat_id,
                     result_cap,
                 ) {
-                    Ok(r) => out.push_str(&r),
+                    Ok(r) => {
+                        out.push_str(&r);
+                        succeeded += 1;
+                    }
                     Err(e) => out.push_str(&format!("ERROR: {e}")),
                 }
+            }
+            if succeeded == 0 {
+                // The same labeled text, but as a FAILED call: the card, the
+                // trace row and the headless log now agree with what the model
+                // was told, instead of a green row wrapping N red ops.
+                return Err(out);
             }
             Ok(out)
         }

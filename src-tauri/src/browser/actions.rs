@@ -473,7 +473,27 @@ pub fn scroll(dx: i64, dy: i64, chat_id: &str) -> Value {
 /// browser_resize or a user's fixed size, false when the panel is merely
 /// following its own pane. The panel reads the flag back and leaves follow mode
 /// when a deliberate size must not be re-fitted away.
+///
+/// The registry is updated BEFORE the CDP call. Batches carry the viewport they
+/// saw when they were submitted, and the driver resolves it again at execution;
+/// publishing the intended size first means an already-queued screenshot can
+/// never re-apply the old size after this resize. If the CDP call fails the
+/// registry stays on the requested size: the next poll re-applies it, which is
+/// safer than reporting an old size the page no longer has.
 pub fn set_viewport(width: u32, height: u32, chat_id: &str, explicit: bool) -> Value {
+    let _guard = lock_viewport();
+    set_viewport_locked(width, height, chat_id, explicit)
+}
+
+/// The body of `set_viewport` for callers that already hold `lock_viewport`
+/// (the agent driver must apply its own session's override before releasing the
+/// lock, or the panel could fit between the two overrides).
+pub(crate) fn set_viewport_locked(
+    width: u32,
+    height: u32,
+    chat_id: &str,
+    explicit: bool,
+) -> Value {
     let chat = normalize_chat(chat_id);
     let Some(tab) = panel_tab(&chat) else {
         return json!({"ok": false, "error": "browser is not running"});
@@ -481,19 +501,16 @@ pub fn set_viewport(width: u32, height: u32, chat_id: &str, explicit: bool) -> V
     // Guard against a zero/absurd size from a mid-typing input.
     let w = width.clamp(200, 4096);
     let h = height.clamp(200, 4096);
+    store_viewport(&chat, (w, h), explicit);
+    // A FRAME cached at the old size must not be served at the new one: every
+    // page of this chat (root tab, abandoned tabs, popups) loses its frame.
+    drop_chat_frames(&chat);
     match cdp_calls_on(
         &tab,
         vec![("Emulation.setDeviceMetricsOverride", viewport_override(w, h))],
         false,
     ) {
-        Ok(_) => {
-            store_viewport(&chat, (w, h), explicit);
-            // A frame cached at the OLD size would be served next and drawn at
-            // the new one (a half-filled, black-edged page). Drop it so the
-            // panel's next poll seeds a fresh capture at the new size.
-            drop_frame(&tab.target_id);
-            json!({"ok": true, "width": w, "height": h, "explicit": explicit})
-        }
+        Ok(_) => json!({"ok": true, "width": w, "height": h, "explicit": explicit}),
         Err(e) => json!({"ok": false, "error": e}),
     }
 }

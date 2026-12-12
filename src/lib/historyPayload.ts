@@ -139,12 +139,96 @@ export function wireHistoryMessages(messages: ChatMessage[]): ChatMessage[] {
       break
     }
   }
-  return messages.filter((m, i) => {
+  const wire = messages.filter((m, i) => {
     if (m.modeSwitch) return false
     if (m.role === 'system') return i === newestSystem
     if (m.compacted) return false
     return m.role === 'user' || m.role === 'assistant'
   })
+  return hoistInterleavedSteers(wire)
+}
+
+/** Put each steered user bubble BEFORE the assistant message that consumed it.
+ *
+ *  A steer is typed while the assistant is streaming: its bubble is appended
+ *  after the assistant message, then `steer_applied` moves it INLINE for the
+ *  user (the bubble is hidden and a `{kind:'user'}` segment is placed on the
+ *  assistant at the tool call that carried it). The stored transcript still has
+ *  the bubble after that assistant row, so the raw wire reads:
+ *
+ *      assistant: "…final report, axis verified live…"
+ *      user:      "the price badge is wrong"
+ *      user:      "the label must look like TradingView"
+ *      user:      "the right side has empty space, fix it live"
+ *      user:      "and another bug"
+ *
+ *  The model reads those as requests sent AFTER the report, with no answer
+ *  below them, even though the same live turn answered them (they were anchored
+ *  to its tool calls and the work continued below them). History projection
+ *  drops `segments`, so the next turn re-planned finished work — traced
+ *  `mxhrxnui-fey8b6bw`: the axis fixes were re-planned as pending rows twenty
+ *  minutes after the report that proved them done.
+ *
+ *  The segment is the authoritative position: it records the tool call that
+ *  carried the steer. Hoisting the bubble just above that assistant message
+ *  restores request-before-reply order at message granularity without splitting
+ *  text or tool cards. A steer with no surviving segment (older payload without
+ *  `segments`) falls back to the closest preceding assistant message — the
+ *  bubble it streamed into. If the anchored assistant itself was compacted
+ *  away, the bubble stays where it is so the user's words are never dropped.
+ */
+export function hoistInterleavedSteers(messages: ChatMessage[]): ChatMessage[] {
+  if (messages.length < 2) return messages
+  const anchorOf = new Map<string, string>()
+  for (const m of messages) {
+    if (m.role !== 'assistant' || !Array.isArray(m.segments)) continue
+    for (const s of m.segments) {
+      if (s.kind === 'user' && typeof s.id === 'string' && s.id) {
+        anchorOf.set(s.id, m.id)
+      }
+    }
+  }
+  const present = new Set(messages.map((m) => m.id))
+  // Fallback for a steer whose segment was lost: the assistant it was typed
+  // under is the nearest one before it in storage order.
+  let lastAssistant = ''
+  for (const m of messages) {
+    if (m.role === 'assistant') {
+      lastAssistant = m.id
+      continue
+    }
+    if (
+      m.role === 'user' &&
+      m.steerInterleaved &&
+      !anchorOf.has(m.id) &&
+      lastAssistant
+    ) {
+      anchorOf.set(m.id, lastAssistant)
+    }
+  }
+  if (anchorOf.size === 0) return messages
+
+  const before = new Map<string, ChatMessage[]>()
+  const moved = new Set<string>()
+  for (const m of messages) {
+    if (m.role !== 'user') continue
+    const anchor = anchorOf.get(m.id)
+    if (!anchor || anchor === m.id || !present.has(anchor)) continue
+    const rows = before.get(anchor)
+    if (rows) rows.push(m)
+    else before.set(anchor, [m])
+    moved.add(m.id)
+  }
+  if (moved.size === 0) return messages
+
+  const out: ChatMessage[] = []
+  for (const m of messages) {
+    if (moved.has(m.id)) continue
+    const steers = before.get(m.id)
+    if (steers) out.push(...steers)
+    out.push(m)
+  }
+  return out
 }
 
 /** Project one stored message into the shape the backend actually consumes.

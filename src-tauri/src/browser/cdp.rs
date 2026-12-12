@@ -35,9 +35,10 @@ pub(super) struct Cdp {
     /// Session id of the tab this connection is currently driving.
     pub(super) session: Option<String>,
     /// Screencast frames absorbed while a command was waiting for its reply:
-    /// `(flatten sessionId, base64 jpeg)`, latest per session. The driver moves
-    /// them into the frame cache after the batch (see `flush_frames`).
-    frames: Vec<(String, String)>,
+    /// `(flatten sessionId, base64 jpeg, CSS viewport from the frame's own
+    /// metadata)`, latest per session. The driver moves them into the frame
+    /// cache after the batch (see `flush_frames`).
+    frames: Vec<(String, String, (u32, u32))>,
     /// Viewport override each session already holds. The override is scoped to
     /// the CDP session and persists on a warm connection, so re-sending it with
     /// every keystroke, hover and status poll only forced a relayout and a new
@@ -83,9 +84,20 @@ impl Cdp {
         let Some(flat) = v["sessionId"].as_str() else {
             return;
         };
+        // Chromium reports the CSS size the frame was captured at. Carrying it
+        // with the image is what lets the panel size the frame box from the
+        // page that is IN the image instead of whatever the registry says now.
+        let dim = |v: &Value| -> u32 {
+            v.as_f64()
+                .filter(|n| n.is_finite() && *n > 0.0)
+                .map(|n| n.round().min(u32::MAX as f64) as u32)
+                .unwrap_or(0)
+        };
+        let w = dim(&v["params"]["metadata"]["deviceWidth"]);
+        let h = dim(&v["params"]["metadata"]["deviceHeight"]);
         let ack_id = v["params"]["sessionId"].as_i64().unwrap_or(0);
-        self.frames.retain(|(s, _)| s != flat);
-        self.frames.push((flat.to_string(), data.to_string()));
+        self.frames.retain(|(s, _, _)| s != flat);
+        self.frames.push((flat.to_string(), data.to_string(), (w, h)));
         let id = self.next_id;
         self.next_id += 1;
         // Fire and forget: the ack's own reply is ignored by id mismatch.
@@ -161,7 +173,9 @@ pub(super) struct CdpBatch {
     /// Tab to drive, or `None` for browser-level commands
     /// (Target.getTargets / createTarget / closeTarget / getTargetInfo).
     target: Option<String>,
-    /// The tab's emulated viewport, applied when `with_viewport` is set.
+    /// The tab's emulated viewport when the batch was queued. The driver
+    /// resolves the CURRENT registry size at execution time and only falls back
+    /// to this clone when the target is no longer registered.
     viewport: (u32, u32),
     /// Re-apply the emulated viewport before the commands: screenshots and
     /// input need the tab's coordinate space, while navigation must not drag
@@ -255,9 +269,13 @@ pub(super) fn cdp_driver_main(mut rx: tokio::sync::mpsc::Receiver<CdpBatch>) {
         // attached ONCE and every later command rides the cached session.
         let mut sessions: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
-        // Sessions with Page.startScreencast already running (frame push).
-        let mut screencast_on: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        // sessionId -> the viewport its screencast SURFACE was started with.
+        // This is separate from `Cdp::applied_vp`: a session can change metrics
+        // without the screencast knowing, and a screencast started before the
+        // first override has no useful `applied_vp` yet. Tracking the surface
+        // itself is what lets every batch detect and repair the mismatch.
+        let mut screencast_vp: std::collections::HashMap<String, (u32, u32)> =
+            std::collections::HashMap::new();
         loop {
             if conn.is_none() {
                 // No connection: there is nothing to race the channel against.
@@ -266,7 +284,7 @@ pub(super) fn cdp_driver_main(mut rx: tokio::sync::mpsc::Receiver<CdpBatch>) {
                         let res = run_batch(
                             &mut conn,
                             &mut sessions,
-                            &mut screencast_on,
+                            &mut screencast_vp,
                             &batch,
                         )
                         .await;
@@ -283,7 +301,7 @@ pub(super) fn cdp_driver_main(mut rx: tokio::sync::mpsc::Receiver<CdpBatch>) {
                             let res = run_batch(
                                 &mut conn,
                                 &mut sessions,
-                                &mut screencast_on,
+                                &mut screencast_vp,
                                 &batch,
                             )
                             .await;
@@ -293,7 +311,7 @@ pub(super) fn cdp_driver_main(mut rx: tokio::sync::mpsc::Receiver<CdpBatch>) {
                     }
                 }
                 msg = conn.as_mut().expect("connection checked above").rx.next() => {
-                    on_socket_msg(&mut conn, &mut sessions, &mut screencast_on, msg).await;
+                    on_socket_msg(&mut conn, &mut sessions, &mut screencast_vp, msg).await;
                 }
             }
         }
@@ -303,14 +321,18 @@ pub(super) fn cdp_driver_main(mut rx: tokio::sync::mpsc::Receiver<CdpBatch>) {
 /// Move the frames a connection absorbed into the shared per-tab cache, which
 /// wakes the panel's long-poll.
 pub(super) fn flush_frames(cdp: &mut Cdp, sessions: &std::collections::HashMap<String, String>) {
-    for (flat, data) in std::mem::take(&mut cdp.frames) {
+    for (flat, data, viewport) in std::mem::take(&mut cdp.frames) {
         let target = sessions
             .iter()
             .find(|(_, s)| **s == flat)
             .map(|(t, _)| t.clone());
         if let Some(target) = target {
             mark_pushed(&target);
-            store_frame(&target, &format!("data:image/jpeg;base64,{data}"));
+            store_frame(
+                &target,
+                &format!("data:image/jpeg;base64,{data}"),
+                viewport,
+            );
         }
     }
 }
@@ -324,7 +346,7 @@ pub(super) fn flush_frames(cdp: &mut Cdp, sessions: &std::collections::HashMap<S
 pub(super) async fn on_socket_msg(
     conn: &mut Option<Cdp>,
     sessions: &mut std::collections::HashMap<String, String>,
-    screencast_on: &mut std::collections::HashSet<String>,
+    screencast_vp: &mut std::collections::HashMap<String, (u32, u32)>,
     msg: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
 ) {
     let Some(Ok(Message::Text(txt))) = msg else {
@@ -332,7 +354,7 @@ pub(super) async fn on_socket_msg(
         // next batch reconnects and re-attaches from scratch.
         *conn = None;
         sessions.clear();
-        screencast_on.clear();
+        screencast_vp.clear();
         return;
     };
     let Ok(v) = serde_json::from_str::<Value>(&txt) else {
@@ -365,7 +387,7 @@ pub(super) async fn on_socket_msg(
 pub(super) async fn run_batch(
     conn: &mut Option<Cdp>,
     sessions: &mut std::collections::HashMap<String, String>,
-    screencast_on: &mut std::collections::HashSet<String>,
+    screencast_vp: &mut std::collections::HashMap<String, (u32, u32)>,
     batch: &CdpBatch,
 ) -> Result<Vec<Value>, String> {
     for attempt in 0..2 {
@@ -373,6 +395,14 @@ pub(super) async fn run_batch(
             let port = alive_port().ok_or_else(|| "browser is not running".to_string())?;
             *conn = Some(Cdp::connect(port).await?);
         }
+        // Resolve the size at EXECUTION time from the registry, not from the
+        // clone captured when the batch was queued: a resize in between must not
+        // be undone by a batch that queued first.
+        let viewport = batch
+            .target
+            .as_deref()
+            .and_then(target_viewport)
+            .unwrap_or(batch.viewport);
         let cdp = conn.as_mut().expect("connection just checked");
         match &batch.target {
             Some(target_id) => {
@@ -410,28 +440,55 @@ pub(super) async fn run_batch(
                     }
                 };
                 cdp.session = Some(session.clone());
+                // The viewport the batch's OWN commands will set, if any: an
+                // explicit `set_viewport` batch carries the override itself, so
+                // restarting the screencast before it runs would capture the
+                // old size and need a second restart right after.
+                let explicit_vp = batch.commands.iter().find_map(|(method, params)| {
+                    if *method != "Emulation.setDeviceMetricsOverride" {
+                        return None;
+                    }
+                    Some((
+                        params["width"].as_u64()? as u32,
+                        params["height"].as_u64()? as u32,
+                    ))
+                });
+                let held = cdp.applied_vp.get(&session).copied();
+                let prepend = batch.with_viewport && held != Some(viewport);
+                let override_pending = prepend || explicit_vp.is_some();
                 // Push frames for this tab once per session: the panel's
                 // long-poll then renders on every page repaint with no capture
                 // round trip at all.
-                if !screencast_on.contains(&session) {
-                    // The screencast surface is fixed when it STARTS: starting
-                    // it before the first override made every frame the whole
-                    // 1280x800 headless window with the page drawn in a corner
-                    // and black padding around it (the panel then showed a
-                    // shrunken page floating in a dark stage). Apply the tab's
-                    // emulated size FIRST so the frames are exactly the page.
-                    let held = cdp.applied_vp.get(&session).copied();
-                    if held != Some(batch.viewport) {
-                        let _ = cdp
-                            .send(
-                                "Emulation.setDeviceMetricsOverride",
-                                viewport_override(batch.viewport.0, batch.viewport.1),
-                            )
-                            .await;
-                        cdp.applied_vp.insert(session.clone(), batch.viewport);
+                //
+                // The screencast surface is fixed when it STARTS: starting it
+                // before the first override made every frame the whole 1280x800
+                // headless window with the page drawn in a corner and black
+                // padding around it. Start it at the emulated size, and remember
+                // that size so a resize made through ANOTHER session (the panel
+                // and the agent driver are separate sessions) can be detected
+                // and repaired instead of leaving the page in a stale surface.
+                if !screencast_vp.contains_key(&session) {
+                    let start_vp = explicit_vp.unwrap_or(viewport);
+                    if held != Some(start_vp) {
+                        cdp.send(
+                            "Emulation.setDeviceMetricsOverride",
+                            viewport_override(start_vp.0, start_vp.1),
+                        )
+                        .await?;
+                        cdp.applied_vp.insert(session.clone(), start_vp);
                     }
                     let _ = cdp.send("Page.startScreencast", screencast_params()).await;
-                    screencast_on.insert(session.clone());
+                    screencast_vp.insert(session.clone(), start_vp);
+                } else if !override_pending
+                    && screencast_vp.get(&session).copied() != Some(viewport)
+                {
+                    // No command in this batch changes the size, but the tab
+                    // was resized elsewhere since our surface started (panel fit
+                    // or a raw CDP client). Resync before running the batch so
+                    // no frame from the stale surface reaches the panel.
+                    let _ = cdp.send("Page.stopScreencast", json!({})).await;
+                    let _ = cdp.send("Page.startScreencast", screencast_params()).await;
+                    screencast_vp.insert(session.clone(), viewport);
                 }
                 // Only the DISPLAYED page may push frames. While a popup is on
                 // screen its opener tab still screencasts — for a live-chart
@@ -440,16 +497,16 @@ pub(super) async fn run_batch(
                 // popup's own click/keystroke batches queue behind megabytes
                 // of them (measured as "the popup works but seconds late").
                 // Silence the opener while its popup is displayed; the normal
-                // `!screencast_on` path restarts it the moment the panel is
-                // back on the tab.
+                // `!screencast_vp.contains_key` path restarts it the moment the
+                // panel is back on the tab.
                 if let Some(root_id) = popup_root_of(target_id) {
                     if let Some(root_session) = sessions.get(&root_id) {
-                        if screencast_on.contains(root_session) {
+                        if screencast_vp.contains_key(root_session) {
                             let saved = cdp.session.clone();
                             cdp.session = Some(root_session.clone());
                             let _ = cdp.send("Page.stopScreencast", json!({})).await;
                             cdp.session = saved;
-                            screencast_on.remove(root_session);
+                            screencast_vp.remove(root_session);
                         }
                     }
                 }
@@ -466,18 +523,14 @@ pub(super) async fn run_batch(
                 .as_ref()
                 .and_then(|s| cdp.applied_vp.get(s))
                 .copied();
-            if held != Some(batch.viewport) {
-                calls = with_viewport_override(batch.viewport.0, batch.viewport.1, calls);
+            if held != Some(viewport) {
+                calls = with_viewport_override(viewport.0, viewport.1, calls);
                 prepended = true;
             }
         }
         // Remember what the session held BEFORE this batch: a changed override
         // must also restart the screencast (see below).
         let session_before = cdp.session.clone();
-        let vp_before = session_before
-            .as_ref()
-            .and_then(|s| cdp.applied_vp.get(s))
-            .copied();
         calls.extend(batch.commands.iter().cloned());
         let mut out = Vec::with_capacity(calls.len());
         let mut failure = None;
@@ -499,7 +552,7 @@ pub(super) async fn run_batch(
                 if prepended && !out.is_empty() {
                     out.remove(0);
                     if let Some(s) = cdp.session.clone() {
-                        cdp.applied_vp.insert(s, batch.viewport);
+                        cdp.applied_vp.insert(s, viewport);
                     }
                 }
                 // A batch that carries its own override (set_viewport) also
@@ -515,20 +568,20 @@ pub(super) async fn run_batch(
                         }
                     }
                 }
-                // The screencast captures the surface it was STARTED with; an
-                // override alone leaves the pushed frames at the previous size
-                // (the page in a corner of the window, black padding around
-                // it). Restart it after a real size change so every frame is
-                // exactly the emulated page.
+                // Reconcile the screencast surface with whatever size the
+                // session holds NOW. This is the one place that covers every
+                // way a size can change: a prepended override, an explicit
+                // `set_viewport` batch, or a resize made on another session
+                // that was detected when the batch started.
                 if let Some(session) = session_before.as_ref() {
-                    let vp_after = cdp.applied_vp.get(session).copied();
-                    if vp_before.is_some()
-                        && vp_after.is_some()
-                        && vp_before != vp_after
-                        && screencast_on.contains(session)
-                    {
-                        let _ = cdp.send("Page.stopScreencast", json!({})).await;
-                        let _ = cdp.send("Page.startScreencast", screencast_params()).await;
+                    let current = cdp.applied_vp.get(session).copied().unwrap_or(viewport);
+                    if let Some(surface) = screencast_vp.get(session).copied() {
+                        if surface != current {
+                            let _ = cdp.send("Page.stopScreencast", json!({})).await;
+                            let _ =
+                                cdp.send("Page.startScreencast", screencast_params()).await;
+                            screencast_vp.insert(session.clone(), current);
+                        }
                     }
                 }
                 flush_frames(cdp, sessions);
@@ -537,7 +590,7 @@ pub(super) async fn run_batch(
             Some(e) if attempt == 0 && is_transport_error(&e) => {
                 *conn = None;
                 sessions.clear();
-                screencast_on.clear();
+                screencast_vp.clear();
                 continue;
             }
             Some(e) => return Err(e),

@@ -100,6 +100,25 @@ static BROWSER: Mutex<Option<BrowserProc>> = Mutex::new(None);
 /// `const`-constructible without a lazy initializer.
 static TABS: Mutex<Vec<(String, Tab)>> = Mutex::new(Vec::new());
 
+/// Serializes every viewport change across the panel and the agent driver.
+///
+/// `Emulation.setDeviceMetricsOverride` is scoped to one CDP session, but the
+/// layout it produces is page-wide: the LAST session to send it wins. The panel
+/// and the driver are separate sessions on the same tab, so a driver resize and
+/// a panel fit could interleave — one applies 875, the other 1600, and the
+/// screencast surface ends up at a different size than the page. That mismatch
+/// is exactly the "page drawn at half width inside the frame" bug. Every
+/// read-then-apply pair takes this lock so the page, the registry and the
+/// screencast always end on the same size.
+static VIEWPORT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Hold the viewport lock for a read-then-apply sequence. Poisoning is treated
+/// as "a previous holder panicked": the CDP state is still usable, and refusing
+/// every later resize would wedge the browser forever.
+pub(crate) fn lock_viewport() -> std::sync::MutexGuard<'static, ()> {
+    VIEWPORT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// One popup: a page some chat's tab opened via `window.open` (or a
 /// `target="_blank"` link) — the OAuth/login popups sites rely on. The popup
 /// is its own Chromium target; the opener keeps reaching it through
@@ -259,6 +278,7 @@ use tabs::*;
 pub use discover::*;
 pub use actions::{click, close, devtools_url, history, launch, move_mouse, navigate_to,
                   press_key, scroll, screenshot, search, set_viewport, status, type_text};
+pub(crate) use actions::set_viewport_locked;
 pub use cookies::import_cookies;
 pub use frames::frame;
 pub use discover::is_available;

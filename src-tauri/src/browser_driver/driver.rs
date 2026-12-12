@@ -73,7 +73,13 @@ impl Driver {
 /// the emulated one, and the Browser pane showed a page filling only part of the
 /// frame with black beside it. Re-applied before every op because the panel can
 /// resize the tab at any time.
+///
+/// The read and the apply sit under the shared viewport lock: without it a
+/// panel fit could store a new size between the driver's read and its CDP call,
+/// and the driver's stale override would land last — page at the old size,
+/// frame surface at the new one.
 pub(super) fn sync_viewport(d: &Driver) {
+    let _guard = crate::browser::lock_viewport();
     if let Some((w, h)) = hooks::viewport(&d.chat) {
         let _ = d.conn.call(
             "Emulation.setDeviceMetricsOverride",

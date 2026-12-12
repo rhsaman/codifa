@@ -419,6 +419,35 @@ pub(super) fn with_visible_popup(mut tab: Tab) -> Tab {
     tab
 }
 
+/// Current viewport of a CDP target: the chat tab itself, or the root tab of a
+/// popup.
+///
+/// The CDP driver reads this when it EXECUTES a batch, not when the batch was
+/// submitted. A caller clones the tab (and its viewport) before the batch is
+/// queued; if the agent or the panel resizes in between, applying the stale
+/// clone would put the page back at the old width while the registry and the
+/// screencast surface are already at the new one. Resolving at execution makes
+/// the registry the single source of truth.
+pub(super) fn target_viewport(target_id: &str) -> Option<(u32, u32)> {
+    if let Ok(tabs) = TABS.lock() {
+        if let Some((_, tab)) = tabs.iter().find(|(_, t)| t.target_id == target_id) {
+            return Some(tab.viewport);
+        }
+    }
+    let root = POPUPS
+        .lock()
+        .ok()?
+        .iter()
+        .find(|p| p.target_id == target_id)?
+        .root
+        .clone();
+    TABS.lock()
+        .ok()?
+        .iter()
+        .find(|(_, t)| t.target_id == root)
+        .map(|(_, t)| t.viewport)
+}
+
 /// The chat's registered tab as the PANEL should see it (no discovery — input
 /// calls stay cheap; the poll paths refresh the registry).
 pub(super) fn panel_tab(chat: &str) -> Option<Tab> {

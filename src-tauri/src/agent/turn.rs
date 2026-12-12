@@ -499,6 +499,48 @@ pub(super) fn close_checklist_at_turn_end(
     });
 }
 
+/// The open rows a successful turn end would leave behind even after
+/// [`close_checklist_at_turn_end`] ticks the final running row.
+///
+/// That close deliberately ticks only the LAST `in_progress` row when nothing
+/// open follows it. The guard protects a row the model just STARTED, but it also
+/// leaves finished work open when later rows are still pending — traced
+/// `mxhrxnui-fey8b6bw`: a turn fixed the price axis, copied the build and ran
+/// the live test across six checklist rows, but never called `update_plan`; the
+/// stored list still had its running row followed by those finished rows as
+/// pending, so the close refused and the NEXT turn re-planned the same work as
+/// undone. In that shape the only party that knows which rows are done is the
+/// model, so the turn asks it once for a final `update_plan` instead of
+/// guessing. Returns the rendered checklist (open rows included) for that
+/// nudge, or `None` when the turn-end close already covers every running row.
+pub(super) fn checklist_open_after_turn_end(
+    data_root: &str,
+    root: &str,
+    chat_id: &str,
+) -> Option<String> {
+    let ws = crate::plans::workspace_slug_for_root(root);
+    let items = crate::plans::get_checklist(data_root, &ws, chat_id);
+    let arr = items.as_array()?;
+    // Only a RUNNING row says the model was actively advancing the plan; a
+    // backlog of pending rows alone is not a reason to spend another round.
+    let running: Vec<usize> = arr
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i["status"].as_str() == Some("in_progress"))
+        .map(|(n, _)| n)
+        .collect();
+    let current = *running.last()?;
+    // The turn-end close will tick `current`. If that is the only open row, it
+    // finishes the job without a model round.
+    let still_open = arr.iter().enumerate().any(|(n, i)| {
+        n != current && i["status"].as_str() != Some("completed")
+    });
+    if !still_open {
+        return None;
+    }
+    Some(crate::plans::checklist_block(arr, 4_000))
+}
+
 /// Tools that only RECORD what the plan says. They change no file and produce no
 /// deliverable, so calling one is not work — and a turn that only rewrote its own
 /// checklist must not close a row (see `close_checklist_at_turn_end`).
@@ -2500,6 +2542,9 @@ position. Put update_plan in the SAME step as your other tool calls, never alone
     // The main-agent wrap-up nudge is delivered once per turn (see
     // `main_wrapup_message`); the flag keeps a later step from re-sending it.
     let mut wrapup_delivered = false;
+    // The turn-end checklist nudge is delivered at most once (see
+    // `checklist_open_after_turn_end`): one unanswered nudge must not loop.
+    let mut checklist_close_nudged = false;
     // Desktop control is approved per TASK, not per mouse action: the first
     // direct `computer` call this turn asks (the card states the act), and an
     // allow covers the rest of the turn. Delegated desktop work has its own
@@ -3717,6 +3762,42 @@ the Vision model's description instead.\n"
                 }));
                 deliver_steers(&mut messages, steer_chat, emit);
                 continue;
+            }
+            // The turn-end close can only tick the LAST running row when nothing
+            // open follows it. In the shape this function names, one more model
+            // round is the only honest way to record the ticks: the model knows
+            // which rows the turn finished, the close does not. The nudge is
+            // tail-appended (cache safe), carries the stored list, and is
+            // delivered at most once — an ignored nudge falls through to the
+            // close below instead of looping.
+            if req.mode != "subagent" && worked_this_turn && !checklist_close_nudged {
+                let data_root = if req.data_root.trim().is_empty() {
+                    native_data_root()
+                } else {
+                    req.data_root.clone()
+                };
+                if let Some(block) = checklist_open_after_turn_end(&data_root, &root, &req.chat_id)
+                {
+                    checklist_close_nudged = true;
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": if text.is_empty() { Value::Null } else { json!(text) },
+                    }));
+                    messages.push(json!({
+                        "role": "user",
+                        "content": format!(
+                            "=== CHECKLIST CLOSE (NOT A NEW REQUEST) ===\n\
+                             This turn did real work and is about to end, but these rows are \
+                             still open:\n{block}\n\
+                             If you finished any of them, call `update_plan` NOW with the \
+                             COMPLETE list and the correct statuses (`completed` for finished \
+                             work, `in_progress` for the one still running). This call only \
+                             records work already done — do not start new work and do not \
+                             repeat your final answer."
+                        ),
+                    }));
+                    continue;
+                }
             }
             // A turn that ends HERE ends because the model answered with no tool
             // call. Quiet by default: the reply (and any chat content) must

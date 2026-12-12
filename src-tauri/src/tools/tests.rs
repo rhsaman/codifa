@@ -226,12 +226,13 @@
         let root = std::env::temp_dir().join(format!("codifa-batch-writer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "lookup still ran\n").unwrap();
         let base = root.to_str().unwrap();
         let out = dispatch_with_data_root(
             base,
             "batch_search",
             &json!({"ops": [
-                {"tool": "read", "args": {"filePath": "missing.txt"}},
+                {"tool": "read", "args": {"filePath": "a.txt"}},
                 {"tool": "write_file", "args": {"path": "nope.txt", "content": "x"}},
                 {"tool": "edit_file", "args": {"path": "nope.txt", "edits": []}},
             ]}),
@@ -241,6 +242,7 @@
         .unwrap();
         // The LOOKUP still ran, so the batch itself is not burned.
         assert!(out.contains("[1/3] read"), "{out}");
+        assert!(out.contains("lookup still ran"), "{out}");
         // Both writers refused, and the message teaches the real shape.
         assert!(out.contains("[2/3] write_file → REFUSED"), "{out}");
         assert!(out.contains("[3/3] edit_file → REFUSED"), "{out}");
@@ -360,7 +362,9 @@
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let base = root.to_str().unwrap();
-        // A failing op comes back as an inline ERROR; the rest still run.
+        // A failing op comes back as an inline ERROR; the rest still run. One
+        // real op keeps the CALL successful — a batch where EVERY op failed is
+        // itself an error (see `a_batch_whose_every_op_failed_is_an_error`).
         let out = dispatch_with_data_root(
             base,
             "batch_search",
@@ -368,6 +372,7 @@
                 {"tool": "read", "args": {"filePath": "missing.txt"}},
                 {"tool": "batch_search", "args": {"ops": []}},
                 {"tool": "teleport", "args": {}},
+                {"tool": "current_time", "args": {}}
             ]}),
             None,
             Some(base),

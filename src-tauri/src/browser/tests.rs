@@ -209,6 +209,87 @@
     }
 
     #[test]
+    fn frame_payload_reports_the_size_the_image_was_captured_at() {
+        // The registry can move to a new size while an older image is still
+        // the only one cached. Reporting the registry size for it drew the old
+        // page shrunk into a wider box — the "page at half width" report.
+        let v = frame_payload(
+            7,
+            "data:image/jpeg;base64,x".to_string(),
+            (875, 850),
+            (1600, 1000),
+            true,
+            false,
+        );
+        assert_eq!(v["width"], 875, "{v}");
+        assert_eq!(v["height"], 850, "{v}");
+        assert_eq!(v["seq"], 7, "{v}");
+        // Old Chromium without frame metadata falls back to the tab registry.
+        let no_meta = frame_payload(
+            8,
+            "data:image/jpeg;base64,y".to_string(),
+            (0, 0),
+            (1600, 1000),
+            false,
+            true,
+        );
+        assert_eq!(no_meta["width"], 1600, "{no_meta}");
+        assert_eq!(no_meta["height"], 1000, "{no_meta}");
+        assert_eq!(no_meta["explicit"], true, "{no_meta}");
+    }
+
+    #[test]
+    fn cached_frames_keep_their_own_viewport() {
+        let target = "T-frame-viewport-test";
+        drop_frame(target);
+        store_frame(target, "data:image/jpeg;base64,one", (900, 650));
+        let (seq, image, viewport) = peek_frame(target).expect("frame cached");
+        assert_eq!(viewport, (900, 650));
+        assert!(!image.is_empty());
+        assert!(seq > 0);
+        // A frame without metadata must not erase the known size.
+        store_frame(target, "data:image/jpeg;base64,two", (0, 0));
+        let (seq2, _, viewport2) = peek_frame(target).expect("frame cached");
+        assert_eq!(viewport2, (900, 650));
+        assert!(seq2 > seq);
+        drop_frame(target);
+        assert!(peek_frame(target).is_none());
+    }
+
+    #[test]
+    fn execution_time_viewport_comes_from_the_tab_registry() {
+        // A batch clones the tab before it is queued. If the size changes
+        // before the batch runs, applying the clone would undo the resize on
+        // the page while the registry and frames already moved on.
+        let chat = "browser-test-target-viewport";
+        let target = "T-target-viewport";
+        TABS.lock().unwrap().push((
+            chat.to_string(),
+            Tab {
+                target_id: target.to_string(),
+                viewport: (875, 850),
+                viewport_explicit: true,
+                last_used: Instant::now(),
+            },
+        ));
+        assert_eq!(target_viewport(target), Some((875, 850)));
+        store_viewport(chat, (1600, 1000), true);
+        assert_eq!(target_viewport(target), Some((1600, 1000)));
+        // A popup shares its root tab's coordinate space.
+        POPUPS.lock().unwrap().push(Popup {
+            target_id: "T-target-vp-popup".to_string(),
+            root: target.to_string(),
+        });
+        assert_eq!(target_viewport("T-target-vp-popup"), Some((1600, 1000)));
+        POPUPS
+            .lock()
+            .unwrap()
+            .retain(|p| p.target_id != "T-target-vp-popup");
+        TABS.lock().unwrap().retain(|(_, t)| t.target_id != target);
+        assert_eq!(target_viewport(target), None);
+    }
+
+    #[test]
     fn idle_browser_is_reaped_but_a_fresh_one_is_kept() {
         // One Chromium (~150-300 MB) is shared, so it is only released when no
         // panel anywhere has polled it for a while.
@@ -281,6 +362,116 @@
         assert!(close_tab(b));
         let killed = kill_all_sessions();
         assert!(killed >= 1, "the shared browser must be reaped");
+    }
+
+    /// Pixel size of a JPEG data URI (the frame's real raster size). The pushed
+    /// screencast is 2x the CSS viewport; the forced capture is 1x — either way
+    /// the ASPECT must match the payload's CSS size, which is what the panel's
+    /// `object-fit: contain` box is built from.
+    fn jpeg_dimensions(uri: &str) -> (u32, u32) {
+        use base64::Engine as _;
+        let b64 = uri.split_once(',').map(|(_, b)| b).unwrap_or(uri);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("jpeg data");
+        image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .expect("jpeg format")
+            .into_dimensions()
+            .expect("jpeg dimensions")
+    }
+
+    fn aspect_matches(image: (u32, u32), css: (u32, u32)) -> bool {
+        let a = image.0 as f64 / image.1.max(1) as f64;
+        let b = css.0 as f64 / css.1.max(1) as f64;
+        (a - b).abs() < 0.02
+    }
+
+    /// Live regression for the "page at half width" bug: after an agent-style
+    /// resize the pushed frame's payload must describe the size of the page IN
+    /// the image, not the size the tab had before the resize.
+    ///
+    /// Ignored by default (starts a real Chromium):
+    /// `cargo test --ignored resize_keeps_frames_and_payload_on_one_size`.
+    #[test]
+    #[ignore]
+    fn resize_keeps_frames_and_payload_on_one_size() {
+        let chat = "live-frame-resize";
+        let tab = ensure_tab(chat).expect("tab");
+        assert_eq!(set_viewport(900, 700, chat, true)["ok"], true);
+        let nav = navigate_to(
+            "data:text/html,<body style='margin:0'><h1>resize-live</h1></body>",
+            chat,
+        );
+        assert_eq!(nav["ok"], true, "{nav}");
+        let first = block_on(async move { Ok::<Value, String>(frame(chat, 0).await) })
+            .unwrap_or(Value::Null);
+        assert_eq!(first["width"], 900, "{first}");
+        assert_eq!(first["height"], 700, "{first}");
+        let first_image = first["image"].as_str().unwrap_or_default();
+        assert!(first_image.starts_with("data:image/jpeg"), "{first}");
+        assert!(
+            aspect_matches(jpeg_dimensions(first_image), (900, 700)),
+            "payload 900x700 does not match the image's aspect: {first_image:.40}…"
+        );
+        let after = first["seq"].as_u64().unwrap_or(0);
+        // Resize again: the cached old-size frame is dropped, the screencast is
+        // restarted at the new surface size, and the next payload must follow.
+        assert_eq!(set_viewport(675, 850, chat, true)["ok"], true);
+        // Prove the PUSHED surface itself restarted at the new size (not just
+        // the capture fallback): force a repaint, then read the raw cached
+        // frame. Its metadata is the size the panel will build the box from.
+        let tab_for_push = tab.target_id.clone();
+        let nav_after = navigate_to(
+            "data:text/html,<body style='margin:0'><h1>after-resize</h1></body>",
+            chat,
+        );
+        assert_eq!(nav_after["ok"], true, "{nav_after}");
+        let pushed = (0..30)
+            .find_map(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                peek_frame(&tab_for_push).filter(|f| f.2.0 > 0)
+            })
+            .expect("the screencast must push a frame after a resize");
+        assert_eq!(
+            pushed.2,
+            (675, 850),
+            "the pushed surface kept the pre-resize size: {pushed:?}"
+        );
+        let second = block_on(async move { Ok::<Value, String>(frame(chat, after).await) })
+            .unwrap_or(Value::Null);
+        assert_eq!(second["width"], 675, "{second}");
+        assert_eq!(second["height"], 850, "{second}");
+        let second_image = second["image"].as_str().unwrap_or_default();
+        assert!(second_image.starts_with("data:image/jpeg"), "{second}");
+        assert!(
+            aspect_matches(jpeg_dimensions(second_image), (675, 850)),
+            "payload 675x850 does not match the image's aspect: {second_image:.40}…"
+        );
+        let after_second = second["seq"].as_u64().unwrap_or(after);
+        // The AGENT path is a SECOND CDP session on the same tab. It must land
+        // on the same size in the registry, the page and the frame surface.
+        let resized = crate::browser_driver::run(
+            "resize",
+            &json!({"width": 1024, "height": 900}),
+            chat,
+        )
+        .expect("driver resize");
+        assert!(resized.contains("1024x900"), "{resized}");
+        let third = block_on(async move { Ok::<Value, String>(frame(chat, after_second).await) })
+            .unwrap_or(Value::Null);
+        assert_eq!(third["width"], 1024, "{third}");
+        assert_eq!(third["height"], 900, "{third}");
+        let third_image = third["image"].as_str().unwrap_or_default();
+        assert!(third_image.starts_with("data:image/jpeg"), "{third}");
+        assert!(
+            aspect_matches(jpeg_dimensions(third_image), (1024, 900)),
+            "payload 1024x900 does not match the image's aspect: {third_image:.40}…"
+        );
+        assert!(close_tab(chat));
+        // This test OWNS the Chromium it spawned (an isolated CODER_DATA_DIR in
+        // CI); never leave the process behind.
+        let _ = kill_all_sessions();
     }
 
     #[test]

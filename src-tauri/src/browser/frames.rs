@@ -2,9 +2,16 @@ use super::*;
 
 /// Latest pushed frame of a tab: a monotonically increasing sequence (the
 /// panel sends back the seq it has seen) plus the JPEG data URI.
+///
+/// `viewport` is the CSS size the frame was CAPTURED at, read from Chromium's
+/// own `Page.screencastFrame` metadata. The panel sizes the frame box from the
+/// payload, so reporting the tab registry's current size for an older image
+/// drew the previous layout shrunk into a wider box (the "page at half width"
+/// bug). Metadata keeps every image honest about its own dimensions.
 pub(super) struct LiveFrame {
     seq: u64,
     image: String,
+    viewport: (u32, u32),
 }
 
 /// One GLOBAL sequence across every target's frames. The panel's long-poll
@@ -23,7 +30,10 @@ pub(super) static FRAMES: Mutex<
 > = Mutex::new(None);
 
 /// Cache one pushed frame and wake anything waiting for it.
-pub(super) fn store_frame(target_id: &str, image: &str) {
+///
+/// `viewport` is the frame's own CSS size (`(0, 0)` when Chromium's metadata
+/// did not carry one; readers fall back to the tab registry then).
+pub(super) fn store_frame(target_id: &str, image: &str, viewport: (u32, u32)) {
     let Ok(mut guard) = FRAMES.lock() else {
         return;
     };
@@ -33,22 +43,26 @@ pub(super) fn store_frame(target_id: &str, image: &str) {
             LiveFrame {
                 seq: 0,
                 image: String::new(),
+                viewport,
             },
             std::sync::Arc::new(tokio::sync::Notify::new()),
         )
     });
     entry.0.seq = FRAME_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     entry.0.image = image.to_string();
+    if viewport.0 > 0 && viewport.1 > 0 {
+        entry.0.viewport = viewport;
+    }
     entry.1.notify_waiters();
 }
 
-/// `(seq, image)` of a tab's cached frame, when one exists.
-pub(super) fn peek_frame(target_id: &str) -> Option<(u64, String)> {
+/// `(seq, image, captured viewport)` of a tab's cached frame, when one exists.
+pub(super) fn peek_frame(target_id: &str) -> Option<(u64, String, (u32, u32))> {
     let guard = FRAMES.lock().ok()?;
     guard
         .as_ref()?
         .get(target_id)
-        .map(|f| (f.0.seq, f.0.image.clone()))
+        .map(|f| (f.0.seq, f.0.image.clone(), f.0.viewport))
 }
 
 /// The notify a long-poll should wait on, or None when nothing is cached yet.
@@ -65,6 +79,38 @@ pub(super) fn drop_frame(target_id: &str) {
         }
     }
     drop_pushed(target_id);
+}
+
+/// Forget every cached frame belonging to a chat: its current tab, every page
+/// it left behind, and the popups those pages opened.
+///
+/// A viewport change invalidates all of them. Dropping only the currently
+/// displayed target left a stale frame for the root tab (or a popup), and the
+/// next switch to that page painted the old size into the new frame box.
+pub(super) fn drop_chat_frames(chat: &str) {
+    let mut targets: Vec<String> = Vec::new();
+    if let Ok(tabs) = TABS.lock() {
+        if let Some((_, tab)) = tabs.iter().find(|(k, _)| k == chat) {
+            targets.push(tab.target_id.clone());
+        }
+    }
+    if let Ok(owned) = OWNED.lock() {
+        for (_, target) in owned.iter().filter(|(c, _)| c == chat) {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
+    }
+    if let Ok(popups) = POPUPS.lock() {
+        for popup in popups.iter() {
+            if targets.contains(&popup.root) && !targets.contains(&popup.target_id) {
+                targets.push(popup.target_id.clone());
+            }
+        }
+    }
+    for target in targets {
+        drop_frame(&target);
+    }
 }
 
 /// Forget every cached frame.
@@ -140,23 +186,28 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
             .await
             .unwrap_or(Value::Null);
         if let Some(img) = shot.get("image").and_then(Value::as_str) {
-            store_frame(&target, img);
+            // The forced capture reports the tab size it captured; keep that
+            // with the image so the payload never claims a size the JPEG is not.
+            let size = (
+                shot["width"].as_u64().unwrap_or(tab.viewport.0 as u64) as u32,
+                shot["height"].as_u64().unwrap_or(tab.viewport.1 as u64) as u32,
+            );
+            store_frame(&target, img, size);
         }
     }
     let deadline = Instant::now() + Duration::from_secs(4);
     let pushed = is_pushed(&target);
     loop {
-        if let Some((seq, image)) = peek_frame(&target) {
+        if let Some((seq, image, viewport)) = peek_frame(&target) {
             if seq > after {
-                return json!({
-                    "ok": true,
-                    "pushed": pushed,
-                    "seq": seq,
-                    "image": image,
-                    "width": tab.viewport.0,
-                    "height": tab.viewport.1,
-                    "explicit": tab.viewport_explicit,
-                });
+                return frame_payload(
+                    seq,
+                    image,
+                    viewport,
+                    tab.viewport,
+                    pushed,
+                    tab.viewport_explicit,
+                );
             }
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -179,17 +230,16 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
             let notified = notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some((seq, image)) = peek_frame(&target) {
+            if let Some((seq, image, viewport)) = peek_frame(&target) {
                 if seq > after {
-                    return json!({
-                        "ok": true,
-                        "pushed": pushed,
-                        "seq": seq,
-                        "image": image,
-                        "width": tab.viewport.0,
-                        "height": tab.viewport.1,
-                        "explicit": tab.viewport_explicit,
-                    });
+                    return frame_payload(
+                        seq,
+                        image,
+                        viewport,
+                        tab.viewport,
+                        pushed,
+                        tab.viewport_explicit,
+                    );
                 }
             }
             let _ = tokio::time::timeout(remaining, notified).await;
@@ -197,5 +247,31 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+}
+
+/// The panel's frame payload. `viewport` is the size the image was captured at;
+/// when Chromium sent no metadata (`(0, 0)`) the tab's registry size is used.
+pub(super) fn frame_payload(
+    seq: u64,
+    image: String,
+    viewport: (u32, u32),
+    fallback: (u32, u32),
+    pushed: bool,
+    explicit: bool,
+) -> Value {
+    let (width, height) = if viewport.0 > 0 && viewport.1 > 0 {
+        viewport
+    } else {
+        fallback
+    };
+    json!({
+        "ok": true,
+        "pushed": pushed,
+        "seq": seq,
+        "image": image,
+        "width": width,
+        "height": height,
+        "explicit": explicit,
+    })
 }
 

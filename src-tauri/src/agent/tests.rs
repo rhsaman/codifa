@@ -275,6 +275,87 @@
     }
 
     #[test]
+    fn a_running_middle_step_asks_the_model_for_one_final_plan_update() {
+        // The turn-end close refuses a running row with open work below it, and
+        // that is right for a row the model just started. But when the turn did
+        // real work, the rows below it may be finished too and the model is the
+        // only party that knows. Traced `mxhrxnui-fey8b6bw`: a turn finished the
+        // price-axis, regression, live-test and sync rows without ever calling
+        // `update_plan`, so the next turn re-planned all of them as pending. One
+        // nudge carries the stored list and asks for the ticks.
+        let root = std::env::temp_dir().join(format!(
+            "codifa-check-close-nudge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let base = root.to_str().unwrap();
+        let ws = crate::plans::workspace_slug_for_root(base);
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-nudge",
+            &json!([
+                {"content": "remove the expert inputs", "status": "completed"},
+                {"content": "fix the price-axis zeros", "status": "in_progress"},
+                {"content": "run the live test", "status": "pending"}
+            ]),
+        );
+        let block = checklist_open_after_turn_end(base, base, "chat-nudge")
+            .expect("a finished running row with open work below needs the nudge");
+        assert!(block.contains("[~] fix the price-axis zeros"), "{block}");
+        assert!(block.contains("[ ] run the live test"), "{block}");
+
+        // The plain shape the turn-end close already handles: the running row is
+        // the last row, so a model round would only re-state what the close does.
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-nudge",
+            &json!([
+                {"content": "fix the axis", "status": "completed"},
+                {"content": "copy to target and restart", "status": "in_progress"}
+            ]),
+        );
+        assert!(
+            checklist_open_after_turn_end(base, base, "chat-nudge").is_none(),
+            "the turn-end close ticks the final running row itself"
+        );
+
+        // No running mark says nothing about progress: a pending backlog is not a
+        // reason to spend an extra model round.
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-nudge",
+            &json!([{"content": "later", "status": "pending"}]),
+        );
+        assert!(checklist_open_after_turn_end(base, base, "chat-nudge").is_none());
+
+        // Several running marks: the close ticks only the last, so the earlier
+        // one needs the model's statement.
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-nudge",
+            &json!([
+                {"content": "one", "status": "in_progress"},
+                {"content": "two", "status": "in_progress"}
+            ]),
+        );
+        assert!(checklist_open_after_turn_end(base, base, "chat-nudge").is_some());
+
+        crate::plans::save_checklist(
+            base,
+            &ws,
+            "chat-nudge",
+            &json!([{"content": "done", "status": "completed"}]),
+        );
+        assert!(checklist_open_after_turn_end(base, base, "chat-nudge").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn edit_target_event_serializes_target_action_name_and_path() {
         let v = AgentEvent::EditTarget {
             target: "plugin".into(),

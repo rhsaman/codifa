@@ -379,6 +379,14 @@ pub(super) fn requested_viewport(args: &Value, current: (u32, u32)) -> Option<(u
 
 /// Apply a viewport on the DRIVER's CDP session and record it as the tab's
 /// deliberate size, so the panel follows it instead of re-fitting the page.
+///
+/// The panel's pool and the driver are SEPARATE CDP sessions, so both must
+/// carry the same metrics or the last one applied wins page-wide. The shared
+/// viewport lock makes the pair atomic: publish/apply on the panel's session
+/// first (which also restarts its screencast at the new surface size), then
+/// apply the same size on the driver's session. A failed panel update is a real
+/// error — silently swallowing it left the page at one size and the frame
+/// surface at another (the "page at half width" bug).
 pub(super) fn apply_viewport(
     d: &mut Driver,
     width: u32,
@@ -386,17 +394,24 @@ pub(super) fn apply_viewport(
 ) -> Result<(u32, u32), String> {
     let width = width.clamp(200, 4096);
     let height = height.clamp(200, 4096);
+    let _guard = crate::browser::lock_viewport();
+    let stored = crate::browser::set_viewport_locked(width, height, &d.chat, true);
+    if stored["ok"].as_bool() != Some(true) {
+        return Err(stored["error"]
+            .as_str()
+            .unwrap_or("cannot resize the browser viewport")
+            .to_string());
+    }
+    let w = stored["width"].as_u64().unwrap_or(width as u64) as u32;
+    let h = stored["height"].as_u64().unwrap_or(height as u64) as u32;
     {
         let conn = &d.conn;
         conn.call(
             "Emulation.setDeviceMetricsOverride",
-            json!({"width": width, "height": height, "deviceScaleFactor": 1, "mobile": false}),
+            json!({"width": w, "height": h, "deviceScaleFactor": 1, "mobile": false}),
         )?;
     }
-    // The panel's sessions carry their own override; this stores the size and
-    // re-applies it there too, and flags it as explicit for the panel.
-    let _ = crate::browser::set_viewport(width, height, &d.chat, true);
-    Ok((width, height))
+    Ok((w, h))
 }
 
 fn apply_viewport_args(d: &mut Driver, args: &Value) -> Result<Option<(u32, u32)>, String> {

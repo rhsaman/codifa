@@ -179,6 +179,68 @@ const base = (over: Partial<ChatMessage>): ChatMessage => ({
 }
 
 {
+  console.log('── steered bubbles are hoisted above the reply that consumed them ──')
+  // A steer's own bubble stays after the assistant message in storage (it was
+  // typed while that reply streamed); the UI hides it and draws it inline via
+  // a segment. The wire must match the UI, or the model reads the steer as an
+  // unanswered request and re-plans work the reply already finished. Traced
+  // `mxhrxnui-fey8b6bw`: axis steers rode AFTER the report that fixed them.
+  const u1 = base({ id: 'u1', role: 'user', content: 'do the task' })
+  const a1 = base({
+    id: 'a1',
+    role: 'assistant',
+    content: 'axis fixes done',
+    segments: [
+      { kind: 'text', text: 'axis fixes done' },
+      { kind: 'user', id: 'u2' },
+      { kind: 'user', id: 'u3' },
+    ],
+  })
+  const u2 = base({ id: 'u2', role: 'user', content: 'badge is wrong', steerInterleaved: true })
+  const u3 = base({ id: 'u3', role: 'user', content: 'label like TradingView', steerInterleaved: true })
+  const tail = base({ id: 'u4', role: 'user', content: 'new request' })
+  const wire = wireHistoryMessages([u1, a1, u2, u3, tail])
+  check(
+    'steers sit before the assistant reply, in transcript order',
+    wire.map((m) => m.id).join(',') === 'u1,u2,u3,a1,u4',
+    wire.map((m) => m.id),
+  )
+  check('no message is lost or duplicated', wire.length === 5)
+
+  // `steerInterleaved` survives a reload while `segments` may not; the nearest
+  // preceding assistant is the bubble the steer streamed into.
+  const fallback = wireHistoryMessages([
+    base({ id: 'x1', role: 'user', content: 'start' }),
+    base({ id: 'x2', role: 'assistant', content: 'working' }),
+    base({ id: 'x3', role: 'user', content: 'steer', steerInterleaved: true }),
+  ])
+  check(
+    'a steer with no segment anchors to the preceding assistant',
+    fallback.map((m) => m.id).join(',') === 'x1,x3,x2',
+    fallback.map((m) => m.id),
+  )
+
+  // If the anchor was compacted away, the steer must still reach the wire —
+  // dropping it would silently lose the user's words.
+  const compactedAnchor = wireHistoryMessages([
+    base({ id: 'y1', role: 'user', content: 'start' }),
+    base({
+      id: 'y2',
+      role: 'assistant',
+      content: 'old reply',
+      compacted: true,
+      segments: [{ kind: 'user', id: 'y3' }],
+    }),
+    base({ id: 'y3', role: 'user', content: 'steer', steerInterleaved: true }),
+  ])
+  check(
+    'a steer whose anchor was compacted is kept in place',
+    compactedAnchor.map((m) => m.id).join(',') === 'y1,y3',
+    compactedAnchor.map((m) => m.id),
+  )
+}
+
+{
   console.log('── only the newest checkpoint reaches the wire ──')
   // `compactChat` marks every older `system` row compacted when it appends a
   // newer summary, so the stored chat keeps a CHAIN of checkpoints. Each later

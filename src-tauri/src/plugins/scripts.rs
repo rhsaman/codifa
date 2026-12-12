@@ -213,7 +213,19 @@ pub fn run_plugin_script(root: &Path, body: &Value) -> Result<Value, String> {
         return Err("a script name is required".into());
     }
     // The bundle's own switch governs its scripts too — see `plugin_enabled`.
+    //
+    // A missing bundle and a switched-off one are different failures, and only
+    // the manifest tells them apart: `plugin_enabled` folds "no manifest" into
+    // "off", so a caller whose store root held nothing was sent to Settings →
+    // Plugins to switch on a bundle that was never there.
     if !plugin_enabled(root, &plugin) {
+        if manifest_of(root, &plugin).as_object().map_or(true, |m| m.is_empty()) {
+            return Err(format!(
+                "plugin {plugin} is not installed in {} — action=list names the bundles this \
+store holds",
+                root.display()
+            ));
+        }
         return Err(format!(
             "plugin {plugin} is switched off — enable it under Settings → Plugins to run its \
 scripts"

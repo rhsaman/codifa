@@ -149,6 +149,76 @@
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn plugin_reads_the_desk_store_when_the_app_root_is_a_different_folder() {
+        // The bug this pins: a turn passes its DESK store path, and the
+        // dispatcher remaps that to the APP root for the DB arms. The `plugin`
+        // arm then read through the remapped root — `<app root>/plugins`, a
+        // folder this layout never has — so `list` answered "no bundles" and
+        // `run` called a live bundle "switched off", while `load_plugin` in the
+        // very same turn found its skill. Both roots are real here and
+        // deliberately different: the older fixtures passed ONE path for both,
+        // which is exactly why the bug survived them.
+        let app = std::env::temp_dir().join(format!("codifa-plugin-desk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&app);
+        let desk_root = app.join("desks").join("u-testdesk");
+        fs::create_dir_all(&desk_root).unwrap();
+        let workspace = app.join("ws");
+        fs::create_dir_all(&workspace).unwrap();
+        let desk = desk_root.to_str().unwrap();
+        let ws = workspace.to_str().unwrap();
+
+        let made = dispatch_with_data_root(
+            ws,
+            "plugin",
+            &json!({
+                "action": "create",
+                "name": "Desk Bundle",
+                "description": "fixture bundle",
+                "scripts": [{"name": "say-hi", "language": "bash", "content": "printf hi"}]
+            }),
+            None,
+            Some(desk),
+        )
+        .expect("create must land in the desk store");
+        assert!(made.contains("desk-bundle"), "{made}");
+        assert!(desk_root.join("plugins/desk-bundle").is_dir(), "bundle belongs to the desk");
+        assert!(
+            !app.join("plugins/desk-bundle").is_dir(),
+            "the app root is not a plugin store"
+        );
+
+        let listed =
+            dispatch_with_data_root(ws, "plugin", &json!({"action": "list"}), None, Some(desk))
+                .unwrap();
+        assert!(listed.contains("desk-bundle"), "list must see the desk bundle: {listed}");
+        assert!(listed.contains("[on]"), "{listed}");
+
+        let ran = dispatch_with_data_root(
+            ws,
+            "plugin",
+            &json!({"action": "run", "slug": "desk-bundle", "name": "say-hi"}),
+            None,
+            Some(desk),
+        )
+        .expect("a live bundle's script must run");
+        assert!(ran.contains("hi"), "{ran}");
+
+        // A slug that is nowhere is reported as missing, not as switched off.
+        let err = dispatch_with_data_root(
+            ws,
+            "plugin",
+            &json!({"action": "run", "slug": "ghost", "name": "say-hi"}),
+            None,
+            Some(desk),
+        )
+        .unwrap_err();
+        assert!(err.contains("not installed"), "{err}");
+        assert!(!err.contains("switched off"), "{err}");
+
+        let _ = fs::remove_dir_all(&app);
+    }
+
 
     #[test]
     fn batch_runs_every_lookup_op_in_order_with_full_results() {

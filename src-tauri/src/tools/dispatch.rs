@@ -1526,7 +1526,17 @@ the question yourself."
         // an `action` multiplexer so the catalog stays short.
         "plugin" => {
             let action = args["action"].as_str().unwrap_or("").trim().to_ascii_lowercase();
-            let store = Path::new(data_root.unwrap_or(store_base));
+            // A bundle lives in the DESK store — `<app root>/desks/<desk>/plugins`
+            // — never at the app root, and `data_root` was remapped to the app
+            // root above for the DB arms. Reading through it here looked in
+            // `<app root>/plugins`, a folder this layout does not have, so `list`
+            // answered "no bundles" and every live bundle was reported as
+            // "switched off". `store_base` is the same desk store `load_plugin`
+            // and `schedule` already read.
+            if data_root.is_none() {
+                return Err("plugin needs a data root".into());
+            }
+            let store = Path::new(store_base);
             match action.as_str() {
                 // Compact by default: one line per bundle. One bundle's full
                 // manifest is a `slug` away — a model that asked "what plugins

@@ -159,10 +159,10 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
     // blocking CDP read stays off the async workers, same rule as the seed
     // capture below.
     let _ = tokio::task::spawn_blocking(sync_popups).await;
-    let Some(tab) = panel_tab(&chat) else {
+    let Some(mut tab) = panel_tab(&chat) else {
         return json!({"ok": false, "error": "browser is not running"});
     };
-    let target = tab.target_id.clone();
+    let mut target = tab.target_id.clone();
     // Chromium PAUSES screencast frames for a background tab. With one
     // Chromium shared by every chat, opening a second chat's browser made the
     // first chat's tab background — and a navigation there pushed NO frame, so
@@ -177,6 +177,17 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
         )]);
     })
     .await;
+    // A cached frame is only usable while it was captured at the size the tab
+    // has NOW. A late frame from a stopped screencast surface can land in the
+    // cache after a viewport change (new ones are dropped in `flush_frames`;
+    // this also heals a cache written before that guard). Serving it made the
+    // panel resize the frame box to the OLD shape while the tall image was
+    // still composited — the page drew into the box's top-left with a black band.
+    if let Some((_, _, captured)) = peek_frame(&target) {
+        if !frame_matches_surface(captured, tab.viewport) {
+            drop_frame(&target);
+        }
+    }
     if peek_frame(&target).is_none() {
         // Nothing cached yet — a fresh panel (or the first moment after
         // attach, before the first push). One forced capture seeds the cache
@@ -186,6 +197,14 @@ pub async fn frame(chat_id: &str, after: u64) -> Value {
             .await
             .unwrap_or(Value::Null);
         if let Some(img) = shot.get("image").and_then(Value::as_str) {
+            // The capture goes through `active_tab`, which can ADOPT a page
+            // another CDP client opened (and can swap the visible popup).
+            // Resolve the panel tab again and key the cache by what the panel
+            // will poll NOW, not by the target chosen before the capture.
+            if let Some(now) = panel_tab(&chat) {
+                tab = now;
+                target = tab.target_id.clone();
+            }
             // The forced capture reports the tab size it captured; keep that
             // with the image so the payload never claims a size the JPEG is not.
             let size = (

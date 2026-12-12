@@ -318,22 +318,56 @@ pub(super) fn cdp_driver_main(mut rx: tokio::sync::mpsc::Receiver<CdpBatch>) {
     });
 }
 
+/// Whether a pushed frame's captured size belongs to the screencast surface it
+/// arrived on.
+///
+/// Chromium stamps every `Page.screencastFrame` with the CSS size it was
+/// captured at. Stopping and restarting the surface for a viewport change can
+/// still deliver a frame that was already on the wire, captured at the OLD
+/// size. Storing it poisoned the panel's cache with a size the tab no longer
+/// has: the panel sizes its frame box from the payload (that is what keeps an
+/// image honest), so one stale frame resized a tall page into a wide, short
+/// box — and WebKit's compositor kept the previous image clipped to the old
+/// layer (the black band / cut-off page). A frame without metadata keeps the
+/// registry fallback of `frame_payload`.
+pub(super) fn frame_matches_surface(captured: (u32, u32), surface: (u32, u32)) -> bool {
+    captured.0 == 0 || captured.1 == 0 || captured == surface
+}
+
 /// Move the frames a connection absorbed into the shared per-tab cache, which
 /// wakes the panel's long-poll.
-pub(super) fn flush_frames(cdp: &mut Cdp, sessions: &std::collections::HashMap<String, String>) {
+///
+/// Frames captured at a size other than the session's CURRENT surface are
+/// dropped: they are leftovers from a stopped screencast (see
+/// `frame_matches_surface`), not a page the panel should ever display.
+pub(super) fn flush_frames(
+    cdp: &mut Cdp,
+    sessions: &std::collections::HashMap<String, String>,
+    screencast_vp: &std::collections::HashMap<String, (u32, u32)>,
+) {
     for (flat, data, viewport) in std::mem::take(&mut cdp.frames) {
         let target = sessions
             .iter()
             .find(|(_, s)| **s == flat)
             .map(|(t, _)| t.clone());
-        if let Some(target) = target {
-            mark_pushed(&target);
-            store_frame(
-                &target,
-                &format!("data:image/jpeg;base64,{data}"),
-                viewport,
-            );
+        let Some(target) = target else {
+            continue;
+        };
+        // A frame from a session whose surface we no longer track is stale by
+        // definition: the surface map is cleared with the connection and every
+        // start records its size, so there is no legitimate frame without one.
+        let Some(surface) = screencast_vp.get(&flat).copied() else {
+            continue;
+        };
+        if !frame_matches_surface(viewport, surface) {
+            continue;
         }
+        mark_pushed(&target);
+        store_frame(
+            &target,
+            &format!("data:image/jpeg;base64,{data}"),
+            viewport,
+        );
     }
 }
 
@@ -364,7 +398,7 @@ pub(super) async fn on_socket_msg(
         Some("Page.screencastFrame") => {
             if let Some(c) = conn.as_mut() {
                 c.absorb_frame(&v).await;
-                flush_frames(c, sessions);
+                flush_frames(c, sessions, screencast_vp);
             }
         }
         Some("Target.targetDestroyed") => {
@@ -584,7 +618,7 @@ pub(super) async fn run_batch(
                         }
                     }
                 }
-                flush_frames(cdp, sessions);
+                flush_frames(cdp, sessions, screencast_vp);
                 return Ok(out);
             }
             Some(e) if attempt == 0 && is_transport_error(&e) => {

@@ -257,6 +257,20 @@
     }
 
     #[test]
+    fn frames_from_a_stopped_screencast_surface_are_rejected() {
+        // A surface restarted at 616x1143 can still deliver a frame that was
+        // captured at the browser's native 1280x657 before the stop. Storing
+        // it published the OLD size for the NEW tab; the panel sized its frame
+        // box from it and resized a tall page into a wide, short box.
+        assert!(frame_matches_surface((616, 1143), (616, 1143)));
+        assert!(!frame_matches_surface((1280, 657), (616, 1143)));
+        assert!(!frame_matches_surface((616, 1143), (1280, 657)));
+        // A frame without metadata is not evidence of a stale surface: the
+        // payload falls back to the tab registry (see the test above).
+        assert!(frame_matches_surface((0, 0), (616, 1143)));
+    }
+
+    #[test]
     fn execution_time_viewport_comes_from_the_tab_registry() {
         // A batch clones the tab before it is queued. If the size changes
         // before the batch runs, applying the clone would undo the resize on

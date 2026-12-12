@@ -375,7 +375,13 @@ export function BrowserPanel({
       if (shot.explicit === true) keepExplicitSize();
       if (typeof shot.width === "number" && typeof shot.height === "number") {
         const prev = sizeRef.current;
-        if (shot.width !== prev.w || shot.height !== prev.h) {
+        // A frame carries the size of the SCREENCAST SURFACE it was captured
+        // on, which can lag our own viewport POST (a late frame from the
+        // previous surface). The status poll already ignores sizes while a
+        // POST is in flight; the frame path must too, or the frame box flips
+        // to the old shape for a beat — and that resize is what wedged
+        // WebKit's compositor (old image clipped, black band beside it).
+        if (resizeInFlight.current === 0 && (shot.width !== prev.w || shot.height !== prev.h)) {
           setViewport({ w: shot.width, h: shot.height });
           if (shouldSyncViewportDrafts(prev.w, prev.h, shot.width, shot.height, isEditingDims())) {
             syncDrafts(shot.width, shot.height);
@@ -1502,7 +1508,19 @@ export function BrowserPanel({
               : "Press Install browser to fetch it."}
           </div>
         ) : image ? (
-          <div className="browser-stage-inner" style={{ width: frameW, height: frameH }}>
+          // Keyed by the EMULATED viewport: when the page's size changes the
+          // old image composited at the previous box size must never be
+          // reused. WebKit has left that stale layer behind (the new image
+          // painted into the old box's top-left, the remainder black) when a
+          // size change raced a frame swap; a fresh node per viewport forces a
+          // fresh layer. Dragging the splitter changes the zoom continuously
+          // and the viewport only once the fit settles, so it remounts at most
+          // once per drag instead of on every pixel.
+          <div
+            key={`${viewport.w}x${viewport.h}`}
+            className="browser-stage-inner"
+            style={{ width: frameW, height: frameH }}
+          >
             <img
               src={image}
               alt="Virtual browser"

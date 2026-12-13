@@ -1,5 +1,5 @@
 // Sanity test for src/lib/time.ts (run: node tests/time.test.ts)
-import { fmtAgo, fmtClock, fmtClockFull } from '../src/lib/time.ts'
+import { fmtAgo, fmtClock, fmtClockFull, fmtTps } from '../src/lib/time.ts'
 
 let failed = 0
 function check(name: string, cond: boolean, extra?: unknown) {
@@ -52,6 +52,20 @@ console.log('3) fmtClockFull (tooltip):')
 {
   const full = fmtClockFull(NOW)
   check('non-empty English string', full.length > 8 && !/[۰-۹]/.test(full), full)
+}
+
+console.log('')
+console.log('4) fmtTps (model generation speed):')
+{
+  check('1.5K tokens in 30s -> 50.0', fmtTps(1500, 30_000) === '50.0')
+  check('42 tokens in 1s -> 42.0', fmtTps(42, 1000) === '42.0')
+  check('250 tokens in 2s stays an integer', fmtTps(250, 2000) === '125')
+  check('8.4 tok/s keeps one decimal', fmtTps(84, 10_000) === '8.4')
+  check('a very slow model reads <0.1', fmtTps(1, 30_000) === '<0.1')
+  check('no tokens -> no readout', fmtTps(0, 10_000) === null)
+  check('unknown time -> no readout', fmtTps(100, 0) === null)
+  check('missing values -> no readout', fmtTps(undefined, undefined) === null)
+  check('never negative', fmtTps(-5, 10_000) === null)
 }
 
 if (failed > 0) {

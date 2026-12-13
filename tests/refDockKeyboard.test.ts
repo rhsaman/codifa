@@ -77,7 +77,7 @@ console.log('5) `gr` works without a click, even on a heavy server:')
 console.log('6) markdown stays editable in raw mode:')
 {
   check('markdown files are excluded from document-rendering fetches', !/const DOC_EXTS = new Set\(\[[^\]]*"md"/.test(panel) && !/const DOC_TEXT_EXTS = new Set\(\[[^\]]*"md"/.test(panel))
-  check('markdown uses the editable CodeMirror path', /const editorOn = canEdit && !\(isMarkdownFile && mdView === "md"\)/.test(panel) && panel.includes('editable: true'))
+  check('markdown uses the editable CodeMirror path', /const editorOn = canEdit && !\(isMarkdownFile && mdView === "md"\)/.test(panel) && panel.includes('editable: !res.truncated'))
   check('markdown has a rendered/raw mode toggle', panel.includes('setMdView("raw")') && panel.includes('mdView === "md"'))
   check('markdown opens EDITABLE (raw) by default', /useState<"md" \| "raw">\("raw"\)/.test(panel) && !/setMdView\(fileLine \?/.test(panel))
 }

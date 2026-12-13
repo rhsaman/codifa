@@ -274,13 +274,7 @@ fn clean_checklist(items: &Value) -> Vec<Value> {
             _ => "pending",
         };
         let key = row_key(&content);
-        // `progress` is part of the row the panel renders (a bar from 0-100), so
-        // dropping it here silently lost the bar on every save.
-        let progress = it.get("progress").and_then(Value::as_f64);
-        let row = match progress {
-            Some(p) => json!({"content": content, "status": status, "progress": p}),
-            None => json!({"content": content, "status": status}),
-        };
+        let row = json!({"content": content, "status": status});
         // ONE row per step — and not just an identical one. The model re-states a
         // step with a word added every time it rewrites its list, and the merge
         // then kept BOTH: traced `mxd044a1-zf3yn1sx`, 26 near-identical pairs in
@@ -391,11 +385,7 @@ pub fn checklist_block(items: &[Value], cap: usize) -> String {
             _ => " ",
         };
         let content = it["content"].as_str().unwrap_or_default();
-        let line = match it["progress"].as_f64() {
-            Some(p) => format!("- [{mark}] {content} ({p:.0}%)\n"),
-            None => format!("- [{mark}] {content}\n"),
-        };
-        rows.push((status == "completed", line));
+        rows.push((status == "completed", format!("- [{mark}] {content}\n")));
     }
     let whole: String = rows.iter().map(|(_, line)| line.as_str()).collect();
     if whole.len() <= cap {

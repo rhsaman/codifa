@@ -3401,6 +3401,10 @@ the Vision model's description instead.\n"
                 return Ok(());
             }
         };
+        // Wall-clock of THIS model call, measured once: the usage event carries
+        // it so the footer can show the turn's real generation speed, and the
+        // trace reuses the same number (a second `elapsed()` call would drift).
+        let gen_ms = stream_started.elapsed().as_millis() as u64;
         // The usage payload normalized to ONE vocabulary by its own shape (see
         // `llm::NormalizedUsage`): additive (Anthropic-style) vs subset
         // (OpenAI/DeepSeek/Google-style) is read off the fields the payload
@@ -3495,6 +3499,9 @@ the Vision model's description instead.\n"
             // Ground truth for the reasoning capability: the renderer records
             // it against this provider+model (see the variant doc).
             reasoning_chars: acc.reasoning_len as u64,
+            // Request sent → stream closed. The renderer accumulates this with
+            // the call's output tokens for the footer's tok/s readout.
+            duration_ms: gen_ms,
         });
         // Trace: one llm row per model call (model + tokens), like the
         // Python sidecar's trace panel rows. The reply text and the step's
@@ -3598,7 +3605,7 @@ the Vision model's description instead.\n"
                 // Wall-clock of THIS model call: the baseline's latency column
                 // (round-elimination must show here as fewer calls, not slower
                 // ones).
-                "duration_ms": stream_started.elapsed().as_millis() as u64,
+                "duration_ms": gen_ms,
             })),
             ..Default::default()
         });

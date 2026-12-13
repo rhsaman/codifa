@@ -338,18 +338,6 @@ export function TodosSection() {
                 <span className="sidebar-todo-content" dir={dirByText(t.content)}>
                   {isolateLtrRuns(prepareContent(t.content))}
                 </span>
-                {typeof t.progress === "number" && t.status !== "completed" && (
-                  <span
-                    className="plan-item-progress"
-                    dir="ltr"
-                    aria-label={`${Math.round(t.progress)}%`}
-                  >
-                    <span
-                      className="plan-item-progress-fill"
-                      style={{ width: `${Math.max(0, Math.min(100, t.progress))}%` }}
-                    />
-                  </span>
-                )}
               </li>
             ))}
           </ul>

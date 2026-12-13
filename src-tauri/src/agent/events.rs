@@ -104,6 +104,11 @@ pub enum AgentEvent {
         /// so the renderer learns the flag from what the model demonstrably
         /// did instead of parsing the model's name.
         reasoning_chars: u64,
+        /// Wall-clock milliseconds this streaming request took (request sent →
+        /// stream closed). The renderer accumulates it with the call's output
+        /// tokens for the footer's `tok/s` readout, so tool waits and retries
+        /// never dilute the model's real generation speed.
+        duration_ms: u64,
     },
     /// A tool event tagged with the sub-agent branch it belongs to. Serialized
     /// as the inner event plus `branch` (and `sub`). Without the tags the
@@ -304,7 +309,7 @@ impl AgentEvent {
                 "kind": "edit_target", "target": target, "action": action,
                 "name": name, "path": path,
             }),
-            AgentEvent::Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_read_reported, cache_write_reported, model, provider_id, sub, context_tokens, context_window, reasoning_chars } => json!({
+            AgentEvent::Usage { input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cache_read_reported, cache_write_reported, model, provider_id, sub, context_tokens, context_window, reasoning_chars, duration_ms } => json!({
                 "kind": "usage", "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "cache_read_tokens": cache_read_tokens,
@@ -316,6 +321,7 @@ impl AgentEvent {
                 "context_tokens": context_tokens,
                 "context_window": context_window,
                 "reasoning_chars": reasoning_chars,
+                "duration_ms": duration_ms,
             }),
             AgentEvent::Branch { branch, sub, inner } => {
                 let mut v = inner.to_json();

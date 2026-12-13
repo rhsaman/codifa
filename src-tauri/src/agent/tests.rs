@@ -2533,10 +2533,13 @@
             context_tokens: 0,
             context_window: 0,
             reasoning_chars: 0,
+            duration_ms: 1_200,
         }
         .to_json();
         // Sub-agent usage is flagged so the context meter ignores it.
         assert_eq!(t["sub"], true);
+        // The call's wall time rides along for the footer's tok/s readout.
+        assert_eq!(t["duration_ms"], 1_200);
         // The usage event names the model/provider that served the request so
         // sub-agent tokens land under the SUB model in Model usage.
         assert_eq!(t["model"], "sub-model");
@@ -2558,11 +2561,13 @@
             context_tokens: 900,
             context_window: 200_000,
             reasoning_chars: 120,
+            duration_ms: 2_500,
         }
         .to_json();
         // The observed reasoning size rides the usage event, so the renderer
         // can learn that a capability-silent gateway model really reasons.
         assert_eq!(t["reasoning_chars"], 120);
+        assert_eq!(t["duration_ms"], 2_500);
         assert_eq!(t["context_tokens"], 900);
         // The denominator the trigger uses — the renderer divides by it so the
         // ring and the compact cannot drift apart.

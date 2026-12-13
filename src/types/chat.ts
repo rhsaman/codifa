@@ -194,7 +194,7 @@ export interface ChatMessage {
   /** Interleaved render order (text slices + tool call positions). Absent on
    *  messages persisted before this feature; they fall back to legacy layout. */
   segments?: MessageSegment[]
-  plan?: Array<{ id?: string; content: string; status: string; progress?: number }>
+  plan?: Array<{ id?: string; content: string; status: string }>
   /** Full implementation plan document produced by Plan mode (kind:"plan_card").
    *  The chat bubble hides the plan portion of `content` and renders this as a
    *  collapsed Plan card instead; "View full plan" opens it in the Plan viewer
@@ -263,6 +263,14 @@ export interface ChatMessage {
   /** Plugin slugs attached to this turn (one unit: its skills + connectors). */
   plugins?: string[]
   usage?: TokenUsage
+  /** Cumulative MAIN-model output tokens for this turn. `usage` mirrors the
+   *  LAST request (the badge and context meter need that), so it cannot answer
+   *  "how fast did this turn generate" — these two accumulate every call. */
+  turnOutputTokens?: number
+  /** Cumulative wall-clock milliseconds those requests actually streamed.
+   *  Tool waits, retries and rejected requests are not part of it, so the
+   *  footer's `tok/s` is model speed, not wall-clock throughput. */
+  turnGenMs?: number
   error?: boolean
   retry?: { attempt: number; maxAttempts: number; delay: number; reason: string; gaveUp?: boolean; watchdog?: boolean; model?: string; providerId?: string; agent?: string; tool?: string; branch?: number; fallback?: boolean; reconnecting?: boolean; startedAt?: number; /** Rendered as a compact line in the message footer, never as the transcript-end banner. */ inline?: boolean; /** A plain STATUS row (no ladder): compact progress, an interrupted reply. Shares the footer slot so every notice lives in one place. */ status?: boolean; /** Determinate 0-100 for a measurable status (compaction). Drives the footer progress bar; absent means indeterminate. */ percent?: number; attempts?: number } | null
   /** Footer status overrides owned by the chat body (e.g. live compaction

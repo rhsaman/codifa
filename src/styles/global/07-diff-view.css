@@ -1160,26 +1160,6 @@
   color: var(--text-dim);
 }
 
-/* Optional per-item progress bar (item.progress from update_plan). */
-.plan-item-progress {
-  flex: 0 0 auto;
-  align-self: center;
-  width: 56px;
-  height: 5px;
-  margin-inline-start: auto;
-  border-radius: 3px;
-  background: color-mix(in srgb, var(--text) 12%, transparent);
-  overflow: hidden;
-}
-
-.plan-item-progress-fill {
-  display: block;
-  height: 100%;
-  border-radius: 3px;
-  background: var(--accent);
-  transition: width 0.25s ease;
-}
-
 .plan-item.done {
   color: var(--text);
 }

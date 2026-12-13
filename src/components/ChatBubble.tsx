@@ -19,6 +19,8 @@ export function ChatBubble({
   usage,
   createdAt,
   turnElapsedMs,
+  turnOutputTokens,
+  turnGenMs,
   className,
   fork,
   onFork,
@@ -31,6 +33,9 @@ export function ChatBubble({
   usage?: UsageInfo | null;
   createdAt?: number;
   turnElapsedMs?: number | null;
+  /** Cumulative output tokens + streaming ms for the footer's tok/s readout. */
+  turnOutputTokens?: number;
+  turnGenMs?: number;
   /** Extra classes on the .msg wrapper (e.g. "schedule-inbox-markdown"). */
   className?: string;
   fork?: boolean;
@@ -61,7 +66,12 @@ export function ChatBubble({
           read={read}
           onRead={onRead}
         >
-          <MsgClocks createdAt={createdAt} turnElapsedMs={turnElapsedMs} />
+          <MsgClocks
+            createdAt={createdAt}
+            turnElapsedMs={turnElapsedMs}
+            turnOutputTokens={turnOutputTokens}
+            turnGenMs={turnGenMs}
+          />
           {children}
         </MessageActionsBar>
       </div>

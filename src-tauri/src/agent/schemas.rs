@@ -186,8 +186,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                         "type": "object",
                         "properties": {
                             "content": {"type": "string", "description": "Short imperative item the user can understand, in the user's language: what this step does (and the file it touches). Never bare jargon."},
-                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
-                            "progress": {"type": "number", "description": "Optional 0-100 percent done for the step; the UI renders a progress bar. Omit when unknown."}
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
                         },
                         "required": ["content", "status"]
                     }

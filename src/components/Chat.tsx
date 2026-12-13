@@ -6158,6 +6158,20 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           store.learnModelReasoning(providerId, (event.model || "").trim())
         }
         if (!event.sub) {
+          // Accumulate the turn's generation totals for the footer's tok/s.
+          // `usage` above mirrors only the LAST request, so it cannot answer
+          // "how fast did this turn generate" after a tool-loop resend. Both
+          // counters grow together (one usage event per completed call), and
+          // only MAIN-model calls count: sub-agent tokens never enter this
+          // transcript and would skew the rate.
+          const cur = useStore
+            .getState()
+            .chats.find((c) => c.id === chat.id)
+            ?.messages.find((m) => m.id === assistantMsg.id);
+          const genMs =
+            typeof event.duration_ms === "number" && event.duration_ms > 0
+              ? event.duration_ms
+              : 0;
           store.updateMessage(assistantMsg.id, {
             usage: {
               inputTokens,
@@ -6171,6 +6185,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
               cacheReadReported: event.cache_read_reported ?? undefined,
               cacheWriteReported: event.cache_write_reported ?? undefined,
             },
+            turnOutputTokens: (cur?.turnOutputTokens ?? 0) + outputTokens,
+            turnGenMs: (cur?.turnGenMs ?? 0) + genMs,
           });
         }
       } else if (event.kind === "done") {

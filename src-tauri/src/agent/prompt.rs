@@ -377,8 +377,7 @@ one step — call update_plan BEFORE the first action with the COMPLETE list —
 problem the user reported, never two in one — items short and imperative in the user's \
 language, TOP TO BOTTOM in the order the work must happen (the list is the PLAN, not a log of \
 what was tried: never append a step below a finished plan, never reorder a ticked row), then \
-keep it current (ONE row is `in_progress` at a time: when you start the next step, mark the row you just finished `completed` in the SAME call — moving the mark forward also closes it — and pass \
-\"progress\" 0-100 on a long step). A ROW IS TICKED BY YOUR STATEMENT OR BY THAT MARK, never by its \
+keep it current (ONE row is `in_progress` at a time: when you start the next step, mark the row you just finished `completed` in the SAME call — moving the mark forward also closes it). A ROW IS TICKED BY YOUR STATEMENT OR BY THAT MARK, never by its \
 position: pass \
 \"status\": \"completed\" for a step you really finished — a turn that only looked around \
 closes nothing, and a list that names no `in_progress` row at all closes nothing either. A call whose only effect is that \
@@ -387,7 +386,7 @@ when the LIST itself changes (new rows, a narrowed list, a finished row) and alw
 step as your next tool calls — never as a lone call. The list you send is the current plan: an \
 unfinished row you leave out is dropped, while a finished row you leave out stays above it as \
 ticked history — so send every problem that is still open. Skip it only for a trivial single-step change.\n\
-{coding_rules}{write_rule}Rich output the app renders natively: numeric comparisons -> a ```chart fenced block with a JSON body {{\"type\":\"bar\"|\"line\"|\"pie\",\"title\",\"unit\",\"labels\",\"series\":[{{\"name\",\"values\"}}]}} (2-6 labels); report long-step percent via update_plan's optional \"progress\" (0-100); a genuine fork -> ask_user with 2-5 short options."
+{coding_rules}{write_rule}Rich output the app renders natively: numeric comparisons -> a ```chart fenced block with a JSON body {{\"type\":\"bar\"|\"line\"|\"pie\",\"title\",\"unit\",\"labels\",\"series\":[{{\"name\",\"values\"}}]}} (2-6 labels); a genuine fork -> ask_user with 2-5 short options."
         )
     } else if mode == "ask" || mode == "chat" {
         // Ask is the mentoring mode: the user wants an ANSWER, not a report.

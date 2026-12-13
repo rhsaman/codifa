@@ -120,6 +120,25 @@ console.log('messageViewEqual: every footer field that changes the row repaints 
   )
 }
 
+console.log('messageViewEqual: tok/s counters repaint the footer')
+{
+  const before = message({ turnOutputTokens: 100, turnGenMs: 2_000 })
+  const moreTokens = message({ turnOutputTokens: 200, turnGenMs: 2_000 })
+  const moreTime = message({ turnOutputTokens: 100, turnGenMs: 3_000 })
+  check(
+    'same counters → equal',
+    chatMessageViewPropsEqual(props(before), props(message({ turnOutputTokens: 100, turnGenMs: 2_000 }))),
+  )
+  check(
+    'output tokens changed → NOT equal',
+    chatMessageViewPropsEqual(props(before), props(moreTokens)) === false,
+  )
+  check(
+    'generation time changed → NOT equal',
+    chatMessageViewPropsEqual(props(before), props(moreTime)) === false,
+  )
+}
+
 console.log('messageViewEqual: failed-turn markers and handler identity')
 {
   const clean = message()

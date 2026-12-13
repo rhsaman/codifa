@@ -68,6 +68,11 @@ export function chatMessageViewPropsEqual(
     a.attachments === b.attachments &&
     a.images === b.images &&
     a.usage === b.usage &&
+    // The footer's tok/s is derived from these two; without them here a
+    // resumed turn whose `usage` object is replaced by a structurally equal
+    // one could render the old rate.
+    a.turnOutputTokens === b.turnOutputTokens &&
+    a.turnGenMs === b.turnGenMs &&
     a.compacted === b.compacted &&
     a.mode === b.mode &&
     a.modeSwitch === b.modeSwitch &&

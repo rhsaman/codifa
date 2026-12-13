@@ -70,3 +70,18 @@ export function fmtElapsed(ms: number): string {
   }
   return `${totalSec.toFixed(1)}s`;
 }
+
+/** Output-token rate over MODEL generation time only.
+ *
+ *  `genMs` is the sum of the streaming-call durations (reported on each usage
+ *  event), never the turn's wall clock: a 90-minute turn that spent 80 minutes
+ *  in tools still generated at the model's real speed, and dividing by wall
+ *  clock would report a tiny, misleading number. Returns the formatted rate
+ *  without the "tok/s" suffix, or null when there is no honest measurement. */
+export function fmtTps(outputTokens?: number, genMs?: number): string | null {
+  if (!outputTokens || outputTokens <= 0 || !genMs || genMs <= 0) return null;
+  const tps = outputTokens / (genMs / 1000);
+  if (!Number.isFinite(tps) || tps <= 0) return null;
+  if (tps < 0.1) return "<0.1";
+  return tps >= 100 ? String(Math.round(tps)) : tps.toFixed(1);
+}

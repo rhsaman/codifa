@@ -835,16 +835,6 @@ export const ChatMessageView = memo(
                 <span className="plan-item-content" dir="auto">
                   {cachedPrepare(`${message.id}:plan:${i}`, item.content)}
                 </span>
-                {typeof item.progress === "number" && item.status !== "completed" && (
-                  /* Optional per-item progress (0-100) the agent may report
-                     alongside update_plan; the backend stores items verbatim. */
-                  <span className="plan-item-progress" dir="ltr" aria-label={`${Math.round(item.progress)}%`}>
-                    <span
-                      className="plan-item-progress-fill"
-                      style={{ width: `${Math.max(0, Math.min(100, item.progress))}%` }}
-                    />
-                  </span>
-                )}
               </li>
             ))}
           </ul>
@@ -1129,6 +1119,8 @@ export const ChatMessageView = memo(
           <MsgClocks
             createdAt={message.createdAt}
             turnElapsedMs={message.turnElapsedMs}
+            turnOutputTokens={message.turnOutputTokens}
+            turnGenMs={message.turnGenMs}
             hide={message.streaming || hasFooterNotice}
           />
         </MessageActionsBar>

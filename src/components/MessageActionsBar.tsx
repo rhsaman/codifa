@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { copyToClipboard } from "../lib/clipboard";
 import { fixZwsp, stripBidiMarks } from "../lib/bidi";
-import { fmtClock, fmtClockFull, fmtClockTime, fmtElapsed, fmtMonthDay, isToday } from "../lib/time";
+import { fmtClock, fmtClockFull, fmtClockTime, fmtElapsed, fmtMonthDay, fmtTps, isToday } from "../lib/time";
 import type { TtsStatus } from "../lib/tts";
 
 // THE shared message actions row (`.msg-actions`): usage badge + copy + fork +
@@ -40,18 +40,26 @@ function fmtTokens(n?: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
 }
 
-/** Worked-duration TIMER only (the sent-time clock/date was removed per user
- *  request). Sits in the LEFT status group, next to the Thinking/Working pill. */
+/** Worked-duration TIMER, with the turn's model generation speed beside it
+ *  (the sent-time clock/date was removed per user request). Sits in the LEFT
+ *  status group, next to the Thinking/Working pill. */
 export function MsgClocks({
   turnElapsedMs,
+  turnOutputTokens,
+  turnGenMs,
   hide,
 }: {
   turnElapsedMs?: number | null;
+  /** Cumulative output tokens across this turn's MAIN-model calls. */
+  turnOutputTokens?: number;
+  /** Cumulative streaming-call milliseconds (tool waits excluded). */
+  turnGenMs?: number;
   hide?: boolean;
   /** Ignored: the sent-time clock/date is gone. */
   createdAt?: number;
 }) {
   if (hide || turnElapsedMs == null) return null;
+  const tps = fmtTps(turnOutputTokens, turnGenMs);
   return (
     <span className="msg-elapsed" dir="ltr">
       {/* The STOPWATCH glyph distinguishes "how long the turn took" from any
@@ -73,6 +81,17 @@ export function MsgClocks({
         <circle cx="12" cy="14" r="8" />
       </svg>
       {fmtElapsed(turnElapsedMs)}
+      {tps != null && (
+        <span
+          className="msg-tps"
+          title={`${turnOutputTokens!.toLocaleString()} output tokens over ${(
+            turnGenMs! / 1000
+          ).toFixed(1)}s of model time`}
+        >
+          {" · "}
+          {tps} tok/s
+        </span>
+      )}
     </span>
   );
 }

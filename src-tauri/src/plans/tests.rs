@@ -765,9 +765,9 @@
     }
 
     #[test]
-    fn a_short_plan_keeps_every_open_row_and_its_progress() {
+    fn a_short_plan_keeps_every_open_row() {
         // The cap may only ever cut FINISHED history: an open step the model cannot
-        // see is a step it redoes, and `progress` is what the panel's bar reads.
+        // see is a step it redoes.
         let root = tmp_root("open-kept");
         let rows = json!([
             {"content": "done step", "status": "completed"},
@@ -777,9 +777,12 @@
         save_checklist(&root, "ws-x", "chat-open-kept", &rows);
         let saved = get_checklist(&root, "ws-x", "chat-open-kept");
         assert_eq!(saved.as_array().unwrap().len(), 3, "{saved}");
-        assert_eq!(saved[1]["progress"], 40.0, "{saved}");
+        // A percentage is no longer part of a row: the panel derives its own
+        // done/total bar, so a stale `progress` must not be stored.
+        assert!(saved[1].get("progress").is_none(), "{saved}");
         let block = checklist_block(saved.as_array().unwrap(), 5_000);
-        assert!(block.contains("open step one (40%)"), "{block}");
+        assert!(block.contains("open step one"), "{block}");
+        assert!(!block.contains("40%"), "{block}");
         assert!(block.contains("open step two"), "{block}");
         let _ = fs::remove_dir_all(&root);
     }

@@ -217,6 +217,10 @@ export interface SidecarEvent {
    *  response (0 = none). Positive evidence that the model reasons, recorded
    *  against provider+model by `learnModelReasoning`. */
   reasoning_chars?: number
+  /** usage: wall-clock milliseconds the request streamed (sent → closed).
+   *  The footer accumulates this with output tokens for its tok/s readout;
+   *  tool waits and backoff retries never dilute the model's real speed. */
+  duration_ms?: number
   /** Overflow events are REJECTED (unbilled) requests — never counted in billed totals. */
   unbilled?: boolean
   attempt?: number

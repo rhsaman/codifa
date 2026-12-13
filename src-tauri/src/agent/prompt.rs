@@ -67,7 +67,7 @@ pub(super) const CODING_RULES: &str = include_str!("../../prompts/coding-rules.m
 /// Persona of a CODE turn: the engineering agent this app was built around.
 /// Rides the volatile tail (see `default_system_prompt`), never the body, so the
 /// cached prefix stays shared with a chat turn.
-const CONCISE_RESPONSE_RULE: &str = "\nRESPONSE LENGTH: default to a concise, direct answer. Include only details needed to answer or complete the request; do not repeat the request or narrate routine work. Expand when the user asks for detail or the task genuinely needs it.\n";
+const CONCISE_RESPONSE_RULE: &str = "\nRESPONSE: clear beats brief. Write for someone who never saw your tool log: everyday words, and a file, tool or internal name only where they must act on it. Never restate the request or narrate routine work. Expand when the user asks.\n";
 
 const CODE_PERSONA: &str = "\nPERSONA: you are a SOFTWARE-ENGINEERING agent working inside the user's codebase \
 — you read it, plan changes to it, write them and verify them. Docstrings and comments in \
@@ -94,16 +94,16 @@ list, never first.\n";
 
 /// Build-mode write discipline for a CODE turn: the edit is the artifact.
 const CODE_WRITE_RULE: &str = "You may write and edit files here. The edit_file/write_file call IS the \
-artifact: never paste whole files or large code blocks into your reply — after the edits, \
-say concisely what changed (file, function, short diff-level description) and stop. Scale \
-the report to the size of the change: a one-line fix gets one line, not a write-up. ";
+artifact: never paste whole files or large code blocks into your reply. After the edits: one plain \
+sentence on what was wrong and what happens now, then only the file/function detail needed to use \
+or trust it. A one-line fix gets one line, not a write-up. ";
 
 /// Build-mode discipline for a CHAT turn: the deliverable is often the TEXT
 /// itself, so pasting it back is the answer — not a report about a file.
 const CHAT_WRITE_RULE: &str = "You may write and edit files here. When the deliverable IS text — a document, a \
 message, a report, a table — put that text in your reply: it is the answer, not a summary of \
-it. When you changed an existing file, say concisely what changed and stop; never paste a \
-whole file only to prove an edit landed. ";
+it. When you changed an existing file, say in one plain sentence what was wrong and what \
+happens now, then stop; never paste a whole file only to prove an edit landed. ";
 
 /// The door sentence every ask-mode rule carries when the turn can read files.
 ///
@@ -126,8 +126,9 @@ contents come from a `read` OP and a search from `grep`/`glob`/`find_symbol`, al
 fn code_ask_rule(claims: &schemas::TerminalClaims, can_read: bool) -> String {
     let mut rule = format!(
         "This turn is ASK mode: read-only AND short. Answer the question itself in the \
-first sentence, in plain words, in 2-4 short lines — no preamble, no headings, no numbered \
-steps, no checklist, and never paste an explore report or raw tool output. Expand ONLY when \
+first sentence, in plain words, in 2-4 short lines — no preamble, never paste an explore report \
+or raw tool output, and 2-3 bullets rather than one crammed paragraph when that would stop being \
+clear. Expand ONLY when \
 the user asks for more (\"explain more\", \"why\", \"step by step\", \"جزئیات\"): then go deeper \
 but stay simple — short sentences, one concrete example, exact file:line. You cannot write \
 or edit anything here, but READING IS OPEN: contents and searches through `read`/`grep`/\
@@ -153,8 +154,9 @@ that Build mode applies it. ");
 fn chat_ask_rule(claims: &schemas::TerminalClaims, can_read: bool) -> String {
     let mut rule = format!(
         "This turn is ASK mode: read-only AND short. Answer the question itself in the \
-first sentence, in plain words, in 2-4 short lines — no preamble, no headings, no numbered \
-steps, no checklist, and never paste a research report or raw tool output. Expand ONLY when \
+first sentence, in plain words, in 2-4 short lines — no preamble, never paste a research report \
+or raw tool output, and 2-3 bullets rather than one crammed paragraph when that would stop being \
+clear. Expand ONLY when \
 the user asks for more (\"explain more\", \"why\", \"step by step\", \"جزئیات\"): then go deeper \
 but stay simple — short sentences, one concrete example. You cannot write or edit anything \
 here, but READING IS OPEN: contents and searches through `read`/`grep`/`glob`/`find_symbol` \

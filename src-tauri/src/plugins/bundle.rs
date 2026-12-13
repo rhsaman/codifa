@@ -301,6 +301,10 @@ pub(super) fn derived_description(body: &Value) -> String {
 ///
 /// An explicit EMPTY description is refused: clearing it would make the plugin
 /// unfindable, which is the one thing the plugin-unit model cannot tolerate.
+///
+/// `prune: true` switches the call from a PATCH to a MIRROR: every part the call
+/// does not name is removed, so "update from source" cannot leave a withdrawn
+/// script or sub-agent behind forever. See [`mark_pruned_parts`].
 pub fn update_plugin(root: &Path, body: &Value) -> Result<Value, String> {
     let slug = plugin_ref(body);
     let Some(mut manifest) = read_manifest(root, &slug) else {
@@ -352,7 +356,12 @@ pub fn update_plugin(root: &Path, body: &Value) -> Result<Value, String> {
     copy_source_args(&mut manifest, body);
     manifest["updated_at"] = json!(now_secs());
     write_manifest(root, &slug, &manifest)?;
-    apply_parts(root, &slug, body)?;
+    // Resolved here rather than at the call sites: every producer that mirrors a
+    // source hands over the COMPLETE definition and lets this one place turn the
+    // difference into the `deleted_*` branch a hand-authored removal takes.
+    let mut pruned = body.clone();
+    mark_pruned_parts(root, &slug, &mut pruned);
+    apply_parts(root, &slug, &pruned)?;
     Ok(plugin_view(root, &slug))
 }
 

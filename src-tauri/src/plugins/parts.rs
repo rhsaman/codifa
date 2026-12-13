@@ -68,10 +68,101 @@ pub(super) fn apply_parts(root: &Path, slug: &str, body: &Value) -> Result<(), S
     // Last, so a bundle that ships code lands with it: `scripts/` is written
     // through the same branch a hand-authored one takes.
     apply_scripts(root, slug, body)?;
+    // NOTE: `prune` is resolved by [`mark_pruned_parts`] into these same
+    // `deleted_*` lists before this function runs, so there is one deletion path.
     apply_commands(root, slug, body)?;
     apply_agents(root, slug, body)?;
     apply_hooks(root, slug, body)?;
     Ok(())
+}
+
+/// Families a MIRROR call (`prune: true`) may empty, with the `deleted_*` list
+/// that carries the removal and the reader that lists what is on disk now.
+const PRUNABLE: [(&str, &str); 5] = [
+    ("skills", "deleted_skills"),
+    ("scripts", "deleted_scripts"),
+    ("commands", "deleted_commands"),
+    ("agents", "deleted_agents"),
+    ("mcp", "deleted_mcp"),
+];
+
+/// Names one family of the call defines.
+///
+/// `previous_name` counts as defined: `apply_scripts`/`apply_skills` RENAME that
+/// folder to the new name, so at the moment this runs the old folder is still on
+/// disk and would otherwise be pruned out from under the rename.
+fn named_in(body: &Value, key: &str) -> Vec<String> {
+    let Some(list) = body[key].as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in list {
+        for field in ["name", "previous_name"] {
+            if let Some(n) = item[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.iter().any(|seen| seen == n) {
+                    out.push(n.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Turn a MIRROR call (`prune: true`) into explicit `deleted_*` lists.
+///
+/// `update_plugin` patches by name on purpose: an update that fixes one
+/// description must not drop the parts it never mentioned. A producer that holds
+/// the COMPLETE definition — a repo install mirroring its source, or the agent
+/// reconciling a bundle after moving a script into another plugin — says so with
+/// `prune`, and every part the call does not name is removed through the SAME
+/// `deleted_*` branch a hand-authored removal takes.
+///
+/// A family the call does not carry AT ALL is left alone, so a prune call that
+/// ships only skills cannot empty the scripts. An explicitly EMPTY list is a
+/// statement too: `scripts: []` with `prune` removes every script.
+///
+/// Hooks stay out of this: they are one document of shell guards whose approval
+/// is the user's, so a mirror never removes them silently.
+pub(super) fn mark_pruned_parts(root: &Path, slug: &str, body: &mut Value) {
+    if !body["prune"].as_bool().unwrap_or(false) {
+        return;
+    }
+    for (key, deleted) in PRUNABLE {
+        let present = match key {
+            "mcp" => body["mcp"].is_object(),
+            _ => body[key].is_array(),
+        };
+        if !present {
+            continue;
+        }
+        let kept = match key {
+            "mcp" => body["mcp"]
+                .as_object()
+                .map(|m| m.keys().cloned().collect::<Vec<String>>())
+                .unwrap_or_default(),
+            _ => named_in(body, key),
+        };
+        let on_disk = match key {
+            "skills" => skill_names(root, slug),
+            "scripts" => script_names(root, slug),
+            "commands" => command_names(root, slug),
+            "agents" => agent_names(root, slug),
+            _ => connector_names(root, slug),
+        };
+        let mut all: Vec<Value> = body[deleted].as_array().cloned().unwrap_or_default();
+        for name in on_disk {
+            if kept.contains(&name) {
+                continue;
+            }
+            let entry = Value::String(name);
+            if !all.contains(&entry) {
+                all.push(entry);
+            }
+        }
+        if !all.is_empty() {
+            body[deleted] = Value::Array(all);
+        }
+    }
 }
 
 /// Write a bundle's slash commands.
@@ -314,4 +405,8 @@ pub(super) fn command_template(name: &str) -> String {
          Arguments: $ARGUMENTS\n"
     )
 }
+
+#[cfg(test)]
+#[path = "prune_tests.rs"]
+mod prune_tests;
 

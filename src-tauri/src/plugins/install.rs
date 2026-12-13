@@ -75,6 +75,11 @@ pub fn install_plugin(root: &Path, body: &Value) -> Result<Value, String> {
     if !wanted_skills.is_empty() {
         payload[SOURCE_SKILLS] = json!(wanted_skills);
     }
+    // A repo install MIRRORS its source: the files the repo no longer ships are
+    // the bundle's definition too, so a withdrawn script or sub-agent has to go
+    // with them. Without this a reinstall only ever added files, and the bundle
+    // accumulated copies of everything it had ever carried.
+    payload["prune"] = json!(true);
     let slug = plugin_ref(&payload);
     let existed = plugin_dir(root, &slug).join(MANIFEST).is_file();
     // Every installed plugin must be findable: the description is the trigger

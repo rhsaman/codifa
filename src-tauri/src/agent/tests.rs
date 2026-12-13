@@ -33,7 +33,7 @@
         for run_mode in ["chat", "code"] {
             for mode in ["ask", "plan", "build"] {
                 let prompt = default_system_prompt_plain(run_mode, mode, "/tmp");
-                assert!(prompt.contains("RESPONSE LENGTH: default to a concise, direct answer"));
+                assert!(prompt.contains("RESPONSE: clear beats brief"));
             }
         }
     }
@@ -669,6 +669,44 @@
                 text.contains("batch_search"),
                 "{key} must name the door the model should use"
             );
+        }
+    }
+
+    /// The settings tab presents these strings as "the built-in prompt", so a
+    /// DISPLAY text that still promises the reply shape the live prompt forbids
+    /// tells the user the opposite of what the agent was told to write.
+    #[test]
+    fn the_shipped_display_prompts_describe_the_reply_the_agent_actually_writes() {
+        let prompts = crate::appstate::system_prompts();
+        for key in ["ask", "chat", "chat:ask", "chat:build", "code:build", "codewriter"] {
+            let text = prompts[key].as_str().unwrap_or_default();
+            assert!(!text.is_empty(), "{key} must exist");
+            assert!(
+                !text.contains("no preamble, headings, numbered steps or checklist"),
+                "{key} still forbids every structural aid the live prompt allows"
+            );
+            assert!(
+                !text.contains("short diff-level description"),
+                "{key} still asks for a changelog instead of a plain sentence"
+            );
+        }
+    }
+
+    /// The LIVE rules carry the same failure the display copies did: a reply
+    /// rule that asks for a changelog, or forbids every structural aid while
+    /// capping the answer at a few lines, is what made the answers unreadable.
+    #[test]
+    fn no_live_reply_rule_asks_for_a_changelog_or_bans_structure() {
+        for run_mode in ["chat", "code"] {
+            for mode in ["ask", "plan", "build"] {
+                let prompt = default_system_prompt_plain(run_mode, mode, "/tmp");
+                for banned in ["short diff-level description", "no headings, no numbered steps"] {
+                    assert!(
+                        !prompt.contains(banned),
+                        "{run_mode}:{mode} still carries {banned:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -13310,7 +13348,7 @@ done
         // Brevity is the default, depth is opt-in.
         assert!(ask.contains("Expand ONLY when the user asks for more"));
         assert!(ask.contains("2-4 short lines"));
-        assert!(ask.contains("no headings, no numbered steps"));
+        assert!(ask.contains("2-3 bullets rather than one crammed paragraph"));
         // Build/Plan must not inherit the answer-length rule.
         assert!(!build.contains("2-4 short lines"));
         assert!(!plan.contains("2-4 short lines"));

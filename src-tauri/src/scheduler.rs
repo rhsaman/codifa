@@ -509,8 +509,10 @@ pub fn local_utc_offset_secs() -> i32 {
 /// connector half was expanded (`mcp_of`): the run never learned WHICH plugins
 /// it owned, so its scripts were unreachable — the model did not know they
 /// existed — and its skills had to be found by luck in the global catalog.
-/// Disabled or missing plugins are skipped: a switched-off bundle stays off,
-/// exactly like a normal turn.
+/// Disabled or missing plugins are skipped for TOOLS, but never silently: a
+/// switched-off bundle stays off, yet the run is told it is missing so it stops
+/// pretending. Silence here is the bug behind a scheduled task that kept
+/// "working" for weeks after its engine bundle was switched off.
 fn plugin_context_block(data_root: &Path, slugs: &[String]) -> String {
     if slugs.is_empty() {
         return String::new();
@@ -520,8 +522,10 @@ fn plugin_context_block(data_root: &Path, slugs: &[String]) -> String {
         .map(|(slug, _)| slug)
         .collect();
     let mut lines: Vec<String> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
     for slug in slugs {
         if !enabled.contains(slug.as_str()) {
+            missing.push(slug.clone());
             continue;
         }
         let manifest = crate::plugins::manifest_of(data_root, slug);
@@ -556,15 +560,83 @@ fn plugin_context_block(data_root: &Path, slugs: &[String]) -> String {
         }
         lines.push(block);
     }
-    if lines.is_empty() {
+    if lines.is_empty() && missing.is_empty() {
         return String::new();
     }
-    format!(
-        "\n\n=== PLUGIN TOOLS ===\n\
-         The user attached these plugins to this scheduled task — you may use \
-         everything inside them (run a script with the plugin tool, action=run):\n{}",
-        lines.join("\n")
-    )
+    let mut block = String::new();
+    if !lines.is_empty() {
+        block.push_str(&format!(
+            "\n\n=== PLUGIN TOOLS ===\n\
+             The user attached these plugins to this scheduled task — you may use \
+             everything inside them (run a script with the plugin tool, action=run):\n{}",
+            lines.join("\n")
+        ));
+    }
+    if !missing.is_empty() {
+        block.push_str(&format!(
+            "\n\n=== MISSING PLUGINS ===\n\
+             This task names {} but {} NOT enabled, so its scripts, skills and \
+             connectors are unavailable. Do not pretend to use them and do not \
+             substitute another tool for them: say plainly in the report that the \
+             bundle must be switched on, and skip the steps that depend on it.",
+            missing.join(", "),
+            if missing.len() == 1 { "it is" } else { "they are" }
+        ));
+    }
+    block
+}
+
+/// The plugin slugs a bundle DECLARES it needs, from `requires` (or `depends_on`)
+/// in its own `plugin.json`.
+///
+/// Codifa had no dependency concept at all: a task listed its plugins by hand, and
+/// a bundle that called another bundle's scripts broke the day the engine was
+/// switched off — with no error anywhere, because the prompt simply never
+/// mentioned it. `requires` closes that by letting the ENGINE be named by the
+/// brand that uses it.
+fn plugin_requires(data_root: &Path, slug: &str) -> Vec<String> {
+    let manifest = crate::plugins::manifest_of(data_root, slug);
+    let mut out: Vec<String> = Vec::new();
+    for key in ["requires", "depends_on"] {
+        if let Some(list) = manifest.get(key) {
+            if let Some(items) = list.as_array() {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        let s = s.trim();
+                        if !s.is_empty() && !out.iter().any(|o| o == s) {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `slugs` plus everything they require, transitively, in discovery order.
+///
+/// A depth cap keeps a `requires` cycle from hanging the scheduler: two bundles
+/// that name each other would otherwise expand forever.
+fn expand_requires(data_root: &Path, slugs: &[String]) -> Vec<String> {
+    const MAX_DEPTH: usize = 8;
+    let mut out: Vec<String> = Vec::new();
+    let mut queue: Vec<(String, usize)> = slugs.iter().map(|s| (s.clone(), 0)).collect();
+    while let Some((slug, depth)) = queue.pop() {
+        if slug.is_empty() || out.iter().any(|o| o == &slug) {
+            continue;
+        }
+        out.push(slug.clone());
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        for dep in plugin_requires(data_root, &slug) {
+            if !out.iter().any(|o| o == &dep) {
+                queue.push((dep, depth + 1));
+            }
+        }
+    }
+    out
 }
 
 /// All schedule tasks (mirror appstate::list_schedules, sorted by created_at).
@@ -904,6 +976,9 @@ pub async fn execute_schedule(data_root: &Path, task: Value) {
     // Plugins, skills and connectors live in that desk's own store — never at
     // the app root, where an older build kept one library shared by everyone.
     let store = crate::deskstore::ensure(data_root, &owner_desk);
+    // A bundle that declares `requires` brings its engine along: the brand plugin
+    // names the renderer, and the run gets it without the task listing both.
+    let task_plugins = expand_requires(&store, &task_plugins);
     let prompt = {
         let block = plugin_context_block(&store, &task_plugins);
         if block.is_empty() {

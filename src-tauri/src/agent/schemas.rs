@@ -290,6 +290,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                 "description": {"type": "string", "description": "WHEN the bundle applies — the agent matches requests against this."},
                 "version": {"type": "string", "description": "Defaults to 1.0.0"},
                 "enabled": {"type": "boolean", "description": "toggle: the value to set; omit to flip"},
+                "prune": {"type": "boolean", "description": "update: treat this call as the bundle's COMPLETE definition — remove every skill/script/command/sub-agent/connector it does not name. Omit for a patch that leaves the rest alone."},
                 "skills": {
                     "type": "array",
                     "items": {

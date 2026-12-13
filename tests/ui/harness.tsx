@@ -397,6 +397,55 @@ function initialState(scenario: string | null) {
           }),
         ],
       };
+    case "subagent-done":
+      // A FINISHED sub-agent run: the opened card must show what it was ASKED
+      // (its full prompt in the Request block) and what it CONCLUDED (the
+      // report in the Response block), not just the calls it made. The header
+      // only carries a 70-char description chip, so before this the task and
+      // the verdict were both invisible in the transcript.
+      return {
+        root: "/tmp/codifa-ui-harness",
+        activeChatId: "c1",
+        chats: [
+          chat({
+            messages: [
+              {
+                id: "m1",
+                role: "user",
+                content: "verify the guard claims",
+                createdAt: now,
+              },
+              {
+                id: "m2",
+                role: "assistant",
+                createdAt: now,
+                content: "The skeptic vetoed one claim.",
+                toolActivity: [
+                  {
+                    tool: "agent__skeptic",
+                    status: "done",
+                    step: 1,
+                    elapsedMs: 50_400,
+                    args: {
+                      description: "Verify claims against repo",
+                      prompt:
+                        "You are Skeptic. Every factual claim below must be checked against \
+                        the real repository. Read the files and quote real lines.",
+                    },
+                    resultText:
+                      '{"judge": "skeptic", "vote": "veto", "claims": [{"claim": "all three write paths go through ONE guard", "status": "wrong", "evidence": "src-tauri/src/tools/write.rs:37-54"}], "reason": "run_terminal uses a separate guard"}',
+                    children: [
+                      { tool: "read", status: "done", sub: true, args: { filePath: "src-tauri/src/tools/write.rs" } },
+                      { tool: "grep", status: "done", sub: true, args: { pattern: "bundle_shell_refusal" } },
+                    ],
+                  },
+                ],
+                segments: [{ kind: "tool", index: 0 }],
+              },
+            ],
+          }),
+        ],
+      };
     case "retry":
       // A LIVE sub-agent (explore) ladder: the child is still running, so its
       // model name and tool tally must NOT reach the footer — the footer shows

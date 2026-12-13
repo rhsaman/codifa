@@ -224,6 +224,15 @@ export const ToolGroupView = memo(function ToolGroupView({
           call are equal steps of the same run. */}
       {open && (
         <div className="trace-body">
+          {/* The delegation call's OWN request and result: the task the
+              sub-agent was handed (its full prompt, not the 70-char chip in
+              the header) and the report it handed back. Both used to be
+              invisible — the body carried only the run's inner calls, and the
+              final report is deliberately excluded from `narrationParts`
+              because it is the answer to the MAIN agent, not narration. Without
+              this an opened card showed what the agent DID and never what it
+              was asked or what it concluded (user request). */}
+          {subagent && <TraceRequestBlock activity={subagent} />}
           {activities.map(({ activity, index }, i) => (
             <Fragment key={index}>
               {subagentParts
@@ -246,6 +255,9 @@ export const ToolGroupView = memo(function ToolGroupView({
               tail: when that call lands it becomes the caption above the new
               row — the same spot, so the expanded view never jumps. */}
           {live && liveCaption && <TraceNarration text={liveCaption} />}
+          {/* What the sub-agent CONCLUDED, at the end of its own run. Absent
+              while it is still working (no result yet). */}
+          {subagent && <TraceResponseBlock activity={subagent} />}
         </div>
       )}
     </div>

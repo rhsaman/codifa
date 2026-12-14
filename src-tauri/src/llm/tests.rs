@@ -511,10 +511,75 @@
             .build()
             .unwrap()
             .block_on(async {
-                stream_chat(&http_client(), &c, &msgs, None, &mut sink, None, None).await
+                stream_chat(
+                    &http_client(),
+                    &c,
+                    &msgs,
+                    None,
+                    &mut sink,
+                    None,
+                    None,
+                )
+                .await
             })
             .expect("a keyless local stream must run");
         assert_eq!(acc.text, "hi");
+    }
+
+    /// Serves headers at once but holds the first SSE frame back for `silence`,
+    /// so a test can tell the first-token wait apart from the decode window.
+    fn serve_after_silence(silence: std::time::Duration, body: &str) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let body = body.to_string();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 16384];
+            let _ = std::io::Read::read(&mut sock, &mut buf);
+            use std::io::Write as _;
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .ok();
+            sock.flush().ok();
+            std::thread::sleep(silence);
+            sock.write_all(body.as_bytes()).ok();
+        });
+        port
+    }
+
+    #[test]
+    fn the_first_token_wait_is_latency_and_the_decode_window_excludes_it() {
+        // A provider that answers its headers and then stays silent before the
+        // first delta. The call's entire wall clock (sent → closed) used to be
+        // the footer's tok/s denominator, so that silence was billed to
+        // generation: a short answer after a long wait read as a slow model.
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+        let port = serve_after_silence(std::time::Duration::from_millis(1_500), sse);
+        let c = cfg("custom", &format!("http://127.0.0.1:{port}"), &["k"]);
+        let msgs = vec![json!({"role": "user", "content": "u"})];
+        let mut silent = |_sig: StreamSignal<'_>| {};
+        let mut sink: SignalSink<'_> = &mut silent;
+        let started = std::time::Instant::now();
+        let acc = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                stream_chat(&http_client(), &c, &msgs, None, &mut sink, None, None).await
+            })
+            .expect("a stream that answers after a pause must run");
+        let total_ms = started.elapsed().as_millis() as u64;
+        let ttft = acc.ttft_ms.expect("a stream that produced a delta must stamp ttft");
+        assert_eq!(acc.text, "hi");
+        assert!(
+            ttft >= 1_000,
+            "the silence before the first delta IS the first-token wait: {ttft}ms"
+        );
+        assert!(
+            total_ms - ttft < 600,
+            "the decode window must exclude that wait: total {total_ms}ms, ttft {ttft}ms"
+        );
     }
 
     #[test]

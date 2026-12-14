@@ -3405,6 +3405,15 @@ the Vision model's description instead.\n"
         // it so the footer can show the turn's real generation speed, and the
         // trace reuses the same number (a second `elapsed()` call would drift).
         let gen_ms = stream_started.elapsed().as_millis() as u64;
+        // Everything the provider spent BEFORE its first output delta — queue,
+        // prompt processing, a rejected key, a dead-socket retry — belongs to
+        // latency, not to generation. Dividing the call's output tokens by the
+        // whole wall clock made a short answer behind a big prompt read as a
+        // slow model: 40 tokens after a 5s first-token wait showed 5 tok/s for
+        // a model that really ran at 13. `decode_ms` is the window the model
+        // was actually emitting in, and it is what the footer divides by.
+        let ttft_ms = acc.ttft_ms.unwrap_or(0).min(gen_ms);
+        let decode_ms = gen_ms - ttft_ms;
         // The usage payload normalized to ONE vocabulary by its own shape (see
         // `llm::NormalizedUsage`): additive (Anthropic-style) vs subset
         // (OpenAI/DeepSeek/Google-style) is read off the fields the payload
@@ -3499,9 +3508,10 @@ the Vision model's description instead.\n"
             // Ground truth for the reasoning capability: the renderer records
             // it against this provider+model (see the variant doc).
             reasoning_chars: acc.reasoning_len as u64,
-            // Request sent → stream closed. The renderer accumulates this with
-            // the call's output tokens for the footer's tok/s readout.
-            duration_ms: gen_ms,
+            // Decode window only (first output delta → stream closed). The
+            // renderer accumulates it with the call's output tokens for the
+            // footer's tok/s readout.
+            decode_ms,
         });
         // Trace: one llm row per model call (model + tokens), like the
         // Python sidecar's trace panel rows. The reply text and the step's
@@ -3604,7 +3614,9 @@ the Vision model's description instead.\n"
                 "wire_tokens_est": estimate_wire_tokens(&messages[1..]) + tools_chars.div_ceil(4),
                 // Wall-clock of THIS model call: the baseline's latency column
                 // (round-elimination must show here as fewer calls, not slower
-                // ones).
+                // ones). Deliberately the FULL call, ttft included — this row
+                // answers "how long did the round take", not "how fast did the
+                // model decode".
                 "duration_ms": gen_ms,
             })),
             ..Default::default()

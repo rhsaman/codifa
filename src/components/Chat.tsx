@@ -6169,8 +6169,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             .chats.find((c) => c.id === chat.id)
             ?.messages.find((m) => m.id === assistantMsg.id);
           const genMs =
-            typeof event.duration_ms === "number" && event.duration_ms > 0
-              ? event.duration_ms
+            typeof event.decode_ms === "number" && event.decode_ms > 0
+              ? event.decode_ms
               : 0;
           store.updateMessage(assistantMsg.id, {
             usage: {

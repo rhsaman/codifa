@@ -52,7 +52,8 @@ export function MsgClocks({
   turnElapsedMs?: number | null;
   /** Cumulative output tokens across this turn's MAIN-model calls. */
   turnOutputTokens?: number;
-  /** Cumulative streaming-call milliseconds (tool waits excluded). */
+  /** Cumulative decode milliseconds (first output delta → close, so the
+   *  first-token wait is already excluded). */
   turnGenMs?: number;
   hide?: boolean;
   /** Ignored: the sent-time clock/date is gone. */

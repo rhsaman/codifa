@@ -28,12 +28,29 @@
         }
     }
 
+    /// WHERE the shape rule sits is the fix, not merely that it exists.
+    ///
+    /// The register a model imitates is the last text it reads, and this prompt
+    /// is ~14K chars of dense rule language (coding rules, the CHECKLIST
+    /// paragraph, the sub-agent catalog). A brevity rule placed up front was
+    /// answered in the voice of those rules — audit-shaped replies with a
+    /// heading per paragraph — in ask, plan AND build alike. The same
+    /// instruction has to END the prompt, and its line cap differs per mode (an
+    /// ask answer is a few lines; a plan the user asked for is a list of steps).
     #[test]
-    fn concise_response_rule_is_present_in_chat_and_code_asks() {
+    fn every_prompt_ends_on_its_shape_rule() {
         for run_mode in ["chat", "code"] {
             for mode in ["ask", "plan", "build"] {
                 let prompt = default_system_prompt_plain(run_mode, mode, "/tmp");
-                assert!(prompt.contains("RESPONSE: clear beats brief"));
+                let last = prompt.trim_end().lines().last().unwrap_or_default();
+                assert!(
+                    last.starts_with("SHAPE:"),
+                    "{run_mode}:{mode} does not end on its shape rule: {last:?}"
+                );
+                assert!(
+                    prompt.contains("RESPONSE: short and readable"),
+                    "{run_mode}:{mode} lost the response rule"
+                );
             }
         }
     }
@@ -533,6 +550,13 @@
         assert!(hint.contains("Browser Navigator"), "{hint}");
         assert!(hint.contains("`agent__researcher`"), "{hint}");
         assert!(!hint.contains("Desktop Operator"), "{hint}");
+        // The description is stated ONCE, in that agent's own schema. The prompt
+        // list names the tool only — the same text in both places was ~5.4K chars
+        // of the system prompt paid on every round-trip of every turn.
+        assert!(
+            !hint.contains("clicks pages") && !hint.contains("dig"),
+            "the prompt list must not restate a schema description: {hint}"
+        );
         // The selection contract is generic: the FEWEST matching agents, never
         // the whole list, and nothing at all when no description matches.
         assert!(hint.contains("Use the FEWEST agents"), "{hint}");
@@ -2533,13 +2557,13 @@
             context_tokens: 0,
             context_window: 0,
             reasoning_chars: 0,
-            duration_ms: 1_200,
+            decode_ms: 1_200,
         }
         .to_json();
         // Sub-agent usage is flagged so the context meter ignores it.
         assert_eq!(t["sub"], true);
-        // The call's wall time rides along for the footer's tok/s readout.
-        assert_eq!(t["duration_ms"], 1_200);
+        // The decode window rides along for the footer's tok/s readout.
+        assert_eq!(t["decode_ms"], 1_200);
         // The usage event names the model/provider that served the request so
         // sub-agent tokens land under the SUB model in Model usage.
         assert_eq!(t["model"], "sub-model");
@@ -2561,13 +2585,13 @@
             context_tokens: 900,
             context_window: 200_000,
             reasoning_chars: 120,
-            duration_ms: 2_500,
+            decode_ms: 2_500,
         }
         .to_json();
         // The observed reasoning size rides the usage event, so the renderer
         // can learn that a capability-silent gateway model really reasons.
         assert_eq!(t["reasoning_chars"], 120);
-        assert_eq!(t["duration_ms"], 2_500);
+        assert_eq!(t["decode_ms"], 2_500);
         assert_eq!(t["context_tokens"], 900);
         // The denominator the trigger uses — the renderer divides by it so the
         // ring and the compact cannot drift apart.
@@ -13244,9 +13268,14 @@ done
         assert!(at.contains("Test UI"), "{at}");
         assert!(at.contains("verification"), "{at}");
         assert!(
-            at.contains("Never load a bare skill name"),
+            at.contains("bare skill name is never a valid argument"),
             "plugin-first must remain explicit: {at}"
         );
+        // The full selection contract lives in the `=== AVAILABLE PLUGINS ===`
+        // section, which states it before AND after the list. The tail must not
+        // pay for a third copy of it.
+        assert!(!at.contains("IN THE SAME STEP"), "{at}");
+        assert!(!at.contains("every connector tool"), "{at}");
 
         let auto = json!({
             "role": "user",

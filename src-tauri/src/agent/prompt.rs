@@ -67,7 +67,13 @@ pub(super) const CODING_RULES: &str = include_str!("../../prompts/coding-rules.m
 /// Persona of a CODE turn: the engineering agent this app was built around.
 /// Rides the volatile tail (see `default_system_prompt`), never the body, so the
 /// cached prefix stays shared with a chat turn.
-const CONCISE_RESPONSE_RULE: &str = "\nRESPONSE: clear beats brief. Write for someone who never saw your tool log: everyday words, and a file, tool or internal name only where they must act on it. Never restate the request or narrate routine work. Expand when the user asks.\n";
+const CONCISE_RESPONSE_RULE: &str = "\nRESPONSE: short and readable beats complete. Answer what was ASKED in \
+the first sentence, in words you would use out loud — no preamble, no restating the request, no \
+narrating your own process, no summary of what you just said. Structure SEPARATES parts, it does \
+not decorate one: a heading, table or bold label only when there really are three or more distinct \
+parts. A file, tool or internal name only where the user must act on it, with a half-line of \
+explanation. Anything that would not change what the user does next costs them a read for nothing — \
+leave it out unless they ask.\n";
 
 const CODE_PERSONA: &str = "\nPERSONA: you are a SOFTWARE-ENGINEERING agent working inside the user's codebase \
 — you read it, plan changes to it, write them and verify them. Docstrings and comments in \
@@ -274,6 +280,39 @@ pastes it into Build mode):\n{CODING_RULES}\n"
     }
 }
 
+/// The register rule EVERY prompt ends on.
+///
+/// Position IS the fix. The register a model imitates is the last text it reads,
+/// and this prompt is ~14K chars of dense rule language (coding rules, the
+/// CHECKLIST paragraph, the sub-agent catalog) whose old tail was just
+/// "Workspace root: …". A brevity rule placed UP FRONT —
+/// [`CONCISE_RESPONSE_RULE`] — was answered in the voice of the rules themselves:
+/// audit-shaped, a heading per paragraph, a section per thought, in all three
+/// modes. Said once at the very END, it is the last thing in context, and that
+/// is what sets the reply's shape.
+///
+/// Per-mode, because a good answer looks different in each: an ask answer is a
+/// few lines, a plan is allowed to be a list of steps, and a build turn reports
+/// an edit instead of a changelog of it.
+fn reply_shape(mode: &str) -> &'static str {
+    match mode {
+        "ask" | "chat" => {
+            "\nSHAPE: at most 4 short lines. If it needs more, you are answering a question \
+the user did not ask — cut it and stop.\n"
+        }
+        "plan" => {
+            "\nSHAPE: an ordinary turn is at most 4 short lines, and a question gets an answer \
+rather than a document. A plan the user explicitly asked for is the ONE exception: one line per \
+step, plain words, under 25 lines.\n"
+        }
+        _ => {
+            "\nSHAPE: after a change, at most 4 sentences — what was wrong, what happens now, \
+and the one file:line worth trusting. No changelog of the calls you made, no pasted file, no recap \
+of the request.\n"
+        }
+    }
+}
+
 /// A custom prompt REPLACES the built-in one, so the rules that are mandatory
 /// are re-appended here: the coding rules for the engineering persona, and the
 /// conversational plan contract for plan mode (both personas). A
@@ -361,6 +400,10 @@ pub(super) fn default_system_prompt(
     // that mentions a layout, and it must not be told to spin up a renderer
     // harness for it.
     let ui_rule = if code { UI_TEST_RULE } else { "" };
+    // Rides the ABSOLUTE END of the prompt (see `reply_shape`): the last text a
+    // model reads decides the register it answers in, and everything above it is
+    // dense rule prose.
+    let shape = reply_shape(mode);
     // The read door follows the CAPABILITY, not the mode name: a turn that may
     // read files is told the shell is not a reader (the backend refuses those
     // shapes), a turn that may not keeps the terminal as its only reader.
@@ -371,21 +414,16 @@ pub(super) fn default_system_prompt(
         // "REPLY DISCIPLINE" text in `appstate::system_prompts` is display-only
         // and never reaches the model — and without it a one-line fix came back
         // wrapped in pasted file contents and a multi-paragraph write-up.
+        // Deliberately SHORT: the `update_plan` tool description carries the
+        // full protocol (one `in_progress` row, ticks by the status field, send
+        // the complete list, no lone calls). Restating it here made the
+        // checklist paragraph ~1.4K chars of dense rule prose in the MIDDLE of
+        // a prompt the reply's register is judged against — it bought no
+        // compliance and made every generation read like the rule text.
         format!(
-            "CHECKLIST: for multi-step work — and ALWAYS for a plugin workflow with more than \
-one step — call update_plan BEFORE the first action with the COMPLETE list — one row per \
-problem the user reported, never two in one — items short and imperative in the user's \
-language, TOP TO BOTTOM in the order the work must happen (the list is the PLAN, not a log of \
-what was tried: never append a step below a finished plan, never reorder a ticked row), then \
-keep it current (ONE row is `in_progress` at a time: when you start the next step, mark the row you just finished `completed` in the SAME call — moving the mark forward also closes it). A ROW IS TICKED BY YOUR STATEMENT OR BY THAT MARK, never by its \
-position: pass \
-\"status\": \"completed\" for a step you really finished — a turn that only looked around \
-closes nothing, and a list that names no `in_progress` row at all closes nothing either. A call whose only effect is that \
-tick is a wasted round: a tool call costs a full provider round, so send update_plan only \
-when the LIST itself changes (new rows, a narrowed list, a finished row) and always in the SAME \
-step as your next tool calls — never as a lone call. The list you send is the current plan: an \
-unfinished row you leave out is dropped, while a finished row you leave out stays above it as \
-ticked history — so send every problem that is still open. Skip it only for a trivial single-step change.\n\
+            "CHECKLIST: multi-step work — and any plugin workflow with more than one step — opens \
+with ONE update_plan carrying the whole list in the user's language, then keeps it current; the \
+tool's own description has the rules.\n\
 {coding_rules}{write_rule}Rich output the app renders natively: numeric comparisons -> a ```chart fenced block with a JSON body {{\"type\":\"bar\"|\"line\"|\"pie\",\"title\",\"unit\",\"labels\",\"series\":[{{\"name\",\"values\"}}]}} (2-6 labels); a genuine fork -> ask_user with 2-5 short options."
         )
     } else if mode == "ask" || mode == "chat" {
@@ -595,7 +633,7 @@ CODE FENCES (```) are for CODE ONLY: never put prose, tables, price levels, \
 lists or any other non-code text inside a code fence — write that data as a \
 markdown table or plain lines instead, even when column alignment tempts you \
 to fence it; a fence around Persian text renders as scrambled LTR code. \
-Workspace root: {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{CONCISE_RESPONSE_RULE}{mode_rule}{ui_rule}"
+Workspace root: {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{CONCISE_RESPONSE_RULE}{mode_rule}{ui_rule}{shape}"
     )
 }
 

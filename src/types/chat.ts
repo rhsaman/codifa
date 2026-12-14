@@ -267,9 +267,10 @@ export interface ChatMessage {
    *  LAST request (the badge and context meter need that), so it cannot answer
    *  "how fast did this turn generate" — these two accumulate every call. */
   turnOutputTokens?: number
-  /** Cumulative wall-clock milliseconds those requests actually streamed.
-   *  Tool waits, retries and rejected requests are not part of it, so the
-   *  footer's `tok/s` is model speed, not wall-clock throughput. */
+  /** Cumulative milliseconds those requests spent DECODING (first output delta
+   *  → close; the first-token wait is removed by the backend). Tool waits,
+   *  retries and a large prompt are not part of it, so the footer's `tok/s` is
+   *  model speed, not wall-clock throughput. */
   turnGenMs?: number
   error?: boolean
   retry?: { attempt: number; maxAttempts: number; delay: number; reason: string; gaveUp?: boolean; watchdog?: boolean; model?: string; providerId?: string; agent?: string; tool?: string; branch?: number; fallback?: boolean; reconnecting?: boolean; startedAt?: number; /** Rendered as a compact line in the message footer, never as the transcript-end banner. */ inline?: boolean; /** A plain STATUS row (no ladder): compact progress, an interrupted reply. Shares the footer slot so every notice lives in one place. */ status?: boolean; /** Determinate 0-100 for a measurable status (compaction). Drives the footer progress bar; absent means indeterminate. */ percent?: number; attempts?: number } | null

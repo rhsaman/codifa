@@ -760,10 +760,10 @@ pub(super) fn media_tool_schemas(image_default: &str, video_default: &str) -> Ve
 /// browser tools and the child was bound to the research set instead.
 /// Longest sub-agent DESCRIPTION a delegation schema keeps.
 ///
-/// The same text already rides the SUB-AGENTS block in the system prompt, and a
-/// pack can ship 18 profiles: measured, the untruncated copies were ~8K chars of
-/// the tool array for text the prompt had already stated. The catalog list clips
-/// to the same width (`delegation_prompt_hint`), so the two agree.
+/// This is the ONE place a profile's description is stated: the SUB-AGENTS block
+/// in the system prompt names the `agent__*` tool and nothing else, because the
+/// same text in both places was ~5.4K chars paid twice on every round-trip. A
+/// pack can ship 18 profiles, so the width is clipped here rather than trusted.
 const DELEGATION_DESC_MAX_CHARS: usize = 140;
 
 /// `Delegate to the \`name\` sub-agent: description` — the one-line head BOTH the
@@ -1132,33 +1132,28 @@ pub(super) fn delegation_prompt_hint(
     allow_computer: bool,
 ) -> String {
     /// Add one agent line, deduped by the tool name the dispatcher will see.
+    ///
+    /// The line carries the NAME and the tool, never the description: the
+    /// description already rides that `agent__*` tool's own schema, in the same
+    /// request, and stating it in both places cost ~5.4K chars of every
+    /// round-trip for one agent list.
     fn push_line(
         lines: &mut Vec<String>,
         seen: &mut std::collections::HashSet<String>,
         name: &str,
         key: &str,
-        description: &str,
         origin: &str,
     ) -> Option<String> {
         let tool = delegation_tool_name(key);
         if name.trim().is_empty() || !seen.insert(tool.clone()) {
             return None;
         }
-        let raw = description.trim();
-        let mut desc: String = raw.chars().take(140).collect();
-        if desc.chars().count() < raw.chars().count() {
-            desc.push('…');
-        }
         let suffix = if origin.trim().is_empty() {
             String::new()
         } else {
             format!(" — plugin `{}`", origin.trim())
         };
-        lines.push(if desc.is_empty() {
-            format!("- {} (`{tool}`){suffix}", name.trim())
-        } else {
-            format!("- {} (`{tool}`): {desc}{suffix}", name.trim())
-        });
+        lines.push(format!("- {} (`{tool}`){suffix}", name.trim()));
         Some(tool)
     }
 
@@ -1184,8 +1179,7 @@ pub(super) fn delegation_prompt_hint(
             continue;
         }
         let name = row["name"].as_str().unwrap_or(id).trim();
-        let desc = row["description"].as_str().unwrap_or_default();
-        if let Some(tool) = push_line(&mut lines, &mut seen, name, id, desc, "") {
+        if let Some(tool) = push_line(&mut lines, &mut seen, name, id, "") {
             match profile_kind(Some(row)).as_str() {
                 "browser" if browser_owner.is_none() => browser_owner = Some(tool),
                 "computer" if computer_owner.is_none() => computer_owner = Some(tool),
@@ -1212,21 +1206,20 @@ pub(super) fn delegation_prompt_hint(
             extra += 1;
             continue;
         }
-        let desc = row["description"].as_str().unwrap_or_default();
         let bundle = row["plugin"].as_str().unwrap_or_default();
         // A plugin browser/desktop agent is an EXTRA tool, not the turn's
         // canonical driver owner: ownership stays with the built-in custom row
         // (Browser Navigator / Desktop Operator), so the parent's direct tools
         // are not withdrawn because some bundle happened to declare one.
-        push_line(&mut lines, &mut seen, name, name, desc, bundle);
+        push_line(&mut lines, &mut seen, name, name, bundle);
     }
     if lines.is_empty() {
         return String::new();
     }
     let mut text = format!(
         "\n\nSUB-AGENTS — delegate only the work that actually needs one.\n\
-Each line is a separate agent with its own tools and a short context. Match each PIECE \
-of the request against these descriptions:\n\
+Each line is ONE `agent__*` tool — its description, in the tool list, says when to use it. \
+Match each PIECE of the request against those descriptions:\n\
 - Give ONE agent the WHOLE end-to-end job in a SINGLE call, verification included; never \
 split one job into sequential calls to the same agent.\n\
 - Use the FEWEST agents that cover the request — one is the normal case; call more IN THE \

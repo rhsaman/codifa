@@ -115,6 +115,12 @@ pub struct StreamAcc {
     /// it here lets the read loop detect a reasoning-only payload without
     /// sniffing the raw JSON.
     pub reasoning_len: usize,
+    /// Milliseconds from the caller's `started` stamp to the FIRST output delta
+    /// of this stream (time to first token). Filled by the read loop, never by
+    /// the payload parser, so a provider that thinks for a minute before it
+    /// answers is charged for that wait separately from its decode speed.
+    /// `None` when no delta ever arrived (dead stream, error frame, abort).
+    pub ttft_ms: Option<u64>,
 }
 
 /// One live signal from a streaming model call.
@@ -449,6 +455,29 @@ pub(super) fn finish_stream(provider: &str, acc: StreamAcc) -> Result<StreamAcc,
     Err((0u16, format!("{provider} returned no content — {ending}")))
 }
 
+/// Stamps the first-token wait the first time a chunk yielded real output.
+///
+/// The `before_*` counts are captured for the chunk BEFORE it is parsed, so the
+/// stamp is the moment the first delta arrived rather than the moment the chunk
+/// was read. A tool call or a reasoning delta counts as output too: a model that
+/// answers with one streams no text, and leaving the stamp unset there charged
+/// its whole latency to decode.
+fn stamp_ttft(
+    acc: &mut StreamAcc,
+    started: std::time::Instant,
+    before_text: usize,
+    before_reasoning: usize,
+    before_calls: usize,
+) {
+    if acc.ttft_ms.is_none()
+        && (acc.text.len() > before_text
+            || acc.reasoning_len > before_reasoning
+            || acc.tool_calls.len() > before_calls)
+    {
+        acc.ttft_ms = Some(started.elapsed().as_millis() as u64);
+    }
+}
+
 /// Resolves once the Stop flag is raised; never resolves when there is no flag.
 ///
 /// This is a poll of the user's own cancel request, not a deadline on the
@@ -489,8 +518,12 @@ pub async fn stream_chat(
     // API-key attempt.
     let body = build_request_body(cfg, messages, tools);
     let mut last_err = String::new();
+    // TTFT is measured from here: the caller's own clock starts just before
+    // this call, so the two are interchangeable and only the DECODE window is
+    // derived from them.
+    let started = std::time::Instant::now();
     for key in key_attempt_order(attempts) {
-        match stream_with_key(client, cfg, &key, &body, on_event, cancel, steer).await {
+        match stream_with_key(client, cfg, &key, &body, on_event, cancel, steer, started).await {
             Ok(acc) => {
                 mark_key_ok(&key);
                 return Ok(acc);
@@ -518,6 +551,11 @@ pub(super) async fn stream_with_key(
     on_event: SignalSink<'_>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     steer: Option<&std::sync::atomic::AtomicBool>,
+    // The moment the caller sent the request. TTFT is measured from here, so
+    // the caller can subtract it from the call's wall clock and report the
+    // model's DECODE speed instead of a number the prompt's size and the
+    // provider's queue drag down.
+    started: std::time::Instant,
 ) -> Result<StreamAcc, (u16, String)> {
     let base = normalize_base(&cfg.provider, &cfg.base_url);
     let (url, header_name, header_value) = match cfg.provider.as_str() {
@@ -669,6 +707,10 @@ pub(super) async fn stream_with_key(
         };
         let before_text = acc.text.len();
         let before_reasoning = acc.reasoning_len;
+        // A tool call is generated output too: a model that answers with one
+        // streams no text, and leaving the stamp unset there would charge its
+        // whole latency to decode.
+        let before_calls = acc.tool_calls.len();
         buf.push_str(&String::from_utf8_lossy(&chunk));
         // SSE frames are separated by a blank line; the terminator may be LF,
         // CRLF (Gemini) or CR. `lines()` strips a trailing `\r`, and the
@@ -689,7 +731,12 @@ pub(super) async fn stream_with_key(
                 let mut text_sink = |t: &str| on_event(StreamSignal::Text(t));
                 // A terminal frame — the `[DONE]` marker or a stream error:
                 // either way this step's outcome is decided here.
-                if apply_sse_payload(&cfg.provider, payload, &mut acc, &mut text_sink) {
+                let terminal = apply_sse_payload(&cfg.provider, payload, &mut acc, &mut text_sink);
+                // Stamped INSIDE the loop: a provider that sends its whole reply
+                // and `[DONE]` in ONE chunk returned from here with the first-token
+                // wait unrecorded, so the caller billed the whole call to decode.
+                stamp_ttft(&mut acc, started, before_text, before_reasoning, before_calls);
+                if terminal {
                     return finish_stream(&cfg.provider, acc);
                 }
             }
@@ -708,13 +755,18 @@ pub(super) async fn stream_with_key(
     // final text/reasoning chunk is not lost; a truncated JSON frame simply
     // fails to parse and is ignored.
     if !buf.trim().is_empty() {
+        let before_text = acc.text.len();
+        let before_reasoning = acc.reasoning_len;
+        let before_calls = acc.tool_calls.len();
         for line in buf.replace('\r', "\n").lines() {
             let Some(payload) = line.strip_prefix("data:") else {
                 continue;
             };
             let payload = payload.strip_prefix(' ').unwrap_or(payload);
             let mut text_sink = |t: &str| on_event(StreamSignal::Text(t));
-            if apply_sse_payload(&cfg.provider, payload, &mut acc, &mut text_sink) {
+            let terminal = apply_sse_payload(&cfg.provider, payload, &mut acc, &mut text_sink);
+            stamp_ttft(&mut acc, started, before_text, before_reasoning, before_calls);
+            if terminal {
                 break;
             }
         }

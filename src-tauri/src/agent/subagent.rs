@@ -1950,23 +1950,20 @@ pub(super) fn skills_context_message(attached: &[String], plugins: &[String]) ->
     } else {
         String::new()
     };
+    // The `=== AVAILABLE PLUGINS ===` section states this contract twice on its
+    // own (before and after the list), so the tail only adds what that section
+    // cannot know: this turn's attachments, and that it is safe to build the
+    // reminder shorter. Restating the whole contract here cost ~1.2K chars on
+    // every round-trip of every turn.
     json!({
         "role": "user",
         "content": format!(
             "{SKILLS_CONTEXT_HEAD}\n\
-             {already}The `=== AVAILABLE PLUGINS ===` catalog is in your system prompt. The user \
-             does NOT have to @mention a skill: finding the plugin that carries it is YOUR \
-             responsibility. Before your first tool call of this turn, check it: if the request \
-             falls under one of those plugins — match its description OR one of its skill names, \
-             in any language — call `load_plugin` with that plugin's `slug` IN THE SAME STEP as \
-             your other tool calls (never as a solo round). Add `skill=<name>` when you need ONE \
-             skill body from it; load just the `slug` for the whole toolbox (every skill body \
-             and every connector tool). Never load a bare skill name — always name the plugin \
-             that owns it. If the catalog has no entry for the task, do not read that as \
-             `nothing exists`: a large store cannot all fit there, so call `load_plugin` with a \
-             `query` of the task's words and it searches every installed plugin AND skill, then \
-             names the owning plugin. Do not answer from memory when a plugin covers the task, \
-             and do not load one that does not apply.\n\
+             {already}`load_plugin` is how a plugin's toolbox opens: the \
+             `=== AVAILABLE PLUGINS ===` catalog in your system prompt says which one covers \
+             this request, and a bare skill name is never a valid argument. The list is CAPPED — \
+             an absent entry is not `nothing exists`, so search it with a `query` of the task's \
+             words.\n\
              --- end of reminder ---"
         ),
     })

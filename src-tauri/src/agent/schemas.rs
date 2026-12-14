@@ -1225,7 +1225,9 @@ split one job into sequential calls to the same agent.\n\
 - Use the FEWEST agents that cover the request — one is the normal case; call more IN THE \
 SAME STEP only for INDEPENDENT pieces needing DIFFERENT agents (they run CONCURRENTLY).\n\
 - If no agent clearly matches, do the piece yourself (broad code research stays `explore`); \
-a sub-agent's report IS the result, so do not spawn a step to verify it.\n{}",
+a sub-agent's report IS the result, so do not spawn a step to verify it.\n\
+- A delegation runs on the Sub-agent model row, so a delegated piece costs less here than \
+doing it in this turn.\n{}",
         lines.join("\n")
     );
     if extra > 0 {
@@ -1294,6 +1296,13 @@ instead of running `git` in `run_terminal` — a direct `git` command is refused
 /// `wants_reason` is true for a desktop agent: the delegation is gated by a
 /// user permission prompt, so the model must say WHY the desktop is needed
 /// instead of leaving the popup to guess from the task text.
+///
+/// The description is `head` + `tail` and NOTHING more. The call contract the
+/// schema used to spell out here (short label, full task, one call plus its
+/// verification, which model row it runs on) is stated once in the SUB-AGENTS
+/// block of the same request and once per ARGUMENT in `properties` below;
+/// repeating it in every `agent__*` entry cost ~5K chars of every round-trip
+/// with 30 profiles installed.
 fn delegation_schema_value(head: &str, tail: &str, key: &str, wants_reason: bool) -> Value {
     let mut properties = json!({
         "description": {"type": "string", "description": "SHORT label for the UI (under 80 chars)"},
@@ -1309,20 +1318,11 @@ CLI; file creation/export belongs to run_terminal instead."
         });
         required.push("reason");
     }
-    let reason_note = if wants_reason {
-        ", and `reason` (one sentence: why the desktop is needed)"
-    } else {
-        ""
-    };
     json!({
                 "type": "function",
                 "function": {
                     "name": delegation_tool_name(key),
-                    "description": format!(
-                        "{head}{tail} Args: description (SHORT label), prompt (the FULL task \
-                         — include every step and the verification, so ONE call finishes the \
-                         whole job){reason_note}. Runs on the Sub-agent model row."
-                    ),
+                    "description": format!("{head}{tail}"),
                     "parameters": {
                         "type": "object",
                         "properties": properties,

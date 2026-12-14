@@ -1128,6 +1128,23 @@
         let browser_desc = browser["function"]["description"].as_str().unwrap_or_default();
         assert!(browser_desc.contains("Page work only"), "{browser_desc}");
         assert!(browser_desc.contains("page screenshots"), "{browser_desc}");
+
+        // The generic call contract is paid ONCE, in the SUB-AGENTS block: with
+        // 30 profiles installed, restating "full task, one call, verification"
+        // inside every `agent__*` description was ~5K chars of every round-trip.
+        // The per-argument guidance still rides the `properties` beside it.
+        let hint = delegation_prompt_hint(root, &rows, true, true);
+        assert!(hint.contains("SINGLE call, verification included"), "{hint}");
+        assert!(hint.contains("Sub-agent model row"), "{hint}");
+        for s in &schemas {
+            let desc = s["function"]["description"].as_str().unwrap_or_default();
+            assert!(!desc.contains("whole job"), "{desc}");
+            assert!(!desc.contains("Runs on the Sub-agent"), "{desc}");
+        }
+        assert!(desktop["function"]["parameters"]["properties"]["reason"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("needs the desktop"));
     }
 
     /// The permission card for desktop control must carry the agent's reason

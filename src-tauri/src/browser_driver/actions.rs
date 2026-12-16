@@ -19,9 +19,12 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ),
     (
         "browser_click",
-        "Click an element by `ref` from a snapshot. The result carries the page AFTER the click (fresh refs) — no separate snapshot call needed.",
+        "Click an element by `ref` from a snapshot (or by `x`+`y` for a canvas/map/chart, read from browser_evaluate — never guessed). The result carries the page AFTER the click (fresh refs) — no separate snapshot call needed. If the element is covered by an overlay or its centre is outside the viewport, the call FAILS and names what is in the way instead of clicking nothing.",
     ),
-    ("browser_hover", "Hover an element by `ref`."),
+    (
+        "browser_hover",
+        "Hover an element by `ref` (or by `x`+`y` for a canvas). The result carries the page afterwards with fresh refs, so a hover menu can be clicked in the next call.",
+    ),
     (
         "browser_type",
         "Type text into a field (focus it by `ref`, or the focused element). The result carries the page afterwards with fresh refs.",
@@ -96,6 +99,9 @@ pub(super) fn action_props(action: &str) -> Value {
             "ref": {"type": "integer"},
             "selector": {"type": "string"},
             "text": {"type": "string"},
+            "x": {"type": "integer", "description": "Centre X in page pixels, for a canvas/map/chart that has no ref. Read it from browser_evaluate (getBoundingClientRect); never guess."},
+            "y": {"type": "integer", "description": "Centre Y in page pixels, for a canvas/map/chart. Read it from browser_evaluate; never guess."},
+            "frame": {"type": "string", "description": "Frame label (`f1`, `f2`) for a same-origin iframe; a ref already carries it."},
             "button": {"type": "string"},
             "click_count": {"type": "integer"},
             "modifiers": {"type": "array", "items": {"type": "string"}},
@@ -135,7 +141,7 @@ pub(super) fn action_props(action: &str) -> Value {
             "text_gone": {"type": "string"},
             "expression": {"type": "string", "description": "JS condition that must become truthy, e.g. window.__ready === true"},
             "time": {"type": "number"},
-            "timeout": {"type": "integer", "description": "seconds (a value over 120 is read as milliseconds)"}
+            "timeout": {"type": "integer", "description": "seconds (a value of 1000 or more is read as milliseconds)"}
         }),
         "console_messages" => json!({
             "level": {"type": "string", "description": "info|warning|error"},

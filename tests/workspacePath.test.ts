@@ -2,7 +2,12 @@
 // not open directly: a scoped grep returns bare names ("toolNesting.test.ts"
 // for path=tests) and a moved file keeps its name, so the viewer must resolve
 // the chip against the workspace index instead of reporting "No file exists".
-import { normPath, resolveWorkspacePath, type WorkspaceFile } from '../src/lib/fs'
+import {
+  normPath,
+  resolveWorkspaceCandidates,
+  resolveWorkspacePath,
+  type WorkspaceFile,
+} from '../src/lib/fs'
 
 let failed = 0
 function check(name: string, cond: boolean, actual?: unknown) {
@@ -70,6 +75,42 @@ check(
   'a nullish workspace index resolves to null instead of throwing',
   resolveWorkspacePath('src/App.tsx', null as unknown as WorkspaceFile[]) === null,
   resolveWorkspacePath('src/App.tsx', null as unknown as WorkspaceFile[]),
+)
+
+// A chip can name a file that is NOT where its path pointed: a bare
+// "models.json" ranked a same-named copy in a subfolder above the real one at
+// the root. The viewer walks these candidates in order and keeps the first one
+// that opens, so the ORDER is the contract, not just membership.
+const dupes: WorkspaceFile[] = [
+  { rel: 'src-tauri/local-models/models.json', name: 'models.json' },
+  { rel: 'models.json', name: 'models.json' },
+  { rel: 'notes/Model.json', name: 'Model.json' },
+]
+
+const ranked = resolveWorkspaceCandidates('models.json', dupes)
+check(
+  'same-named files come first, in index order',
+  ranked.slice(0, 2).map((f) => f.rel).join() === 'src-tauri/local-models/models.json,models.json',
+  ranked,
+)
+check(
+  'a similarity guess is ranked last',
+  ranked[ranked.length - 1]?.rel === 'notes/Model.json',
+  ranked,
+)
+check(
+  'nothing similar yields no candidates',
+  resolveWorkspaceCandidates('nope/zzz.qqq', dupes).length === 0,
+  resolveWorkspaceCandidates('nope/zzz.qqq', dupes),
+)
+check(
+  'resolveWorkspacePath is the first candidate',
+  resolveWorkspacePath('models.json', dupes)?.rel === ranked[0]?.rel,
+  resolveWorkspacePath('models.json', dupes),
+)
+check(
+  'a nullish index yields no candidates instead of throwing',
+  resolveWorkspaceCandidates('a.ts', null as unknown as WorkspaceFile[]).length === 0,
 )
 
 if (failed > 0) {

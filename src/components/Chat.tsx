@@ -286,7 +286,8 @@ import { playTts, playTtsStream, stopTts, speakableMessageText, subscribeTts } f
 import type { LiveVoiceState } from "../lib/liveVoiceState";
 import { claimLiveVoice, isLiveVoiceBusy, liveVoiceLeaseHolder, syncLiveVoiceLease } from "../lib/liveVoiceState";
 import { ARG_VALUE_TTL_MS, COMMANDS, CmdArg, PermInfo, describeScheduleFlags, wantsPlugin, wantsSchedule, wantsSkillOrMcp } from './chat/commands'
-import { EDIT_TARGET_COMMANDS, IMAGE_EXTS, cleanImagesForSend, dismissEditTarget, dismissedEditTargetKey, dismissedEditTargets, editTargetSuffix, folderOf, openEditTargetSession, relFromRoot } from './chat/editTarget'
+import { confirmAction } from '../lib/confirm'
+import { EDIT_TARGET_COMMANDS, IMAGE_EXTS, cleanImagesForSend, editTargetSuffix, folderOf, openEditTargetSession, relFromRoot } from './chat/editTarget'
 import { CTX_POPOVER_WIDTH, ChatLoader, ContextRing, MAX_GOAL_TURNS, goalReasonAfter } from './chat/rings'
 import { goalLoopPing, goalPrompt, isGoalLoopPrompt } from '../lib/goal'
 import { CHAT_ERROR_MAX_RETRIES, COMPACT_DONE_HOLD_MS, LIVE_TTS_OWNER, PLAN_APPROVE_TOKEN, PLAN_DISMISS_TOKEN, autoRetryFor, chatAutoRetry, chatStopped, clearCompactHold, compactDoneTimers, holdCompactComplete } from './chat/roomState'
@@ -5768,29 +5769,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           }
         }
       } else if (event.kind === "edit_target") {
-        // A plugin/skill/connector/artifact UPDATE succeeded: pin the composer
-        // badge so follow-up turns keep targeting this folder (Build mode,
-        // rooted there) until the user closes the badge with its ×.
-        const kind = typeof event.target === "string" ? event.target : "";
-        const name = typeof event.name === "string" ? event.name : "";
-        const path = typeof event.path === "string" ? event.path : "";
-        if (
-          (kind === "plugin" || kind === "skill" || kind === "mcp" || kind === "artifact") &&
-          name &&
-          path &&
-          // The user closed this exact badge with ×: the turn's trailing echo
-          // of this event must not pin it right back.
-          !dismissedEditTargets.has(dismissedEditTargetKey(chat.id, kind, name))
-        ) {
-          useStore
-            .getState()
-            .setChatEditTarget(chat.id, {
-              target: kind,
-              action: typeof event.action === "string" ? event.action : "update",
-              name,
-              path,
-            });
-        }
+        // An update the model performed is NOT a session request: pinning here
+        // used to hand the user a badge they never asked for AND force Build for
+        // the whole chat. The session opens only from the user's own /plugin
+        // update, /artifact update or the palette pick (openEditTargetSession).
       } else if (event.kind === "artifact") {
         // The agent built or re-rendered a document. The card goes into the
         // transcript at this point in the stream, and the preview tab is
@@ -7554,9 +7536,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         );
       }
       if (wantRemove && arg) {
-        if (!window.confirm(`Delete plugin "${arg}"? Its skills and connectors go with it.`)) {
-          return true;
-        }
+        const ok = await confirmAction({
+          title: `Delete plugin "${arg}"?`,
+          body: "Its skills and connectors go with it.",
+          confirmLabel: "Delete",
+          danger: true,
+        });
+        if (!ok) return true;
         // The bundle's skills name the `/`-commands to forget, and they must be
         // read BEFORE the delete — afterwards nothing is left to name them by.
         const out = await deletePlugin(arg);
@@ -12946,7 +12932,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 </span>
                 <button
                   className="edit-target-x"
-                  onClick={() => dismissEditTarget(chat.id, chat.editTarget)}
+                  onClick={() => useStore.getState().clearChatEditTarget(chat.id)}
                   title="پایان ویرایش — بازگشت به پوشهٔ ورک‌اسپیس و مود قبلی"
                 >
                   ×
@@ -13721,9 +13707,6 @@ export { wantsSkillOrMcp } from './chat/commands'
 export { EDIT_TARGET_COMMANDS } from './chat/editTarget'
 export { IMAGE_EXTS } from './chat/editTarget'
 export { cleanImagesForSend } from './chat/editTarget'
-export { dismissEditTarget } from './chat/editTarget'
-export { dismissedEditTargetKey } from './chat/editTarget'
-export { dismissedEditTargets } from './chat/editTarget'
 export { editTargetSuffix } from './chat/editTarget'
 export { folderOf } from './chat/editTarget'
 export { openEditTargetSession } from './chat/editTarget'

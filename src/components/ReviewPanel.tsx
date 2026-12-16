@@ -12,6 +12,7 @@ import { diffStatsFromUnified } from "../lib/toolActivity";
 import { providerApiKeys, useStore } from "../lib/store";
 import { useReviewPanel, type ReviewSource } from "../lib/reviewPanel";
 import { useViewerTabs } from "../lib/viewerTabs";
+import { openSourcePreview } from "../lib/sourcePreview";
 import { useDiffScrollbars } from "../lib/useDiffScrollbars";
 import { onGitChange } from "../lib/liveEvents";
 import { ViewerFullscreenButton } from "./ViewerFullscreenButton";
@@ -56,12 +57,6 @@ const REVIEW_SOURCES: [ReviewSource, string][] = [
   ["uncommitted", "Uncommitted"],
   ["committed", "Committed"],
 ];
-
-function openSourcePreview(path: string, diff: string, root?: string) {
-  const hm = /^@@ -\d+(?:,\d+)? \+(\d+)/m.exec(diff);
-  const line = hm ? parseInt(hm[1], 10) : undefined;
-  useViewerTabs.getState().openFile(path, Number.isFinite(line) ? line : undefined, root);
-}
 
 /** Body of the opened file: a slim toolbar with the "Source preview" opener
  *  (full file in its own viewer tab) above the diff. */

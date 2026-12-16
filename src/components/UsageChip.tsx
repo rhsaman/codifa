@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { providerDisplayName } from "../lib/provider-meta";
 import { useStore } from "../lib/store";
+import { confirmAction } from "../lib/confirm";
 import {
   formatTokens,
   priceForModel,
@@ -525,13 +526,13 @@ export function UsageChip() {
         title="Reset all model usage to zero"
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
-          if (
-            window.confirm(
-              "Reset token usage for all models in this chat?",
-            )
-          ) {
-            useStore.getState().resetChatUsage(activeChatId);
-          }
+          void confirmAction({
+            title: "Reset token usage for all models in this chat?",
+            confirmLabel: "Reset",
+            danger: true,
+          }).then((ok) => {
+            if (ok) useStore.getState().resetChatUsage(activeChatId);
+          });
         }}
       >
         ↺

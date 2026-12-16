@@ -268,11 +268,10 @@ pub enum AgentEvent {
         /// plain document; the panel serves them to the sandboxed frame.
         assets: Vec<String>,
     },
-    /// An UPDATE landed on a plugin/skill/connector/artifact: the renderer pins
-    /// an "editing" badge above the composer so follow-up messages keep
-    /// targeting the same folder (Build mode, rooted there) without the user
-    /// repeating the update command. Emitted ONLY for updates — a fresh
-    /// create/install announces itself once and pins nothing.
+    /// An UPDATE landed on a plugin/skill/connector/artifact. The renderer does
+    /// NOT pin a session from it: the editing badge opens only when the USER
+    /// asks for one (`/plugin update`, `/artifact update`, palette pick), so an
+    /// update the model ran on its own leaves no badge and forces no Build mode.
     EditTarget {
         target: String,
         action: String,

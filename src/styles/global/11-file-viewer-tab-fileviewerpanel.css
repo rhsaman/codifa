@@ -1053,6 +1053,35 @@ tr[data-search-current] .fv-mark,
   color: var(--text);
 }
 
+/* "Source" — the popup's own opener for the COMPLETE file, the same job
+   .review-source-preview-btn does in the Review panel, one size down so it
+   shares the head row with the filename and the ✕. */
+.diff-preview-source {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    color 0.14s ease,
+    border-color 0.14s ease,
+    background 0.14s ease;
+}
+
+.diff-preview-source:hover {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
 /* Close (✕) — a click-opened card needs an explicit way out (Escape and an
    outside press also work). Modelled on .review-header-btn, one size down. */
 .diff-preview-close {

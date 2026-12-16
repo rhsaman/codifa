@@ -48,13 +48,28 @@ The tools only exist while the **Browser** switch is on in the composer. If
 
 - `browser_click`, `browser_type` and `browser_fill_form` take a `ref` from the
   newest snapshot (a `selector` also works). Never guess a ref.
+- A click that cannot land FAILS instead of pretending: a cookie banner or sticky
+  header over the element comes back as "covered by div \"…\" — dismiss it
+  first", and an element scrolled out of view as "its centre is outside the
+  viewport". Act on that message; do not repeat the same click.
+- Canvas, WebGL, maps and chart widgets have no refs to resolve. Read the box
+  with `browser_evaluate` (`el.getBoundingClientRect()`) and click `x`/`y` —
+  always the measured centre, never a guessed pixel.
+- Iframes: a same-origin frame's elements are listed like the page's own, each
+  ref tagged `in f1`; act on them with the same `ref` (a `selector` needs
+  `frame: "f1"`). A cross-origin widget (a captcha, an embedded payment form)
+  prints ONE `[f1] iframe … cross-origin` line with its box and nothing else —
+  the parent document is not allowed to read inside it, so click its box
+  coordinates.
 - Multi-field forms: `browser_fill_form` with an array of fields beats separate
   `browser_type` calls.
 - Dropdowns: `browser_select_option` with the option `value`.
 - Keyboard: `browser_press_key` — a single key (`Enter`, `Tab`, `Escape`), a
   combo written as `Meta+A`, or a bare key plus a `modifiers` array.
 - History: `browser_navigate_back` instead of a second navigate.
-- Hover-only items: `browser_hover` the opener first.
+- Hover-only items: `browser_hover` the opener first — its result already
+  carries the page with fresh refs, so the menu item can be clicked next
+  without a separate snapshot.
 
 ## Waiting
 

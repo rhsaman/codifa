@@ -57,7 +57,7 @@ pub(super) fn selector_expr(args: &Value) -> Option<String> {
     // role/name rules the snapshot used.
     let literal = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
     Some(format!(
-        "(function(){{var m=__cfMatch('',{0},0);if(m) return m;var c=__cfCandidates();\
+        "(function(){{var m=__cfMatch('',{0},0,'');if(m) return m;var c=__cfCandidates();\
          for(var i=0;i<c.length;i++){{if(c[i].name.indexOf({0})>=0) return c[i].el;}}return null;}})()",
         literal
     ))
@@ -69,44 +69,25 @@ pub(super) fn resolve_node(d: &mut Driver, args: &Value) -> Result<String, Strin
         let entry = entry_for(d, wanted).ok_or_else(|| {
             format!("ref [{wanted}] is unknown — run browser_snapshot again to get fresh refs")
         })?;
+        // The frame tag is part of the identity: two documents can hold a
+        // `button "Pay"`, and the match must stay inside the one the ref came
+        // from.
         let expr = format!(
-            "__cfMatch({}, {}, {})",
+            "__cfMatch({}, {}, {}, {})",
             serde_json::to_string(&entry.role).unwrap_or_else(|_| "\"\"".into()),
             serde_json::to_string(&entry.name).unwrap_or_else(|_| "\"\"".into()),
-            entry.nth
+            entry.nth,
+            serde_json::to_string(&entry.frame).unwrap_or_else(|_| "\"\"".into())
         );
         return node_on(&mut &d.conn, &js(&expr));
     }
     let expr = selector_expr(args).ok_or_else(|| {
         "pass `ref` (from browser_snapshot), or `selector`, or `text`".to_string()
     })?;
-    node_on(&mut &d.conn, &js(&expr))
-}
-
-/// Scroll an element into view and return its centre point.
-pub(super) fn element_point(d: &mut Driver, object_id: &str) -> Result<(i64, i64), String> {
-    let conn = &d.conn;
-    let _ = conn.call(
-        "DOM.scrollIntoViewIfNeeded",
-        json!({"objectId": object_id}),
-    );
-    let res = conn.call(
-        "Runtime.callFunctionOn",
-        json!({
-            "objectId": object_id,
-            "functionDeclaration": "function(){var r=this.getBoundingClientRect();\
-                return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2),w:Math.round(r.width),h:Math.round(r.height)});}",
-            "returnByValue": true,
-        }),
-    )?;
-    let raw = res["result"]["value"].as_str().unwrap_or("{}");
-    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
-    let x = parsed["x"].as_i64().unwrap_or(-1);
-    let y = parsed["y"].as_i64().unwrap_or(-1);
-    if x < 0 || y < 0 {
-        return Err("the element has no clickable box (it may be hidden)".to_string());
-    }
-    Ok((x, y))
+    // A selector can name an element inside a same-origin frame; `scoped`
+    // shadows `document` so the very same expression runs in that document.
+    let frame = frame_index(&d.frames, args["frame"].as_str().unwrap_or_default());
+    node_on(&mut &d.conn, &js(&scoped(frame, &expr)))
 }
 
 pub(super) fn modifier_bits(args: &Value) -> i64 {
@@ -273,6 +254,7 @@ pub(super) fn op_snapshot(d: &mut Driver, budget: usize, full: bool) -> Result<V
             name,
             region,
             nth,
+            frame: e["f"].as_str().unwrap_or_default().to_string(),
         });
         d.next_ref += 1;
     }
@@ -296,17 +278,20 @@ pub(super) fn op_snapshot(d: &mut Driver, budget: usize, full: bool) -> Result<V
 
     d.seq += 1;
     let version = d.seq;
+    let frames = parse_frames(&raw);
     let snap = Snapshot {
         url,
         title,
         display_order,
         entries,
         headings,
+        frames,
         main_text: raw["main_text"].as_str().unwrap_or_default().to_string(),
         body_text: raw["text"].as_str().unwrap_or_default().to_string(),
         base_ref,
         sig,
     };
+    d.frames = snap.frames.clone();
     d.snapshots.push((version, snap));
     if d.snapshots.len() > MAX_SNAPSHOTS {
         d.snapshots.remove(0);
@@ -480,8 +465,7 @@ pub(super) fn op_navigate_back(d: &mut Driver) -> Result<Value, String> {
 }
 
 pub(super) fn op_click(d: &mut Driver, args: &Value) -> Result<Value, String> {
-    let node = resolve_node(d, args)?;
-    let (x, y) = element_point(d, &node)?;
+    let (x, y) = aim(d, args)?;
     let modifiers = modifier_bits(args);
     let button = args["button"].as_str().unwrap_or("left");
     let clicks = args["click_count"].as_i64().unwrap_or(1).clamp(1, 3);
@@ -526,8 +510,7 @@ pub(super) fn op_click(d: &mut Driver, args: &Value) -> Result<Value, String> {
 }
 
 pub(super) fn op_hover(d: &mut Driver, args: &Value) -> Result<Value, String> {
-    let node = resolve_node(d, args)?;
-    let (x, y) = element_point(d, &node)?;
+    let (x, y) = aim(d, args)?;
     mouse(
         d,
         "mouseMoved",
@@ -1063,13 +1046,18 @@ pub(super) fn evaluate_error_hint(err: String) -> String {
 /// millisecond value `30000`. A string used to parse to nothing (10s default, so a
 /// ready flag set at 12s read as a timeout) and 30000 clamped to a full minute of
 /// polling; both spellings now mean what the model meant.
+///
+/// A millisecond count is only recognised from four digits up. The old
+/// `> 120` boundary read a plain `999` seconds request as 999 ms, so the wait
+/// expired in under a second — the same silent early timeout the millisecond
+/// reading was added to fix, one order of magnitude lower.
 pub(super) fn wait_timeout_dur(args: &Value) -> Duration {
     let secs: f64 = match args.get("timeout") {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(10.0),
         Some(Value::String(s)) => s.trim().parse().unwrap_or(10.0),
         _ => 10.0,
     };
-    let secs = if secs > 120.0 { secs / 1000.0 } else { secs };
+    let secs = if secs >= 1000.0 { secs / 1000.0 } else { secs };
     Duration::from_secs_f64(secs.clamp(0.0, 60.0))
 }
 

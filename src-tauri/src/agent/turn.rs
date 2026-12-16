@@ -1296,13 +1296,30 @@ pub async fn run_turn(
     let mut messages: Vec<Value> = Vec::new();
     // A support turn is the BUSINESS's agent: it carries that business's prompt
     // and contract, never the general or engineering persona, and never a
-    // built-in default (an empty business prompt stays empty).
+    // built-in default (an empty business prompt stays empty). Every other turn
+    // gets the built-in prompt, with the user's own settings text prepended when
+    // they wrote one — the prompt is assembled ONCE here, so its bytes are
+    // stable across the turn's rounds and the provider's prefix cache holds.
     let mut system = if support_turn {
-        custom_prompt_with_mandatory_rules(&req.system_prompt, &req.run_mode, &req.mode, true)
+        custom_prompt_with_mandatory_rules(
+            &req.system_prompt,
+            &req.run_mode,
+            &req.mode,
+            &root,
+            &claims,
+            true,
+        )
     } else if req.system_prompt.is_empty() {
         default_system_prompt(&req.run_mode, &req.mode, &root, &claims)
     } else {
-        custom_prompt_with_mandatory_rules(&req.system_prompt, &req.run_mode, &req.mode, false)
+        custom_prompt_with_mandatory_rules(
+            &req.system_prompt,
+            &req.run_mode,
+            &req.mode,
+            &root,
+            &claims,
+            false,
+        )
     };
     // The schedule contract, in the prompt as well as in the loop: a headless
     // run has NOBODY to answer a question or approve an action. Stating it up
@@ -3618,6 +3635,13 @@ the Vision model's description instead.\n"
                 // answers "how long did the round take", not "how fast did the
                 // model decode".
                 "duration_ms": gen_ms,
+                // `duration_ms` above is the WHOLE call, first-token wait
+                // included, so `output/duration_ms` reads slow on every prompt
+                // that took a while to process. These two make the model's real
+                // rate computable from the trace itself (`decode_ms` is what the
+                // footer divides by).
+                "ttft_ms": ttft_ms,
+                "decode_ms": decode_ms,
             })),
             ..Default::default()
         });
@@ -4924,9 +4948,9 @@ user to ask for it. Available this turn: `list` and `run`."
                     .unwrap_or(Err("tool task failed".into()))
                     {
                         Ok(r) => {
-                            // Only an UPDATE pins the badge: a fresh install or
-                            // create announces itself once and is done — the
-                            // user never keeps working on what they merely built.
+                            // Only an UPDATE is worth reporting: a fresh install
+                            // or create announces itself once and is done. The
+                            // renderer records this — it does not open a session.
                             if action == "update" {
                                 // The bundle lives in THIS desk's store; pinning
                                 // the shared data root pointed the badge at a

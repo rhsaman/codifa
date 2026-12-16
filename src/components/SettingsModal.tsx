@@ -3,6 +3,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import type { MarketplaceKind, McpServerConfig, McpTransport, ProviderConfig, ProviderHeader, ProviderKind, RunMode, SearchConsoleConfig, SearchPluginConfig, SearchPluginKind, ThinkingLevel, ToolFallback } from '../types'
 import type { MarketplaceSource, PluginInfo } from '../types'
 import { useStore, flushStateNow, providerApiKeys, DEFAULT_MARKETPLACES, setPersistSuspended } from '../lib/store'
+import { confirmAction } from '../lib/confirm'
 import { downloadWebBackup, inspectUploadedBackup, restoreUploadedBackup } from '../lib/webTransfers'
 import { isWebMode } from '../lib/webBridge'
 import { signOutOfWeb } from '../lib/webAuth'
@@ -913,7 +914,12 @@ export function SettingsModal({
     // A plugin's skill is deleted from ITS bundle — the owner decision lives
     // here for the same reason it does on save.
     const owner = row?.plugin || undefined
-    if (!window.confirm(`Delete skill "${label}"${owner ? ` from plugin "${row?.pluginName}"` : ''}?`)) return
+    const ok = await confirmAction({
+      title: `Delete skill "${label}"${owner ? ` from plugin "${row?.pluginName}"` : ''}?`,
+      confirmLabel: 'Delete',
+      danger: true,
+    })
+    if (!ok) return
     const res = await syncSkill({ name: label, delete: true, ...(owner ? { plugin: owner } : {}) })
     setSkillsMsg(res.ok ? 'Deleted.' : `Delete failed: ${res.note ?? 'unknown error'}`)
     if (res.ok) {
@@ -1158,17 +1164,22 @@ export function SettingsModal({
     setProvView('detail')
   }
 
-  const handleRemove = (id: string) => {
+  const handleRemove = async (id: string) => {
     const p = providers.find((x) => x.id === id)
     if (!p) return
     if (providers.length <= 1) return
-    if (window.confirm(`Remove provider “${providerDisplayName(p)}”? Its models will be deleted too.`)) {
-      removeProvider(id)
-      setProvView('list')
-      if (editId === id) {
-        const rest = providers.filter((x) => x.id !== id)
-        setEditId(rest[0]?.id ?? '')
-      }
+    const ok = await confirmAction({
+      title: `Remove provider “${providerDisplayName(p)}”?`,
+      body: 'Its models will be deleted too.',
+      confirmLabel: 'Remove',
+      danger: true,
+    })
+    if (!ok) return
+    removeProvider(id)
+    setProvView('list')
+    if (editId === id) {
+      const rest = providers.filter((x) => x.id !== id)
+      setEditId(rest[0]?.id ?? '')
     }
   }
 

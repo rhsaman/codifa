@@ -313,34 +313,44 @@ of the request.\n"
     }
 }
 
-/// A custom prompt REPLACES the built-in one, so the rules that are mandatory
-/// are re-appended here: the coding rules for the engineering persona, and the
-/// conversational plan contract for plan mode (both personas). A
-/// customer-support turn and a sub-agent carry their own contract and get
-/// nothing extra.
+/// The built-in prompt for this mode with the user's own text PREPENDED.
+///
+/// The settings box promises exactly this ("Custom prompt — appended to the
+/// built-in prompt"), so it must mean it. A custom prompt that REPLACED the
+/// built-in one silently dropped every rule the app relies on — the mode
+/// contract, the read door, brevity, the reply shape — and a traced turn whose
+/// only custom text was a one-line persona came back as a full audit because of
+/// exactly that.
+///
+/// The user's words go FIRST: the register an answer is written in follows the
+/// text at the top of its context. The built-in prompt then follows BYTE for
+/// byte as the empty-slot path sends it, so the rules can never drift between
+/// the two branches — and nothing here depends on the current message, so the
+/// cached prefix stays stable across the rounds of a turn.
+///
+/// A customer-support turn and a sub-agent keep their own contract untouched:
+/// there the given prompt IS the whole contract.
 pub(super) fn custom_prompt_with_mandatory_rules(
     custom: &str,
     run_mode: &str,
     mode: &str,
+    root: &str,
+    claims: &schemas::TerminalClaims,
     support_turn: bool,
 ) -> String {
     if mode == "subagent" || support_turn {
         return custom.to_string();
     }
-    let mut out = custom.to_string();
-    if run_mode == "code" && !custom.contains("CODING RULES —") {
-        out.push_str("\n\n");
-        out.push_str(coding_rules_block(mode).trim_start());
+    let custom = custom.trim();
+    let builtin = default_system_prompt(run_mode, mode, root, claims);
+    if custom.is_empty() {
+        return builtin;
     }
-    // The plan contract is mandatory because the turn loop holds up its end:
-    // an interactive plan turn saves the document ONLY through the explicit
-    // save_plan tool. A custom prompt that still demanded "a ## Plan every
-    // turn" would leave every ordinary answer written-but-unsaved — the exact
-    // behavior the mode exists to prevent.
-    if mode == "plan" && !custom.contains("save_plan") {
-        out.push_str("\n\n");
-        out.push_str(PLAN_CONVERSATION_RULE);
-    }
+    let builtin = builtin.trim_start();
+    let mut out = String::with_capacity(custom.len() + builtin.len() + 2);
+    out.push_str(custom);
+    out.push_str("\n\n");
+    out.push_str(builtin);
     out
 }
 

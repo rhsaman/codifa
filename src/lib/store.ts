@@ -135,7 +135,7 @@ import { QUEUED_SENT_GRACE_MS, pruneQueued, sanitizeChats } from './store/normal
 import { moveAt } from './useDragReorder'
 import { ANTROPIC_SKILLS_MARKETPLACE, COMMUNITY_MARKETPLACE, SUPERPOWERS_MARKETPLACE, AGENTS_MARKETPLACE, DEFAULT_MARKETPLACES, MARKETPLACE_DEFAULTS_VERSION } from './store/markets'
 import { MAX_TOOL_TEXT, MAX_TOOL_ARG, MAX_PERSIST_IMAGE_CHARS, trimPersistImageValue, sanitizeImageDataUrl, trimToolActivity, MODE_LABELS, SEARCH_PLUGIN_LABELS, dedupeByKind, migrateModePrompts, } from './store/sanitize'
-import { dedupeChats, selectLoadedChats } from './store/chats'
+import { dedupeChats, mergeSettledOverDisk, selectLoadedChats } from './store/chats'
 export * from './store/data'
 export * from './store/normalize'
 export * from './store/markets'
@@ -1588,10 +1588,10 @@ interface State {
   setWindowFullscreen: (id: string | null) => void
   toggleWindowFullscreen: (id?: string) => void
   setChatMode: (id: string, mode: AgentMode) => void
-  /** Pin the open "editing" badge (what the agent last UPDATED in this chat):
-   *  while set, the chat's mode is FORCED to Build for the whole session (the
-   *  previous mode is saved on the chat and restored by ×) and sends go to the
-   *  target folder. */
+  /** Pin the open "editing" badge (what the USER chose to update — a model-run
+   *  update never pins). While set, the chat's mode is FORCED to Build for the
+   *  whole session (the previous mode is saved on the chat and restored by ×)
+   *  and sends go to the target folder. */
   setChatEditTarget: (id: string, target: ChatEditTarget) => boolean
   /** Close the badge: the chat goes back to its own folder and the mode it
    *  had before the pin. The ONLY way an update session ends. */
@@ -1880,6 +1880,7 @@ function applyChatBody(body: Chat, prepend = false): void {
     !liveTurn && page.some((m) => m.steerPending)
       ? page.map((m) => (m.steerPending ? { ...m, steerPending: false } : m))
       : page
+  let repaired = false
   useStore.setState((s) => {
     let changed = false
     const chats = s.chats.map((c) => {
@@ -1898,6 +1899,15 @@ function applyChatBody(body: Chat, prepend = false): void {
         // bubble for that stale copy is what showed a finished answer as cut off.
         // Keep the in-memory copy; the read that follows the settled turn wins.
         messages = c.messages
+      } else {
+        // Nothing is streaming any more, but the body may still predate the
+        // settled turn: a `soc-`/`tg-` relay emits its reload only after the
+        // answer has been delivered, so a heartbeat snapshot (stamped
+        // `interrupted`, often still empty) can land last. Keep the finished
+        // reply for those rows and take the rest of the page as usual.
+        const merged = mergeSettledOverDisk(cleanPage, c.messages)
+        messages = merged.messages
+        if (merged.repaired) repaired = true
       }
       const bodyStart = pageStart
       const bodyTotal =
@@ -1926,6 +1936,10 @@ function applyChatBody(body: Chat, prepend = false): void {
     })
     return changed ? { chats } : {}
   })
+  // The copy on disk is still the mid-stream snapshot the settled reply just
+  // beat, so write the corrected transcript back — otherwise the same cut-off
+  // bubble comes back on the next cold load.
+  if (repaired) persistSoon()
   // Remember the LOADED window's weight for the byte-budget eviction below.
   // Cheap (string lengths only) and recomputed on every page, so a chat that
   // has paged deep into its history is weighed by what it actually holds.

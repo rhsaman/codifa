@@ -97,12 +97,14 @@ export let preparedCacheChars = 0;
  *  The fork button is a small icon sitting next to Edit/Copy/Retry, and forking
  *  SWITCHES the active chat: a stray click pulls the user out of the
  *  conversation they were reading. The source chat survives, but the user still
- *  has to find their way back, so one click is not enough. `window.confirm` is
- *  the app's existing pattern for this (SettingsModal, PluginDetail, Chat).
+ *  has to find their way back, so one click is not enough. `confirmAction` (see
+ *  src/lib/confirm.ts) is the app's recognisable question for this.
  *
  *  The message names what is being forked and from where, because "Are you
  *  sure?" alone trains the user to dismiss it reflexively — the confirm is only
- *  useful when it says what the click is about to do. */
+ *  useful when it says what the click is about to do. It goes through
+ *  `confirmAction`, never `window.confirm`, which returns true unasked in
+ *  Tauri's WKWebView. */
 
 export function perLineDir(text: string): ReactNode {
   return text.split("\n").map((ln, i) => (

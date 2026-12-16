@@ -1,8 +1,9 @@
-// Store-level test for the pinned composer badge: a backend `edit_target`
-// event pins chat.editTarget (setChatEditTarget) AND FORCES the chat's mode to
-// Build for the whole session — the previous mode is saved and restored by the
-// badge's × (clearChatEditTarget) — while ONE session per chat: a DIFFERENT
-// target is refused while a badge is open, until the user ends it with ×.
+// Store-level test for the pinned composer badge: the badge is opened ONLY by
+// the user's own command (setChatEditTarget / openEditTargetSession) — never by
+// a backend `edit_target` event — and it FORCES the chat's mode to Build for the
+// whole session, the previous mode being saved and restored by the badge's ×
+// (clearChatEditTarget). ONE session per chat: a DIFFERENT target is refused
+// while a badge is open, until the user ends it with ×.
 // Run: bash tests/run-frontend.sh
 ;(globalThis as any).window = {
   addEventListener: () => {},

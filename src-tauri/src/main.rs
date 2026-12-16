@@ -341,6 +341,7 @@ fn main() {
             commands::current_user,
             commands::set_current_user,
             commands::start_update,
+            commands::cancel_update,
             commands::install_update,
             // window controls
             commands::window_minimize,

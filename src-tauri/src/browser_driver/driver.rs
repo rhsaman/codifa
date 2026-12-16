@@ -18,6 +18,9 @@ pub(super) struct Driver {
     /// instead of resending the whole page (traced: 14 full re-reads).
     pub(super) full_sent_version: Option<usize>,
     pub(super) seq: usize,
+    /// Iframes of the newest snapshot, so a `frame` argument or a coordinate
+    /// click can be resolved without taking another snapshot first.
+    pub(super) frames: Vec<FrameBox>,
 }
 
 /// Per-chat drivers. A plain `Mutex<Vec<..>>` so the static stays
@@ -42,6 +45,7 @@ impl Driver {
             current: None,
             full_sent_version: None,
             seq: 0,
+            frames: Vec::new(),
         })
     }
 

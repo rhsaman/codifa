@@ -81,7 +81,99 @@
   }
 }
 
-/* ----- restart-to-update confirmation popup ----- */
+/* ----- hover card under the update icon: version, bytes, bar, speed, ETA and
+   the two escapes. Portaled to <body> and positioned in viewport coordinates
+   (see UpdateButton), because the titlebar clips its own overflow. ----- */
+.update-card {
+  position: fixed;
+  z-index: 1000;
+  width: min(360px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-panel);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+}
+
+.update-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.update-card-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.update-card-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.update-card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.update-card-sub {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+/* Numbers stay LTR: inside an RTL chat a bare "36.7MB / 292.6MB" reverses. */
+.update-card-metrics {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.update-card-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.update-card-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.update-card-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .update-card-fill {
+    transition: none;
+  }
+}
+
+/* ----- confirmation dialog: the restart popup AND every destructive action
+   (delete / fork / reset) answered through `confirmAction`. ----- */
 .update-modal-backdrop {
   position: fixed;
   inset: 0;
@@ -146,6 +238,18 @@
 
 .update-modal-btn.primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
+/* The destructive primary keeps the same shape but speaks in danger: the dialog
+   is the last thing between a click and a deleted skill, plugin or provider. */
+.update-modal-btn.primary.danger {
+  border-color: var(--danger);
+  background: var(--danger);
+  color: var(--on-accent);
+}
+
+.update-modal-btn.primary.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 88%, var(--text));
 }
 
 .update-modal-btn:disabled {

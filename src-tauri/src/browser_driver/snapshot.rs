@@ -78,30 +78,61 @@ function __cfMainText(){
   return __cfSqueeze(best).slice(0,8000);
 }
 var __CF_SEL='a,button,input,textarea,select,summary,[role],[onclick],[contenteditable="true"],[tabindex]';
-function __cfCandidates(){
-  var out=[],seen={},list=document.querySelectorAll(__CF_SEL),i;
-  for(i=0;i<list.length&&i<3000;i++){
+function __cfFrames(){
+  var out=[],list=document.querySelectorAll('iframe,frame'),i;
+  for(i=0;i<list.length&&i<20;i++){
+    var f=list[i],r=f.getBoundingClientRect(),doc=null;
+    try{ doc=f.contentDocument; }catch(e){ doc=null; }
+    out.push({i:i,label:'f'+(i+1),
+      name:(f.getAttribute('name')||f.getAttribute('title')||''),
+      url:(f.src||f.getAttribute('src')||''),
+      cross:!doc,
+      x:Math.round(r.left),y:Math.round(r.top),
+      w:Math.round(r.width),h:Math.round(r.height)});
+  }
+  return out;
+}
+function __cfCollect(doc,fx,fy,label,out){
+  var list=doc.querySelectorAll(__CF_SEL),i;
+  for(i=0;i<list.length&&out.length<3000;i++){
     var el=list[i];
     if(!__cfVisible(el)) continue;
     var role=__cfRole(el);
     if(role==='presentation'||role==='none'||role==='generic') continue;
-    var name=__cfLabel(el);
     var r=el.getBoundingClientRect();
-    var key=role+'\u0000'+name+'\u0000'+Math.round(r.left)+','+Math.round(r.top);
-    if(seen[key]) continue;
-    seen[key]=1;
-    out.push({el:el,role:role,name:name,region:__cfRegion(el),x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});
+    out.push({el:el,role:role,name:__cfLabel(el),region:__cfRegion(el),f:label,
+      x:Math.round(r.left+r.width/2)+fx,y:Math.round(r.top+r.height/2)+fy});
+  }
+}
+function __cfCandidates(){
+  var raw=[],out=[],seen={},frames=__cfFrames(),i,k;
+  __cfCollect(document,0,0,'',raw);
+  for(i=0;i<frames.length;i++){
+    if(frames[i].cross) continue;
+    var f=document.querySelectorAll('iframe,frame')[i],d=null;
+    try{ d=f.contentDocument; }catch(e){ d=null; }
+    if(!d) continue;
+    __cfCollect(d,frames[i].x,frames[i].y,frames[i].label,raw);
+  }
+  for(i=0;i<raw.length;i++){
+    k=raw[i].f+'\u0000'+raw[i].role+'\u0000'+raw[i].name+'\u0000'+raw[i].x+','+raw[i].y;
+    if(seen[k]) continue;
+    seen[k]=1;
+    out.push(raw[i]);
   }
   return out;
 }
-function __cfMatch(role,name,nth){
-  nth=nth||0;
+function __cfMatch(role,name,nth,frame){
+  nth=nth||0; frame=frame||'';
   var list=__cfCandidates(),hits=[],i;
-  for(i=0;i<list.length;i++){ if(list[i].role===role&&list[i].name===name) hits.push(list[i].el); }
+  for(i=0;i<list.length;i++){
+    if(list[i].f===frame&&list[i].role===role&&list[i].name===name) hits.push(list[i].el);
+  }
   if(hits.length>nth) return hits[nth];
   hits=[];
   for(i=0;i<list.length;i++){
-    if(list[i].role===role&&(list[i].name.indexOf(name)>=0||name.indexOf(list[i].name)>=0)) hits.push(list[i].el);
+    if(list[i].f===frame&&list[i].role===role&&
+      (list[i].name.indexOf(name)>=0||name.indexOf(list[i].name)>=0)) hits.push(list[i].el);
   }
   if(hits.length>nth) return hits[nth];
   if(hits.length) return hits[0];
@@ -123,8 +154,9 @@ pub(super) fn js_snapshot() -> String {
         r#"(function(){{{JS_HELPERS}
 var cands=__cfCandidates(),entries=[],i;
 for(i=0;i<cands.length&&entries.length<400;i++){{
-  entries.push({{role:cands[i].role,name:cands[i].name,region:cands[i].region,x:cands[i].x,y:cands[i].y}});
+  entries.push({{role:cands[i].role,name:cands[i].name,region:cands[i].region,x:cands[i].x,y:cands[i].y,f:cands[i].f}});
 }}
+var frames=__cfFrames();
 var heads=document.querySelectorAll('h1,h2,h3,h4,h5,h6'),h=[],hc=0;
 for(i=0;i<heads.length&&hc<100;i++){{
   if(!__cfVisible(heads[i])) continue;
@@ -136,7 +168,7 @@ for(i=0;i<heads.length&&hc<100;i++){{
 var mainText=__cfMainText();
 var body=document.body?((document.body.innerText||'')):'';
 body=__cfSqueeze(body).slice(0,12000);
-return {{url:location.href,title:document.title,entries:entries,headings:h,main_text:mainText,text:body}};
+return {{url:location.href,title:document.title,entries:entries,frames:frames,headings:h,main_text:mainText,text:body}};
 }})()"#
     )
 }
@@ -151,6 +183,9 @@ pub(super) struct SnapEntry {
     pub(super) region: String,
     /// Which occurrence of `(role, name)` this is (0-based).
     pub(super) nth: usize,
+    /// The iframe this element lives in (`f1`, `f2`, …), empty for the top
+    /// document. Resolution and the element's page position both use it.
+    pub(super) frame: String,
 }
 
 /// The refs one snapshot handed out. Kept per chat by version so a ref printed
@@ -170,6 +205,8 @@ pub(super) struct Snapshot {
     /// order differs, and every line carries its own ref.
     pub(super) display_order: Vec<usize>,
     pub(super) headings: Vec<(String, String)>,
+    /// The iframes this page showed, in document order.
+    pub(super) frames: Vec<FrameBox>,
     /// Text of main/article/[role=main] (or the best non-link-dominated body
     /// child) — the summary leads with it.
     pub(super) main_text: String,
@@ -211,6 +248,17 @@ pub(super) fn signature(v: &Value) -> u64 {
             e["name"].as_str().unwrap_or_default().hash(&mut h);
             e["x"].as_i64().unwrap_or_default().hash(&mut h);
             e["y"].as_i64().unwrap_or_default().hash(&mut h);
+            // A frame's contents are not in the body text, so its identity and
+            // child count are part of what "unchanged" has to mean.
+            e["f"].as_str().unwrap_or_default().hash(&mut h);
+        }
+    }
+    if let Some(list) = v["frames"].as_array() {
+        for f in list {
+            f["url"].as_str().unwrap_or_default().hash(&mut h);
+            f["cross"].as_bool().unwrap_or_default().hash(&mut h);
+            f["x"].as_i64().unwrap_or_default().hash(&mut h);
+            f["y"].as_i64().unwrap_or_default().hash(&mut h);
         }
     }
     let text = v["text"].as_str().unwrap_or_default();
@@ -311,7 +359,14 @@ pub(super) fn render_snapshot(snap: &Snapshot, budget: usize, full: bool) -> Str
             } else {
                 format!(" ({})", e.region)
             };
-            format!("- [{}] {label}{tag}\n", snap.base_ref + i)
+            // Inside an iframe the ref only means something together with the
+            // frame it came from — two documents can hold a `button "Pay"`.
+            let frame = if e.frame.is_empty() {
+                String::new()
+            } else {
+                format!(" in {}", e.frame)
+            };
+            format!("- [{}] {label}{tag}{frame}\n", snap.base_ref + i)
         };
         let mut list = String::new();
         let mut shown = 0usize;
@@ -362,6 +417,23 @@ pub(super) fn render_snapshot(snap: &Snapshot, budget: usize, full: bool) -> Str
             ));
         }
         room = room.saturating_sub(list.len());
+    }
+
+    // Iframes last: what they are, where they sit, and whether their contents
+    // are readable at all. A cross-origin widget prints ONE line instead of its
+    // elements (it has none the parent may read), so a captcha costs a line and
+    // not a fake element list.
+    if !snap.frames.is_empty() && room > 120 {
+        let mut fl = String::from("\nFrames:\n");
+        for f in &snap.frames {
+            let line = f.line();
+            if fl.len() + line.len() > room {
+                break;
+            }
+            fl.push_str(&line);
+        }
+        out.push_str(&fl);
+        room = room.saturating_sub(fl.len());
     }
 
     // Whole body text — full renders only, with whatever budget is left, and

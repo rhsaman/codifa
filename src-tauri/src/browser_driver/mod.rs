@@ -63,8 +63,15 @@ const NET_CAP: usize = 300;
 const NO_REPLY_ID: u64 = 0;
 /// Actions that CHANGE the page, so the result carries the page summary with
 /// fresh refs (see the post-action block in `run`).
-const POST_ACTION_SNAPSHOT_OPS: &[&str] =
-    &["click", "type", "select_option", "press_key", "file_upload", "drag"];
+const POST_ACTION_SNAPSHOT_OPS: &[&str] = &[
+    "click",
+    "hover",
+    "type",
+    "select_option",
+    "press_key",
+    "file_upload",
+    "drag",
+];
 /// Folder (inside the temp dir) that keeps the page captures the model was
 /// shown. The turn loop re-attaches a picture by PATH, so a capture only reaches
 /// the model once it exists as a file it can read back.
@@ -80,14 +87,18 @@ const SHOT_DIR: &str = "codifa-browser";
 
 pub(crate) mod actions;
 mod cdp;
+mod cursor;
 mod driver;
+mod frames;
 mod ops;
 mod snapshot;
 
 // Public re-exports reproduce the original browser_driver surface.
 use actions::*;
 use cdp::*;
+use cursor::*;
 use driver::*;
+use frames::*;
 #[allow(unused_imports)] // used by tests under cfg(test)
 use ops::*;
 use snapshot::*;

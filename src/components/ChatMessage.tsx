@@ -14,6 +14,7 @@ import {
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type { ChatMessage, ToolActivity } from "../types";
+import { confirmAction } from "../lib/confirm";
 import {
   detectDir,
   fixZwsp,
@@ -82,20 +83,20 @@ function postTtsError(chatId: string, msg: string): void {
   useStore.getState().setChatTtsError(chatId, msg);
 }
 
-export function forkChatWithConfirm(messageId: string): void {
+export async function forkChatWithConfirm(messageId: string): Promise<void> {
   const s = useStore.getState();
   const src = s.chats.find((c) => c.messages.some((m) => m.id === messageId));
   if (!src) return;
   const label = (src.title || "").trim() || "این چت";
-  if (
-    !window.confirm(
-      `از «${label}» یک چت جدید (فورک) ساخته شود؟\n\n` +
-        "فورک فقط تا همین نقطه را به‌صورت خلاصه به همراه می‌برد و چت فعلی دست‌نخورده می‌ماند.",
-    )
-  ) {
-    return;
-  }
-  s.forkChatFromMessage(messageId);
+  const ok = await confirmAction({
+    dir: "rtl",
+    title: `از «${label}» یک چت جدید (فورک) ساخته شود؟`,
+    body: "فورک فقط تا همین نقطه را به‌صورت خلاصه به همراه می‌برد و چت فعلی دست‌نخورده می‌ماند.",
+    confirmLabel: "فورک کن",
+    cancelLabel: "انصراف",
+  });
+  if (!ok) return;
+  useStore.getState().forkChatFromMessage(messageId);
 }
 
 /** Render prepared user text as one block per line, each with its own
@@ -1023,7 +1024,7 @@ export const ChatMessageView = memo(
           }
           onStopTts={ttsStop}
           fork={Boolean(message.content)}
-          onFork={() => forkChatWithConfirm(message.id)}
+          onFork={() => void forkChatWithConfirm(message.id)}
           read={!isSummary && !message.streaming && sections.length >= 2}
           onRead={() => setReading(true)}
         >
@@ -1119,8 +1120,13 @@ export const ChatMessageView = memo(
           <MsgClocks
             createdAt={message.createdAt}
             turnElapsedMs={message.turnElapsedMs}
-            turnOutputTokens={message.turnOutputTokens}
-            turnGenMs={message.turnGenMs}
+            // The turn's AVERAGE rate is a RESULT: both counters keep growing
+            // while rounds land, so a rate shown mid-turn is a partial average
+            // that jumps around. Handing them over only once the turn is over
+            // makes the footer settle on one number, the way LM Studio reports
+            // a finished run.
+            turnOutputTokens={message.streaming ? undefined : message.turnOutputTokens}
+            turnGenMs={message.streaming ? undefined : message.turnGenMs}
             hide={message.streaming || hasFooterNotice}
           />
         </MessageActionsBar>

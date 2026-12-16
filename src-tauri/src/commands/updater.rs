@@ -1,4 +1,9 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by `cancel_update`, read by the stream loop in `start_update` — the only
+/// way to stop a download that is already running.
+static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize)]
 pub struct UpdateInfo {
@@ -279,6 +284,7 @@ pub async fn check_for_updates(app: AppHandle) -> UpdateInfo {
 
 #[tauri::command]
 pub async fn start_update(app: AppHandle, window: tauri::WebviewWindow) -> OpResult {
+    CANCEL_DOWNLOAD.store(false, Ordering::SeqCst);
     let info = check_for_updates(app.clone()).await;
     let (Some(asset_url), Some(asset_name)) = (info.asset_url, info.asset_name) else {
         return OpResult::err("No update available");
@@ -374,7 +380,20 @@ pub async fn start_update(app: AppHandle, window: tauri::WebviewWindow) -> OpRes
     let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
     let mut last_pct = 0u32;
+    // Rate is measured across the whole stream and smoothed: a chunk is not a
+    // time unit, so the instantaneous number jumps by megabytes per tick.
+    let started = std::time::Instant::now();
+    let mut smoothed_bps: f64 = 0.0;
+    let mut emitted_bytes: u64 = 0;
     while let Some(chunk) = stream.next().await {
+        if CANCEL_DOWNLOAD.load(Ordering::SeqCst) {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = window.emit(
+                "updater:progress",
+                serde_json::json!({"phase": "cancelled", "percent": last_pct}),
+            );
+            return OpResult::ok();
+        }
         let chunk = match chunk {
             Ok(c) => c,
             Err(e) => {
@@ -388,12 +407,29 @@ pub async fn start_update(app: AppHandle, window: tauri::WebviewWindow) -> OpRes
         }
         hasher.update(&chunk);
         written += chunk.len() as u64;
-        if total > 0 {
-            let pct = ((written as f64 / total as f64) * 100.0) as u32;
-            if pct != last_pct {
-                last_pct = pct.min(99);
-                let _ = window.emit("updater:progress", serde_json::json!({"phase": "downloading", "percent": last_pct}));
-            }
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed > 0.15 {
+            let instant = written as f64 / elapsed;
+            smoothed_bps = if smoothed_bps <= 0.0 {
+                instant
+            } else {
+                smoothed_bps * 0.7 + instant * 0.3
+            };
+        }
+        let pct = if total > 0 {
+            (((written as f64 / total as f64) * 100.0) as u32).min(99)
+        } else {
+            0
+        };
+        // A slow link still has to show movement, so an unchanged percentage is
+        // not enough on its own: emit at every whole percent OR every 1 MiB.
+        if (total > 0 && pct != last_pct) || written.saturating_sub(emitted_bytes) >= 1 << 20 {
+            last_pct = pct;
+            emitted_bytes = written;
+            let _ = window.emit(
+                "updater:progress",
+                progress_payload(pct, written, total, smoothed_bps),
+            );
         }
     }
     if let Err(e) = file.sync_all() {
@@ -408,6 +444,13 @@ pub async fn start_update(app: AppHandle, window: tauri::WebviewWindow) -> OpRes
             "Download incomplete: got {written} of {total} bytes — click Retry to download again"
         ));
     }
+    // The hash already accumulated white the bytes streamed in; this phase only
+    // covers the last byte check, the rename and the receipt write, so the card
+    // never sits at 99% with nothing to say.
+    let _ = window.emit(
+        "updater:progress",
+        serde_json::json!({"phase": "verifying", "percent": 100}),
+    );
     let got_sha = format!("{:x}", hasher.finalize());
     // THE integrity gate: a feed-pinned hash must match before the installer
     // is ever published, let alone launched. Without it a corrupted download,
@@ -432,6 +475,42 @@ pub async fn start_update(app: AppHandle, window: tauri::WebviewWindow) -> OpRes
     let _ = std::fs::remove_file(&legacy_size_file);
     prune_stale_downloads(&dir, &asset_name);
     mark_ready(&window, dest, Some(got_sha))
+}
+
+/// The user cancelled the running download: the stream loop drops the `.part`
+/// file and reports `cancelled` instead of `ready`, so nothing is installed.
+#[tauri::command]
+pub fn cancel_update() -> OpResult {
+    CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
+    OpResult::ok()
+}
+
+/// One progress event. Bytes are always reported; speed and ETA only when they
+/// can be computed, and never as `null` pretending to be a number.
+fn progress_payload(
+    percent: u32,
+    received: u64,
+    total: u64,
+    bytes_per_sec: f64,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "phase": "downloading",
+        "percent": percent,
+        "received": received,
+        "total": total,
+        "bytesPerSec": bytes_per_sec.round() as u64,
+    });
+    if let Some(eta) = eta_seconds(total, received, bytes_per_sec) {
+        payload["etaSec"] = serde_json::json!(eta);
+    }
+    payload
+}
+
+fn eta_seconds(total: u64, received: u64, bytes_per_sec: f64) -> Option<u64> {
+    if bytes_per_sec <= 0.0 || total <= received {
+        return None;
+    }
+    Some(((total - received) as f64 / bytes_per_sec).round() as u64)
 }
 
 /// The verified installer waiting for the user's "restart now" answer: its

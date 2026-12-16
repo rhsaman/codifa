@@ -175,10 +175,22 @@ export interface UpdateInfo {
 }
 
 export interface UpdateProgress {
-  /** `ready`: the verified installer is on disk and waits for the user's
+  /** `verifying`: every byte is in and the sha256 gate runs — the card must not
+   *  sit at 99% with nothing to say.
+   *  `cancelled`: the user stopped the download; nothing is installed.
+   *  `ready`: the verified installer is on disk and waits for the user's
    *  "restart now" answer (see `installUpdate`). */
-  phase: 'downloading' | 'ready'
+  phase: 'downloading' | 'verifying' | 'ready' | 'cancelled'
   percent: number
+  /** Bytes written so far, and the total promised by the server. `total` is 0
+   *  when the response carried no content-length — then bytes are known and
+   *  the percentage is not. */
+  received?: number
+  total?: number
+  /** Smoothed download rate; absent until it can be measured. */
+  bytesPerSec?: number
+  /** Seconds left at `bytesPerSec`; absent when it cannot be computed. */
+  etaSec?: number
 }
 
 export interface OpResult {
@@ -431,6 +443,8 @@ export interface CoderApi {
   checkForUpdates(): Promise<UpdateInfo>
   /** Downloads + verifies the update; resolves once it is READY to install. */
   startUpdate(): Promise<OpResult>
+  /** Stops the running download and deletes its partial file. */
+  cancelUpdate(): Promise<OpResult>
   /** Applies the downloaded update and relaunches the app (it quits right
    *  after answering ok). Call only after the user confirmed the restart. */
   installUpdate(): Promise<OpResult>

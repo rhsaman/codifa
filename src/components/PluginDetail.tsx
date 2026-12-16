@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { McpServerConfig, McpTransport, PluginInfo } from '../types'
 import { syncSkill } from '../lib/api'
+import { confirmAction } from '../lib/confirm'
 import type { SkillSyncResult } from '../lib/api'
 import {
   deletePluginConnector,
@@ -435,8 +436,8 @@ export function PluginDetail({
                       <button
                         className="btn tiny secondary pm-danger"
                         disabled={busy}
-                        onClick={() => {
-                          if (!window.confirm(`Delete skill "${row.name}" from this plugin?`)) return
+                        onClick={async () => {
+                          if (!(await confirmAction({ title: `Delete skill "${row.name}" from this plugin?`, confirmLabel: 'Delete', danger: true }))) return
                           void run(
                             () =>
                               syncSkill({ name: row.name, delete: true, plugin: plugin.slug }).then(
@@ -488,8 +489,8 @@ export function PluginDetail({
                           'Saved.',
                         )
                       }
-                      onDelete={() => {
-                        if (!window.confirm(`Delete connector "${row.name}" from this plugin?`)) return
+                      onDelete={async () => {
+                        if (!(await confirmAction({ title: `Delete connector "${row.name}" from this plugin?`, confirmLabel: 'Delete', danger: true }))) return
                         void run(
                           () => deletePluginConnector(plugin.slug, row.name),
                           'Deleted.',
@@ -626,8 +627,8 @@ export function PluginDetail({
                     <button
                       className="btn tiny secondary pm-danger"
                       disabled={busy}
-                      onClick={() => {
-                        if (!window.confirm(`Delete script "${row.name}" from this plugin?`)) return
+                      onClick={async () => {
+                        if (!(await confirmAction({ title: `Delete script "${row.name}" from this plugin?`, confirmLabel: 'Delete', danger: true }))) return
                         void run(() => deletePluginScript(plugin.slug, row.name), 'Deleted.')
                       }}
                     >

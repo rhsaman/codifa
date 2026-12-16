@@ -96,6 +96,19 @@ console.log('5) MessageActionsBar — بدون متن فقط children:')
   check('گروه وضعیت با children هست', html.includes('msg-actions-status'))
 }
 
+console.log('6) MsgClocks — میانگین tok/s فقط بعد از پایان ترن:')
+{
+  const { MsgClocks } = await import('../src/components/MessageActionsBar')
+  const done = renderToString(<MsgClocks turnElapsedMs={92_000} turnOutputTokens={3_000} turnGenMs={120_000} />)
+  check('میانگین کل ترن دیده می‌شود', done.includes('tok/s'), done.slice(0, 300))
+  check('عدد درست است (3000/120s = 25.0)', done.includes('25.0'), done)
+  check('توضیح منبع عدد هست', done.includes('output tokens over 120.0s of model time'), done)
+  // What ChatMessage sends WHILE streaming: both counters withheld.
+  const live = renderToString(<MsgClocks turnElapsedMs={92_000} />)
+  check('در حال استریم عددی نشان داده نمی‌شود', !live.includes('tok/s'), live.slice(0, 300))
+  check('تایمر در حال استریم می‌ماند', live.includes('msg-elapsed'), live.slice(0, 300))
+}
+
 if (failed > 0) {
   console.error(`\nFAILED: ${failed} checks`)
   process.exit(1)

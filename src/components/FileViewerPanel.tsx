@@ -5,7 +5,7 @@ import { onGitChange } from "../lib/liveEvents";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { api, normPath, resolveWorkspacePath, suggestSimilarFiles, workspaceFiles, type WorkspaceFile } from "../lib/fs";
+import { api, expandHome, hydrateHomeDir, isAbsolutePath, normPath, readTargetFor, resolveWorkspaceCandidates, suggestSimilarFiles, workspaceFiles, type WorkspaceFile } from "../lib/fs";
 import { useViewerTabs } from "../lib/viewerTabs";
 import { NVIM_PROGRAM, nvimArgs } from "../lib/nvimEdit";
 import { readDocumentText } from "../lib/api";
@@ -381,9 +381,11 @@ export function FileViewerPanel({
   // output and tool results carry them inside paths, and they made fs_read
   // miss files that exist.
   const cleanFilePath = normPath(filePath);
-  const absPath = cleanFilePath.startsWith("/")
-    ? cleanFilePath
-    : `${(root || "").replace(/\/+$/, "")}/${cleanFilePath}`;
+  // `~` first: joining it onto the root produced a path that cannot exist.
+  const expandedPath = expandHome(cleanFilePath);
+  const absPath = isAbsolutePath(expandedPath)
+    ? expandedPath
+    : `${(root || "").replace(/\/+$/, "")}/${expandedPath}`;
   const ext = extOf(filePath);
   const isImage = IMAGE_EXTS.has(ext);
   // Live: the backend pushes changed repo-relative paths over /ws/events;
@@ -935,8 +937,10 @@ export function FileViewerPanel({
           }
           return;
         }
-        // fs:read resolves (root, rel) and refuses to escape the root, so an
-        // absolute path is read as (dir, basename) — its own containment.
+        // fs:read resolves (root, rel) and refuses to escape the root, so a path
+        // is read as the ROOT + rel pair that keeps the target inside its own
+        // containment — an absolute path (or one outside the workspace) becomes
+        // its own directory + basename (see `readTargetFor`).
         // A trailing ":42" / ":42-45" line suffix inside the path would miss
         // the file — strip it (the line reaches the viewer via its own prop).
         const cleanPath = normPath(filePath.replace(/:\d+(?:-\d+)?$/, ""));
@@ -949,21 +953,28 @@ export function FileViewerPanel({
           setState({ loading: false, binary: true });
           return;
         }
-        let target = cleanPath.startsWith("/")
-          ? {
-              root: cleanPath.slice(0, cleanPath.lastIndexOf("/")) || "/",
-              rel: cleanPath.slice(cleanPath.lastIndexOf("/") + 1),
-            }
-          : { root, rel: cleanPath };
+        // The home directory is only read once per session, and this runs before
+        // any `~/…` path can be turned into a read target.
+        await hydrateHomeDir();
+        let target = readTargetFor(cleanPath, root);
         let res = await api.fsRead(target.root, target.rel);
-        if (res && !res.binary && res.content == null) {
+        if (!res || (!res.binary && res.content == null)) {
           // The chip may carry a bare or stale path (a scoped grep returns
-          // "toolNesting.test.ts", a moved file keeps its name). Resolve it
-          // against the workspace index before declaring it missing.
-          const hit = resolveWorkspacePath(cleanPath, await workspaceFiles(root));
-          if (hit) {
-            target = { root, rel: hit.rel };
-            res = await api.fsRead(root, hit.rel);
+          // "toolNesting.test.ts", a moved file keeps its name) — and `fs_read`
+          // answers null for a file that is not there, so this branch never ran
+          // and every such chip reported "No file exists". Resolve it against
+          // the workspace index and keep the first candidate that REALLY
+          // opens: a same-name file elsewhere is a resolution, a merely similar
+          // name is a guess, and a guess must not hide the truth.
+          const baseName = cleanPath.split("/").pop() ?? cleanPath;
+          for (const hit of resolveWorkspaceCandidates(cleanPath, await workspaceFiles(root))) {
+            if (hit.name !== baseName) break;
+            const next = await api.fsRead(root, hit.rel);
+            if (next && (next.content != null || next.binary)) {
+              target = { root, rel: hit.rel };
+              res = next;
+              break;
+            }
           }
         }
         if (!alive) return;

@@ -1,4 +1,4 @@
-import type { Chat } from '../../types'
+import type { Chat, ChatMessage } from '../../types'
 // Extracted verbatim from store.ts (pure helpers, no store access).
 
 /**
@@ -52,6 +52,41 @@ export function selectLoadedChats(
     return { chats: [], kept: false, emptyMiss: false }
   }
   return { chats: fresh, kept: false, emptyMiss: false }
+}
+
+/**
+ * Merge a just-read body page over the transcript already in memory.
+ *
+ * The mid-stream heartbeat persists a snapshot of a still-`streaming` turn and
+ * stamps it `interrupted` (a crash must not look like a finished reply). A
+ * reload that lands AFTER that turn settled — the bot bridges emit one, and a
+ * support turn emits it only once its answer has reached the customer — would
+ * otherwise swap the finished reply for that stale, usually empty snapshot, and
+ * the next persist wrote the loss back to disk. For a row stamped `interrupted`
+ * the in-memory twin with the same id is strictly newer, so it wins; every other
+ * row on the page still replaces the window.
+ */
+export function mergeSettledOverDisk(
+  page: ChatMessage[],
+  memory: ChatMessage[],
+): MergeResult {
+  if (!page.some((m) => m.interrupted)) return { messages: page, repaired: false }
+  const live = new Map(memory.map((m) => [m.id, m]))
+  let repaired = false
+  const messages = page.map((m) => {
+    const twin = m.interrupted ? live.get(m.id) : undefined
+    if (!twin || twin.interrupted) return m
+    repaired = true
+    return twin
+  })
+  return { messages, repaired }
+}
+
+export interface MergeResult {
+  messages: ChatMessage[]
+  /** A row on the page lost to its settled twin, so the copy just read is
+   *  stale and should be written back. */
+  repaired: boolean
 }
 
 // ---------------------------------------------------------------------------

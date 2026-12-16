@@ -1,4 +1,5 @@
 import { listMcp } from '../../lib/api'
+import { confirmAction } from '../../lib/confirm'
 import { MarketplaceEntry, MarketplaceIndex, deletePlugin, installPlugin, installedForRow, installedFromAddress, isRowInstalling, listMarketplace, listPlugins, marketKey, marketplaceLabel, parseMarketplaceAddress, sameMarketplace, subscribeInstallChanges, togglePlugin } from '../../lib/plugins'
 import { forgetPluginCommands, invalidateAvailableSkills, invalidateSkillsList } from '../../lib/skills'
 import { DEFAULT_MARKETPLACES, useStore } from '../../lib/store'
@@ -153,8 +154,14 @@ export function MarketplaceEditor() {
     void loadIndex(source)
   }
 
-  const remove = (m: MarketplaceSource) => {
-    if (!window.confirm(`Remove marketplace "${m.label ?? m.repo}"? Installed plugins stay.`)) return
+  const remove = async (m: MarketplaceSource) => {
+    const ok = await confirmAction({
+      title: `Remove marketplace "${m.label ?? m.repo}"?`,
+      body: 'Installed plugins stay.',
+      confirmLabel: 'Remove',
+      danger: true,
+    })
+    if (!ok) return
     const key = marketKey(m.repo, m.path, m.git_ref)
     setSelected((cur) => (cur === key ? ALL_MARKETS : cur))
     setMarketplaces(
@@ -599,7 +606,13 @@ export function PluginBundleEditor() {
   }
 
   const remove = async (p: PluginInfo) => {
-    if (!window.confirm(`Delete plugin "${p.name}"? Its skills and connectors go with it.`)) return
+    const ok = await confirmAction({
+      title: `Delete plugin "${p.name}"?`,
+      body: 'Its skills and connectors go with it.',
+      confirmLabel: 'Delete',
+      danger: true,
+    })
+    if (!ok) return
     setBusy(p.slug)
     // Read the bundle's skills BEFORE the delete: they are the names of the
     // `/`-commands that must be forgotten, and afterwards nothing is left to

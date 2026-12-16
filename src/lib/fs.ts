@@ -271,6 +271,100 @@ export function normPath(p: string): string {
     .trim()
 }
 
+let homeDir = ''
+
+/** The user's home directory, cached for the path helpers below. Empty until
+ *  `hydrateHomeDir` has run: a renderer has no `os.homedir` of its own. */
+export function cachedHomeDir(): string {
+  return homeDir
+}
+
+/** Read the home directory once and cache it — `HOME` on macOS/Linux,
+ *  `USERPROFILE` on Windows. Resolves to '' when the bridge cannot tell. */
+export async function hydrateHomeDir(): Promise<string> {
+  if (homeDir) return homeDir
+  for (const key of ['HOME', 'USERPROFILE']) {
+    try {
+      const v = await api.getEnv(key)
+      if (v && v.trim()) {
+        homeDir = v.trim().replace(/\\/g, '/').replace(/\/+$/, '')
+        return homeDir
+      }
+    } catch {
+      // A bridge without get_env: try the next name.
+    }
+  }
+  return homeDir
+}
+
+/** Expand a leading `~` to the home directory. A path that does not start with
+ *  `~` is returned unchanged, and an unexpanded `~` (home still unknown) is
+ *  returned as-is so the caller can retry after `hydrateHomeDir`. */
+export function expandHome(p: string, home: string = cachedHomeDir()): string {
+  // Only `~` and `~/…` mean the home directory. A `~user` form names somebody
+  // ELSE's home, so expanding it to "<home>/user" would invent a path.
+  if (p !== '~' && !p.startsWith('~/')) return p
+  if (!home) return p
+  const base = home.replace(/\/+$/, '')
+  const rest = p.replace(/^~\/?/, '')
+  return rest ? `${base}/${rest}` : base
+}
+
+/** Absolute on either OS: a leading `/`, or a Windows `C:/` drive prefix
+ *  (`normPath` already turned the backslashes into slashes). */
+export function isAbsolutePath(p: string): boolean {
+  return p.startsWith('/') || /^[A-Za-z]:\//.test(p)
+}
+
+/** Collapse `.` / `..` segments and duplicate separators using '/' rules, so a
+ *  path the backend will canonicalize anyway can be compared the same way on
+ *  every OS. Pure — no disk access. */
+export function normalizeAbsPath(p: string): string {
+  if (!p) return p
+  const abs = isAbsolutePath(p)
+  // A Windows UNC share ("//server/share/x") keeps BOTH leading slashes: the
+  // collapse below would turn it into "/server/share/x", which is a directory
+  // on the local disk, so every read of a share would miss.
+  const unc = /^\/\/[^/]/.test(p)
+  const body0 = unc ? p.slice(2) : p
+  const drive = /^([A-Za-z]:)\//.exec(body0)?.[1] ?? ''
+  const parts: string[] = []
+  for (const seg of body0.replace(/^[A-Za-z]:/, '').split('/')) {
+    if (!seg || seg === '.') continue
+    if (seg === '..') {
+      if (parts.length) parts.pop()
+      continue
+    }
+    parts.push(seg)
+  }
+  const body = parts.join('/')
+  if (unc) return `//${body}`
+  if (drive) return body ? `${drive}/${body}` : `${drive}/`
+  return abs ? `/${body}` : body
+}
+
+/** The `(root, rel)` pair that makes the backend's containment check pass for
+ *  ANY file. `fs_read`/`fs_write` refuse a target outside the root they were
+ *  handed, so an absolute path is read as its OWN directory + basename — the
+ *  anchor the backend canonicalizes is then inside that root by construction.
+ *  A relative path keeps the workspace root, and `~/…` expands first (see
+ *  `expandHome`) because joining it onto the root pointed at a file that could
+ *  not exist. */
+export function readTargetFor(
+  path: string,
+  root?: string,
+  home?: string,
+): { root: string; rel: string } {
+  const clean = expandHome(normPath(path), home ?? cachedHomeDir())
+  const abs = normalizeAbsPath(clean)
+  if (!isAbsolutePath(abs)) return { root: root ?? '', rel: abs }
+  const cut = abs.lastIndexOf('/')
+  const dir = abs.slice(0, cut)
+  // "C:/a.txt" splits into "C:" — keep the drive separator.
+  const dirRoot = !dir ? '/' : /^[A-Za-z]:$/.test(dir) ? `${dir}/` : dir
+  return { root: dirRoot, rel: abs.slice(cut + 1) }
+}
+
 /** Resolve a chip path that failed to open directly against the workspace
  *  index. A scoped grep returns bare names ("toolNesting.test.ts" for
  *  path=tests) and a moved file keeps its name, so an exact basename match
@@ -280,16 +374,29 @@ export function resolveWorkspacePath(
   target: string,
   files: WorkspaceFile[],
 ): WorkspaceFile | null {
-  const clean = normPath(target)
-  const base = clean.split('/').pop() ?? clean
-  if (!base) return null
   // Same resolved-null hazard as suggestSimilarFiles (see the guard there):
   // `workspaceFiles` can hand back a nullish list when the bridge resolves
   // instead of rejecting, and `files.find` would throw on it.
-  if (!Array.isArray(files)) return null
-  const exact = files.find((f) => f.name === base)
-  if (exact) return exact
-  return suggestSimilarFiles(clean, files, 1)[0] ?? null
+  return resolveWorkspaceCandidates(target, files)[0] ?? null
+}
+
+/** Every workspace path that could be the file a chip named, best first: the
+ *  files with that EXACT basename, then the closest suggestions. The viewer
+ *  walks the list and keeps the first one that opens, because a suggestion is
+ *  only a look-alike: a bare "models.json" ranked a same-named copy in a
+ *  subfolder above the real one at the root, so a path that named a file right
+ *  next to the root reported "No file exists" while that name did exist. */
+export function resolveWorkspaceCandidates(
+  target: string,
+  files: WorkspaceFile[],
+): WorkspaceFile[] {
+  if (!Array.isArray(files)) return []
+  const clean = normPath(target)
+  const base = clean.split('/').pop() ?? clean
+  if (!base) return []
+  const exact = files.filter((f) => f.name === base)
+  const rest = suggestSimilarFiles(clean, files)
+  return [...exact, ...rest.filter((f) => !exact.some((e) => e.rel === f.rel))]
 }
 
 /** Rank workspace files that look like the closest match for a path that

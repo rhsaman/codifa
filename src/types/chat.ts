@@ -432,11 +432,13 @@ export interface Chat {
     isOwner?: boolean
     mode?: 'auto' | 'manual'
   }
-  /** Open "editing" badge (see ChatEditTarget): while set, sends go to this
-   *  folder in Build mode until the user closes the badge. The chat's mode is
-   *  forced to "build" for the whole session (so retries, resume and the
-   *  composer's mode selector all agree); pinChatEditTarget saves the previous
-   *  mode and × (clearChatEditTarget) restores it. */
+  /** Open "editing" badge (see ChatEditTarget) — opened ONLY by the user's own
+   *  `/plugin update` / `/artifact update` (or the palette pick); an update the
+   *  model performed never pins it. While set, sends go to this folder in Build
+   *  mode until the user closes the badge: the mode is forced to "build" for the
+   *  whole session (so retries, resume and the composer's mode selector agree),
+   *  the previous mode is saved on the chat and × (clearChatEditTarget)
+   *  restores it. */
   editTarget?: ChatEditTarget
   /** The mode the chat had BEFORE the edit badge forced Build (undefined =
    *  no session open). × on the badge restores it. */

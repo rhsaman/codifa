@@ -7,6 +7,101 @@
     static LIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
+    fn a_covered_or_offscreen_target_is_an_error_not_a_click() {
+        // The traced failure class: a cookie banner sat over the button, CDP
+        // pressed the banner, the tool answered "Clicked at (x, y)" and the
+        // model retried the same click. The verdict now rides in the SAME
+        // measurement call, so this costs no extra round-trip.
+        let covered = Point::from_payload(
+            r#"{"x":10,"y":20,"w":30,"h":40,"inView":true,"covered":"div \"Accept cookies\""}"#,
+        );
+        let err = checked(&covered, "target").unwrap_err();
+        assert!(err.contains("covered by div"), "{err}");
+        assert!(err.contains("Accept cookies"), "{err}");
+        assert!(err.contains("Nothing was clicked"), "{err}");
+
+        let offscreen = Point::from_payload(r#"{"x":10,"y":9000,"w":30,"h":40,"inView":false}"#);
+        let err = checked(&offscreen, "target").unwrap_err();
+        assert!(err.contains("outside the viewport"), "{err}");
+        assert!(err.contains("browser_scroll"), "{err}");
+
+        // A clean target still hands back its centre.
+        let ok = Point::from_payload(
+            r#"{"x":10,"y":20,"w":30,"h":40,"inView":true,"covered":""}"#,
+        );
+        assert_eq!(checked(&ok, "target"), Ok((10, 20)));
+        // A missing box is never a click at (0, 0).
+        assert!(Point::from_payload("{}").empty());
+    }
+
+    #[test]
+    fn raw_coordinates_only_apply_when_no_element_was_named() {
+        // Canvas/WebGL has no ref to resolve, so x/y is the only way in. A call
+        // that DID name an element must keep using it: the pair may be stale
+        // from an earlier scroll, and letting it win clicks the wrong place.
+        assert_eq!(coords_only(&json!({"x": 12, "y": 34})), Some((12, 34)));
+        assert_eq!(coords_only(&json!({"x": "12", "y": 34})), None);
+        assert_eq!(coords_only(&json!({"ref": 3, "x": 12, "y": 34})), None);
+        assert_eq!(coords_only(&json!({"selector": "#c", "x": 12, "y": 34})), None);
+        assert_eq!(coords_only(&json!({"ref": 3})), None);
+    }
+
+    #[test]
+    fn frames_are_parsed_labelled_and_scoped() {
+        let raw = json!({"frames": [
+            {"i": 0, "label": "f1", "name": "pay", "url": "https://pay.test/x", "cross": false,
+             "x": 10, "y": 20, "w": 300, "h": 150},
+            {"i": 1, "label": "f2", "name": "", "url": "https://captcha.test/", "cross": true,
+             "x": 0, "y": 0, "w": 80, "h": 60}
+        ]});
+        let frames = parse_frames(&raw);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].label, "f1");
+        assert!(!frames[0].cross);
+        assert!(frames[1].cross);
+        // The label a ref carries maps back to the query index `scoped` needs.
+        assert_eq!(frame_index(&frames, "f1"), 1);
+        assert_eq!(frame_index(&frames, "f2"), 2);
+        // A stale tag reads as the page itself rather than a dead call.
+        assert_eq!(frame_index(&frames, ""), 0);
+        assert_eq!(frame_index(&frames, "f9"), 0);
+
+        // Scoping shadows `document`, so the same expression runs in the frame.
+        assert_eq!(scoped(0, "1+1"), "(1+1)");
+        assert!(scoped(2, "document.querySelector('#b')")
+            .contains("querySelectorAll('iframe,frame')[1].contentDocument"));
+
+        // A cross-origin frame prints its box and says why that is all.
+        let line = frames[1].line();
+        assert!(line.contains("[f2]"), "{line}");
+        assert!(line.contains("80x60"), "{line}");
+        assert!(line.contains("cross-origin"), "{line}");
+    }
+
+    #[test]
+    fn iframe_entries_print_the_frame_they_belong_to() {
+        // Two documents can hold a `button "Pay"`: the ref has to say which.
+        let mut snap = fixture_snapshot();
+        snap.entries[3].frame = "f1".into();
+        let text = render_snapshot(&snap, SNAPSHOT_SUMMARY_CHARS, false);
+        assert!(text.contains("in f1"), "{text}");
+        snap.frames = vec![FrameBox {
+            index: 1,
+            label: "f1".into(),
+            name: "pay".into(),
+            url: "https://pay.test/x".into(),
+            cross: false,
+            x: 10,
+            y: 20,
+            w: 300,
+            h: 150,
+        }];
+        let text = render_snapshot(&snap, SNAPSHOT_MAX_CHARS, true);
+        assert!(text.contains("Frames:"), "{text}");
+        assert!(text.contains("same-origin"), "{text}");
+    }
+
+    #[test]
     fn every_action_has_a_description_and_a_known_name() {
         // The tool schema and the route table are generated from ACTIONS, so a
         // missing description would ship an unusable tool.
@@ -142,6 +237,10 @@
         assert_eq!(wait_timeout_dur(&json!({"timeout": 45})), Duration::from_secs(45));
         assert_eq!(wait_timeout_dur(&json!({})), Duration::from_secs(10));
         assert_eq!(wait_timeout_dur(&json!({"timeout": 999})), Duration::from_secs(60));
+        // Four digits are the millisecond boundary: 1000 is one second, and 999
+        // stays seconds instead of collapsing the wait to under a second.
+        assert_eq!(wait_timeout_dur(&json!({"timeout": 1000})), Duration::from_secs(1));
+        assert_eq!(wait_timeout_dur(&json!({"timeout": 999.5})), Duration::from_secs(60));
         // The ready-flag spellings are conditions, not page copy.
         assert!(looks_like_code_condition("window.__ready === true"));
         assert!(looks_like_code_condition("__ready"));
@@ -543,12 +642,12 @@
         // the main content, then the footer. Refs are assigned in THIS order;
         // only the print order differs.
         let entries = vec![
-            SnapEntry { role: "link".into(), name: "Menu Alpha".into(), region: "nav".into(), nth: 0 },
-            SnapEntry { role: "link".into(), name: "Menu Beta".into(), region: "nav".into(), nth: 0 },
-            SnapEntry { role: "heading".into(), name: "Sign in".into(), region: "dialog".into(), nth: 0 },
-            SnapEntry { role: "button".into(), name: "Main Button".into(), region: "main".into(), nth: 0 },
-            SnapEntry { role: "textbox".into(), name: "Search".into(), region: "main".into(), nth: 0 },
-            SnapEntry { role: "link".into(), name: "Footer Link".into(), region: "footer".into(), nth: 0 },
+            SnapEntry { role: "link".into(), name: "Menu Alpha".into(), region: "nav".into(), nth: 0, frame: String::new() },
+            SnapEntry { role: "link".into(), name: "Menu Beta".into(), region: "nav".into(), nth: 0, frame: String::new() },
+            SnapEntry { role: "heading".into(), name: "Sign in".into(), region: "dialog".into(), nth: 0, frame: String::new() },
+            SnapEntry { role: "button".into(), name: "Main Button".into(), region: "main".into(), nth: 0, frame: String::new() },
+            SnapEntry { role: "textbox".into(), name: "Search".into(), region: "main".into(), nth: 0, frame: String::new() },
+            SnapEntry { role: "link".into(), name: "Footer Link".into(), region: "footer".into(), nth: 0, frame: String::new() },
         ];
         let mut display_order: Vec<usize> = (0..entries.len()).collect();
         display_order.sort_by_key(|&i| region_rank(&entries[i].region));
@@ -558,6 +657,7 @@
             entries,
             display_order,
             headings: vec![("h1".into(), "Main Title".into())],
+            frames: Vec::new(),
             main_text: "Unique main paragraph the summary must lead with.".into(),
             body_text: "Unique main paragraph the summary must lead with. Menu Alpha Menu Beta Footer Link".into(),
             base_ref: 10,
@@ -647,6 +747,7 @@
                 name: format!("Feed action {i} with a deliberately long accessible name"),
                 region: "main".into(),
                 nth: 0,
+                frame: String::new(),
             })
             .collect();
         entries.push(SnapEntry {
@@ -654,6 +755,7 @@
             name: "Profile".into(),
             region: "nav".into(),
             nth: 0,
+            frame: String::new(),
         });
         let mut display_order: Vec<usize> = (0..entries.len()).collect();
         display_order.sort_by_key(|&i| region_rank(&entries[i].region));
@@ -663,6 +765,7 @@
             entries,
             display_order,
             headings: vec![],
+            frames: Vec::new(),
             main_text: "A long feed of posts.".into(),
             body_text: String::new(),
             base_ref: 1,

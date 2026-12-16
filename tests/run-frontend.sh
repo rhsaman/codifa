@@ -133,6 +133,7 @@ queue-during-compact|tests/queue-during-compact.test.ts|--packages=external --ex
 chatLeaks|tests/chatLeaks.test.ts|--packages=external --external:electron
 compactDedupe|tests/compactDedupe.test.ts|--packages=external --external:electron
 chatBodyPaging|tests/chatBodyPaging.test.ts|--packages=external --external:electron
+settledReload|tests/settledReload.test.ts|-
 sidebar|tests/sidebar.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --alias:src/lib/store=./src/lib/store --external:electron
 workspaceViews|tests/workspaceViews.test.ts|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 moveWorkspace|tests/moveWorkspace.test.ts|--packages=external --external:electron
@@ -161,6 +162,8 @@ settingsStorage|tests/settingsStorage.ssr.test.tsx|--jsx=automatic --packages=ex
 mediaProviders|tests/mediaProviders.ssr.test.tsx|--jsx=automatic --packages=external --external:electron
 toolNesting|tests/toolNesting.test.ts|
 downloadProgress|tests/downloadProgress.test.ts|--packages=external --external:electron
+updateFormat|tests/updateFormat.test.ts|--packages=external --external:electron
+confirmGate|tests/confirmGate.test.ts|--packages=external --external:electron
 codeBlock|tests/codeBlock.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 lineCaption|tests/lineCaption.test.ts|--external:electron
 watchdog|tests/watchdog.test.ts|-
@@ -208,6 +211,7 @@ chatLag|tests/chatLag.test.ts|--packages=external --external:electron
 diffResponsive|tests/diffResponsive.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 diffComments|tests/diffComments.test.ts|-
 hoverCardPos|tests/hoverCardPos.test.ts|-
+sourcePreview|tests/sourcePreview.test.ts|--packages=external --external:electron
 diffHighlight|tests/diffHighlight.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 chatLoad|tests/chatLoad.test.ts|--packages=external --external:electron
 chatTabAskBadge|tests/chatTabAskBadge.test.ts|--jsx=automatic --packages=external --external:electron
@@ -275,6 +279,7 @@ scrollKeys|tests/scrollKeys.test.ts|
 pluginDetail|tests/pluginDetail.ssr.test.tsx|--jsx=automatic --packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
 browserPanelMemory|tests/browserPanelMemory.test.ts|
 editTarget|tests/editTarget.test.ts|--packages=external --external:electron
+editTargetEvent|tests/editTargetEvent.test.ts|-
 api|tests/api.test.ts|--packages=external --external:electron
 arrowDir|tests/arrowDir.test.ts|--packages=external --external:electron
 realtimeLive|tests/realtimeLive.test.ts|--packages=external --external:electron

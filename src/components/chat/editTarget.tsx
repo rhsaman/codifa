@@ -31,31 +31,6 @@ export function openEditTargetSession(
   });
 }
 
-/** `chatId:target:name` pins the user closed with the badge's ×. The turn that
- *  produced the pin keeps streaming and often emits the SAME `edit_target`
- *  event after the click; re-pinning from that echo would make the × a lie
- *  (the badge returns and Build stays forced). Deliberate `/plugin update`
- *  commands re-open the session through openEditTargetSession, which does not
- *  consult this set. */
-export const dismissedEditTargets = new Set<string>();
-
-export function dismissedEditTargetKey(chatId: string, target: string, name: string): string {
-  return `${chatId}:${target}:${name}`;
-}
-
-/** × on the badge: end the session and remember the target was closed, so the
- *  trailing `edit_target` events of the running turn cannot re-pin it. */
-export function dismissEditTarget(chatId: string, t: ChatEditTarget | null | undefined): void {
-  if (!t) return;
-  dismissedEditTargets.add(dismissedEditTargetKey(chatId, t.target, t.name));
-  // FIFO trim: only recent closes can be re-echoed by a live stream.
-  if (dismissedEditTargets.size > 200) {
-    const oldest = dismissedEditTargets.values().next().value;
-    if (oldest) dismissedEditTargets.delete(oldest);
-  }
-  useStore.getState().clearChatEditTarget(chatId);
-}
-
 /** System-prompt suffix while an edit badge is open: the agent must know it is
  *  working INSIDE the pinned folder — and for plugins, where secrets live
  *  (the runner injects the plugin folder's .env into every script run). */

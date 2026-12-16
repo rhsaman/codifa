@@ -8,6 +8,7 @@ import { DiffPopPos, diffPopupPos } from '../../lib/hoverCardPos'
 import { markVimRegion } from '../../lib/panePointer'
 import { parseDiffRows, parseSideBySide } from '../../lib/reviewDiff'
 import { selectionBarPos } from '../../lib/selectionBar'
+import { openSourcePreview } from '../../lib/sourcePreview'
 import { useStore } from '../../lib/store'
 import { useDiffScrollbars } from '../../lib/useDiffScrollbars'
 import { useDragScroll } from '../../lib/useDragScroll'
@@ -236,6 +237,15 @@ export const DiffPreview = memo(function DiffPreview({
   onPress?: () => void;
 }) {
   const basename = path ? path.split("/").pop() ?? path : "";
+  // The workspace root of the ACTIVE chat — same fallback the file viewer and
+  // every file chip use. It is only needed to resolve a relative path; an
+  // absolute one carries its own.
+  const openSource = useCallback(() => {
+    if (!path) return;
+    const st = useStore.getState();
+    const root = st.chats.find((c) => c.id === st.activeChatId)?.root ?? st.root;
+    openSourcePreview(path, diff, root);
+  }, [path, diff]);
   // Bare vim keys (j/k scroll, h/l horizontal) drive the diff body like the
   // docked Review diff. The card is portaled to document.body — OUTSIDE every
   // registered vim region — so without this it never scrolls: panePointer
@@ -289,6 +299,21 @@ export const DiffPreview = memo(function DiffPreview({
         <span className="diff-preview-path" dir="auto" title={path}>
           {basename}
         </span>
+        {/* Source preview: the complete file, not just the changed hunks —
+            the same opener the Review panel carries. Works for a path outside
+            the workspace too (the viewer reads it as its own directory). */}
+        {path && (
+          <button
+            type="button"
+            className="diff-preview-source"
+            title="Open the full file in its own tab"
+            aria-label={`Source preview — open ${path} in a new tab`}
+            onClick={openSource}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" /></svg>
+            Source
+          </button>
+        )}
         <button
           type="button"
           className="diff-preview-close"

@@ -40,9 +40,18 @@ function fmtTokens(n?: number): string {
   return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
 }
 
-/** Worked-duration TIMER, with the turn's model generation speed beside it
- *  (the sent-time clock/date was removed per user request). Sits in the LEFT
- *  status group, next to the Thinking/Working pill. */
+/** Worked-duration TIMER, with the turn's AVERAGE model generation speed
+ *  beside it — once the turn is over (the sent-time clock/date was removed per
+ *  user request). Sits in the LEFT status group, next to the
+ *  Thinking/Working pill.
+ *
+ *  The rate is ONE number for the WHOLE turn (every main-model call's output
+ *  tokens over the summed decode windows, so the first-token wait is already
+ *  excluded). Reporting it while streaming made it bounce call to call as each
+ *  tool round's usage landed; the caller therefore hands the two counters over
+ *  only after `streaming` ends and this shows a settled result, not a
+ *  speedometer. The math itself is a single division — nothing here is measured
+ *  or kept beyond the two numbers the message already carries. */
 export function MsgClocks({
   turnElapsedMs,
   turnOutputTokens,
@@ -50,10 +59,11 @@ export function MsgClocks({
   hide,
 }: {
   turnElapsedMs?: number | null;
-  /** Cumulative output tokens across this turn's MAIN-model calls. */
+  /** Cumulative output tokens across this turn's MAIN-model calls (undefined
+   *  while the turn is still streaming — see the component doc). */
   turnOutputTokens?: number;
   /** Cumulative decode milliseconds (first output delta → close, so the
-   *  first-token wait is already excluded). */
+   *  first-token wait is already excluded). Undefined while streaming. */
   turnGenMs?: number;
   hide?: boolean;
   /** Ignored: the sent-time clock/date is gone. */

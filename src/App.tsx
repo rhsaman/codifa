@@ -5,6 +5,7 @@ import { autoStartLocalModels } from './lib/localModels'
 import { UserHub } from './components/UserHub'
 import { ChatWindows } from './components/ChatWindows'
 import { RefDock } from './components/RefDock'
+import { ConfirmDialog } from './components/ConfirmDialog'
 
 /** Tab row visible only in single-window mode. Multi-window hides the row:
  *  each stacked window carries its own header (title + hide button). */
@@ -1360,6 +1361,9 @@ export default function App() {
           onClose={() => useStore.getState().setSettingsOpen(false)}
         />
       )}
+      {/* ONE in-app confirmation dialog for the whole app: `confirmAction`
+          resolves it, and nothing destructive runs before that answer. */}
+      <ConfirmDialog />
       {searchOpen && <SearchOverlay onClose={() => setSearchOpen(false)} />}
     </div>
   )

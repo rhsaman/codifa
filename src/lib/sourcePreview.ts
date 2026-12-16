@@ -1,5 +1,25 @@
 import { expandHome, hydrateHomeDir } from './fs'
+import { useStore } from './store'
+import { touchedPathsOf } from './toolActivity'
 import { useViewerTabs } from './viewerTabs'
+
+/** Every file path the LAST TURN of a chat named (its writer targets and its
+ *  per-file diffs). A chip labelled with a bare name is resolved against these:
+ *  the workspace root is the wrong base for a file written outside it, and the
+ *  turn that made the chip already knows where the file is. Newest turn only —
+ *  an older turn's file of the same name must not win. */
+export function touchedPathsInActiveChat(chatId?: string): string[] {
+  const st = useStore.getState()
+  const id = (chatId ?? st.activeChatId ?? '').trim()
+  const msgs = st.chats.find((c) => c.id === id)?.messages ?? []
+  const out: string[] = []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.role === 'user') break
+    for (const p of touchedPathsOf(m.toolActivity)) if (!out.includes(p)) out.push(p)
+  }
+  return out
+}
 
 /** First changed line of a unified diff — the line "Source preview" lands on. */
 export function firstChangedLine(diff: string): number | undefined {

@@ -41,6 +41,24 @@ export function editTargetsOf(args: Record<string, unknown> | undefined): string
   return out;
 }
 
+/** EVERY file path the given activities named, in order: each call's writer
+ *  targets plus the per-file diffs it produced. Nested sub-agent activities
+ *  count too — they run in the same turn. This is the only record of the FULL
+ *  path behind a chip that ended up labelled with a bare name, so resolving
+ *  such a chip starts here instead of at the workspace root. */
+export function touchedPathsOf(activities: readonly ToolActivity[] | undefined): string[] {
+  const out: string[] = [];
+  const add = (p: string | undefined) => {
+    if (p && p.trim() && !out.includes(p)) out.push(p);
+  };
+  for (const a of activities ?? []) {
+    for (const p of editTargetsOf(a.args)) add(p);
+    for (const d of a.diffs ?? []) add(d.path);
+    if (a.children?.length) for (const p of touchedPathsOf(a.children)) add(p);
+  }
+  return out;
+}
+
 /** Extract the +N / -M tally from a unified diff string (the `+++` / `---`
  *  file-header lines are skipped). */
 export function diffStatsFromUnified(diff: string): DiffStats {

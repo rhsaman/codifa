@@ -3,7 +3,7 @@
 // this one pins the pure rules. The anchor regex is spelled out here instead of
 // imported from src/lib/sourcePreview.ts, which reaches the viewer store and so
 // needs `window` — plain node has none. Run: node tests/sourcePreview.test.ts
-import { expandHome, isAbsolutePath, normalizeAbsPath, readTargetFor } from '../src/lib/fs.ts'
+import { expandHome, isAbsolutePath, normalizeAbsPath, pathForBasename, readTargetFor } from '../src/lib/fs.ts'
 
 const HUNK = /^@@ -\d+(?:,\d+)? \+(\d+)/m
 function firstLine(diff: string): string {
@@ -39,6 +39,17 @@ console.log('۲) مسیر مطلقِ بیرونِ ورک‌اسپیس → (dirna
   const t = readTargetFor('/var/folders/x/T/patch.diff', '/Users/me/proj')
   check('root = پوشهٔ خودش', t.root === '/var/folders/x/T', t.root)
   check('rel = نام فایل', t.rel === 'patch.diff', t.rel)
+}
+
+console.log('۳) نام خالیِ چیپ → مسیر کامل از آخرین نوبت:')
+{
+  const touched = ['~/.codifa/plugins/healer-article/models.json', 'src/a.ts']
+  const hit = pathForBasename('models.json', touched)
+  check('یک فایل هم‌نام → همان مسیر کامل', hit === '~/.codifa/plugins/healer-article/models.json', hit)
+  check('هیچ فایل هم‌نامی نیست → خالی', pathForBasename('missing.json', touched) === '')
+  const dup = ['a/models.json', 'b/models.json']
+  check('دو فایل هم‌نام → حدس نمی‌زند', pathForBasename('models.json', dup) === '')
+  check('بدون کاندید → خالی', pathForBasename('models.json', []) === '')
 }
 {
   const t = readTargetFor('/Users/me/proj/src/a.ts', '/Users/me/proj')

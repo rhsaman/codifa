@@ -1,6 +1,7 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { useStore } from "../lib/store";
-import { normPath } from "../lib/fs";
+import { expandHome, normPath, pathForBasename } from "../lib/fs";
+import { touchedPathsInActiveChat } from "../lib/sourcePreview";
 import { useViewerTabs } from "../lib/viewerTabs";
 import {
   AUDIO_EXTS,
@@ -559,6 +560,15 @@ export function openWorkspaceFile(path: string, line?: number): void {
       line = Number(m[2]);
     }
   }
+  const st = useStore.getState();
+  const root = st.chats.find((c) => c.id === st.activeChatId)?.root ?? st.root;
+  // A BARE name ("models.json") has no folder to resolve against, and the
+  // workspace root is the wrong base when that file was written OUTSIDE it.
+  // The last turn named the full path, so keep the click on that file.
+  if (!clean.includes("/")) {
+    const hint = pathForBasename(clean, touchedPathsInActiveChat(st.activeChatId));
+    if (hint) clean = expandHome(hint);
+  }
   try {
     window.dispatchEvent(
       new CustomEvent("coder:open-file", { detail: { path: clean, line } }),
@@ -566,11 +576,9 @@ export function openWorkspaceFile(path: string, line?: number): void {
   } catch {
     /* non-DOM environment (tests) */
   }
-  const st = useStore.getState();
   // A fullscreen chat hides the viewer pane completely, so the tab would open
   // behind an invisible pane and the click would look like a no-op.
   if (st.chatFullscreen) st.setChatFullscreen(false);
-  const root = st.chats.find((c) => c.id === st.activeChatId)?.root ?? st.root;
   // Absolute paths must reach the viewer AS-IS: FileViewerPanel reads them
   // as (dir, basename) with their own containment — joining them with the
   // workspace root here produced "root/Users/..." which never exists.

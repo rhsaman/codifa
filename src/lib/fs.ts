@@ -399,6 +399,22 @@ export function resolveWorkspaceCandidates(
   return [...exact, ...rest.filter((f) => !exact.some((e) => e.rel === f.rel))]
 }
 
+/** The full path behind a BARE basename a chip was labelled with.
+ *
+ *  A tool result often reports the name it wrote without its folder
+ *  ("models.json"), and that name is resolved against the workspace root — the
+ *  wrong base whenever the file was written OUTSIDE it (`~/.codifa/…`), which is
+ *  exactly where a plugin bundle, a log or a temp patch lands. The turn that
+ *  produced the chip names the full path, so the candidates are the paths that
+ *  turn touched. Two different files sharing the name is NOT an answer: a guess
+ *  would open a different file than the one clicked. */
+export function pathForBasename(basename: string, touched: readonly string[]): string {
+  const base = normPath(basename).split('/').pop() ?? ''
+  if (!base) return ''
+  const hits = touched.filter((p) => (normPath(p).split('/').pop() ?? '') === base)
+  return hits.length === 1 ? hits[0] : ''
+}
+
 /** Rank workspace files that look like the closest match for a path that
  *  failed to open — model output (plans, summaries) is full of paths that were
  *  never created or have moved, and a bare "not found" is a dead end. Order:

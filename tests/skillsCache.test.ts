@@ -20,6 +20,7 @@ import {
   resetAvailableSkillsCacheForTest,
   setAvailableSkillsFetcher,
   pluginCommands,
+  mergeConnectorOnlyPlugins,
   mentionCatalog,
   type SkillMention,
 } from '../src/lib/skills.ts'
@@ -117,6 +118,36 @@ console.log('5) کامند پلاگین (<plugin> <skill>) و کش دومی:')
   invalidateAvailableSkills()
   await new Promise((r) => setTimeout(r, 10))
   check('بعد از خاموش‌کردن پلاگین کامندی نمی‌ماند', pluginCommands(getAvailableSkills()).length === 0, getAvailableSkills())
+}
+
+console.log('5b) پلاگین بدون اسکیل (فقط کانکتور) هم کامند می‌گیرد:')
+{
+  const base = pluginCommands([
+    {
+      name: 'Ponytail',
+      slug: 'ponytail',
+      description: 'lazy senior dev',
+      plugin: 'Ponytail',
+      plugin_slug: 'ponytail',
+    },
+  ])
+  const merged = mergeConnectorOnlyPlugins(base, [
+    { name: 'Ponytail', slug: 'ponytail', enabled: true },
+    { name: 'Docker MCP', slug: 'docker-mcp', enabled: true, mcp: ['docker'] },
+    { name: 'Off Bundle', slug: 'off-bundle', enabled: false, mcp: ['x'] },
+  ])
+  check(
+    'پلاگین اسکیل‌دار دوباره اضافه نمی‌شود',
+    merged.filter((c) => c.name === 'ponytail').length === 1,
+    merged,
+  )
+  check('پلاگین فقط-کانکتور کامند می‌گیرد', merged.some((c) => c.name === 'docker-mcp'), merged)
+  check(
+    'تعداد کانکتورها روی کامند می‌آید',
+    merged.find((c) => c.name === 'docker-mcp')?.connectors === 1,
+    merged,
+  )
+  check('پلاگین خاموش کامند نمی‌گیرد', !merged.some((c) => c.name === 'off-bundle'), merged)
 }
 
 console.log('6) منشن فقط از کاتالوگ کامل می‌خواند (نه لیست تنظیمات):')

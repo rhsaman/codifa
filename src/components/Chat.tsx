@@ -190,6 +190,7 @@ import {
   invalidateAvailableSkills,
   setAvailableSkillsFetcher,
   pluginCommands,
+  mergeConnectorOnlyPlugins,
   mentionCatalog,
   type PluginCommand,
 } from "../lib/skills";
@@ -880,7 +881,12 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       ...COMMANDS,
       ...pluginCmds.map((p) => ({
         name: p.name,
-        hint: p.skills.length === 1 ? '1 skill' : `${p.skills.length} skills`,
+        hint:
+          p.skills.length > 0
+            ? `${p.skills.length} skill${p.skills.length === 1 ? '' : 's'}`
+            : p.connectors
+              ? `${p.connectors} connector${p.connectors === 1 ? '' : 's'}`
+              : 'no skills',
         plugin: p,
       })),
       // A bundle's own commands come LAST: a bundle must never shadow a
@@ -10706,9 +10712,21 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // install/toggle: seeding `skillCmds` at mount alone ran before the fetch
   // resolved, so `/ponytail` stayed missing from the popup.
   const refreshPluginCmds = useCallback(async () => {
-    const rows = await refreshAvailableSkills();
-    setPluginCmds(pluginCommands(rows));
-    const cmds = await listPluginCommands();
+    // The plugin list is fetched HERE, not only when the Tools & plugins popup
+    // opens: `/` has to name every enabled bundle (a connector-only one has no
+    // skill row to be built from), and the composer's badge counts the same
+    // list — reading it only on open left both empty until the popup was used.
+    const [rows, cmds, plugins] = await Promise.all([
+      refreshAvailableSkills(),
+      listPluginCommands(),
+      listPlugins(),
+    ]);
+    if (Array.isArray(plugins)) {
+      setPickerPlugins(plugins);
+      setPluginCmds(mergeConnectorOnlyPlugins(pluginCommands(rows), plugins));
+    } else {
+      setPluginCmds(pluginCommands(rows));
+    }
     setBundleCmds(Array.isArray(cmds) ? cmds.filter((c) => c.plugin_enabled !== false) : []);
   }, []);
 

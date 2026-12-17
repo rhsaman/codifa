@@ -141,6 +141,48 @@ export interface PluginCommand {
   hint: string
   /** The bundle's skills, in the order the catalog listed them. */
   skills: Array<{ word: string; skill: string; hint: string }>
+  /** Connector count, for a bundle that ships none of the skills above: its
+   *  `/`-row still has to say what it carries. Set by
+   *  `mergeConnectorOnlyPlugins`. */
+  connectors?: number
+}
+
+/** The fields of a plugin record this module reads, kept structural so
+ *  `src/lib/skills` stays free of the plugin store. */
+export interface PluginCommandSource {
+  name: string
+  slug: string
+  enabled: boolean
+  description?: string | null
+  mcp?: string[]
+}
+
+/** Add a command for every ENABLED plugin `pluginCommands` could not see.
+ *
+ *  That builder reads skill rows, so a bundle shipping NO skill of its own — a
+ *  connector-only plugin such as `docker-mcp` — produced no row anywhere and
+ *  was missing from `/`, even though the user had switched it on. The menu is
+ *  one row per PLUGIN, so the plugin list is the authority on which ones exist;
+ *  the skill rows only fill in each one's second level. */
+export function mergeConnectorOnlyPlugins(
+  cmds: PluginCommand[],
+  plugins: PluginCommandSource[],
+): PluginCommand[] {
+  const known = new Set(cmds.map((c) => c.name));
+  const added: PluginCommand[] = [];
+  for (const p of plugins) {
+    if (!p.enabled) continue;
+    const word = (p.slug || p.name).trim().toLowerCase();
+    if (!word || known.has(word)) continue;
+    known.add(word);
+    added.push({
+      name: word,
+      hint: (p.description || '').trim() || p.name,
+      skills: [],
+      connectors: (p.mcp ?? []).length,
+    });
+  }
+  return added.length > 0 ? [...cmds, ...added] : cmds;
 }
 
 export function pluginCommands(rows: SkillRow[]): PluginCommand[] {

@@ -559,7 +559,7 @@ export function PluginBundleEditor() {
   // The one skill knob that is NOT per bundle: how much of the whole catalog
   // rides in every prompt. It sits ABOVE the grid because it scales the whole
   // page's content, not any one bundle.
-  const skillCatalogMaxChars = useStore((s) => s.skillCatalogMaxChars ?? 6000)
+  const skillCatalogMaxChars = useStore((s) => s.skillCatalogMaxChars ?? 4000)
   const setSkillCatalogMaxChars = useStore((s) => s.setSkillCatalogMaxChars)
 
   /** Filter before paging: one query covers the name, its skills and its
@@ -722,7 +722,7 @@ export function PluginBundleEditor() {
         </div>
         <div className="hint">
           Catalog characters that ride in the system prompt every turn
-          (~4 chars ≈ 1 token). Default 6000.
+          (~4 chars ≈ 1 token). Default 4000.
         </div>
         <div className="settings-row-control">
           <input

@@ -1300,7 +1300,7 @@ pub async fn run_turn(
     // gets the built-in prompt, with the user's own settings text prepended when
     // they wrote one — the prompt is assembled ONCE here, so its bytes are
     // stable across the turn's rounds and the provider's prefix cache holds.
-    let mut system = if support_turn {
+    let system = if support_turn {
         custom_prompt_with_mandatory_rules(
             &req.system_prompt,
             &req.run_mode,
@@ -1321,6 +1321,12 @@ pub async fn run_turn(
             false,
         )
     };
+    // Every section appended below is byte-stable for a mode, so it must land
+    // BEFORE the volatile tail (root + mode + persona + reply shape) — NOT
+    // after it. Left in place, the catalog, the delegation list and AGENTS.md
+    // all sat behind the mode-dependent bytes, so a single Build<->Ask switch
+    // re-billed the whole prompt for every provider, Anthropic included.
+    let (mut system, volatile_tail) = super::prompt::split_volatile_tail(system);
     // The schedule contract, in the prompt as well as in the loop: a headless
     // run has NOBODY to answer a question or approve an action. Stating it up
     // front keeps the run from spending a round discovering it (the ask/confirm
@@ -1435,7 +1441,13 @@ heading, one line per step, short summary) and save it with save_plan.",
     // so the model followed the plugin's steps and never called `update_plan`,
     // leaving the panel empty. Appended only when the prompt does not already
     // mention the tool, so the default prompt's wording is never doubled.
-    if req.mode != "subagent" && !req.plugins.is_empty() && !system.contains("update_plan") {
+    // The CHECKLIST wording lives IN the tail (the mode rule), so the guard has
+    // to look at both halves or it would append a second copy.
+    if req.mode != "subagent"
+        && !req.plugins.is_empty()
+        && !system.contains("update_plan")
+        && !volatile_tail.contains("update_plan")
+    {
         system.push_str(
             "\n\nCHECKLIST: a plugin workflow has several steps, so BEFORE the first action \
 call update_plan with the COMPLETE list (short imperative items in the user's language). \
@@ -1528,7 +1540,7 @@ position. Put update_plan in the SAME step as your other tool calls, never alone
     // round of the turn cold. It is pushed at the TAIL instead (see
     // `suffix_context_message`): same instruction, same reach, zero bytes of the
     // cached prefix moved.
-    messages.push(json!({"role": "system", "content": system}));
+    messages.push(json!({"role": "system", "content": system.clone()}));
     // A history entry's images arrive as PATHS (historyPayload strips the inline
     // copies so a long chat does not re-serialize megabytes of base64 on every
     // round). Re-reading them is what keeps an older screenshot visible to the
@@ -2279,6 +2291,14 @@ position. Put update_plan in the SAME step as your other tool calls, never alone
         if !index.is_empty() {
             system.push_str(&index);
         }
+    }
+    // The volatile tail goes back LAST, after every stable section: it is the
+    // only part a mode switch moves, so nothing may sit behind it (a byte after
+    // it would be re-billed with it). It is attached to the message here rather
+    // than before the sections below, which also push into `system`.
+    system.push_str(&volatile_tail);
+    if let Some(head) = messages.first_mut() {
+        head["content"] = json!(system);
     }
     // A server name the turn declares it needs BEFORE the loop: the renderer
     // echoes back whatever `load_plugin` loaded in earlier turns, so a connector is

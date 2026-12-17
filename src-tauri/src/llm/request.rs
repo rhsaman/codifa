@@ -390,6 +390,15 @@ pub(super) fn build_request_body(cfg: &LlmConfig, messages: &[Value], tools: Opt
     body
 }
 
+/// The first byte of the prompt that is NOT byte-stable across turns.
+///
+/// Everything before it is the cached BODY (persona, rules, catalog); the tail
+/// after it carries the workspace root, the mode and the reply shape, which
+/// change on a mode switch. A provider that caches a prefix automatically stops
+/// matching right here, so the turn assembly keeps this marker at the very END
+/// of the system prompt, and the Anthropic arm marks the two halves separately.
+pub const VOLATILE_TAIL_MARKER: &str = "Workspace root:";
+
 /// Anthropic explicit prompt caching.
 ///
 /// Every round-trip of a turn resends the SAME system prompt and the same tool
@@ -412,11 +421,22 @@ pub(super) fn apply_prompt_cache(cfg: &LlmConfig, body: &mut Value) {
     //    one-block array (the array form is what the API accepts markers on).
     if let Some(sys) = body.get("system").and_then(Value::as_str) {
         let sys = sys.to_string();
-        body["system"] = json!([{
-            "type": "text",
-            "text": sys,
-            "cache_control": { "type": EPHEMERAL },
-        }]);
+        let block = |text: &str| {
+            json!({
+                "type": "text",
+                "text": text,
+                "cache_control": { "type": EPHEMERAL },
+            })
+        };
+        // TWO blocks, each marked: the stable body and the volatile tail. A
+        // single marker over the whole prompt would be re-written every time
+        // the mode changes, because the breakpoint sits AFTER the changing
+        // bytes; split this way the body keeps hitting and only the tail is
+        // cached anew.
+        body["system"] = match sys.find(VOLATILE_TAIL_MARKER) {
+            Some(at) if at > 0 => json!([block(&sys[..at]), block(&sys[at..])]),
+            _ => json!([block(&sys)]),
+        };
     }
     // 2) The tool array (absent on this arm today, but kept correct so a future
     //    Anthropic tool conversion gets the cache for free).

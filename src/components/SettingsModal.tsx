@@ -182,8 +182,6 @@ export function SettingsModal({
   const setOtherFallbacks = (rows: ToolFallback[]) => {
     for (const k of OTHER_SLOTS) setToolFallbacks(k, rows)
   }
-  const cacheTtlMinutes = useStore((s) => s.cacheTtlMinutes)
-  const setMemoryTtlConfig = useStore((s) => s.setMemoryTtlConfig)
   const compactAtPercent = useStore((s) => s.settings.compactAtPercent ?? 80)
   const setCompactAtPercent = useStore((s) => s.setCompactAtPercent)
   const historyLimit = useStore((s) => s.historyLimit ?? 0)
@@ -350,16 +348,6 @@ export function SettingsModal({
       setMigratePct(0)
     }
   }
-
-  // ---- Storage settings (Settings → Storage) ----
-  // Keep a local string buffer so the user can type freely (e.g. an empty field
-  // or a transient "0" while editing); sync the input from the store on mount /
-  // external change so a load (or a backfill) shows the persisted value.
-  const [cacheTtlInput, setCacheTtlInput] = useState(String(cacheTtlMinutes))
-  const [memMsg, setMemMsg] = useState('')
-  useEffect(() => {
-    setCacheTtlInput(String(cacheTtlMinutes))
-  }, [cacheTtlMinutes])
 
   // ---- Backup (Settings → Storage) ----
   // The input mirrors the persisted `backupPath` ('' = the data root, shown as
@@ -2371,53 +2359,6 @@ export function SettingsModal({
 
         {tab === 'storage' && (
         <>
-          {/* The web/fetch TTL lives on the Web Providers tab next to the
-              engines it throttles — a cache knob alone is dead weight here. */}
-          {/* ===== Result cache ===== */}
-          <div className="settings-group">
-            <div className="settings-group-head">
-              <span className="settings-group-icon">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" />
-                </svg>
-              </span>
-              <div>
-                <div className="settings-group-title">Tool result cache</div>
-                <div className="settings-group-desc">Reuse recent tool outputs.</div>
-              </div>
-            </div>
-
-            <div className="settings-row">
-              <div className="settings-row-label">
-                <div className="settings-row-title">Cache TTL</div>
-                <div className="settings-row-desc">Default 60 min</div>
-              </div>
-              <div className="settings-row-control">
-                <input
-                  type="number"
-                  min={1}
-                  value={cacheTtlInput}
-                  onChange={(e) => {
-                    const v = e.target.value
-                    setCacheTtlInput(v)
-                    // Commit on every change so the value lands on disk without a
-                    // separate Save click. Reject non-positive / non-numeric
-                    // input (the store's setter also clamps to >0); an empty
-                    // string just clears the visible buffer without persisting.
-                    const n = parseInt(v, 10)
-                    if (Number.isFinite(n) && n > 0) {
-                      setMemoryTtlConfig({ cache: n })
-                      setMemMsg('Cache TTL saved.')
-                    }
-                  }}
-                  dir="ltr"
-                  aria-label="Cache TTL in minutes"
-                />
-                <span className="field-unit">minutes</span>
-              </div>
-            </div>
-          </div>
-
           {/* ===== Data & maintenance ===== */}
           <div className="settings-group">
             <div className="settings-group-head">
@@ -2662,7 +2603,6 @@ export function SettingsModal({
             </div>
           </div>
 
-          {memMsg && <div className="settings-saved">{memMsg}</div>}
         </>
         )}
 

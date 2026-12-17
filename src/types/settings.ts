@@ -175,7 +175,7 @@ export interface Settings {
   historyLimit?: number
   /** Bytes of skill catalog allowed in the system prompt each turn (see
    *  skillCatalogMaxChars in Settings → Skills). The agent clamps it to
-   *  [1500, 12000]; 6000 is the cheap default. */
+   *  [1500, 12000]; 4000 is the cheap default. */
   skillCatalogMaxChars?: number
   /** Plugin marketplaces the user added (Settings → Marketplaces). Each one is
    *  a repo holding an index of installable plugins. */
@@ -185,8 +185,6 @@ export interface Settings {
    *  just the newly shipped kinds added once (never a silent re-add of a
    *  removed source). */
   marketplaceDefaultsVersion?: number
-  /** Tool result cache TTL in minutes (default 60). */
-  cacheTtlMinutes?: number
   /** Schedule run ids already seen in the inbox (badge state). Persisted so
    *  read runs stay read across restarts. */
   scheduleRunsSeen?: string[]

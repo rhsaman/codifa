@@ -1,5 +1,10 @@
 use super::*;
 
+/// Where the prompt stops being byte-stable across turns (see the constant's
+/// own docs). Re-exported under a local name so the prompt literal below can
+/// interpolate it without a second copy of the string.
+use crate::llm::VOLATILE_TAIL_MARKER as VOLATILE_TAIL;
+
 /// Normalise the two token vocabularies every provider uses. Google's
 /// `usageMetadata` is camelCase (`promptTokenCount` / `candidatesTokenCount`),
 /// so without those keys a Gemini turn reported (0, 0) and the renderer fell
@@ -643,8 +648,22 @@ CODE FENCES (```) are for CODE ONLY: never put prose, tables, price levels, \
 lists or any other non-code text inside a code fence — write that data as a \
 markdown table or plain lines instead, even when column alignment tempts you \
 to fence it; a fence around Persian text renders as scrambled LTR code. \
-Workspace root: {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{CONCISE_RESPONSE_RULE}{mode_rule}{ui_rule}{shape}"
+{VOLATILE_TAIL} {root}. Mode: {mode}. Run mode: {run_mode}. {persona}{CONCISE_RESPONSE_RULE}{mode_rule}{ui_rule}{shape}"
     )
+}
+
+/// Split a system prompt into its cached BODY and the volatile TAIL.
+///
+/// The tail (root, mode, persona, the active mode's rule, the reply shape)
+/// changes whenever the mode switches, and a provider's prefix cache stops
+/// matching at the first differing byte. Handing the two halves back apart lets
+/// the turn assembly append every other section to the BODY and re-attach the
+/// tail last, so a mode switch re-bills the tail instead of everything.
+pub(super) fn split_volatile_tail(prompt: String) -> (String, String) {
+    match prompt.find(VOLATILE_TAIL) {
+        Some(at) if at > 0 => (prompt[..at].to_string(), prompt[at..].to_string()),
+        _ => (prompt, String::new()),
+    }
 }
 
 #[cfg(test)]

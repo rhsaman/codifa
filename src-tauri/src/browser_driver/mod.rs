@@ -38,6 +38,15 @@ use crate::browser::driver_hooks as hooks;
 /// Per-command timeout. Generous enough for a heavy `Runtime.evaluate`,
 /// short enough that a wedged renderer cannot hang a turn.
 const CDP_CALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Budget for a question asked REPEATEDLY while waiting (`document.readyState`
+/// probes, the viewport centre a scroll measures): a busy renderer kept the
+/// full 20s command timeout on one probe, so the wait loop never got a second
+/// chance inside its own budget.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Budget for the wheel the scroll op dispatches. Traced nine times as
+/// `cdp Input.dispatchMouseEvent timed out` on a renderer that had stopped
+/// answering input; the op falls back to `window.scrollBy` after this.
+const WHEEL_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long a navigation may take to reach `load`.
 const NAV_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many past snapshots keep their refs resolvable.

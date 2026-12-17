@@ -181,6 +181,31 @@
         assert!(body.get("temperature").is_none());
     }
 
+    /// The volatile tail (root + mode + reply shape) is the only part a mode
+    /// switch moves, so it gets its OWN marked block: one marker over the whole
+    /// prompt sits AFTER the changing bytes, which re-billed the entire system
+    /// prompt on every Build<->Ask switch.
+    #[test]
+    fn anthropic_body_marks_the_stable_body_and_the_volatile_tail_apart() {
+        let c = cfg("anthropic", "https://api.anthropic.com", &["k"]);
+        let sys = format!("BODY-RULES\n{VOLATILE_TAIL_MARKER} /repo. Mode: ask. SHAPE: short");
+        let msgs = vec![
+            json!({"role": "system", "content": sys}),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let body = build_request_body(&c, &msgs, None);
+        let blocks = body["system"].as_array().expect("system is a block array");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(blocks[0]["text"], "BODY-RULES\n");
+        assert!(blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(VOLATILE_TAIL_MARKER));
+        for b in blocks {
+            assert_eq!(b["cache_control"]["type"], "ephemeral");
+        }
+    }
+
     #[test]
     fn openai_compatible_body_keeps_tools_and_has_no_cache_control() {
         let c = cfg("custom", "http://localhost:20128/v1", &["k"]);

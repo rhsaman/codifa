@@ -22,7 +22,7 @@ pub const AUTO_MAX_BODY_CHARS: usize = 16_000;
 ///
 /// `build_section` now takes the cap as an argument (Settings → Skills exposes
 /// it), so this constant is the default every caller falls back to.
-const CATALOG_MAX_CHARS: usize = 6_000;
+const CATALOG_MAX_CHARS: usize = 4_000;
 
 /// Public default for the catalog cap, in BYTES of system prompt per turn.
 pub const CATALOG_MAX_DEFAULT: usize = CATALOG_MAX_CHARS;
@@ -1545,6 +1545,10 @@ mod tests {
     fn catalog_lists_short_named_plugins_way_past_the_detail_cap() {
         // A realistic overflowing store: short slugs, long descriptions. Every
         // plugin must still be NAMED, only the details are trimmed.
+        //
+        // Sized against the ceiling a user can raise (CATALOG_MAX_LIMIT), not
+        // the default: the promise is about the split (names before details),
+        // and a hundred rows do not fit the default budget at all.
         let rows: Vec<Value> = (0..100)
             .map(|i| {
                 plugin_row(
@@ -1555,8 +1559,8 @@ mod tests {
                 )
             })
             .collect();
-        let listed = render_plugin_catalog(&rows, CATALOG_MAX_CHARS);
-        assert!(listed.len() <= CATALOG_MAX_CHARS, "{} bytes", listed.len());
+        let listed = render_plugin_catalog(&rows, CATALOG_MAX_LIMIT);
+        assert!(listed.len() <= CATALOG_MAX_LIMIT, "{} bytes", listed.len());
         let names: Vec<&str> = listed
             .lines()
             .filter_map(|l| l.strip_prefix("- "))

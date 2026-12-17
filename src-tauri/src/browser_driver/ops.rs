@@ -130,7 +130,7 @@ pub(super) fn wait_load(d: &mut Driver, before: u64, ttl: Duration) -> Result<()
         if d.conn.load_count.load(Ordering::Relaxed) > before {
             return Ok(());
         }
-        if let Ok(v) = d.eval("document.readyState", false) {
+        if let Ok(v) = d.eval_timeout("document.readyState", PROBE_TIMEOUT) {
             if v.as_str() == Some("complete") {
                 complete += 1;
                 if complete >= 2 {
@@ -432,17 +432,38 @@ pub(super) fn op_navigate(d: &mut Driver, url: &str) -> Result<Value, String> {
         }
     }
     wait_load(d, before, NAV_TIMEOUT)?;
-    // The snapshot rides IN the navigate result: "open X and look at it" costs
-    // ONE tool call instead of navigate + browser_snapshot, and every ref the
-    // summary prints is already registered (the call above stored the
-    // snapshot), so a click on it resolves without re-snapshotting.
-    let snap = op_snapshot(d, SNAPSHOT_NAV_CHARS, false)?;
-    Ok(json!({
-        "text": format!("Navigated to {}\n\n{}", d.url(), snap["text"].as_str().unwrap_or_default()),
-        "url": d.url(),
-        "title": d.title(),
-        "version": snap["version"].clone(),
-    }))
+    Ok(nav_result(d, "Navigated to"))
+}
+
+/// The answer of a navigation: where it got to, plus — when the renderer can
+/// still be read — the page summary the next action needs.
+///
+/// The snapshot rides IN the navigate result ("open X and look at it" costs ONE
+/// tool call, and every printed ref is already registered), but it is
+/// best-effort: a busy renderer answered `cdp Runtime.evaluate timed out` and
+/// that used to fail the WHOLE call although the page had loaded, so the model
+/// repeated a navigation that had already happened.
+fn nav_result(d: &mut Driver, verb: &str) -> Value {
+    let url = d.url();
+    match op_snapshot(d, SNAPSHOT_NAV_CHARS, false) {
+        Ok(snap) => json!({
+            "text": format!(
+                "{verb} {url}\n\n{}",
+                snap["text"].as_str().unwrap_or_default()
+            ),
+            "url": url,
+            "title": d.title(),
+            "version": snap["version"].clone(),
+        }),
+        Err(e) => json!({
+            "text": format!(
+                "{verb} {url}\n\n[the page summary could not be read: {e}. The navigation \
+                 itself went through — call browser_snapshot once the page responds.]"
+            ),
+            "url": url,
+            "title": d.title(),
+        }),
+    }
 }
 
 pub(super) fn op_navigate_back(d: &mut Driver) -> Result<Value, String> {
@@ -456,12 +477,11 @@ pub(super) fn op_navigate_back(d: &mut Driver) -> Result<Value, String> {
     }
     wait_load(d, before, Duration::from_secs(15))?;
     // Same one-call contract as navigate: the page comes back WITH its summary.
-    let snap = op_snapshot(d, SNAPSHOT_NAV_CHARS, false)?;
-    Ok(json!({
-        "text": format!("Went back to {}\n\n{}", d.url(), snap["text"].as_str().unwrap_or_default()),
-        "url": d.url(),
-        "version": snap["version"].clone(),
-    }))
+    let mut v = nav_result(d, "Went back to");
+    if let Some(o) = v.as_object_mut() {
+        o.remove("title");
+    }
+    Ok(v)
 }
 
 pub(super) fn op_click(d: &mut Driver, args: &Value) -> Result<Value, String> {
@@ -584,38 +604,66 @@ pub(super) fn type_into(d: &mut Driver, node: Option<&str>, text: &str, clear: b
     Ok(())
 }
 
-pub(super) fn op_type(d: &mut Driver, args: &Value) -> Result<Value, String> {
-    let text = args["text"].as_str().unwrap_or_default();
-    if text.is_empty() {
-        return Err("type needs `text`".to_string());
+/// The text a `type` call asks for. An empty text is legal when the call also
+/// said `clear` — that is how a model empties a field it has already filled.
+pub(super) fn typed_text(args: &Value) -> Result<String, String> {
+    let text = args["text"].as_str().unwrap_or_default().to_string();
+    if text.is_empty() && !args["clear"].as_bool().unwrap_or(false) {
+        return Err(
+            "type needs `text` (or `clear: true` with an empty text to empty the field)"
+                .to_string(),
+        );
     }
+    Ok(text)
+}
+
+pub(super) fn op_type(d: &mut Driver, args: &Value) -> Result<Value, String> {
+    let text = typed_text(args)?;
     let node = if ref_of(args).is_some() || args["selector"].as_str().is_some() {
         Some(resolve_node(d, args)?)
     } else {
         None
     };
     let clear = args["clear"].as_bool().unwrap_or(false);
-    type_into(d, node.as_deref(), text, clear)?;
+    type_into(d, node.as_deref(), &text, clear)?;
     if args["submit"].as_bool().unwrap_or(false) {
         press_key(d, "Enter", 0)?;
     }
     Ok(json!({
-        "text": format!(
-            "Typed {} character(s){}",
-            text.chars().count(),
-            if args["submit"].as_bool().unwrap_or(false) { " and pressed Enter" } else { "" }
-        )
+        "text": if text.is_empty() {
+            "Cleared the field".to_string()
+        } else {
+            format!(
+                "Typed {} character(s){}",
+                text.chars().count(),
+                if args["submit"].as_bool().unwrap_or(false) { " and pressed Enter" } else { "" }
+            )
+        }
     }))
 }
 
-pub(super) fn op_fill_form(d: &mut Driver, args: &Value) -> Result<Value, String> {
-    let fields = args["fields"]
-        .as_array()
-        .cloned()
-        .ok_or_else(|| "fill_form needs `fields` (an array)".to_string())?;
+/// The field list a `fill_form` call carries, in every spelling that appeared
+/// in the traces: a proper array, or the same array serialized as a JSON
+/// STRING (`"fields": "[{\"ref\":3,\"value\":\"x\"}]"`) — a model that was
+/// handed JSON text often re-sends it verbatim.
+pub(super) fn form_fields(args: &Value) -> Result<Vec<Value>, String> {
+    let raw = args["fields"].clone();
+    let fields = match raw {
+        Value::Array(items) => Some(items),
+        Value::String(text) => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .and_then(|v| v.as_array().cloned()),
+        _ => None,
+    }
+    .ok_or_else(|| "fill_form needs `fields` (an array of {ref|selector, value})".to_string())?;
     if fields.is_empty() {
         return Err("fill_form needs at least one field".to_string());
     }
+    Ok(fields)
+}
+
+pub(super) fn op_fill_form(d: &mut Driver, args: &Value) -> Result<Value, String> {
+    let fields = form_fields(args)?;
     let mut done = Vec::new();
     for field in fields {
         let value = field["value"]
@@ -683,6 +731,18 @@ pub(super) fn key_triple(spec: &str) -> Option<(i64, String, String)> {
         "pageup" => Some((33, "PageUp", "PageUp")),
         "pagedown" => Some((34, "PageDown", "PageDown")),
         "space" => Some((32, " ", "Space")),
+        "f1" => Some((112, "F1", "F1")),
+        "f2" => Some((113, "F2", "F2")),
+        "f3" => Some((114, "F3", "F3")),
+        "f4" => Some((115, "F4", "F4")),
+        "f5" => Some((116, "F5", "F5")),
+        "f6" => Some((117, "F6", "F6")),
+        "f7" => Some((118, "F7", "F7")),
+        "f8" => Some((119, "F8", "F8")),
+        "f9" => Some((120, "F9", "F9")),
+        "f10" => Some((121, "F10", "F10")),
+        "f11" => Some((122, "F11", "F11")),
+        "f12" => Some((123, "F12", "F12")),
         _ => None,
     };
     if let Some((code, key, dom)) = named {
@@ -754,11 +814,15 @@ pub(super) fn press_key(d: &mut Driver, spec: &str, modifiers: i64) -> Result<()
         "code": dom,
         "modifiers": modifiers,
     });
-    let down_type = if modifiers != 0 { "rawKeyDown" } else { "keyDown" };
+    // A `text` is what the key INSERTS, not its name: the name was being sent,
+    // and `Input.dispatchKeyEvent` refuses any text of 4+ UTF-16 units — traced
+    // seven times as `Invalid 'text' parameter`, every one of them `Enter` (5).
+    let text = if modifiers == 0 { key_text(&key) } else { None };
+    let down_type = if text.is_some() { "keyDown" } else { "rawKeyDown" };
     let mut down = base.clone();
     down["type"] = json!(down_type);
-    if modifiers == 0 {
-        down["text"] = json!(key);
+    if let Some(t) = &text {
+        down["text"] = json!(t);
     }
     let mut up = base;
     up["type"] = json!("keyUp");
@@ -766,6 +830,22 @@ pub(super) fn press_key(d: &mut Driver, spec: &str, modifiers: i64) -> Result<()
     conn.call("Input.dispatchKeyEvent", down)?;
     conn.call("Input.dispatchKeyEvent", up)?;
     Ok(())
+}
+
+/// The text a keyDown carries, or `None` when the key inserts no character.
+///
+/// Chromium keeps key text in a 4-unit buffer, so a longer `text` is an
+/// `Invalid 'text' parameter` error — a named key can only ever contribute the
+/// character it actually types (`Enter` → CR); arrows, Tab and Escape insert
+/// nothing and go out as `rawKeyDown`.
+pub(super) fn key_text(key: &str) -> Option<String> {
+    if key.chars().count() == 1 {
+        return Some(key.to_string());
+    }
+    match key {
+        "Enter" => Some("\r".to_string()),
+        _ => None,
+    }
 }
 
 pub(super) fn op_press_key(d: &mut Driver, args: &Value) -> Result<Value, String> {
@@ -1141,7 +1221,7 @@ pub(super) fn op_wait_for(d: &mut Driver, args: &Value) -> Result<Value, String>
     }
     let deadline = Instant::now() + wait_timeout_dur(args);
     let probe_true = |d: &Driver, snippet: &str| -> bool {
-        d.eval(&wait_condition_expr(snippet), false)
+        d.eval_timeout(&wait_condition_expr(snippet), PROBE_TIMEOUT)
             .map(|v| v.as_bool().unwrap_or(false))
             .unwrap_or(false)
     };
@@ -1159,7 +1239,7 @@ pub(super) fn op_wait_for(d: &mut Driver, args: &Value) -> Result<Value, String>
                 "document.body?(document.body.innerText||'').indexOf({})>=0:false",
                 serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".into())
             );
-            if let Ok(v) = d.eval(&expr, false) {
+            if let Ok(v) = d.eval_timeout(&expr, PROBE_TIMEOUT) {
                 if v.as_bool().unwrap_or(false) {
                     return Ok(json!({"text": format!("Text appeared: {needle}")}));
                 }
@@ -1170,7 +1250,7 @@ pub(super) fn op_wait_for(d: &mut Driver, args: &Value) -> Result<Value, String>
                 "document.body?(document.body.innerText||'').indexOf({})<0:true",
                 serde_json::to_string(needle).unwrap_or_else(|_| "\"\"".into())
             );
-            if let Ok(v) = d.eval(&expr, false) {
+            if let Ok(v) = d.eval_timeout(&expr, PROBE_TIMEOUT) {
                 if v.as_bool().unwrap_or(false) {
                     return Ok(json!({"text": format!("Text disappeared: {needle}")}));
                 }
@@ -1313,6 +1393,24 @@ pub(super) fn op_find(d: &mut Driver, args: &Value) -> Result<Value, String> {
     Ok(json!({"text": text}))
 }
 
+/// The middle of the viewport, where a bare scroll puts the wheel (same point
+/// the panel's wheel uses). Probed with the short budget so a busy renderer
+/// cannot eat the whole scroll budget on the measurement alone.
+fn scroll_xy(d: &mut Driver) -> Option<(i64, i64)> {
+    let v = d
+        .eval_timeout(
+            "JSON.stringify([window.innerWidth/2, window.innerHeight/2])",
+            PROBE_TIMEOUT,
+        )
+        .ok()?;
+    let parsed: Value = serde_json::from_str(v.as_str().unwrap_or("[0,0]"))
+        .unwrap_or_else(|_| json!([0, 0]));
+    Some((
+        parsed[0].as_f64().unwrap_or(0.0) as i64,
+        parsed[1].as_f64().unwrap_or(0.0) as i64,
+    ))
+}
+
 pub(super) fn op_scroll(d: &mut Driver, args: &Value) -> Result<Value, String> {
     let dx = args["dx"].as_i64().unwrap_or(0);
     let dy = args["dy"].as_i64().unwrap_or(600);
@@ -1323,25 +1421,32 @@ pub(super) fn op_scroll(d: &mut Driver, args: &Value) -> Result<Value, String> {
         let node = resolve_node(d, args)?;
         element_point(d, &node)?
     } else {
-        // Scroll the middle of the viewport (same behaviour as the panel's wheel).
-        match d.eval("JSON.stringify([window.innerWidth/2, window.innerHeight/2])", false) {
-            Ok(v) => {
-                let parsed: Value = serde_json::from_str(v.as_str().unwrap_or("[0,0]"))
-                    .unwrap_or_else(|_| json!([0, 0]));
-                (
-                    parsed[0].as_f64().unwrap_or(0.0) as i64,
-                    parsed[1].as_f64().unwrap_or(0.0) as i64,
-                )
-            }
-            Err(_) => (400, 300),
-        }
+        scroll_xy(d).unwrap_or((400, 300))
     };
     let conn = &d.conn;
-    conn.call(
-        "Input.dispatchMouseEvent",
-        json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy}),
-    )?;
-    Ok(json!({"text": format!("Scrolled by ({dx}, {dy})")}))
+    let wheel = json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy});
+    // A renderer that has stopped answering input still answers JavaScript, so
+    // the wheel gets a SHORT budget and the page's own scroll is the fallback
+    // (traced nine times: `cdp Input.dispatchMouseEvent timed out` was the whole
+    // answer, and the model retried the same scroll).
+    if conn
+        .call_timeout("Input.dispatchMouseEvent", wheel, WHEEL_TIMEOUT)
+        .is_ok()
+    {
+        return Ok(json!({"text": format!("Scrolled by ({dx}, {dy})")}));
+    }
+    let expr = format!(
+        "(function(){{window.scrollBy({dx},{dy});return JSON.stringify([Math.round(window.scrollX),Math.round(window.scrollY)]);}})()"
+    );
+    match d.eval(&expr, false) {
+        Ok(v) => Ok(json!({
+            "text": format!(
+                "The wheel did not reach the page (busy renderer) — scrolled with window.scrollBy instead, now at {}",
+                v.as_str().unwrap_or("[0,0]")
+            )
+        })),
+        Err(e) => Err(format!("scroll failed: the wheel timed out and window.scrollBy failed too ({e})")),
+    }
 }
 
 pub(super) fn op_resize(d: &mut Driver, args: &Value) -> Result<Value, String> {

@@ -155,16 +155,6 @@ let persistTimer: ReturnType<typeof setTimeout> | undefined
 // value on the floor (the IPC handler for `flush-persist` still does the
 // authoritative sync flush, but the sooner `storeSet('settings', ...)` is
 // called, the less work the flush has to recover from).
-// Coerce a value from a (possibly stringified) settings.json field to a
-// positive integer, falling back to `fallback` when nothing usable is on disk.
-// Settings fields may round-trip through JSON safely, but the IPC layer or
-// an older settings file can hand us string-shaped digits ("30") or null.
-// Accept anything that coerces to a valid value rather than silently
-// falling back to the default — the user did set it, so don't erase it.
-function coercePositiveInt(v: unknown, fallback: number): number {
-  const n = typeof v === 'string' ? parseInt(v, 10) : (v as number)
-  return Number.isFinite(n) && n > 0 ? Math.round(n) : fallback
-}
 function coerceNonNegInt(v: unknown, fallback: number): number {
   const n = typeof v === 'string' ? parseInt(v, 10) : (v as number)
   return Number.isFinite(n) && n >= 0 ? Math.round(n) : fallback
@@ -771,8 +761,8 @@ function writeSettingsNow(s: ReturnType<typeof useStore.getState>): Promise<unkn
   if (!s.settingsHydrated || persistSuspended) return Promise.resolve()
   const seq = ++persistSeq
   return (async () => {
-    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
-    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+    const { settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+    const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, customSubagents, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
     if (seq !== persistSeq) return
     await api.storeSet('settings', payload)
   })()
@@ -873,7 +863,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
   // as well — this is the path the quit flush uses, and the active snapshot
   // must match the live top-level fields at that moment.
   persistWorkspaceBuckets(s)
-  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
+  const { settings, chats, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } = s
   const seq = ++persistSeq
   const writes: Promise<unknown>[] = [
     (async () => {
@@ -889,7 +879,7 @@ function writeStateNow(s: ReturnType<typeof useStore.getState>): Promise<unknown
     // Encrypt API keys / OAuth secrets before they reach settings.json on disk.
     writes.unshift(
       (async () => {
-        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, cacheTtlMinutes, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
+        const payload = await encryptSettings({ ...settings, root, recentModels, checkedModels, sidebarOpen, rightPanelOpen, fontSize, viewerFontSize, terminalFontSize, dataPath, localModels, backupPath, updateFeedUrl, sttProviderId, sttModel, sttFallbacks, sttLanguage, ttsProviderId, ttsModel, ttsVoice, ttsFallbacks, imageProviderId, imageModel, imageFallbacks, videoProviderId, videoModel, videoFallbacks, liveProviderId, liveModel, liveVoice, telegram, social, subagentModels, subagentThinking, toolFallbacks, historyLimit, webSearchAutoFetch, skillCatalogMaxChars, workspaceColors, workspaceRunModes, pinnedWorkspaces, workspaces, searchPlugins, marketplaces, searchConsole, pinnedChats, scheduleRunsSeen, ownerQuestionsSeen, computerUse, browserUse, marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION } as Settings)
         if (seq !== persistSeq) return
         await api.storeSet('settings', payload)
       })(),
@@ -1487,14 +1477,11 @@ interface State {
    *  the Tools → "Sub-agent" model row; none carries its own model. */
   customSubagents: CustomSubagent[]
   setCustomSubagents: (rows: CustomSubagent[]) => void
-  /** Tool result cache TTL (minutes). */
-  cacheTtlMinutes: number
-  setMemoryTtlConfig: (c: { cache?: number }) => void
   /** History turn limit sent to the model. 0 = full history (default). */
   historyLimit: number
   setHistoryLimit: (n: number) => void
   /** Bytes of skill catalog allowed in the system prompt each turn. The agent
-   *  clamps this to [1500, 12000]; 6000 is the cheap default. */
+   *  clamps this to [1500, 12000]; 4000 is the cheap default. */
   skillCatalogMaxChars: number
   setSkillCatalogMaxChars: (n: number) => void
 
@@ -2713,11 +2700,10 @@ export const useStore = create<State>((set, get) => ({
   subagentThinking: {},
   toolFallbacks: {},
   customSubagents: defaultCustomSubagents(),
-  cacheTtlMinutes: 60,
   historyLimit: 0,
   /** Bytes of skill catalog allowed in the system prompt each turn (see
    *  skillCatalogMaxChars in Settings → Skills). */
-  skillCatalogMaxChars: 6000,
+  skillCatalogMaxChars: 4000,
   searchPlugins: [{ kind: 'duckduckgo', label: 'DuckDuckGo', enabled: true, order: 0 }],
   marketplaces: DEFAULT_MARKETPLACES,
   marketplaceDefaultsVersion: MARKETPLACE_DEFAULTS_VERSION,
@@ -3419,11 +3405,10 @@ export const useStore = create<State>((set, get) => ({
       // can hand us string-shaped digits ("30") or null. Accept anything that
       // coerces to a valid value rather than silently falling back to the
       // default — the user did set it, so don't erase their choice.
-      cacheTtlMinutes: coercePositiveInt(raw.cacheTtlMinutes, 60),
       historyLimit: coerceNonNegInt(raw.historyLimit, 0),
       // The agent clamps this to [1500, 12000] when it builds the catalog, so a
       // hand-edited file cannot disable the skill list entirely.
-      skillCatalogMaxChars: coerceBoundedInt(raw.skillCatalogMaxChars, 6000, 1500, 12000),
+      skillCatalogMaxChars: coerceBoundedInt(raw.skillCatalogMaxChars, 4000, 1500, 12000),
       // 0 is a valid, deliberate value (page fetch disabled) — keep it.
       webSearchAutoFetch: coerceBoundedInt(raw.webSearchAutoFetch, 5, 0, 10),
       // Hard desktop-control switch: absent/false in old settings files = OFF.
@@ -4213,20 +4198,13 @@ export const useStore = create<State>((set, get) => ({
     get().persist()
   },
 
-  setMemoryTtlConfig: (c) => {
-    set({
-      cacheTtlMinutes: typeof c.cache === 'number' && c.cache > 0 ? Math.round(c.cache) : get().cacheTtlMinutes,
-    })
-    get().persist()
-  },
-
   setHistoryLimit: (n) => {
     set({ historyLimit: Math.max(0, Math.round(n) || 0) })
     get().persist()
   },
 
   setSkillCatalogMaxChars: (n) => {
-    set({ skillCatalogMaxChars: Math.min(12000, Math.max(1500, Math.round(n) || 6000)) })
+    set({ skillCatalogMaxChars: Math.min(12000, Math.max(1500, Math.round(n) || 4000)) })
     get().persist()
   },
 

@@ -369,6 +369,52 @@
     }
 
     #[test]
+    fn non_printable_keys_carry_no_bogus_text() {
+        // Traced seven times: `Invalid 'text' parameter` on every `Enter` — the
+        // key NAME was sent as the text, and Chromium's key-text buffer is 4
+        // UTF-16 units, so a 5-letter name is refused outright.
+        assert_eq!(key_text("Enter"), Some("\r".to_string()));
+        assert_eq!(key_text("a"), Some("a".to_string()));
+        assert_eq!(key_text(" "), Some(" ".to_string()));
+        for key in ["Tab", "Escape", "ArrowDown", "PageUp", "GoBack", "F5"] {
+            assert_eq!(key_text(key), None, "{key} inserts nothing");
+        }
+        // F1–F12 resolve to their real virtual key codes.
+        assert_eq!(key_triple("F1").unwrap(), (112, "F1".into(), "F1".into()));
+        assert_eq!(key_triple("f12").unwrap().0, 123);
+    }
+
+    #[test]
+    fn a_value_chromium_cannot_serialize_is_described_instead() {
+        // Traced ten times as `Object reference chain is too long` — the raw CDP
+        // error named neither what was returned nor what to do.
+        assert!(too_deep(
+            "cdp error: {\"code\":-32000,\"message\":\"Object reference chain is too long\"}"
+        ));
+        assert!(!too_deep("cdp Runtime.evaluate timed out"));
+        let retry = shallow_describe("document.body");
+        assert!(retry.starts_with("(function(){var v=(document.body);"), "{retry}");
+        assert!(retry.ends_with("})()"), "{retry}");
+    }
+
+    #[test]
+    fn fill_form_and_type_accept_the_shapes_the_traces_carried() {
+        // `fields` was sent as a JSON string, not an array.
+        let fields = form_fields(&json!({
+            "fields": "[{\"ref\":3,\"value\":\"x\"},{\"selector\":\"#q\",\"value\":\"y\"}]"
+        }))
+        .expect("stringified fields");
+        assert_eq!(fields.len(), 2);
+        assert!(form_fields(&json!({"fields": []})).is_err());
+        assert!(form_fields(&json!({})).is_err());
+        // An empty text is only legal when the call also clears the field.
+        assert_eq!(typed_text(&json!({"text": "", "clear": true})).unwrap(), "");
+        let err = typed_text(&json!({"text": ""})).unwrap_err();
+        assert!(err.contains("type needs `text`"), "{err}");
+        assert_eq!(typed_text(&json!({"text": "hi"})).unwrap(), "hi");
+    }
+
+    #[test]
     fn stale_errors_are_the_only_ones_that_reconnect() {
         assert!(is_stale("the browser connection is closed"));
         assert!(is_stale("cdp error: No target with given id found"));

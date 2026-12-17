@@ -50,14 +50,14 @@ impl Driver {
     }
 
     pub(super) fn url(&self) -> String {
-        self.eval("location.href", false)
+        self.eval_timeout("location.href", PROBE_TIMEOUT)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default()
     }
 
     pub(super) fn title(&self) -> String {
-        self.eval("document.title", false)
+        self.eval_timeout("document.title", PROBE_TIMEOUT)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
             .unwrap_or_default()
@@ -66,6 +66,11 @@ impl Driver {
     /// `Runtime.evaluate`, returning the value (not the node).
     pub(super) fn eval(&self, expr: &str, await_promise: bool) -> Result<Value, String> {
         eval_on(&self.conn, expr, await_promise)
+    }
+
+    /// Same evaluation with its own budget, for a probe that is asked again.
+    pub(super) fn eval_timeout(&self, expr: &str, ttl: Duration) -> Result<Value, String> {
+        eval_with_timeout(&self.conn, expr, false, ttl)
     }
 }
 
@@ -93,7 +98,28 @@ pub(super) fn sync_viewport(d: &Driver) {
 }
 
 pub(super) fn eval_on(conn: &CdpConn, expr: &str, await_promise: bool) -> Result<Value, String> {
-    let res = conn.call(
+    eval_with_timeout(conn, expr, await_promise, CDP_CALL_TIMEOUT)
+}
+
+pub(super) fn eval_with_timeout(
+    conn: &CdpConn,
+    expr: &str,
+    await_promise: bool,
+    ttl: Duration,
+) -> Result<Value, String> {
+    match eval_call(conn, expr, await_promise, ttl) {
+        Err(e) if too_deep(&e) => eval_call(conn, &shallow_describe(expr), await_promise, ttl),
+        other => other,
+    }
+}
+
+fn eval_call(
+    conn: &CdpConn,
+    expr: &str,
+    await_promise: bool,
+    ttl: Duration,
+) -> Result<Value, String> {
+    let res = conn.call_timeout(
         "Runtime.evaluate",
         json!({
             "expression": expr,
@@ -101,6 +127,7 @@ pub(super) fn eval_on(conn: &CdpConn, expr: &str, await_promise: bool) -> Result
             "awaitPromise": await_promise,
             "userGesture": true,
         }),
+        ttl,
     )?;
     if res["exceptionDetails"].is_object() {
         return Err(format!(
@@ -112,6 +139,27 @@ pub(super) fn eval_on(conn: &CdpConn, expr: &str, await_promise: bool) -> Result
         ));
     }
     Ok(res["result"]["value"].clone())
+}
+
+/// A value Chromium refuses to serialize (`returnByValue`).
+///
+/// Traced ten times as `Object reference chain is too long` on one page: a DOM
+/// node, a cyclic observer, a huge event object. The raw CDP error answered
+/// nothing about what the snippet had returned.
+pub(super) fn too_deep(err: &str) -> bool {
+    err.contains("Object reference chain is too long")
+}
+
+/// The retry expression: the same value, DESCRIBED instead of serialized.
+pub(super) fn shallow_describe(expr: &str) -> String {
+    format!(
+        "(function(){{var v=({expr});\
+         try{{if(v===null||v===undefined||typeof v!=='object') return v;\
+         var n=(v.constructor&&v.constructor.name)||'Object';\
+         if(typeof v.length==='number') n+='['+v.length+']';\
+         var ks=[];try{{ks=Object.keys(v).slice(0,25);}}catch(e){{}}\
+         return '[object '+n+'] keys: '+ks.join(', ');}}catch(e){{return 'unserializable '+typeof v;}}}})()"
+    )
 }
 
 pub(super) fn node_on(conn: &CdpConn, expr: &str) -> Result<String, String> {

@@ -229,9 +229,12 @@ fn background_ownership_claim_and_step_down() {
         let on = plugin_context_block(&tmp, &all[..1]);
         assert!(on.contains("PLUGIN TOOLS"), "{on}");
         assert!(on.contains("demo") && on.contains("[rust]") && on.contains("cleanup"), "{on}");
-        // A switched-off bundle contributes nothing — the toggle is the truth.
+        // A switched-off bundle contributes no tools, but it is never played
+        // down: the run is told it is missing so it cannot pretend to use it.
         let disabled = plugin_context_block(&tmp, &all[1..]);
-        assert!(disabled.is_empty(), "{disabled}");
+        assert!(!disabled.contains("PLUGIN TOOLS"), "{disabled}");
+        assert!(disabled.contains("MISSING PLUGINS"), "{disabled}");
+        assert!(!disabled.contains("ghost"), "a disabled script is never listed: {disabled}");
         // No plugins at all → no block.
         let none: Vec<String> = Vec::new();
         assert!(plugin_context_block(&tmp, &none).is_empty());

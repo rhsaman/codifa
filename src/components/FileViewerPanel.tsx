@@ -6,7 +6,7 @@ import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { api, expandHome, hydrateHomeDir, isAbsolutePath, normPath, pathForBasename, readTargetFor, resolveWorkspaceCandidates, suggestSimilarFiles, workspaceFiles, type WorkspaceFile } from "../lib/fs";
-import { touchedPathsInActiveChat } from "../lib/sourcePreview";
+import { namedPathsInChat } from "../lib/sourcePreview";
 import { useViewerTabs } from "../lib/viewerTabs";
 import { NVIM_PROGRAM, nvimArgs } from "../lib/nvimEdit";
 import { readDocumentText } from "../lib/api";
@@ -961,10 +961,10 @@ export function FileViewerPanel({
         let res = await api.fsRead(target.root, target.rel);
         // A chip labelled with a BARE name came from a tool result that dropped
         // its folder, and the workspace root is the wrong base when that file
-        // lives outside it (a plugin bundle, a log, a temp patch). The turn that
-        // produced the chip names the full path, so try that first.
+        // lives outside it (a plugin bundle, a log, a temp patch). The chat
+        // that produced the chip names the full path, so try that first.
         if (!cleanPath.includes("/")) {
-          const hint = pathForBasename(cleanPath, touchedPathsInActiveChat(chatId));
+          const hint = pathForBasename(cleanPath, namedPathsInChat(chatId));
           if (hint) {
             const hinted = readTargetFor(hint, root);
             const next = await api.fsRead(hinted.root, hinted.rel);

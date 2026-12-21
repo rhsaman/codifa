@@ -263,7 +263,7 @@ over.";
 const UI_TEST_RULE: &str = "UI/UX WORK — the shipped harness comes FIRST: when the task touches the \
 project's FRONTEND (layout, CSS, a panel, the composer, a component's behavior or anything else \
 you would have to LOOK AT to call done), your FIRST call of the turn is `load_plugin` with \
-`slug=builtin-plugin` and `skill=Test UI` — in the SAME step as your other tool calls, never as \
+`slug=test-ui` and `skill=Test UI` — in the SAME step as your other tool calls, never as \
 a solo round — and then follow that skill: reuse the project's own dev server or EXISTING UI \
 harness if it has one, otherwise drive the real dev page; assert on the DOM and take a \
 screenshot. Never stand up a harness of your own, and never call a UI change done because the \

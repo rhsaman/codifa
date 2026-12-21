@@ -20,28 +20,21 @@ pub const MANIFEST: &str = "plugin.json";
 /// A bundle's own directory is one authored unit; the agent's writers stay out.
 pub use bundle_guard::{bundle_edit_refusal, is_bundle_path};
 pub mod bundle_guard;
-/// Name + folder of the ONE bundle every shipped built-in skill lives in.
+/// Name + folder of the shipped-skill LIBRARY older builds seeded.
 ///
-/// The seeder used to give each shipped skill a bundle of its own, so Settings
-/// showed 25 cards reading "1 skill" for what is really one library. A shipped
-/// skill is not a subscription the user chose — it ships with the app — so the
-/// library is a single container behind a single switch.
-pub const BUILTIN_BUNDLE_NAME: &str = "builtin plugin";
-pub const BUILTIN_BUNDLE_SLUG: &str = "builtin-plugin";
-/// The catalog line for the built-in library.
-///
-/// The library is ONE bundle of ~24 shipped skills, and the catalog shows only
-/// the first few skill names plus "+N more" — so this line is the ONLY trigger
-/// the agent sees for everything hidden behind that count. Lifting one skill's
-/// description (what the old refresh did) advertised the whole library as
-/// "UI/UX design intelligence" and made the live-test harness, browser
-/// automation, writing and research skills invisible: a live-test request had
-/// nothing in the catalog to match. Keep the major capabilities, most
-/// actionable first; the catalog clips the tail, not the head.
-pub const BUILTIN_BUNDLE_DESCRIPTION: &str = "Built-in library: live-test any project's UI in a browser, drive the browser, design/review frontends, plus research, writing, planning, git, data and translation.";
+/// Nothing ships into it any more: every shipped skill gets a bundle of its own
+/// (`skills::seed_builtin_skills`), so one thing the user chose is one switch.
+/// The constants survive for the TWO places that still have to name it — the
+/// boot migration that routes the oldest folder name into this one, and
+/// `retire_shipped_library`, which removes it from an install that has it.
+pub const LEGACY_LIBRARY_NAME: &str = "builtin plugin";
+pub const LEGACY_LIBRARY_SLUG: &str = "builtin-plugin";
 /// The seeded Docker connector bundle. The bundle and the connector key share
 /// one name, so `mcp__docker-mcp__*` tool names match the Settings row.
 pub const DOCKER_BUNDLE: &str = "docker-mcp";
+/// The skill shipped INSIDE the Docker bundle that teaches the agent how to use
+/// its `mcp__docker-mcp__*` tools, so one `/docker-mcp` attaches both.
+pub const DOCKER_SKILL: &str = "Docker MCP";
 /// Connector file inside one plugin folder.
 const CONNECTORS: &str = "mcp.json";
 /// Default version written for a plugin created without one.
@@ -1423,8 +1416,6 @@ pub use skills_connectors::*;
 #[allow(unused_imports)] // some items are only referenced under cfg(test)
 pub use store::*;
 pub use toolbox::*;
-#[allow(unused_imports)] // used by agent tests under cfg(test)
-pub(crate) use bundle::refresh_builtin_bundle_view;
 #[allow(unused_imports)] // used by agent tests under cfg(test)
 pub(crate) use scripts::load_plugin_env;
 #[allow(unused_imports)] // used by agent tests under cfg(test)

@@ -406,13 +406,41 @@ export function resolveWorkspaceCandidates(
  *  wrong base whenever the file was written OUTSIDE it (`~/.codifa/…`), which is
  *  exactly where a plugin bundle, a log or a temp patch lands. The turn that
  *  produced the chip names the full path, so the candidates are the paths that
- *  turn touched. Two different files sharing the name is NOT an answer: a guess
+ *  turn touched. Two DIFFERENT files sharing the name is not an answer: a guess
  *  would open a different file than the one clicked. */
 export function pathForBasename(basename: string, touched: readonly string[]): string {
   const base = normPath(basename).split('/').pop() ?? ''
   if (!base) return ''
   const hits = touched.filter((p) => (normPath(p).split('/').pop() ?? '') === base)
-  return hits.length === 1 ? hits[0] : ''
+  if (hits.length === 1) return hits[0]
+  // A chat names the same file both ways (an op's `src/a.ts` and the prose's
+  // `/Users/me/proj/src/a.ts`). Those are ONE file — the rooted spelling is the
+  // one that opens, so it wins instead of the ambiguity discarding both.
+  const rooted = hits.filter((p) => {
+    const n = normPath(p)
+    return isAbsolutePath(n) || n === '~' || n.startsWith('~/')
+  })
+  return rooted.length === 1 ? rooted[0] : ''
+}
+
+/** Rooted file paths spelled out inside free text (`~/…`, `/…`, `C:/…`). A chip
+ *  labelled with a BARE name ("mcp-quarantine.json") lost its folder, and the
+ *  prose that produced it usually names the full path somewhere in the same
+ *  chat; a relative token is a workspace path the viewer resolves on its own,
+ *  so only rooted tokens are worth recovering. */
+export function rootedPathsInText(text: string): string[] {
+  if (!text || !text.includes('/')) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of text.split(/[\s`'"()[\]{}<>,;،؛«»]+/)) {
+    if (!raw.includes('/')) continue
+    const p = normPath(raw).replace(/[.,;:!?]+$/, '')
+    const rooted = p.startsWith('/') || p.startsWith('~/') || /^[A-Za-z]:\//.test(p)
+    if (!rooted || seen.has(p)) continue
+    seen.add(p)
+    out.push(p)
+  }
+  return out
 }
 
 /** Rank workspace files that look like the closest match for a path that

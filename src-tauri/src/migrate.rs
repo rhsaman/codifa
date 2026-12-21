@@ -325,7 +325,7 @@ pub fn rename_builtin_bundles(root: &Path) -> usize {
         return 0;
     }
     let mut changed = 0;
-    if rename_bundle(root, "builtin-skills", crate::plugins::BUILTIN_BUNDLE_SLUG) {
+    if rename_bundle(root, "builtin-skills", crate::plugins::LEGACY_LIBRARY_SLUG) {
         changed += 1;
     }
     if rename_bundle(root, "docker", crate::plugins::DOCKER_BUNDLE) {
@@ -335,9 +335,9 @@ pub fn rename_builtin_bundles(root: &Path) -> usize {
     // boot: an interrupted migration may have moved the folder but not written
     // the manifest.
     if patch_manifest_identity(
-        &root.join("plugins").join(crate::plugins::BUILTIN_BUNDLE_SLUG),
-        crate::plugins::BUILTIN_BUNDLE_NAME,
-        crate::plugins::BUILTIN_BUNDLE_SLUG,
+        &root.join("plugins").join(crate::plugins::LEGACY_LIBRARY_SLUG),
+        crate::plugins::LEGACY_LIBRARY_NAME,
+        crate::plugins::LEGACY_LIBRARY_SLUG,
     ) {
         changed += 1;
     }
@@ -516,7 +516,7 @@ fn rewrite_schedule_refs(root: &Path) -> usize {
                     continue;
                 };
                 let next = match name {
-                    "builtin-skills" => Some(crate::plugins::BUILTIN_BUNDLE_SLUG),
+                    "builtin-skills" => Some(crate::plugins::LEGACY_LIBRARY_SLUG),
                     "docker" => Some(crate::plugins::DOCKER_BUNDLE),
                     _ => None,
                 };

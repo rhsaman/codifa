@@ -46,8 +46,9 @@ check('عنوان Data & maintenance', html.includes('Data &amp; maintenance') |
 check('فیلد Data path', html.includes('Data path'))
 check('دکمه Apply & move data', html.includes('Apply &amp; move data') || html.includes('Apply & move data'))
 
-console.log('3) تنظیمات ذخیره‌سازی در Storage هست:')
-check('Cache TTL', html.includes('Cache TTL'))
+console.log('3) بخش Backup در Storage هست:')
+check('Backup location', html.includes('Backup location'))
+check('دکمه Back up now', html.includes('Back up now'))
 
 console.log('4) تب Storage وجود دارد:')
 check('تب Storage', html.includes('Storage'))

@@ -443,10 +443,13 @@ export interface Chat {
   /** The mode the chat had BEFORE the edit badge forced Build (undefined =
    *  no session open). × on the badge restores it. */
   editTargetPrevMode?: AgentMode
-  /** Open plugin-USE session (see PluginSession): pinned by invoking the
-   *  bundle through its / command; every send keeps the bundle attached and
-   *  the badge shows only the plugin name until × closes it. */
+  /** Legacy single plugin-USE session kept for stores written before several
+   *  plugins could ride one turn; `chatPluginSessions` folds it into the list. */
   pluginSession?: PluginSession
+  /** Open plugin-USE sessions (see PluginSession): pinned by invoking each
+   *  bundle through its / command; every send keeps ALL of them attached and
+   *  each one has its own badge with its own ×. */
+  pluginSessions?: PluginSession[]
   messages: ChatMessage[]
   /** Cumulative per-model token usage for this chat (session totals). */
   usage?: ChatUsage

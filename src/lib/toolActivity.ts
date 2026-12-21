@@ -46,6 +46,25 @@ export function editTargetsOf(args: Record<string, unknown> | undefined): string
  *  count too — they run in the same turn. This is the only record of the FULL
  *  path behind a chip that ended up labelled with a bare name, so resolving
  *  such a chip starts here instead of at the workspace root. */
+/** Every path a call's arguments name, however deep: a batch call passes each op
+ *  its own `path` (`ops[].args.path`) and a read window its own `ranges[].path`,
+ *  neither of which sits at the top level. */
+function addArgPaths(args: unknown, add: (p: string) => void, depth = 0): void {
+  if (depth > 6 || !args || typeof args !== 'object') return;
+  if (Array.isArray(args)) {
+    for (const v of args) addArgPaths(v, add, depth + 1);
+    return;
+  }
+  const rec = args as Record<string, unknown>;
+  for (const key of ['path', 'filePath', 'file']) {
+    const v = rec[key];
+    if (typeof v === 'string') add(v);
+  }
+  for (const v of Object.values(rec)) {
+    if (v && typeof v === 'object') addArgPaths(v, add, depth + 1);
+  }
+}
+
 export function touchedPathsOf(activities: readonly ToolActivity[] | undefined): string[] {
   const out: string[] = [];
   const add = (p: string | undefined) => {
@@ -53,6 +72,7 @@ export function touchedPathsOf(activities: readonly ToolActivity[] | undefined):
   };
   for (const a of activities ?? []) {
     for (const p of editTargetsOf(a.args)) add(p);
+    addArgPaths(a.args, add);
     for (const d of a.diffs ?? []) add(d.path);
     if (a.children?.length) for (const p of touchedPathsOf(a.children)) add(p);
   }

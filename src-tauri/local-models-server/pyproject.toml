@@ -1,11 +1,10 @@
 [project]
 name = "local-models-server"
 version = "0.1.0"
-description = "Add your description here"
+description = "Speech sidecar for Codifa's local STT/TTS models"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "faster-whisper>=1.0",
     "fastapi>=0.162.0",
     "python-multipart>=0.0.32",
     "uvicorn>=0.54.0",

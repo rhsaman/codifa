@@ -1,7 +1,7 @@
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { useStore } from "../lib/store";
-import { expandHome, normPath, pathForBasename } from "../lib/fs";
-import { touchedPathsInActiveChat } from "../lib/sourcePreview";
+import { normPath, pathForBasename } from "../lib/fs";
+import { namedPathsInChat } from "../lib/sourcePreview";
 import { useViewerTabs } from "../lib/viewerTabs";
 import {
   AUDIO_EXTS,
@@ -562,12 +562,13 @@ export function openWorkspaceFile(path: string, line?: number): void {
   }
   const st = useStore.getState();
   const root = st.chats.find((c) => c.id === st.activeChatId)?.root ?? st.root;
-  // A BARE name ("models.json") has no folder to resolve against, and the
-  // workspace root is the wrong base when that file was written OUTSIDE it.
-  // The last turn named the full path, so keep the click on that file.
+  // A BARE name ("mcp-quarantine.json") has no folder to resolve against, and
+  // the workspace root is the wrong base when that file lives OUTSIDE it
+  // (`~/.codifa/…`). The chat that produced the chip names the full path —
+  // whether in an op's args or in its own prose — so keep the click on that
+  // file instead of letting the viewer probe `<root>/<name>`.
   if (!clean.includes("/")) {
-    const hint = pathForBasename(clean, touchedPathsInActiveChat(st.activeChatId));
-    if (hint) clean = expandHome(hint);
+    clean = pathForBasename(clean, namedPathsInChat(st.activeChatId)) || clean;
   }
   try {
     window.dispatchEvent(

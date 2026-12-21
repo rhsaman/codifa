@@ -254,8 +254,16 @@ pub fn kill_sidecar(app: &AppHandle) {
 /// machine-specific (its `python3` loads `@executable_path/../lib/libpython3.12
 /// .dylib`), so a venv copied into the bundle aborts with SIGABRT and `uv run`
 /// dies before it prints anything. `uv` builds the environment on first launch.
-const SERVER_FILES: [&str; 7] = [
+///
+/// Every module the sidecar imports has to be listed: a missing one fails at
+/// `import`, after the app has already reported the server as started.
+const SERVER_FILES: [&str; 12] = [
     "stt-server.py",
+    "server.py",
+    "config.py",
+    "stt.py",
+    "tts.py",
+    "pocket.py",
     "pocket_config.py",
     // Persian-only speech prep for the pocket engine (cilla-lite): without it
     // every Latin word/digit/symbol reaches the model raw and is read as babble.

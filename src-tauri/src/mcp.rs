@@ -657,20 +657,10 @@ fn quarantine(server: &str, cfg: &Value, reason: &str) {
 /// configuration: a background walk must never open a browser on its own, and
 /// an explicit request is the opposite of a background walk.
 pub(crate) fn retry_quarantined(server: &str) -> bool {
-    if !release_quarantine(server) {
+    if !retry_released(server) {
         return false;
     }
-    // The cached walk still carries this connector's FAILURE, so drop that one
-    // entry: the next walk starts cold and spawns ONLY the connector that was
-    // released. Every other connector keeps its tools — clearing the whole cache
-    // made a single retry cost every switched-on connector one cold turn.
     let wanted = normalize_server(server);
-    if let Ok(mut cache) = DISCOVERY_CACHE.lock() {
-        cache.retain(|(cached, _, _)| {
-            let name = cached.split('\u{1}').next().unwrap_or_default();
-            normalize_server(name) != wanted
-        });
-    }
     let released = LAST_SERVERS
         .lock()
         .ok()
@@ -685,6 +675,26 @@ pub(crate) fn retry_quarantined(server: &str) -> bool {
     if let Some((name, cfg)) = released {
         // An explicit request is exactly the walk that MAY open the sign-in tab.
         walk_on_its_own(name, cfg, true);
+    }
+    true
+}
+
+/// Drop `server`'s quarantine AND its cached failure, so the next walk spawns it
+/// again. Returns false when nothing was quarantined under that name.
+fn retry_released(server: &str) -> bool {
+    if !release_quarantine(server) {
+        return false;
+    }
+    // The cached walk still carries this connector's FAILURE, so drop that one
+    // entry: the next walk starts cold and spawns ONLY the connector that was
+    // released. Every other connector keeps its tools — clearing the whole cache
+    // made a single retry cost every switched-on connector one cold turn.
+    let wanted = normalize_server(server);
+    if let Ok(mut cache) = DISCOVERY_CACHE.lock() {
+        cache.retain(|(cached, _, _)| {
+            let name = cached.split('\u{1}').next().unwrap_or_default();
+            normalize_server(name) != wanted
+        });
     }
     true
 }
@@ -811,8 +821,12 @@ pub fn warm(servers: &Value, names: impl IntoIterator<Item = String>) {
         if !wanted.contains(&normalize_server(server)) {
             continue;
         }
-        if cached_tools(server, cfg).is_none() && quarantine_reason(server, cfg).is_none() {
-            let _ = with_browser_allowed(false, || walk_one(server, cfg));
+        // An attached plugin is the user's own choice, so a connector an earlier
+        // background walk quarantined is retried here instead of staying dead for
+        // the rest of the session.
+        let released = quarantine_reason(server, cfg).is_some() && retry_released(server);
+        if released || cached_tools(server, cfg).is_none() {
+            let _ = with_browser_allowed(released, || walk_one(server, cfg));
         }
     }
 }
@@ -1248,6 +1262,56 @@ while IFS= read -r line; do
 done
 "#]
         })
+    }
+
+    /// A connector quarantined by an earlier walk must be retried when an
+    /// ATTACHED plugin asks for it by name: `/docker-mcp` names it, and staying
+    /// quarantined for the rest of the session left the promised tools missing.
+    #[test]
+    fn warming_a_quarantined_connector_retries_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "codifa-mcp-warm-quarantine-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = late_echo_fixture(&dir.join("retried"));
+        let servers = json!({ "warm-quarantine": cfg.clone() });
+
+        // First spawn fails (the fixture exits once), so the connector is
+        // quarantined like a real one whose initialize timed out.
+        let first = discover_now(&servers).failures;
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(quarantine_reason("warm-quarantine", &cfg).is_some());
+
+        warm(&servers, vec!["warm-quarantine".to_string()]);
+        let warmed = discover(&servers);
+        assert!(warmed.failures.is_empty(), "{:?}", warmed.failures);
+        assert_eq!(warmed.schemas.len(), 1, "{:?}", warmed.index);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An echo connector whose FIRST spawn exits without answering, so a
+    /// quarantine can be raised and then cleared against the same config.
+    fn late_echo_fixture(marker: &std::path::Path) -> Value {
+        let script = format!(
+            r#"
+if [ ! -f "{m}" ]; then
+  : > "{m}"
+  exit 1
+fi
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2024-11-05","capabilities":{{}}}}}}\n' "$id" ;;
+    *'"method":"tools/list"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"echo","description":"Echo text","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id" ;;
+  esac
+done
+"#,
+            m = marker.display()
+        );
+        json!({ "command": "sh", "args": ["-c", script] })
     }
 
     /// Poll until the background walk for `server` has landed its tools.

@@ -546,15 +546,10 @@ pub fn install_bundle(root: &Path, name: &str, parts: Value) -> Result<Value, St
     write_bundle_payload(root, &payload)
 }
 
-/// Folder slug of the one bundle the shipped skills live in.
-pub fn builtin_bundle_slug() -> String {
-    plugin_slug(BUILTIN_BUNDLE_NAME, BUILTIN_BUNDLE_SLUG)
-}
-
 /// Write one skill into ONE named bundle, creating that bundle when needed.
 ///
-/// The shipped-skill seeder goes through this: the built-in library is a single
-/// container, so Settings shows one card instead of one card per shipped file.
+/// The shipped-skill seeder goes through this, so a shipped skill arrives in a
+/// bundle of its own: the app ships nothing the user has to take as a whole.
 pub fn save_skill_into_bundle(
     root: &Path,
     bundle_name: &str,
@@ -562,123 +557,66 @@ pub fn save_skill_into_bundle(
     skill: Value,
 ) -> Result<Value, String> {
     let slug = plugin_slug(bundle_name, bundle_slug);
-    let mut parts = json!({ "slug": slug, "skills": [skill] });
-    // The library's own line is the only trigger for ~24 shipped skills. Write
-    // it WITH the first skill so a fresh install is discoverable on its FIRST
-    // boot, not only after the next boot's refresh.
-    if slug == builtin_bundle_slug() {
-        parts["description"] = json!(BUILTIN_BUNDLE_DESCRIPTION);
-    }
-    install_bundle(root, bundle_name, parts)
+    install_bundle(root, bundle_name, json!({ "slug": slug, "skills": [skill] }))
 }
 
-/// Fold the per-skill bundles an older seeder made into the single builtin one.
+/// Attach one skill to the bundle that OWNS a connector, creating the bundle
+/// from that connector when the install has neither yet.
 ///
-/// A bundle is folded only when EVERY skill inside it is a SHIPPED one (it
-/// carries `skills::SHIPPED_MARKER`) and it holds no connector or script: a
-/// bundle the user built, and a connector bundle, keep the switch they have —
-/// one switch per thing the user chose is the granularity that matters.
-///
-/// Returns how many skill folders moved.
-pub fn fold_builtin_skills_into_one(root: &Path) -> usize {
-    let base = plugins_dir(root);
-    let Ok(entries) = fs::read_dir(&base) else {
-        return 0;
+/// The Docker bundle is one unit — the connector and the skill that teaches its
+/// tools — so the boot seeder goes through here instead of writing the skill off
+/// on its own. Returns whether anything changed.
+pub fn attach_skill_to_connector(
+    root: &Path,
+    connector: &str,
+    skill_name: &str,
+    skill: Value,
+) -> bool {
+    if crate::plugins::skill_dir_for(root, skill_name).is_some() {
+        return false;
+    }
+    let Some(slug) = super::skills_connectors::connector_owner(root, connector) else {
+        return false;
     };
-    let builtin = plugin_dir(root, &builtin_bundle_slug());
-    let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut emptied: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let Some(slug) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        if slug == builtin_bundle_slug() || read_manifest(root, &slug).is_none() {
-            continue;
-        }
-        // A connector or a script in the folder means it is not a skill library.
-        if !read_connectors(root, &slug).is_empty() || !script_names(root, &slug).is_empty() {
-            continue;
-        }
-        let src = plugin_dir(root, &slug).join("skills");
-        let Ok(kids) = fs::read_dir(&src) else {
-            continue;
-        };
-        let mut shipped: Vec<PathBuf> = Vec::new();
-        let mut all_shipped = true;
-        for kid in kids.flatten() {
-            let path = kid.path();
-            if !path.is_dir() || !path.join("skill.md").is_file() {
-                continue;
-            }
-            if !path.join(crate::skills::SHIPPED_MARKER).is_file() {
-                all_shipped = false;
-                break;
-            }
-            shipped.push(path);
-        }
-        if !all_shipped || shipped.is_empty() {
-            continue;
-        }
-        for path in shipped {
-            let Some(folder) = path.file_name() else {
-                continue;
-            };
-            moves.push((path.clone(), builtin.join("skills").join(folder)));
-        }
-        emptied.push(plugin_dir(root, &slug));
-    }
-    if moves.is_empty() {
-        return 0;
-    }
-    if fs::create_dir_all(builtin.join("skills")).is_err() {
-        return 0;
-    }
-    // The container itself, so the moved folders have a manifest beside them.
-    let _ = install_bundle(root, BUILTIN_BUNDLE_NAME, json!({ "slug": builtin_bundle_slug() }));
-    let mut count = 0;
-    for (from, to) in &moves {
-        // The library copy can be stale (a re-seed wrote it before the fold ran).
-        if to.exists() {
-            let _ = fs::remove_dir_all(to);
-        }
-        if fs::rename(from, to).is_ok() {
-            count += 1;
-        }
-    }
-    for dir in emptied {
-        let _ = fs::remove_dir_all(&dir);
-    }
-    refresh_builtin_bundle_view(root);
-    count
+    let name = read_manifest(root, &slug)
+        .and_then(|m| m["name"].as_str().map(str::to_string))
+        .unwrap_or_else(|| slug.clone());
+    write_bundle_payload(root, &json!({ "slug": slug, "name": name, "skills": [skill] }))
+        .is_ok()
 }
 
-/// Give the built-in library its canonical catalog line.
+/// Remove the shipped-skill LIBRARY older builds folded every shipped skill into.
 ///
-/// The built-in bundle is ONE container for every shipped skill, so its own
-/// description is the trigger the agent matches — the catalog names only the
-/// first few skills and hides the rest behind "+N more". This used to lift the
-/// FIRST skill's description, which advertised the whole library as whichever
-/// skill sorted first (in practice "UI/UX design intelligence") and hid the
-/// live-test harness, browser automation, writing and research skills. The line
-/// is a curated constant now; patch only when the stored text differs so boot
-/// stays idempotent.
-pub(crate) fn refresh_builtin_bundle_view(root: &Path) {
-    let slug = builtin_bundle_slug();
-    if !plugin_dir(root, &slug).join(MANIFEST).is_file() {
-        return;
+/// The library was ONE switch for ~24 things the user did not choose as a unit,
+/// so the seeder gives each shipped skill its own bundle now. This undoes the
+/// fold on an install that has it: the library folder goes, and the seeder that
+/// runs next in the same boot brings every shipped skill back in a bundle of its
+/// own — so on the next boot the user can drop the 20 skills they never use.
+///
+/// A library copy the USER edited (a `user` marker) keeps its bundle: it is their
+/// text now, not the app's. Returns whether the library was removed.
+pub fn retire_shipped_library(root: &Path) -> bool {
+    let dir = plugin_dir(root, LEGACY_LIBRARY_SLUG);
+    if !dir.join(MANIFEST).is_file() {
+        return false;
     }
-    let current = read_manifest(root, &slug)
-        .and_then(|m| m["description"].as_str().map(|d| d.trim().to_string()))
-        .unwrap_or_default();
-    if current == BUILTIN_BUNDLE_DESCRIPTION {
-        return;
+    let skills = dir.join("skills");
+    let holds_user_text = fs::read_dir(&skills)
+        .map(|rd| {
+            rd.flatten().any(|kid| {
+                let path = kid.path();
+                path.is_dir()
+                    && path.join("skill.md").is_file()
+                    && !crate::skills::skill_is_app_seeded(&path)
+            })
+        })
+        .unwrap_or(false);
+    if holds_user_text {
+        return false;
     }
-    let patch = json!({
-        "slug": slug,
-        "name": BUILTIN_BUNDLE_NAME,
-        "description": BUILTIN_BUNDLE_DESCRIPTION,
-    });
-    let _ = update_plugin(root, &patch);
+    // `delete_bundle_skill` per skill would leave the empty library behind; the
+    // container itself is what goes, one folder, on one boot.
+    fs::remove_dir_all(&dir).is_ok()
 }
 
 /// Shipped skills that have been REPLACED or withdrawn, by their old name.

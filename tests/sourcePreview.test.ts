@@ -3,7 +3,7 @@
 // this one pins the pure rules. The anchor regex is spelled out here instead of
 // imported from src/lib/sourcePreview.ts, which reaches the viewer store and so
 // needs `window` — plain node has none. Run: node tests/sourcePreview.test.ts
-import { expandHome, isAbsolutePath, normalizeAbsPath, pathForBasename, readTargetFor } from '../src/lib/fs.ts'
+import { expandHome, isAbsolutePath, normalizeAbsPath, pathForBasename, readTargetFor, rootedPathsInText } from '../src/lib/fs.ts'
 
 const HUNK = /^@@ -\d+(?:,\d+)? \+(\d+)/m
 function firstLine(diff: string): string {
@@ -50,6 +50,21 @@ console.log('۳) نام خالیِ چیپ → مسیر کامل از آخرین 
   const dup = ['a/models.json', 'b/models.json']
   check('دو فایل هم‌نام → حدس نمی‌زند', pathForBasename('models.json', dup) === '')
   check('بدون کاندید → خالی', pathForBasename('models.json', []) === '')
+  const mixed = ['src/a.ts', '/Users/me/proj/src/a.ts']
+  check('همان فایل نسبی+مطلق → شکل مطلق برنده', pathForBasename('a.ts', mixed) === '/Users/me/proj/src/a.ts', pathForBasename('a.ts', mixed))
+  const twoRooted = ['/w/a.ts', '/w/sub/a.ts']
+  check('دو فایل مطلق هم‌نام → حدس نمی‌زند', pathForBasename('a.ts', twoRooted) === '', pathForBasename('a.ts', twoRooted))
+}
+
+console.log('۳.۱) مسیرهای ریشه‌دار داخل متن پیام:')
+{
+  const prose = 'تو `~/.codifa/mcp-quarantine.json` نوشته؛ و مطلق /Users/me/x/a.json هم همینطور.'
+  const got = rootedPathsInText(prose)
+  check('~/ و / هر دو پیدا می‌شوند', got.includes('~/.codifa/mcp-quarantine.json') && got.includes('/Users/me/x/a.json'), got)
+  check('مسیر نسبی برنمی‌گردد', !rootedPathsInText('src/lib/fs.ts را ببین').includes('src/lib/fs.ts'))
+  check('مسیر ویندوزی ریشه‌دار است', rootedPathsInText('C:/Users/me/a.json').includes('C:/Users/me/a.json'))
+  check('تکراری یک‌بار', rootedPathsInText('/a/b.json و /a/b.json').length === 1, rootedPathsInText('/a/b.json و /a/b.json'))
+  check('بدون اسلش → خالی', rootedPathsInText('mcp-quarantine.json').length === 0)
 }
 {
   const t = readTargetFor('/Users/me/proj/src/a.ts', '/Users/me/proj')

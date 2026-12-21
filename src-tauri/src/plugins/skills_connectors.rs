@@ -1,5 +1,9 @@
 use super::*;
 
+/// The Docker bundle's skill, compiled in: it ships with the connector, not with
+/// the user's settings, so it cannot be edited away into silence.
+const SHIPPED_DOCKER_SKILL: &str = include_str!("../../skills/docker-mcp.md");
+
 /// Folder of one bundle, for callers outside this module (tests, migration).
 #[cfg(test)]
 pub fn plugin_dir_of(root: &Path, slug: &str) -> PathBuf {
@@ -246,7 +250,6 @@ pub fn builtin_connectors() -> Vec<(&'static str, Value)> {
         json!({"command": "docker", "args": ["mcp", "gateway", "run"]}),
     )]
 }
-
 /// Install the built-in connector bundles that are missing.
 ///
 /// Guarded by the bundle FOLDER, not by the connector name: a user who deleted
@@ -255,7 +258,8 @@ pub fn builtin_connectors() -> Vec<(&'static str, Value)> {
 pub fn seed_builtin_connectors(root: &Path) -> Vec<String> {
     let mut seeded = Vec::new();
     for (name, cfg) in builtin_connectors() {
-        if plugin_dir(root, &plugin_slug(name, "")).join(MANIFEST).is_file() {
+        let slug = plugin_slug(name, "");
+        if plugin_dir(root, &slug).join(MANIFEST).is_file() {
             continue;
         }
         let mut servers = serde_json::Map::new();
@@ -264,7 +268,29 @@ pub fn seed_builtin_connectors(root: &Path) -> Vec<String> {
             seeded.push(name.to_string());
         }
     }
+    seed_builtin_connector_skills(root);
     seeded
+}
+
+/// Give the Docker bundle the skill that teaches its tools.
+///
+/// The connector's tools are `mcp__docker-mcp__*` and their arguments are the
+/// Docker object graph, so the bundle carries a skill describing them: naming
+/// the bundle attaches the schema AND the guide. Runs even when the bundle
+/// folder already exists, because an install seeded before the skill shipped
+/// would otherwise be skipped by the folder guard for ever.
+fn seed_builtin_connector_skills(root: &Path) {
+    let (name, _slug, description) = crate::skills::parse_frontmatter_pub(SHIPPED_DOCKER_SKILL);
+    let _ = crate::plugins::attach_skill_to_connector(
+        root,
+        DOCKER_BUNDLE,
+        DOCKER_SKILL,
+        json!({
+            "name": name,
+            "description": description,
+            "content": crate::skills::strip_frontmatter_pub(SHIPPED_DOCKER_SKILL),
+        }),
+    );
 }
 
 /// Remove the retired browser connector's bundle from an install that has it.

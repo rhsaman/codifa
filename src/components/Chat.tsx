@@ -194,7 +194,7 @@ import {
   mentionCatalog,
   type PluginCommand,
 } from "../lib/skills";
-import { resolvePluginTurn } from "../lib/pluginBundle";
+import { chatPluginSessions, resolvePluginTurn } from "../lib/pluginBundle";
 import { RTL_CHAR_RE, detectDir, prepareContent } from "../lib/bidi";
 import {
   registerChatSend,
@@ -4554,17 +4554,22 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // Plugin-USE session (the /slug badge): while open, its skills and
     // connectors ride along on EVERY send — unless this very turn carries its
     // own override (a /command turn or explicit @mentions), which wins.
-    const session = chat.pluginSession;
-    const sessionSkills = session && !overrides?.skills ? session.skills : [];
-    // The open plugin-use session is ONE unit: send its SLUG so the backend
-    // inlines every skill body and tells the model the toolbox is already
-    // loaded, instead of making it re-load each skill separately. An explicit
-    // turn override (a narrowed /plugin call, a queued @mention) wins.
+    const sessions = chatPluginSessions(chat);
+    const sessionSkills = sessions.flatMap((x) => x.skills);
+    // The open plugin-use sessions are ONE unit each: send every SLUG so the
+    // backend inlines each bundle's skill bodies and tells the model those
+    // toolboxes are already loaded, instead of making it re-load each skill
+    // separately. An explicit turn override (a narrowed /plugin call, a queued
+    // @mention) wins.
     const sessionPlugins =
-      session && !overrides?.skills && !overrides?.plugins ? [session.slug] : [];
+      sessions.length > 0 && !overrides?.skills && !overrides?.plugins
+        ? sessions.map((x) => x.slug)
+        : [];
     const effectivePlugins = overrides?.plugins ?? sessionPlugins;
-    const sessionMcp =
-      session && !overrides?.mcpServers ? session.mcpConfig : undefined;
+    const sessionMcp: Record<string, McpServerConfig> | undefined =
+      sessions.length > 0 && !overrides?.mcpServers
+        ? Object.assign({}, ...sessions.map((x) => x.mcpConfig ?? {}))
+        : undefined;
     const effectiveSkills = Array.from(
       new Set([...Array.from(mentionSkills), ...sessionSkills]),
     );
@@ -8119,10 +8124,13 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             // known here, and the session must equal what THIS turn attaches.
             const pinned = useStore
               .getState()
-              .chats.find((c) => c.id === ch.id)?.pluginSession;
-            if (pinned?.slug === plug.name) {
+              .chats.find((c) => c.id === ch.id);
+            const mine = pinned
+              ? chatPluginSessions(pinned).find((x) => x.slug === plug.name)
+              : undefined;
+            if (mine) {
               useStore.getState().setChatPluginSession(ch.id, {
-                ...pinned,
+                ...mine,
                 ...(bundle.mcpServers && Object.keys(bundle.mcpServers).length > 0
                   ? {
                       mcpServers: Object.keys(bundle.mcpServers),
@@ -8520,7 +8528,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         images: imgs,
         mcpServers: selectedMcpServers,
         skills: selectedSkills,
-        plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+        plugins: chatPluginSessions(chatObj).map((x) => x.slug).length
+          ? chatPluginSessions(chatObj).map((x) => x.slug)
+          : undefined,
         kind: "queue",
       });
       setInput("");
@@ -8544,7 +8554,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         images: imgs,
         mcpServers: selectedMcpServers,
         skills: selectedSkills,
-        plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+        plugins: chatPluginSessions(chatObj).map((x) => x.slug).length
+          ? chatPluginSessions(chatObj).map((x) => x.slug)
+          : undefined,
         ownerAnswer: chatObj.id.startsWith("soc-"),
         steerPending: true,
       });
@@ -8622,7 +8634,9 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       images: imgs,
       mcpServers: q.mcpServers,
       skills: q.skills,
-      plugins: chatObj.pluginSession ? [chatObj.pluginSession.slug] : undefined,
+      plugins: chatPluginSessions(chatObj).map((x) => x.slug).length
+        ? chatPluginSessions(chatObj).map((x) => x.slug)
+        : undefined,
       ownerAnswer: chatObj.id.startsWith("soc-"),
       steerPending: true,
     });
@@ -12957,27 +12971,30 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 </button>
               </div>
             )}
-            {chat.pluginSession && (
+            {chatPluginSessions(chat).map((sess) => (
               <div
+                key={sess.slug}
                 className="edit-target-badge plugin-session-badge"
                 dir="ltr"
-                title={`${chat.pluginSession.slug} — plugin session`}
+                title={`${sess.slug} — plugin session`}
               >
                 <span className="edit-target-glyph" aria-hidden="true">
                   ◈
                 </span>
                 <span className="edit-target-label">
-                  <span className="edit-target-name">{chat.pluginSession.label}</span>
+                  <span className="edit-target-name">{sess.label}</span>
                 </span>
                 <button
                   className="edit-target-x"
-                  onClick={() => useStore.getState().clearChatPluginSession(chat.id)}
-                  title="پایان استفاده از پلاگین — از این بعد خودکار ضمیمه نمی‌شود"
+                  onClick={() =>
+                    useStore.getState().clearChatPluginSession(chat.id, sess.slug)
+                  }
+                  title="پایان استفاده از این پلاگین — از این بعد خودکار ضمیمه نمی‌شود"
                 >
                   ×
                 </button>
               </div>
-            )}
+            ))}
             <div
               ref={composerRowRef}
               className={`composer-input-row${composerExpanded ? " expanded" : " compact"}`}

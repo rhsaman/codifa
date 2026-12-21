@@ -268,7 +268,9 @@ export function ChatTabBar() {
           }
         : null,
       pendingAsk: c.pendingAsk ? { question: c.pendingAsk.question } : null,
-      unread: s.unreadChats.includes(c.id),
+      // Same rule as the sidebar and the window headers: the chat on screen
+      // never carries the green dot, so a stale id cannot paint one on it.
+      unread: c.id !== s.activeChatId && s.unreadChats.includes(c.id),
       // Telegram-originated chat (`tg-…` id) — icon-only Social mark on the tab.
       telegram: isSocialChat(c.id),
       // Context-menu fields (same actions as the sidebar's chat menu).

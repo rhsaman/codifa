@@ -1,22 +1,27 @@
-import { expandHome, hydrateHomeDir } from './fs'
+import { expandHome, hydrateHomeDir, rootedPathsInText } from './fs'
 import { useStore } from './store'
 import { touchedPathsOf } from './toolActivity'
 import { useViewerTabs } from './viewerTabs'
 
-/** Every file path the LAST TURN of a chat named (its writer targets and its
- *  per-file diffs). A chip labelled with a bare name is resolved against these:
- *  the workspace root is the wrong base for a file written outside it, and the
- *  turn that made the chip already knows where the file is. Newest turn only —
- *  an older turn's file of the same name must not win. */
-export function touchedPathsInActiveChat(chatId?: string): string[] {
+/** Every file path the chat names, newest message first: what its tool calls
+ *  were handed (including the `path` of each op inside a batch call) and the
+ *  rooted paths its prose spells out. A chip labelled with a BARE name is
+ *  resolved against these: the workspace root is the wrong base for a file
+ *  outside it (a plugin data file, a log, a temp patch), and the chat that
+ *  produced the chip already wrote the full path down somewhere. */
+export function namedPathsInChat(chatId?: string): string[] {
   const st = useStore.getState()
   const id = (chatId ?? st.activeChatId ?? '').trim()
   const msgs = st.chats.find((c) => c.id === id)?.messages ?? []
   const out: string[] = []
+  const add = (p: string) => {
+    const full = expandHome(p)
+    if (full.trim() && !out.includes(full)) out.push(full)
+  }
   for (let i = msgs.length - 1; i >= 0; i--) {
     const m = msgs[i]
-    if (m.role === 'user') break
-    for (const p of touchedPathsOf(m.toolActivity)) if (!out.includes(p)) out.push(p)
+    for (const p of touchedPathsOf(m.toolActivity)) add(p)
+    for (const p of rootedPathsInText(m.content ?? '')) add(p)
   }
   return out
 }

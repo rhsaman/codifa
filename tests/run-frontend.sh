@@ -287,6 +287,7 @@ retryScheduler|tests/retryScheduler.test.ts|--packages=external --external:elect
 sidebarChordKeys|tests/sidebarChordKeys.test.ts|
 storeDedupe|tests/store.dedupe.test.ts|--packages=external --external:electron
 storeSeen|tests/store.seen.test.ts|--packages=external --alias:highlight.js/styles/github-dark.min.css=./tests/css-stub.js --external:electron
+unreadCleared|tests/unreadCleared.test.ts|--packages=external --external:electron
 toolActivityDedupe|tests/toolActivity.dedupe.test.ts|--packages=external --external:electron
 toolActivityStuckCards|tests/toolActivity.stuckCards.test.ts|--packages=external --external:electron
 toolActivityTerminal|tests/toolActivity.terminal.test.ts|--packages=external --external:electron

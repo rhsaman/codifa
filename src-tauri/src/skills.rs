@@ -1063,10 +1063,12 @@ pub fn seed_builtin_skills(root: &Path, shipped_dir: &Path) -> Vec<String> {
             "description": description,
             "content": body,
         });
+        // Each shipped skill lands in a bundle of its OWN: the app ships nothing
+        // the user has to take as a whole, so one switch turns off one thing.
         if crate::plugins::save_skill_into_bundle(
             root,
-            crate::plugins::BUILTIN_BUNDLE_NAME,
-            crate::plugins::BUILTIN_BUNDLE_SLUG,
+            &name,
+            &skill_slug(&name),
             payload,
         )
         .is_ok()
@@ -1323,6 +1325,41 @@ mod tests {
         assert!(!names.iter().any(|n| n == "playwright"), "{names:?}");
     }
 
+    /// The Docker connector ships with the skill that teaches its tools, so
+    /// naming the bundle attaches the schema AND the guide.
+    #[test]
+    fn the_docker_bundle_carries_its_skill() {
+        let tmp = std::env::temp_dir().join(format!("codifa-docker-skill-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("store");
+        fs::create_dir_all(&root).unwrap();
+
+        crate::plugins::seed_builtin_connectors(&root);
+        let dir = crate::plugins::skill_dir_for(&root, crate::plugins::DOCKER_SKILL)
+            .expect("the Docker bundle must carry its skill");
+        assert!(
+            dir.starts_with(crate::plugins::plugin_dir_of(&root, crate::plugins::DOCKER_BUNDLE)),
+            "the skill belongs inside the Docker bundle: {}",
+            dir.display()
+        );
+        let row = crate::plugins::all_plugin_skills(&root)
+            .into_iter()
+            .find(|s| s["name"] == json!(crate::plugins::DOCKER_SKILL))
+            .expect("the skill is listed with the catalog");
+        assert_eq!(row["plugin_slug"], json!(crate::plugins::DOCKER_BUNDLE), "{row}");
+        assert!(
+            row["content"].as_str().unwrap_or("").contains("mcp__docker-mcp__"),
+            "the skill must name the connector's tool prefix: {row}"
+        );
+
+        // A second seed must not duplicate or overwrite the skill.
+        let before = fs::read_to_string(dir.join("skill.md")).unwrap();
+        crate::plugins::seed_builtin_connectors(&root);
+        assert_eq!(fs::read_to_string(dir.join("skill.md")).unwrap(), before);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     /// An install seeded before the native driver replaced the browser keeps a
     /// connector that spawns `npx` for zero usable tools. Seeding never
     /// overwrites, so it has to be retired explicitly — but ONLY while it still
@@ -1376,10 +1413,10 @@ mod tests {
     }
 
     #[test]
-    fn shipped_skills_land_in_one_bundle() {
-        // The reported behaviour: Settings showed one card per shipped file, each
-        // reading "1 skill". A shipped skill is not a subscription the user
-        // picked, so the whole library lives behind ONE switch.
+    fn shipped_skills_land_in_a_bundle_of_their_own() {
+        // One switch per thing the user chose: a shipped skill is not something
+        // the user took as a library, so it gets its own bundle and can be
+        // switched off alone.
         let tmp = std::env::temp_dir().join(format!("codifa-builtin-one-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let store = tmp.join("store");
@@ -1396,16 +1433,18 @@ mod tests {
         assert_eq!(seed_builtin_skills(&store, &shipped).len(), 2);
 
         let plugins = crate::plugins::list_plugins(&store);
-        let bundles = plugins["plugins"].as_array().unwrap();
-        assert_eq!(bundles.len(), 1, "both shipped skills share one bundle: {plugins}");
-        let bundle = &bundles[0];
-        assert_eq!(bundle["slug"], crate::plugins::builtin_bundle_slug());
-        assert_eq!(bundle["skills"].as_array().unwrap().len(), 2);
-        // The card renders the bundle's own description, so the fold
-        // has to lift it up from the skills it holds.
-        assert!(!bundle["description"].as_str().unwrap_or("").is_empty());
+        let slugs: Vec<&str> = plugins["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["brainstorming", "movie-finder"], "{plugins}");
+        for bundle in plugins["plugins"].as_array().unwrap() {
+            assert_eq!(bundle["skills"].as_array().unwrap().len(), 1, "{bundle}");
+        }
 
-        // Both are still reachable: the catalog reads the bundle's skills.
+        // Both are still reachable: the catalog reads every bundle's skills.
         let listed = catalog(&store);
         let names: Vec<&str> = listed["skills"]
             .as_array()
@@ -1458,10 +1497,11 @@ mod tests {
     }
 
     #[test]
-    fn the_fold_leaves_a_user_bundle_and_a_connector_api_alone() {
-        // Folding is limited to bundles made ENTIRELY of shipped skills: one the
-        // user built, and a connector's own bundle, keep their own switch.
-        let tmp = std::env::temp_dir().join(format!("codifa-fold-scope-{}", std::process::id()));
+    fn the_old_shared_library_goes_unless_the_user_wrote_into_it() {
+        // The library held ~24 shipped skills behind ONE switch. Boot removes it
+        // so the seeder can hand them back one bundle each — but a copy the user
+        // edited is their text and keeps its bundle.
+        let tmp = std::env::temp_dir().join(format!("codifa-library-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         let store = tmp.join("store");
         let shipped = tmp.join("shipped");
@@ -1471,30 +1511,40 @@ mod tests {
             "---\nname: Movie Finder\ndescription: find movies\n---\n\n# Movie Finder\nbody\n",
         )
         .unwrap();
-        seed_builtin_skills(&store, &shipped);
-        // A bundle the user made, and a connector of its own.
+        let library = store.join("plugins").join(crate::plugins::LEGACY_LIBRARY_SLUG);
         crate::plugins::install_bundle(
             &store,
-            "My Own",
-            json!({ "slug": "my-own", "skills": [{"name": "Mine", "content": "# Mine\nbody"}] }),
+            crate::plugins::LEGACY_LIBRARY_NAME,
+            json!({
+                "slug": crate::plugins::LEGACY_LIBRARY_SLUG,
+                "skills": [{"name": "Movie Finder", "description": "find movies", "content": "body"}],
+            }),
         )
         .unwrap();
-        crate::plugins::install_bundle(
-            &store,
-            "docker",
-            json!({ "slug": "docker", "mcp": {"docker": {"command": "docker"}} }),
-        )
-        .unwrap();
+        let skill_dir = crate::plugins::skill_dir_for(&store, "Movie Finder").unwrap();
+        write_marker(&skill_dir, "seeded", "fp", "hash");
 
-        let moved = crate::plugins::fold_builtin_skills_into_one(&store);
-        assert_eq!(moved, 0, "neither bundle is a shipped-skill library");
-        let slugs: Vec<String> = crate::plugins::list_plugins(&store)["plugins"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|p| p["slug"].as_str().map(str::to_string))
-            .collect();
-        assert!(slugs.contains(&"my-own".to_string()) && slugs.contains(&"docker".to_string()), "{slugs:?}");
+        assert!(crate::plugins::retire_shipped_library(&store));
+        assert!(!library.exists(), "the shared library folder is gone");
+        // The seeder then gives the same skill a switch of its own.
+        assert_eq!(seed_builtin_skills(&store, &shipped).len(), 1);
+        let plugins = crate::plugins::list_plugins(&store);
+        assert_eq!(plugins["plugins"][0]["slug"], json!("movie-finder"), "{plugins}");
+
+        // A library copy the USER edited is theirs: the folder stays.
+        crate::plugins::install_bundle(
+            &store,
+            crate::plugins::LEGACY_LIBRARY_NAME,
+            json!({
+                "slug": crate::plugins::LEGACY_LIBRARY_SLUG,
+                "skills": [{"name": "My Own Notes", "content": "mine"}],
+            }),
+        )
+        .unwrap();
+        let mine = crate::plugins::skill_dir_for(&store, "My Own Notes").unwrap();
+        write_marker(&mine, "user", "fp", "hash");
+        assert!(!crate::plugins::retire_shipped_library(&store));
+        assert!(library.join("plugin.json").is_file(), "user text keeps its bundle");
 
         let _ = fs::remove_dir_all(&tmp);
     }

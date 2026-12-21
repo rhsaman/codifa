@@ -1,6 +1,22 @@
-import type { McpServerConfig } from '../types'
+import type { McpServerConfig, PluginSession } from '../types'
 import { listMcp } from './api'
 import type { PluginCommand } from './skills'
+
+/** The plugin-use sessions pinned on a chat, as a list.
+ *
+ *  Stores written before a turn could carry several plugins hold the single
+ *  `pluginSession`; folding it in here keeps every reader on one shape and
+ *  drops the legacy field on the next write. */
+export function chatPluginSessions(chat: {
+  pluginSession?: PluginSession
+  pluginSessions?: PluginSession[]
+}): PluginSession[] {
+  const list = chat.pluginSessions ?? []
+  if (chat.pluginSession && !list.some((s) => s.slug === chat.pluginSession!.slug)) {
+    return [...list, chat.pluginSession]
+  }
+  return list
+}
 
 /** What a `/`-plugin command expands to for ONE turn.
  *

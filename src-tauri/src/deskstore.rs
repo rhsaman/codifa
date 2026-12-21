@@ -148,10 +148,9 @@ fn migrate_legacy_shapes(root: &Path) {
 
 /// Seed the shipped connectors and skills into ONE desk's store.
 fn seed(root: &Path, shipped: Option<&Path>) {
-    // Collect the shipped library into one bundle BEFORE the seeder runs, so
-    // an older per-skill layout folds instead of sitting beside the new one.
-    let _ = crate::plugins::fold_builtin_skills_into_one(root);
-    crate::plugins::refresh_builtin_bundle_view(root);
+    // The old single-switch library goes BEFORE the seeder runs, so the shipped
+    // skills come back one bundle each instead of inside it.
+    let _ = crate::plugins::retire_shipped_library(root);
     let _ = crate::plugins::retire_builtin_skills(root);
     let _ = crate::plugins::seed_builtin_connectors(root);
     let _ = crate::plugins::retire_builtin_connector(root);

@@ -136,6 +136,7 @@ import { moveAt } from './useDragReorder'
 import { ANTROPIC_SKILLS_MARKETPLACE, COMMUNITY_MARKETPLACE, SUPERPOWERS_MARKETPLACE, AGENTS_MARKETPLACE, DEFAULT_MARKETPLACES, MARKETPLACE_DEFAULTS_VERSION } from './store/markets'
 import { MAX_TOOL_TEXT, MAX_TOOL_ARG, MAX_PERSIST_IMAGE_CHARS, trimPersistImageValue, sanitizeImageDataUrl, trimToolActivity, MODE_LABELS, SEARCH_PLUGIN_LABELS, dedupeByKind, migrateModePrompts, } from './store/sanitize'
 import { dedupeChats, mergeSettledOverDisk, selectLoadedChats } from './store/chats'
+import { chatPluginSessions } from './pluginBundle'
 export * from './store/data'
 export * from './store/normalize'
 export * from './store/markets'
@@ -1219,7 +1220,8 @@ interface State {
   savedChatTree: ChatTreeNode | null
   /** Chat ids whose agent FINISHED a turn (sent a message) while the user was
    *  looking at another chat → steady green dot in the sidebar. Session-scoped
-   *  (not persisted); cleared when the user opens the chat (setActiveChat). */
+   *  (not persisted), and never holds the chat on screen: the subscriber at the
+   *  bottom of this module drops an id the moment its chat becomes active. */
   unreadChats: string[]
   settingsOpen: boolean
   // The desk gate (multi-user): true while the UserHub replaces the app.
@@ -1583,13 +1585,15 @@ interface State {
   /** Close the badge: the chat goes back to its own folder and the mode it
    *  had before the pin. The ONLY way an update session ends. */
   clearChatEditTarget: (id: string) => void
-  /** Pin the plugin-USE session badge (invoking a bundle by its / command):
-   *  every later send keeps the bundle's skills/connectors attached until ×.
-   *  No folder and NO mode is forced — using a plugin is not editing it. */
+  /** Pin (or refresh) the plugin-USE session of one bundle (invoking it by its
+   *  / command): every later send keeps EVERY pinned bundle's skills and
+   *  connectors attached until its × removes it. No folder and NO mode is
+   *  forced — using a plugin is not editing it. */
   setChatPluginSession: (id: string, session: PluginSession) => void
-  /** Close the plugin-use session: the × on that badge is the ONLY way —
-   *  afterwards the bundle is no longer auto-attached to sends. */
-  clearChatPluginSession: (id: string) => void
+  /** Close one plugin-use session (by slug) or ALL of them when no slug is
+   *  given: × on a badge is the ONLY way — afterwards that bundle is no longer
+   *  auto-attached to sends. */
+  clearChatPluginSession: (id: string, slug?: string) => void
   /** Silent mode sync for backend-driven switches (plan approval → build via
    *  the `mode_changed` event): updates chat.mode WITHOUT the "[Mode switched
    *  …]" marker message — the backend already narrates the transition. */
@@ -5473,25 +5477,40 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setChatPluginSession: (id, session) => {
-    // Using a plugin through its / command: (re-)pin the use-session. NO mode
-    // and NO folder change — using a plugin is not an edit session.
+    // Using a plugin through its / command: (re-)pin its use-session. NO mode
+    // and NO folder change — using a plugin is not an edit session. Several
+    // bundles can ride one turn, so this upserts by slug instead of replacing;
+    // the legacy single-session field is folded in and dropped on the way.
     set((s) => ({
-      chats: s.chats.map((c) =>
-        c.id === id ? { ...c, pluginSession: session, updatedAt: Date.now() } : c,
-      ),
+      chats: s.chats.map((c) => {
+        if (c.id !== id) return c
+        const rest = chatPluginSessions(c).filter((x) => x.slug !== session.slug)
+        return {
+          ...c,
+          pluginSessions: [...rest, session],
+          pluginSession: undefined,
+          updatedAt: Date.now(),
+        }
+      }),
     }))
     get().persist()
   },
 
-  clearChatPluginSession: (id) => {
-    // ×: detach the bundle — sends no longer carry it. Re-pinning happens only
-    // by invoking the plugin's / command again.
+  clearChatPluginSession: (id, slug) => {
+    // ×: detach one bundle (or all of them) — sends no longer carry it.
+    // Re-pinning happens only by invoking the plugin's / command again.
     set((s) => ({
-      chats: s.chats.map((c) =>
-        c.id === id && c.pluginSession
-          ? { ...c, pluginSession: undefined, updatedAt: Date.now() }
-          : c,
-      ),
+      chats: s.chats.map((c) => {
+        if (c.id !== id) return c
+        const kept = chatPluginSessions(c).filter((x) => !!slug && x.slug !== slug)
+        if (kept.length === 0 && !c.pluginSession && !c.pluginSessions) return c
+        return {
+          ...c,
+          pluginSessions: kept.length > 0 ? kept : undefined,
+          pluginSession: undefined,
+          updatedAt: Date.now(),
+        }
+      }),
     }))
     get().persist()
   },
@@ -6715,6 +6734,20 @@ export function resetDeskState(): void {
 // after a data-root move, so the sidebar never stays empty/stale.
 api.onSidecarChanged(() => {
   void useStore.getState().load()
+})
+
+/**
+ * A chat that is on screen has no unread dot, whichever path put it there:
+ * open/focus clear the id themselves, but a workspace switch (restoring that
+ * workspace's own `activeChatId`), a tab close or a delete also move the active
+ * chat — and each of those used to leave the old id behind, so the dot stayed on
+ * the chat the user was already reading until they clicked it again. Keeping the
+ * invariant here means no future path can forget it.
+ */
+useStore.subscribe((s, prev) => {
+  if (s.activeChatId === prev.activeChatId) return
+  if (!s.activeChatId || !s.unreadChats.includes(s.activeChatId)) return
+  useStore.setState({ unreadChats: s.unreadChats.filter((id) => id !== s.activeChatId) })
 })
 
 export function getActiveChat(): Chat | null {

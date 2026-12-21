@@ -13297,7 +13297,7 @@ done
         let auto = json!({
             "role": "user",
             "content": format!(
-                "{}\n- Test UI — plugin builtin-plugin.\n--- end of matches ---",
+                "{}\n- Test UI — plugin test-ui.\n--- end of matches ---",
                 crate::skill_router::AUTO_MATCH_HEAD
             ),
         });
@@ -13555,7 +13555,7 @@ done
         for mode in ["build", "plan", "ask"] {
             let p = default_system_prompt_plain("code", mode, root);
             assert!(
-                p.contains("`slug=builtin-plugin`") && p.contains("`skill=Test UI`"),
+                p.contains("`slug=test-ui`") && p.contains("`skill=Test UI`"),
                 "code/{mode} must name the exact load_plugin call for the UI harness"
             );
             // The counter-trigger matters as much as the trigger: without it the

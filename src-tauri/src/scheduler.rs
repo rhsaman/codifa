@@ -534,9 +534,17 @@ fn plugin_context_block(data_root: &Path, slugs: &[String]) -> String {
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(slug);
+        // The bundle's absolute folder belongs in the block: without it a run
+        // spent whole rounds on `ls`/`find` hunting for a plugin it already
+        // owned, and a hit outside the task's root stalls on a permission gate
+        // no headless run can answer.
+        let dir = crate::plugins::plugin_dir_pub(data_root, slug);
         let mut block = format!(
-            "- plugin {slug} ({label}): its MCP connectors are loaded and its skills \
-             are attached to this run — load_plugin only to re-read one."
+            "- plugin {slug} ({label}) at {}: its MCP connectors are loaded and its \
+             skills are attached to this run — load_plugin only to re-read one. Do NOT \
+             ls/find the filesystem to locate it: the runner already starts each script \
+             inside this bundle, so its .env and models.json resolve themselves.",
+            dir.display()
         );
         let scripts = crate::plugins::list_scripts(data_root, slug);
         if !scripts.is_empty() {

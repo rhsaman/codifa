@@ -229,6 +229,12 @@ fn background_ownership_claim_and_step_down() {
         let on = plugin_context_block(&tmp, &all[..1]);
         assert!(on.contains("PLUGIN TOOLS"), "{on}");
         assert!(on.contains("demo") && on.contains("[rust]") && on.contains("cleanup"), "{on}");
+        // The run must be able to name the bundle without searching for it.
+        assert!(
+            on.contains(&plug.to_string_lossy().to_string()),
+            "the bundle folder is part of the block: {on}"
+        );
+        assert!(on.contains("Do NOT ls/find"), "{on}");
         // A switched-off bundle contributes no tools, but it is never played
         // down: the run is told it is missing so it cannot pretend to use it.
         let disabled = plugin_context_block(&tmp, &all[1..]);

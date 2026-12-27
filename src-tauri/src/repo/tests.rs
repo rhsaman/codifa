@@ -440,6 +440,29 @@
 
 
     #[test]
+    fn a_connector_beside_the_manifest_installs_with_no_skill() {
+        // `daegweon/cmux-mcp`: plugin.json and .mcp.json both sit inside
+        // `.claude-plugin/`, and the repo holds no skill, command or hook. The
+        // connector used to be looked up at the repo root only, so the whole
+        // install was refused as "nothing to install".
+        let dir = fixture("cmux-mcp");
+        put(
+            &dir,
+            ".claude-plugin/plugin.json",
+            r#"{"name":"cmux-mcp","version":"1.2.7"}"#,
+        );
+        put(
+            &dir,
+            ".claude-plugin/.mcp.json",
+            r#"{"mcpServers":{"cmux-mcp":{"command":"npx","args":["-y","cmux-mcp"]}}}"#,
+        );
+        put(&dir, "package.json", r#"{"name":"cmux-mcp"}"#);
+        let got = read_plugin(dir.to_str().unwrap(), "", "").unwrap();
+        assert_eq!(got["name"], "cmux-mcp");
+        assert_eq!(got["mcp"]["cmux-mcp"]["command"], "npx");
+    }
+
+    #[test]
     fn a_bundle_without_a_skill_is_an_explicit_error() {
         let dir = fixture("empty");
         put(&dir, "README.md", "nothing here");

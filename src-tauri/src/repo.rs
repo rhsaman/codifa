@@ -1472,27 +1472,38 @@ fn flatten_name(rel: &str) -> Option<String> {
 /// Connectors of a bundle. Claude's `.mcp.json` wraps the map in `mcpServers`,
 /// our own `mcp.json` is the bare map — both install the same way.
 fn read_connectors(repo: &Repo, root: &str) -> Value {
-    for name in [".mcp.json", "mcp.json"] {
-        let path = if root.is_empty() {
-            name.to_string()
-        } else {
-            format!("{root}/{name}")
-        };
-        if !repo.files().iter().any(|p| *p == path) {
-            continue;
-        }
-        let Ok(raw) = repo.read(&path) else { continue };
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if let Some(map) = parsed.get("mcpServers").and_then(Value::as_object) {
-            return Value::Object(map.clone());
-        }
-        if let Some(map) = parsed.as_object() {
-            return Value::Object(map.clone());
+    // `root` first, then each host's dot-folder: a bundle that ships only an
+    // MCP server may keep `.mcp.json` beside its manifest
+    // (`.claude-plugin/.mcp.json`, as cmux-mcp does).
+    let dirs = std::iter::once(root.to_string())
+        .chain(HOST_DIRS.iter().map(|host| under(root, host)));
+    for dir in dirs {
+        for name in [".mcp.json", "mcp.json"] {
+            let path = under(&dir, name);
+            if !repo.files().iter().any(|p| *p == path) {
+                continue;
+            }
+            let Ok(raw) = repo.read(&path) else { continue };
+            let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(map) = parsed.get("mcpServers").and_then(Value::as_object) {
+                return Value::Object(map.clone());
+            }
+            if let Some(map) = parsed.as_object() {
+                return Value::Object(map.clone());
+            }
         }
     }
     json!({})
+}
+
+fn under(root: &str, rel: &str) -> String {
+    if root.is_empty() {
+        rel.to_string()
+    } else {
+        format!("{root}/{rel}")
+    }
 }
 
 #[cfg(test)]

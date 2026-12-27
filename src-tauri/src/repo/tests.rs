@@ -463,6 +463,62 @@
     }
 
     #[test]
+    fn a_root_bundle_wins_over_a_nested_host_package() {
+        // `yukurash/16minds-plugin`: the Claude bundle IS the repo (manifest in
+        // `.claude-plugin/`) and a Copilot-only package sits in `copilot/` with
+        // its own `plugin.json`. Listing both as plugin folders made the
+        // repo-root install fail with "more than one plugin — pass `repo_path`",
+        // and the row the marketplace index advertises (`source: "./"`) could
+        // never install.
+        let dir = fixture("16minds");
+        put(
+            &dir,
+            ".claude-plugin/plugin.json",
+            r#"{"name":"16-minds","version":"0.4.0","description":"16 personalities"}"#,
+        );
+        put(
+            &dir,
+            "skills/voice-write/SKILL.md",
+            "---\nname: voice-write\ndescription: writes\n---\nBody.",
+        );
+        put(&dir, "agents/intj.md", "---\nname: intj\ndescription: architect\n---\nThink.");
+        put(&dir, "commands/mind.md", "Ask one mind.\n");
+        put(
+            &dir,
+            "copilot/plugin.json",
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"16-minds-writing"}"#,
+        );
+        put(
+            &dir,
+            "copilot/skills/voice-write/SKILL.md",
+            "---\nname: voice-write\ndescription: copilot build\n---\nCopilot body.",
+        );
+        put(
+            &dir,
+            "copilot/com.github.copilot/agents/16-minds-writer-intj.agent.md",
+            "---\nname: 16-minds-writer-intj\n---\nWrite.",
+        );
+
+        let got = read_plugin(dir.to_str().unwrap(), "", "").unwrap();
+        assert_eq!(got["name"], "16-minds");
+        // The nested package's copies must not land in the root bundle.
+        let skills = got["skills"].as_array().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0]["name"], "voice-write");
+        assert!(!skills[0]["content"].as_str().unwrap().contains("Copilot"));
+        let agents = got["agents"].as_array().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0]["name"], "intj");
+
+        // The nested package stays installable by `repo_path`, and the root one
+        // answers to `.` as well — that is what the error message spells.
+        let copilot = read_plugin(dir.to_str().unwrap(), "copilot", "").unwrap();
+        assert_eq!(copilot["name"], "16-minds-writing");
+        let root = read_plugin(dir.to_str().unwrap(), ".", "").unwrap();
+        assert_eq!(root["name"], "16-minds");
+    }
+
+    #[test]
     fn a_bundle_without_a_skill_is_an_explicit_error() {
         let dir = fixture("empty");
         put(&dir, "README.md", "nothing here");

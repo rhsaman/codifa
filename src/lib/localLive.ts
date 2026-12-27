@@ -385,7 +385,7 @@ export function isSustainedSpeech(streak: number, required: number = LIVE_SPEECH
  * playback. Raising the gate while speaking keeps real barge-in (a person
  * talking over the agent is much louder than the bleed) without self-interrupt.
  */
-export const TTS_ECHO_GATE_MULT = 2;
+export const TTS_ECHO_GATE_MULT = 1.5;
 
 /**
  * Absolute gate floor while the agent speaks.
@@ -396,7 +396,7 @@ export const TTS_ECHO_GATE_MULT = 2;
  * FLOOR now, not the gate itself: the adaptive term (see echoSafeThreshold)
  * anchors on the measured residual, which is what let a quiet mic barge in.
  */
-export const TTS_ECHO_MIN_GATE = 0.011;
+export const TTS_ECHO_MIN_GATE = 0.006;
 
 /**
  * Onset frames required while the agent speaks (bleed must not trip it).
@@ -430,11 +430,11 @@ export const TTS_BLEED_RELEASE = 1.04;
  * device-dependent), so anchoring on it lets a quiet voice interrupt while
  * still sitting a clear factor above the bleed the canceller actually leaves.
  */
-export const TTS_BLEED_GATE_MULT = 2.5;
+export const TTS_BLEED_GATE_MULT = 1.8;
 
 /** Hard ceiling for the playback-time gate, so a poisoned bleed estimate can
  *  never deafen the mic completely. */
-export const TTS_ECHO_GATE_MAX = 0.04;
+export const TTS_ECHO_GATE_MAX = 0.025;
 
 /** Effective gate, raised while the agent's own audio is playing.
  *
@@ -1031,9 +1031,11 @@ export class LocalLiveSession {
     // delivers. disconnect() would kill the scheduleFinish retry timer (a turn
     // deferred behind a still-draining predecessor) and gate in-flight chunks
     // on `stopped` — the stop press then delivered nothing. Stop capture,
-    // deliver, THEN tear down.
+    // deliver, THEN tear down. The turn buffer MUST survive: clearing it here
+    // left the final whole-clip decode with no audio, so a dictation that
+    // ended before its first preview fired delivered nothing at all.
     this.stopMonitor();
-    this.closeMic();
+    this.closeMic(true);
     // Deadline guard: the drain is bounded per finishTurn, but a pathological
     // provider must never spin this loop forever either.
     const deadline = Date.now() + LOCAL_LIVE_DEFAULTS.turnDeliverBudgetMs + 2_000;
@@ -1064,9 +1066,10 @@ export class LocalLiveSession {
   async setMicrophoneDeviceId(deviceId: string): Promise<void> {
     this.deviceId = deviceId || undefined;
     if (this.state !== 'live' && this.state !== 'speaking') return;
-    // Reopen the mic on the new device without dropping the session state.
+    // Reopen the mic on the new device without dropping the session state —
+    // including the turn in progress, whose audio must still be decoded.
     this.stopMonitor();
-    this.closeMic();
+    this.closeMic(true);
     await this.openMic();
     this.startMonitor();
   }
@@ -1362,20 +1365,27 @@ export class LocalLiveSession {
     }
   }
 
-  private closeMic(): void {
+  /**
+   * Tear down the capture graph. `preserveTurn` keeps the buffered turn (its
+   * audio, its checkpoint text and any pending decodes) when the caller is
+   * about to deliver that turn — the final dictation decode reads it.
+   */
+  private closeMic(preserveTurn = false): void {
     this.stopCaptureWatchdog();
     this.stopSilenceWatchdog();
     this.capturing = false;
     this.captureKind = null;
     this.pcmFrameCount = 0;
     this.pcmFrames = [];
-    this.turnAudio = [];
-    this.turnAudioLen = 0;
-    this.turnAudioTruncated = false;
-    this.specWholeP = null;
-    this.specToken = -1;
-    this.dictateWholePrefix = '';
-    this.checkpointP = null;
+    if (!preserveTurn) {
+      this.turnAudio = [];
+      this.turnAudioLen = 0;
+      this.turnAudioTruncated = false;
+      this.specWholeP = null;
+      this.specToken = -1;
+      this.dictateWholePrefix = '';
+      this.checkpointP = null;
+    }
     if (this.captureNode) {
       try {
         if ('port' in this.captureNode) {

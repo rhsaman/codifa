@@ -1099,6 +1099,37 @@ console.log('26) a long hum that whisper turned into one word is dropped:')
   check('slow but real speech passes', !isSparseTranscript('من میخوام یه چیزی بگم', 8000))
 }
 
+console.log('27) a dictation stopped before its first preview still transcribes:')
+{
+  // Regression: finishDictation closed the mic BEFORE the final decode, and
+  // closeMic cleared the turn buffer — so a short dictation (stopped before the
+  // first ~2.8 s preview fired) had no audio left to decode and delivered
+  // nothing at all.
+  const finals: string[] = []
+  const calls: number[] = []
+  const session = new LocalLiveSession({
+    lang: 'fa',
+    dictate: true,
+    transcribe: async (blob) => {
+      calls.push(blob.size)
+      return 'کلمه کوتاه'
+    },
+    onUserText: (t) => {
+      finals.push(t)
+    },
+  })
+  const priv = session as unknown as Priv
+  priv['capturing'] = true
+  priv['captureRate'] = 16000
+  feed(session, priv, speechPcm(24000))
+  priv['speechStartAt'] = Date.now()
+  priv['lastSpeechAt'] = Date.now()
+
+  await call<Promise<void>>(session, 'finishDictation')
+  check('the turn audio survived the mic teardown', calls.length === 1 && calls[0] > 44, { calls })
+  check('the short dictation is delivered', finals.length === 1 && finals[0] === 'کلمه کوتاه', { finals })
+}
+
 if (failed > 0) {
   console.error(`\n${failed} check(s) failed`)
   process.exit(1)

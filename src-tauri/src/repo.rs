@@ -129,7 +129,11 @@ impl Repo {
     /// Resolve a spec + optional sub-folder/ref into a readable repo.
     pub fn open(spec: &str, sub: &str, git_ref: &str) -> Result<Repo, String> {
         let mut spec = parse(spec)?;
-        let extra = sub.trim().trim_matches('/');
+        // `.` / `./` is the repo root: the ambiguity error spells the root that
+        // way, so passing it back must mean root and not a folder named `.`.
+        let raw_extra = sub.trim().trim_matches('/');
+        let stripped = raw_extra.strip_prefix("./").unwrap_or(raw_extra);
+        let extra = if stripped == "." { "" } else { stripped };
         if !extra.is_empty() {
             spec.sub = if spec.sub.is_empty() {
                 extra.to_string()
@@ -724,7 +728,12 @@ fn locate(repo: &Repo) -> Result<(String, Option<String>), String> {
             roots.push(root);
         }
     }
-    if roots.len() > 1 {
+    // A bundle AT the repo root wins over a nested one: a repo that is itself a
+    // plugin (`.claude-plugin/plugin.json`) and also ships a host-specific build
+    // in a sub-folder (`copilot/plugin.json`, Agent Plugins 1.0) holds ONE
+    // installable bundle here, and the nested one stays reachable by `repo_path`.
+    // Only several top-level FOLDERS are genuinely ambiguous.
+    if roots.len() > 1 && !roots.iter().any(|r| r.is_empty()) {
         // Listed as FOLDERS, because that is what `repo_path` takes: naming the
         // manifests would hand the caller a file where it must pass a directory.
         let list = roots
@@ -738,10 +747,38 @@ fn locate(repo: &Repo) -> Result<(String, Option<String>), String> {
     }
     let path = ties
         .iter()
-        .min_by_key(|p| host_rank(p))
+        .min_by_key(|p| (usize::from(!root_of(p).is_empty()), host_rank(p)))
         .cloned()
         .unwrap_or(first);
     Ok((root_of(&path), Some(path)))
+}
+
+/// Folders nested inside `root` that carry a manifest of their own.
+///
+/// A repo may distribute its bundle to another host by building a second,
+/// self-contained package under a sub-folder (16minds-plugin ships the Claude
+/// bundle at the root and a Copilot package in `copilot/`). Those files belong
+/// to the nested bundle, so reading the outer one must not swallow them — the
+/// nested skills/agents would otherwise arrive as duplicates of the real ones.
+fn nested_bundle_roots(repo: &Repo, root: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for path in repo.files().iter().filter(|p| is_manifest(p)) {
+        let other = root_of(path);
+        if other.is_empty() || other == root {
+            continue;
+        }
+        let inside = if root.is_empty() {
+            true
+        } else {
+            other
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+        };
+        if inside && !out.contains(&other) {
+            out.push(other);
+        }
+    }
+    out
 }
 
 /// Read a batch of bundle files at once.
@@ -832,10 +869,17 @@ pub fn read_plugin_filtered(
     } else {
         format!("{root}/")
     };
+    let nested: Vec<String> = nested_bundle_roots(&repo, &root)
+        .iter()
+        .map(|r| format!("{r}/"))
+        .collect();
+    let belongs = |p: &str| {
+        p.starts_with(prefix.as_str()) && !nested.iter().any(|n| p.starts_with(n))
+    };
     let all_skill_paths: Vec<String> = repo
         .files()
         .iter()
-        .filter(|p| p.starts_with(prefix.as_str()) && is_skill_file(p))
+        .filter(|p| belongs(p) && is_skill_file(p))
         .cloned()
         .collect();
     let skill_paths: Vec<String> = if wanted_skills.is_empty() {
@@ -855,7 +899,7 @@ pub fn read_plugin_filtered(
     for path in repo
         .files()
         .iter()
-        .filter(|p| p.starts_with(prefix.as_str()) && is_script_manifest(p))
+        .filter(|p| belongs(p) && is_script_manifest(p))
         .take(crate::plugins::MAX_SCRIPTS)
     {
         let dir = parent(path);
@@ -902,9 +946,7 @@ pub fn read_plugin_filtered(
     let command_paths: Vec<String> = repo
         .files()
         .iter()
-        .filter(|p| {
-            p.starts_with(prefix.as_str()) && (is_command_file(p) || is_prompt_file(p))
-        })
+        .filter(|p| belongs(p) && (is_command_file(p) || is_prompt_file(p)))
         .take(crate::plugins::MAX_COMMANDS)
         .cloned()
         .collect();
@@ -913,7 +955,7 @@ pub fn read_plugin_filtered(
     let agent_paths: Vec<String> = repo
         .files()
         .iter()
-        .filter(|p| p.starts_with(prefix.as_str()) && is_agent_file(p))
+        .filter(|p| belongs(p) && is_agent_file(p))
         .cloned()
         .collect();
     // Every file read reports one tick: the progress bubble in the chat is fed
@@ -971,7 +1013,7 @@ pub fn read_plugin_filtered(
     if let Some(path) = repo
         .files()
         .iter()
-        .find(|p| p.starts_with(prefix.as_str()) && is_hooks_file(p))
+        .find(|p| belongs(p) && is_hooks_file(p))
     {
         if let Ok(raw) = repo.read(path) {
             if let Ok(doc) = serde_json::from_str::<Value>(&raw) {

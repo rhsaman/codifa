@@ -149,6 +149,22 @@ export function nearMiss(query: string, candidate: string): number {
   return out
 }
 
+/** Whether `text` answers `query` as a list filter: a folded substring match,
+ *  or every query word a near miss of some word in the text — so a typo or a
+ *  swapped pair (`anti slpo ui` for `anti-slop-ui`) still finds the row. */
+export function textMatch(text: string, query: string): boolean {
+  const q = foldFa(query).trim()
+  if (!q) return true
+  const t = foldFa(text)
+  if (t.includes(q)) return true
+  const words = t.split(/[^\p{L}\p{N}]+/u).filter(Boolean)
+  const terms = q.split(/[^\p{L}\p{N}]+/u).filter(Boolean)
+  if (terms.length === 0) return true
+  return terms.every((term) =>
+    words.some((w) => w.includes(term) || nearMiss(term, w) >= NEAR_MISS),
+  )
+}
+
 /** The closest candidates to a word the user got wrong, best first.
  *
  *  Used by the composer's "Unknown command" banner: without it a typo only

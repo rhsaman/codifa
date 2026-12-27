@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { textMatch } from '../../lib/fuzzy'
 import { marketKey } from '../../lib/plugins'
 import type { MarketplaceSource } from '../../types'
 
@@ -42,7 +43,8 @@ export function MarketplacePicker({
     const list = markets.map((m) => ({ key: marketKey(m.repo, m.path, m.git_ref), m }))
     if (!query) return list
     return list.filter(({ m }) =>
-      `${m.label ?? ''} ${m.repo} ${m.path ?? ''}`.toLowerCase().includes(query),
+      `${m.label ?? ''} ${m.repo} ${m.path ?? ''}`.toLowerCase().includes(query) ||
+      textMatch(`${m.label ?? ''} ${m.repo} ${m.path ?? ''}`, query),
     )
   }, [markets, query])
   const showAll = !query

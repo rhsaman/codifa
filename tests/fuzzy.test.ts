@@ -5,7 +5,7 @@
 // word or any Arabic/Persian spelling difference matched nothing at all — and a
 // mistyped command only produced an error message.
 
-import { foldFa, fuzzyScore, rankMatches, didYouMean, similarity, nearMiss } from '../src/lib/fuzzy.ts'
+import { foldFa, fuzzyScore, rankMatches, didYouMean, similarity, nearMiss, textMatch } from '../src/lib/fuzzy.ts'
 
 let failed = 0
 function check(name: string, cond: boolean, extra?: unknown) {
@@ -59,6 +59,15 @@ console.log('3) rankMatches keeps the best first and the order stable:')
   // is a near miss for the whole name only if the parts are compared alone.
   const slug = rankMatches(['note-taker', 'pdf-tools'], 'ntoe', (x) => x)
   check('a typo inside one word of a slug still matches', slug.length === 1 && slug[0] === 'note-taker', slug)
+}
+
+console.log('3b) textMatch keeps a filter row on a typo:')
+{
+  check('exact substring still matches', textMatch('anti-slop-ui', 'slop'))
+  check('a swapped pair matches', textMatch('anti-slop-ui plugin', 'anti slpo ui'))
+  check('a misspelled name matches', textMatch('security audit', 'secuirty'))
+  check('unrelated text is rejected', !textMatch('recipe box', 'security'))
+  check('a blank query matches everything', textMatch('anything', '  '))
 }
 
 console.log('4) didYouMean suggests the closest real commands:')

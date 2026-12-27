@@ -1,5 +1,6 @@
 import { listMcp } from '../../lib/api'
 import { confirmAction } from '../../lib/confirm'
+import { textMatch } from '../../lib/fuzzy'
 import { MarketplaceEntry, MarketplaceIndex, deletePlugin, installPlugin, installedForRow, installedFromAddress, isRowInstalling, listMarketplace, listPlugins, marketKey, marketplaceLabel, parseMarketplaceAddress, sameMarketplace, subscribeInstallChanges, togglePlugin } from '../../lib/plugins'
 import { forgetPluginCommands, invalidateAvailableSkills, invalidateSkillsList } from '../../lib/skills'
 import { DEFAULT_MARKETPLACES, useStore } from '../../lib/store'
@@ -284,11 +285,11 @@ export function MarketplaceEditor() {
   const allEntries = scopeMarkets.flatMap(
     (m) => indexes[marketKey(m.repo, m.path, m.git_ref)]?.plugins ?? [],
   )
-  const q = filter.trim().toLowerCase()
+  const q = filter.trim()
   /** Rows hidden because their bundle is already installed. Kept for the
    *  empty state: "all installed" must not read as "nothing matches". */
   let installedHidden = 0
-  const matches = allEntries.filter((e) => {
+  const candidates = allEntries.filter((e) => {
     const key = marketKey(e.repo, e.repo_path, e.repo_ref)
     if (seen.has(key)) return false
     seen.add(key)
@@ -296,8 +297,9 @@ export function MarketplaceEditor() {
       installedHidden++
       return false
     }
-    return !q || `${e.name} ${e.description} ${e.author} ${e.category ?? ''}`.toLowerCase().includes(q)
+    return !q || `${e.name} ${e.description} ${e.author} ${e.category ?? ''}`.toLowerCase().includes(q.toLowerCase()) || textMatch(`${e.name} ${e.description} ${e.author} ${e.category ?? ''}`, q)
   })
+  const matches = candidates
   /** Latest hidden-count for the scroll sentinel's callback, without
    *  re-subscribing the IntersectionObserver on every keystroke. */
   const hiddenRef = useRef(0)
@@ -565,13 +567,10 @@ export function PluginBundleEditor() {
   /** Filter before paging: one query covers the name, its skills and its
    *  description, so a word of what a bundle does finds it. */
   const filteredPlugins = (plugins ?? []).filter((p) => {
-    const q = pluginFilter.trim().toLowerCase()
+    const q = pluginFilter.trim()
     if (!q) return true
-    return (
-      `${p.name} ${p.slug} ${p.description ?? ''} ${(p.skills ?? []).join(' ')}`
-        .toLowerCase()
-        .includes(q)
-    )
+    const text = `${p.name} ${p.slug} ${p.description ?? ''} ${(p.skills ?? []).join(' ')}`
+    return text.toLowerCase().includes(q.toLowerCase()) || textMatch(text, q)
   })
   const grid = useInfiniteGrid(filteredPlugins.length, `plugins:${pluginFilter}`)
   const visiblePlugins = filteredPlugins.slice(0, grid.visible)

@@ -7102,15 +7102,40 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             "No marketplaces saved yet. Add one with `/plugin marketplace add <repo>`.",
           );
         }
+        // Reading every index is a network round-trip per marketplace (a cold
+        // repo can take seconds). Land the user's bubble and a live progress
+        // row FIRST, otherwise pressing Enter looks like a dead command for
+        // that whole wait.
+        const created = ch
+          ? s.addMessage(ch.id, {
+              role: "user",
+              content: prettySlashLabel(`/plugin search ${prompt}`),
+              ...(ch.mode ? { mode: ch.mode } : {}),
+            })
+          : null;
+        const status = ch
+          ? s.addMessage(ch.id, {
+              role: "assistant",
+              content: `⏳ Searching ${markets.length} marketplace${markets.length === 1 ? "" : "s"}…`,
+            })
+          : null;
+        const update = (content: string) => {
+          if (status) useStore.getState().updateMessage(status.id, { content });
+        };
+        let done = 0;
         const loaded = await Promise.all(
-          markets.map(async (m) => ({
-            m,
-            out: await listMarketplace({
+          markets.map(async (m) => {
+            const out = await listMarketplace({
               repo: m.repo,
               ...(m.path ? { path: m.path } : {}),
               ...(m.git_ref ? { git_ref: m.git_ref } : {}),
-            }),
-          })),
+            });
+            done += 1;
+            if (status) {
+              update(`⏳ Searching marketplaces… ${done}/${markets.length}`);
+            }
+            return { m, out };
+          }),
         );
         const hits: MarketplaceHit[] = [];
         const failed: string[] = [];
@@ -7124,11 +7149,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           }
         }
         if (hits.length === 0) {
-          return say(
+          const msg =
             failed.length > 0
               ? `No marketplace index could be read:\n${failed.map((f) => `- ${f}`).join("\n")}`
-              : "The saved marketplaces list no plugins yet.",
-          );
+              : "The saved marketplaces list no plugins yet.";
+          if (status) {
+            update(msg);
+            return true;
+          }
+          return say(msg);
         }
         const ranked = rankMarketplaceHits(hits, prompt, 12);
         const listing = ranked.map(describeMarketplaceHit).join("\n");
@@ -7136,16 +7165,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           failed.length > 0
             ? `\n\nSome marketplaces could not be read (their saved copy may be stale): ${failed.join("; ")}`
             : "";
-        if (!ch) {
+        if (!ch || !created) {
           // No chat means no model turn to explain the choice: still answer
           // with the shortlist and the exact install commands.
           return say(`Closest matches:\n${listing}${failedLine}`);
         }
-        const created = s.addMessage(ch.id, {
-          role: "user",
-          content: prettySlashLabel(`/plugin search ${prompt}`),
-          ...(ch.mode ? { mode: ch.mode } : {}),
-        });
+        // The model turn brings its own streaming bubble; the progress row is
+        // finished and must not stay in the transcript above it.
+        if (status) useStore.getState().removeMessage(ch.id, status.id);
         void send(
           `The user wants a plugin for: "${prompt}".\n\n` +
             `Choose the 1-3 plugins from the candidates below that best fit. For each, ` +

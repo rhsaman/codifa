@@ -18,7 +18,26 @@ export function marketSourceKey(m: MarketplaceSource): string {
  *  more, and such a file loses it once. Keyed by ADDRESS, never by label — the
  *  label is the user's to rename.
  */
-const RETIRED_MARKETPLACES: readonly string[] = ['anthropics/claude-plugins-official']
+/** Anthropic's plugin directory: retired as a shipped default, still the
+ *  catalogue every published Claude Code install line names by hand. */
+const OFFICIAL_MARKETPLACE_REPO = 'anthropics/claude-plugins-official'
+
+const RETIRED_MARKETPLACES: readonly string[] = [OFFICIAL_MARKETPLACE_REPO]
+
+/** Catalogues a scoped install may name without the user ever adding them.
+ *
+ *  `plugin@claude-plugins-official` cannot be expected to fail just because that
+ *  catalogue is not in the saved list — the name resolves to its repo for the
+ *  read, and nothing is stored (adding it back would let the retirement above
+ *  drop it again on the next launch). */
+const KNOWN_MARKETPLACES: Record<string, string> = {
+  'claude-plugins-official': OFFICIAL_MARKETPLACE_REPO,
+}
+
+/** The repo a well-known marketplace name stands for, or null. */
+export function knownMarketplaceRepo(name: string): string | null {
+  return KNOWN_MARKETPLACES[name.trim().toLowerCase()] ?? null
+}
 
 /** Strip the retired catalogues.
  *

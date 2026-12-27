@@ -180,6 +180,27 @@ console.log('6) resolvePluginInstall turns plugin@marketplace into an install ro
     missing,
   )
 
+  const official = await resolvePluginInstall([], {
+    plugin: 'Ponytail',
+    marketplace: 'claude-plugins-official',
+  })
+  check(
+    'claude-plugins-official resolves by name without being saved',
+    !('error' in official) &&
+      official.saved === true &&
+      official.source.repo === 'anthropics/claude-plugins-official',
+    official,
+  )
+  const officialCaps = await resolvePluginInstall([], {
+    plugin: 'Ponytail',
+    marketplace: 'Claude-Plugins-Official',
+  })
+  check(
+    'the well-known name is matched regardless of case',
+    !('error' in officialCaps) && officialCaps.source.repo === 'anthropics/claude-plugins-official',
+    officialCaps,
+  )
+
   const noMarket = await resolvePluginInstall([], { plugin: 'Ponytail', marketplace: 'nowhere' })
   check(
     'an unknown marketplace explains how to add it',

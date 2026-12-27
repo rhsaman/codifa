@@ -1259,8 +1259,22 @@ fn plain_bundle_index(repo: &Repo) -> Result<Value, String> {
     };
     let (root, manifest_path) = match locate(repo) {
         Ok(found) => found,
-        // Several plugin folders: only an index can say which row is which.
-        Err(_) => return Err(no_index()),
+        // Several bundle folders and no index to describe them: the folders ARE
+        // the catalogue, so list one row per folder instead of refusing the
+        // browse — that is exactly what a monorepo's own index would say.
+        Err(_) => {
+            let rows = bundle_rows(repo);
+            if rows.is_empty() {
+                return Err(no_index());
+            }
+            return Ok(json!({
+                "name": repo.repo_name(),
+                "description": "",
+                "source": repo.describe(),
+                "count": rows.len(),
+                "plugins": rows,
+            }));
+        }
     };
     // A manifest alone is not a bundle: `read_plugin` reads parts from files,
     // so advertising a manifest-only repo would list a row that cannot install.
@@ -1318,6 +1332,95 @@ fn plain_bundle_index(repo: &Repo) -> Result<Value, String> {
         "count": 1,
         "plugins": [row],
     }))
+}
+
+/// One catalogue row per bundle root, for a repo holding several.
+///
+/// Mirrors `locate`: only the shallowest manifests count, and the host dot-folder
+/// copies of ONE bundle collapse to a single row. The folder is the row's
+/// `repo_path`, so every row installs exactly what a hand-written index would.
+fn bundle_rows(repo: &Repo) -> Vec<Value> {
+    let mut manifests: Vec<&String> = repo.files().iter().filter(|p| is_manifest(p)).collect();
+    manifests.sort_by_key(|p| p.matches('/').count());
+    let Some(depth) = manifests.first().map(|p| p.matches('/').count()) else {
+        return Vec::new();
+    };
+    let mut roots: Vec<String> = Vec::new();
+    for path in manifests
+        .iter()
+        .filter(|p| p.matches('/').count() == depth)
+    {
+        let root = root_of(path);
+        if !root.is_empty() && !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    let (spec, base, _) = repo.install_args();
+    // Alphabetical so the catalogue order never depends on how the tree walk
+    // happened to sort the manifest paths (`/` vs `-` in a sibling folder name).
+    roots.sort();
+    let mut out = Vec::new();
+    for root in roots {
+        if !bundle_carries_parts(repo, &root) {
+            continue;
+        }
+        let manifest = manifests
+            .iter()
+            .filter(|p| root_of(p) == root)
+            .min_by_key(|p| host_rank(p))
+            .and_then(|p| repo.read(p).ok())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .unwrap_or_else(|| json!({}));
+        let name = manifest["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| last_segment(&root).to_string());
+        let path = if base.is_empty() {
+            root.clone()
+        } else {
+            format!("{base}/{root}")
+        };
+        out.push(json!({
+            "name": name,
+            "description": manifest["description"].as_str().unwrap_or(""),
+            "version": manifest["version"].as_str().unwrap_or(""),
+            "author": manifest["author"]["name"]
+                .as_str()
+                .or_else(|| manifest["author"].as_str())
+                .unwrap_or(""),
+            "category": "",
+            "skills": [],
+            "repo": spec,
+            "repo_path": path,
+            "repo_ref": "",
+        }));
+    }
+    out
+}
+
+/// Whether a bundle folder ships at least one part Codifa can install.
+///
+/// A manifest alone is an empty shell: listing it as a catalogue row would offer
+/// a click that can only answer "nothing to install".
+fn bundle_carries_parts(repo: &Repo, root: &str) -> bool {
+    let prefix = if root.is_empty() {
+        String::new()
+    } else {
+        format!("{root}/")
+    };
+    repo.files().iter().any(|p| {
+        p.starts_with(prefix.as_str())
+            && (is_skill_file(p)
+                || is_command_file(p)
+                || is_prompt_file(p)
+                || is_agent_file(p)
+                || is_hooks_file(p)
+                || is_script_manifest(p)
+                || leaf(p).eq_ignore_ascii_case("mcp.json")
+                || leaf(p).eq_ignore_ascii_case(".mcp.json"))
+    })
 }
 
 /// One index row as an INSTALL ADDRESS.

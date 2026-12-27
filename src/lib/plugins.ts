@@ -1,4 +1,5 @@
 import { ensureSidecar } from './api'
+import { knownMarketplaceRepo } from './marketplaceDefaults'
 import { looksLikeRepoAddress } from './repoAddress'
 import type { SkillRow } from './api'
 import type { McpServerConfig, PluginInfo, PluginInstallResult } from '../types'
@@ -489,6 +490,7 @@ export async function resolvePluginInstall(
         '. Use the exact name.',
     }
   }
+  const knownRepo = knownMarketplaceRepo(spec.marketplace)
   if (matches.length === 1) {
     const m = matches[0]
     source = {
@@ -497,6 +499,9 @@ export async function resolvePluginInstall(
       ...(m.path ? { path: m.path } : {}),
       ...(m.git_ref ? { git_ref: m.git_ref } : {}),
     }
+    saved = true
+  } else if (knownRepo) {
+    source = { repo: knownRepo }
     saved = true
   } else if (looksLikeRepoAddress(spec.marketplace)) {
     const parsed = parseMarketplaceAddress(spec.marketplace)

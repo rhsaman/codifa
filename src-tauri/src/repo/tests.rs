@@ -519,6 +519,62 @@
     }
 
     #[test]
+    fn a_repo_with_several_bundles_browses_them_as_rows() {
+        // `expo/skills`: two bundles in sibling folders and no index of its own.
+        // Browsing refused the whole repo, so the only way in was a hand-typed
+        // `repo_path`; the folders themselves are the catalogue.
+        let dir = fixture("monorepo");
+        put(
+            &dir,
+            "plugins/expo/.claude-plugin/plugin.json",
+            r#"{"name":"expo","description":"Expo app toolkit"}"#,
+        );
+        put(
+            &dir,
+            "plugins/expo/skills/eas-build/SKILL.md",
+            "---\nname: eas-build\n---\nBody.",
+        );
+        put(
+            &dir,
+            "plugins/expo-experiments/.claude-plugin/plugin.json",
+            r#"{"name":"expo-experiments"}"#,
+        );
+        put(
+            &dir,
+            "plugins/expo-experiments/commands/try.md",
+            "Try an idea.\n",
+        );
+        // A manifest with nothing to install is not a row.
+        put(
+            &dir,
+            "plugins/empty/.claude-plugin/plugin.json",
+            r#"{"name":"empty"}"#,
+        );
+
+        let got = read_index(dir.to_str().unwrap(), "", "").unwrap();
+        let names: Vec<&str> = got["plugins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["name"].as_str())
+            .collect();
+        assert_eq!(names, ["expo", "expo-experiments"]);
+        let expo = &got["plugins"][0];
+        assert_eq!(expo["repo_path"], "plugins/expo");
+        assert_eq!(expo["description"], "Expo app toolkit");
+
+        // Every row is a real install address, and the install honours it.
+        let installed = read_plugin(
+            expo["repo"].as_str().unwrap(),
+            expo["repo_path"].as_str().unwrap(),
+            "",
+        )
+        .unwrap();
+        assert_eq!(installed["name"], "expo");
+        assert_eq!(installed["skills"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_bundle_without_a_skill_is_an_explicit_error() {
         let dir = fixture("empty");
         put(&dir, "README.md", "nothing here");

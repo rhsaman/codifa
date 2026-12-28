@@ -10,7 +10,7 @@ import {
 import { createPortal } from "react-dom";
 import { RangeSlider } from "./RangeSlider";
 import { SelectionToolbar, useFloatingSelection } from "./SelectionToolbar";
-import { APP_DIR, getActiveProvider, getChatProvider, ensureChatHydrated, ensureChatTail, loadEarlierChatMessages, lspStatusFromEvent, providerApiKeys, sanitizeImageDataUrl, trimChatBodyWindow, useStore } from "../lib/store";
+import { useAppDir, getActiveProvider, getChatProvider, ensureChatHydrated, ensureChatTail, loadEarlierChatMessages, lspStatusFromEvent, providerApiKeys, sanitizeImageDataUrl, trimChatBodyWindow, useStore } from "../lib/store";
 import type { CustomSubagent } from "../types";
 import { api } from "../lib/fs";
 import { useVimScroll } from "../lib/useVimScroll";
@@ -193,7 +193,7 @@ import {
   type PluginCommand,
 } from "../lib/skills";
 import { chatPluginSessions, resolvePluginTurn } from "../lib/pluginBundle";
-import { RTL_CHAR_RE, detectDir, prepareContent } from "../lib/bidi";
+import { detectDir, prepareContent } from "../lib/bidi";
 import {
   registerChatSend,
   sendPendingSteerNext,
@@ -292,6 +292,9 @@ import { goalLoopPing, goalPrompt, isGoalLoopPrompt } from '../lib/goal'
 import { CHAT_ERROR_MAX_RETRIES, COMPACT_DONE_HOLD_MS, LIVE_TTS_OWNER, PLAN_APPROVE_TOKEN, PLAN_DISMISS_TOKEN, autoRetryFor, chatAutoRetry, chatStopped, clearCompactHold, compactDoneTimers, holdCompactComplete } from './chat/roomState'
 
 export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
+  // Direction of THIS chat's own text, so an English chat lays out LTR and a
+  // Persian one RTL without any app-wide switch.
+  const appDir = useAppDir(props?.chatId);
   // Multi-window: each stacked window mounts its own ChatPanel with an
   // explicit chatId. Single-window callers omit it and follow the focused
   // (active) chat. Each instance owns its scroll/draft/msgLimit state, so
@@ -469,7 +472,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   });
   // Composer direction: dir="auto" on the input (first-strong of the typed
   // text, like ChatGPT) — no detectDir needed. Message directions are likewise
-  // automatic (detectDir per message); the app chrome stays RTL.
+  // automatic (detectDir per message); the chat's own text decides the layout
+  // direction for the whole transcript (see useAppDir).
   // Safety net: if a Next.js/gateway error page ever reaches the composer
   // (e.g. a stale draft saved before filters existed), strip the junk and
   // keep the clean text. Errors belong in the banner, never in the input.
@@ -9001,7 +9005,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     // The language hint is what stops short clips from being auto-detected
     // as the wrong language (the main cause of mangled Persian). The user's
     // setting wins; otherwise the UI direction / typed text decides.
-    const lang = resolveSttLanguage(sttLanguage, APP_DIR, input);
+    const lang = resolveSttLanguage(sttLanguage, appDir, input);
     const toTranscribeOpts = (
       cfg: (typeof settings.providers)[number],
       model: string | undefined,
@@ -10134,7 +10138,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       // language is on Auto — the suffix then says "stay in the language the
       // user is speaking" instead of guessing one, while STT keeps its own
       // (existing) Persian default.
-      const liveHearLang = resolveSttLanguage(sttLanguage, APP_DIR, "");
+      const liveHearLang = resolveSttLanguage(sttLanguage, appDir, "");
       const liveLang = liveHearLang || 'fa';
       const liveSendOpts = { liveSuffix: buildLiveSpeakSuffix(liveHearLang) };
       // The echo gate must follow ACTUAL playback, never the whole agent turn.
@@ -11609,7 +11613,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           jumpScrollingRef.current = false;
         }}
       >
-        <div className="chat-messages" data-dir={APP_DIR}>
+        <div className="chat-messages" data-dir={appDir}>
           {chat.hydrated === false ? (
             <ChatLoader />
           ) : (
@@ -11857,16 +11861,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             like the inline ask card. */}
         {permissionReq &&
           (() => {
-            // The card's language follows the USER'S OWN chat language, not the
-            // model's action text: the model writes English actions ("Control
-            // the desktop") even in a Persian chat, so detectDir on it showed
-            // English buttons to a Persian-speaking user. Any Persian/Arabic
-            // character in ANY of this chat's user messages means RTL labels,
-            // with the action text as the fallback for an empty chat.
-            const fa =
-              (chat?.messages ?? []).some(
-                (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
-              ) || detectDir(permissionReq.action) === "rtl";
+            // All card chrome (title, note, buttons) is English, so the card
+            // itself stays LTR; only the model's own action/reason text takes
+            // its direction from its content.
+            const actionDir = detectDir(permissionReq.action);
             const isConfirm = permissionReq.scope === "confirm";
             const isComputer = permissionReq.scope === "computer";
             // Paid provider generation (image/video): its own card, because the
@@ -11907,7 +11905,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   : null;
             const denyLabel = "Deny";
             return (
-              <div className="perm-card perm-card-inline" dir={fa ? "rtl" : "ltr"}>
+              <div className="perm-card perm-card-inline" dir="ltr">
                 <div className="ask-card-head">
                   <span className="ask-card-icon">
                     <svg
@@ -11925,8 +11923,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   </span>
                   <span className="ask-card-title">{title}</span>
                 </div>
-                <div className="ask-card-question" dir={fa ? "rtl" : "ltr"}>
-                  {prepareContent(permissionReq.action, fa ? "rtl" : "ltr")}
+                <div className="ask-card-question" dir={actionDir}>
+                  {prepareContent(permissionReq.action, actionDir)}
                 </div>
                 {permissionReq.path || permissionReq.folder ? (
                   <code className="perm-path" dir="ltr">
@@ -11938,7 +11936,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                     className="perm-reason"
                     dir={detectDir(permissionReq.reason)}
                   >
-                    {prepareContent(permissionReq.reason, fa ? "rtl" : "ltr")}
+                    {prepareContent(
+                      permissionReq.reason,
+                      detectDir(permissionReq.reason),
+                    )}
                   </div>
                 ) : null}
                 <div className="perm-note">{note}</div>
@@ -11952,7 +11953,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   <textarea
                     className="perm-note-input"
                     value={permNote}
-                    dir={fa ? "rtl" : "ltr"}
+                    dir="ltr"
                     rows={2}
                     placeholder="e.g. use /tmp instead, leave that file alone"
                     onChange={(e) => setPermNote(e.target.value)}
@@ -12064,14 +12065,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         {chat.id.startsWith("soc-") && chat.social?.ownerQuestion &&
           (() => {
             const isManual = chat.social?.mode === "manual";
-            const fa =
-              (chat.messages ?? []).some(
-                (m) => m.role === "user" && RTL_CHAR_RE.test(m.content),
-              ) || detectDir(chat.social?.ownerQuestion?.question ?? "") === "rtl";
             return (
               <div
                 className="ask-card social-question-pin"
-                dir={fa ? "rtl" : "ltr"}
+                dir="ltr"
                 role="status"
                 aria-live="polite"
               >
@@ -12084,7 +12081,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                     {isManual ? "Manual" : "Auto"}
                   </span>
                 </div>
-                <div className="ask-card-question" dir={fa ? "rtl" : "ltr"}>
+                <div
+                  className="ask-card-question"
+                  dir={detectDir(chat.social.ownerQuestion.question)}
+                >
                   {chat.social.ownerQuestion.question}
                 </div>
                 <div className="social-owner-question-actions">

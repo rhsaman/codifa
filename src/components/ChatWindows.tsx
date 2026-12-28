@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, DragEvent, MouseEvent as ReactMouseEvent } from "react";
 import { detectDir } from "../lib/bidi";
-import { APP_DIR, useStore } from "../lib/store";
+import { useStore } from "../lib/store";
 import type { ChatDropPos, ChatTreeNode } from "../lib/chatTree";
 import { beforePos, buildFromList, CHAT_WINDOW_MAX, CHAT_WINDOW_MIN_H, CHAT_WINDOW_MIN_W, collectChatIds, dirForPos, findNodeById, flexWeights, ghostInsertIndex, isVacatedByDrag, leafCount, normalizeTree, pickNeighborWindow, resolveLeafPos, shouldShowNestedGhost, shouldShowSiblingGhost } from "../lib/chatTree";
 import { focusChatInput } from "../lib/chatFocus";
@@ -140,7 +140,6 @@ const WindowHeader = memo(function WindowHeader({
   const chat = useStore((s) => s.chats.find((c) => c.id === chatId));
   const activeChatId = useStore((s) => s.activeChatId);
   const unreadChats = useStore((s) => s.unreadChats);
-  const dir = APP_DIR;
   const [editing, setEditing] = useState(false);
   useEffect(() => {
     setEditing(false);

@@ -5,7 +5,7 @@ import { SelectionToolbar, useFloatingSelection } from './SelectionToolbar'
 import type { ChatMessage } from '../types'
 import { splitSections } from '../lib/sections'
 import { requestReplyQuote } from '../lib/chatQuote'
-import { APP_DIR, useStore } from '../lib/store'
+import { useAppDir, useStore } from '../lib/store'
 import { detectDir } from '../lib/bidi'
 import { physicalKey } from '../lib/shortcuts'
 import 'highlight.js/styles/github-dark.min.css'
@@ -58,12 +58,10 @@ export function ReadingMode({
   message: ChatMessage
   onClose: () => void
 }) {
-  // App-wide direction (RTL/LTR toggle). The panel mirrors like the main
-  // messages do: in RTL the contents list moves to the right side and the
-  // header/footer flow right-to-left. The section content follows the app
-  // direction too (dir={dir}), so in RTL mode the text reads right-to-left
-  // like the main messages.
-  const dir = APP_DIR;
+  // Direction follows the message being read: a Persian message lays the panel
+  // out RTL (contents list on the right, text right-to-left), an English one
+  // LTR — from the same markup.
+  const dir = useAppDir();
   const sections = useMemo(() => splitSections(message.content), [message.content])
   const [active, setActive] = useState(0)
   const [progress, setProgress] = useState(0)

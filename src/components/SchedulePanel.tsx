@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { detectDir } from "../lib/bidi";
-import { APP_DIR, useStore } from "../lib/store";
+import { useAppDir, useStore } from "../lib/store";
 import { api } from "../lib/fs";
 import { deleteSchedule, listAllScheduleRuns, listScheduleRuns, listSchedules, runScheduleNow, saveSchedule, stopScheduleRun } from "../lib/api";
 import { formatTokens } from "../lib/context";
@@ -82,7 +82,7 @@ function ScheduleRow(props: {
   // Local flag covers the POST window (before the run row exists); the derived
   // flag takes over the moment the row lands — panel and inbox share it.
   const isRunning = running || !!liveRunning;
-  const dir = APP_DIR;
+  const dir = useAppDir();
   const selectInbox = useStore((s) => s.setScheduleInboxSelected);
 
   const remove = async () => {
@@ -261,7 +261,7 @@ function ScheduleRow(props: {
 export function ScheduleSection() {
   const schedules = useStore((s) => s.schedules);
   const setSchedules = useStore((s) => s.setSchedules);
-  const dir = APP_DIR;
+  const dir = useAppDir();
   const loaded = useStore((s) => s.loaded);
   const [collapsed, setCollapsed] = useState(false);
   const [loading, setLoading] = useState(true);

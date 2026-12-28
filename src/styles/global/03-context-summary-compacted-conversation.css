@@ -192,10 +192,10 @@
 }
 
 /* No fixed-direction overrides for the empty-state copy. The transcript
-   container carries a STATIC data-dir="rtl" (APP_DIR), so a
-   `[data-dir="rtl"] { text-align: right }` rule forced the English mode
+   container carries data-dir with the open chat's own direction, so a
+   `[data-dir="rtl"] { text-align: right }` rule would force the English empty
    descriptions — the ones the empty chat always shows — to the right edge and
-   broke their line wrapping. Each card and each text node now carries
+   break their line wrapping. Each card and each text node now carries
    dir="auto", and `text-align: start` resolves against that, so English lays
    out LTR and Persian RTL from the same markup. */
 .empty-mode-desc,

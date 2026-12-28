@@ -1,5 +1,5 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
-import { APP_DIR, chatWorkspaceKey, useStore } from "../lib/store";
+import { useAppDir, chatWorkspaceKey, useStore } from "../lib/store";
 export { useStore };
 import { themeById } from "../lib/themes";
 import type { Chat, Workspace } from "../types";
@@ -606,7 +606,7 @@ function SidebarContent({
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const dir = APP_DIR;
+  const dir = useAppDir();
 
   // `buildGroups` walks every chat + sorts; memoize it so it only re-runs when
   // the underlying data actually changes (not on every unrelated re-render such
@@ -1927,7 +1927,7 @@ function SidebarContent({
               }
             }}
             spellCheck={false}
-            dir={dir}
+            dir="auto"
           />
           {search && (
             <button
@@ -2054,7 +2054,7 @@ function SidebarContent({
                 {renamingWsKey === openGroup.key ? (
                   <input
                     className="ws-rename-input"
-                    dir={dir}
+                    dir="auto"
                     autoFocus
                     value={wsRenameValue}
                     onChange={(e) => setWsRenameValue(e.target.value)}
@@ -2192,7 +2192,7 @@ function SidebarContent({
                     {renamingWsKey === g.key ? (
                       <input
                         className="ws-rename-input"
-                        dir={dir}
+                        dir="auto"
                         autoFocus
                         value={wsRenameValue}
                         onChange={(e) => setWsRenameValue(e.target.value)}
@@ -2308,7 +2308,7 @@ function SidebarContent({
                     {renamingWsKey === g.key ? (
                       <input
                         className="ws-rename-input"
-                        dir={dir}
+                        dir="auto"
                         autoFocus
                         value={wsRenameValue}
                         onChange={(e) => setWsRenameValue(e.target.value)}

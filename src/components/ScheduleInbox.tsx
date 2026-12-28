@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { APP_DIR, useStore } from "../lib/store";
+import { useAppDir, useStore } from "../lib/store";
 import { clearOrphanScheduleRuns, clearScheduleRuns, listAllScheduleRuns, listScheduleRuns, listSchedules } from "../lib/api";
 import { finishedRunIds, unseenRunCount, unseenRunCountForTask } from "../lib/schedule-notify";
 import { formatTokens } from "../lib/context";
@@ -242,7 +242,7 @@ export function ScheduleInbox() {
   const setSelected = useStore((s) => s.setScheduleInboxSelected);
   const seen = useStore((s) => s.scheduleRunsSeen);
   const markSeen = useStore((s) => s.markScheduleRunsSeen);
-  const dir = APP_DIR;
+  const dir = useAppDir();
   const [runs, setRuns] = useState<ScheduleRun[]>([]);
   const [taskRuns, setTaskRuns] = useState<ScheduleRun[] | null>(null);
   const [taskHasMore, setTaskHasMore] = useState(false);

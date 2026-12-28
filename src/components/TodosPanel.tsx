@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { APP_DIR, ensureChatTail, useStore } from "../lib/store";
+import { useAppDir, ensureChatTail, useStore } from "../lib/store";
 import { useViewerTabs } from "../lib/viewerTabs";
 import { prepareContent } from "../lib/bidi";
 import { dirByText } from "../lib/ltrIslands";
@@ -200,7 +200,7 @@ export function heightForChat(
 export function TodosSection() {
   const chat = useStore((s) => s.chats.find((c) => c.id === s.activeChatId) ?? null);
   const activeChatId = useStore((s) => s.activeChatId);
-  const dir = APP_DIR;
+  const dir = useAppDir();
 
   // `messages` is empty while the transcript is still on disk; the todos appear
   // as soon as the newest page is hydrated (the panel re-renders on that
@@ -483,7 +483,7 @@ export function TerminalsSection() {
  *  است — و همان لحظه قانون `:only-child` در global.css آن را نمایان می‌کند.
  *  با آمدن هر کارت واقعی، hint خودبه‌خود محو می‌شود (بدون state اضافه). */
 export function TodosPageEmptyHint() {
-  const dir = APP_DIR;
+  const dir = useAppDir();
   return (
     <div className="todos-page-empty" dir={dir}>
       <span className="todos-page-empty-icon">

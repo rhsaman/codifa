@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { APP_DIR, chatWorkspaceKey, useStore } from "../lib/store";
+import { useAppDir, chatWorkspaceKey, useStore } from "../lib/store";
 import { detectDir, prepareContent } from "../lib/bidi";
 import { collectChatIds } from "../lib/chatTree";
 import { copyToClipboard } from "../lib/clipboard";
@@ -247,7 +247,7 @@ export function ChatTabListButton() {
 export function ChatTabBar() {
   const openChatIds = useStore((s) => s.openChatIds);
   const activeChatId = useStore((s) => s.activeChatId);
-  const dir = APP_DIR;
+  const dir = useAppDir();
   const chats = useStore((s) =>
     s.chats.map((c) => ({
       id: c.id,

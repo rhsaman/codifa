@@ -13,7 +13,7 @@ import { NVIM_PROGRAM, nvimArgs } from "../lib/nvimEdit";
 import { readDocumentText } from "../lib/api";
 import { commentFileSelection } from "../lib/fileComments";
 import { selectionBarPos } from "../lib/selectionBar";
-import { APP_DIR, useStore } from "../lib/store";
+import { useAppDir, useStore } from "../lib/store";
 import { copyToClipboard } from "../lib/clipboard";
 import { IMAGE_EXTS, defaultAppForExt, extOf, fileBasename, isBinaryPath, isDatabasePath } from "../lib/fileTypes";
 import { FileChip, FileIcon } from "./FileIcon";
@@ -442,9 +442,9 @@ export function FileViewerPanel({
   // diff bumps this counter for the touched path, so an open viewer
   // re-fetches and shows the agent's edits as they happen.
   const docRev = useStore((s) => s.docRev[absPath] ?? 0);
-  // App-wide RTL/LTR toggle (the app bar switch): the viewer chrome follows
-  // it, while each content line keeps its own direction (see row dir below).
-  const appDir = APP_DIR;
+  // Direction of the open chat decides the viewer chrome; each content line
+  // keeps its own direction (see row dir below).
+  const appDir = useAppDir();
   const activeChatId = useStore((s) => s.activeChatId);
   // Owning chat for live refresh + comments (file tabs are chat-scoped).
   const ownerChatId = chatId ?? activeChatId;

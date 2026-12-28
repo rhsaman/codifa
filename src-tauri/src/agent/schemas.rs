@@ -185,7 +185,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                     "items": {
                         "type": "object",
                         "properties": {
-                            "content": {"type": "string", "description": "Short imperative item the user can understand, in the user's language: what this step does (and the file it touches). Never bare jargon."},
+                            "content": {"type": "string", "description": "Short imperative item the user can understand, in ENGLISH: what this step does (and the file it touches). Never bare jargon."},
                             "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
                         },
                         "required": ["content", "status"]
@@ -197,8 +197,8 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
             "save_plan",
             "Save the FINAL plan document to disk (the Plan panel reads it; Build executes it). Call it ONLY when the user EXPLICITLY asks you to write/save/finalize the plan (\"write the plan\", «پلن رو بنویس», \"save the plan\") — NEVER on an ordinary conversation turn, and never while still discussing. Write the plan in your visible reply AND pass the same document here, IN THE SAME STEP as the matching update_plan call.",
             json!({
-                "title": {"type": "string", "description": "Short plan title in the user's language"},
-                "body": {"type": "string", "description": "The FULL plan markdown: one '## Plan' heading (or its localized equivalent), one line per step, then a short summary section"}
+                "title": {"type": "string", "description": "Short plan title in ENGLISH"},
+                "body": {"type": "string", "description": "The FULL plan markdown: one '## Plan' heading, one line per step, then a short summary section"}
             }),
         ),
         (

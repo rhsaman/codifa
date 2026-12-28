@@ -51,11 +51,26 @@ import { normalizeRunMode } from '../types'
 import type { LiveVoiceState } from './liveVoiceState'
 import { ownerQuestionKey } from './ownerQuestions'
 
-/** Fixed direction of the app CHROME (Persian-first, the old RTL/LTR toggle
- *  was removed). Message text direction is decided per message from its own
- *  content via detectDir() — like ChatGPT, the bubble sides stay fixed and
- *  only the text direction follows the language. */
-export const APP_DIR: 'rtl' = 'rtl'
+import { dirByText } from './ltrIslands'
+
+/** Direction of the chat being shown. The UI chrome is English, but a chat's OWN
+ *  text (title, first user message, latest messages) decides whether the
+ *  transcript, panels and cards lay out LTR or RTL — automatically, per chat,
+ *  with no app-wide switch. An empty or unhydrated chat falls back to LTR. */
+export function useAppDir(chatId?: string): 'rtl' | 'ltr' {
+  const sample = useStore((s) => {
+    const id = chatId ?? s.activeChatId
+    const chat = s.chats.find((c) => c.id === id)
+    if (!chat) return ''
+    const title = chat.title && chat.title !== 'New chat' ? chat.title : ''
+    const preview = chat.firstUser ?? ''
+    const msgs = chat.messages ?? []
+    const first = msgs.find((m) => m.role === 'user')?.content ?? ''
+    const last = msgs.slice(-2).map((m) => m.content).join(' ')
+    return `${title} ${preview} ${first} ${last}`
+  })
+  return dirByText(sample)
+}
 
 /** Max persisted inbox seen ids — newest win, so the badge store stays bounded. */
 export const MAX_SCHEDULE_RUNS_SEEN = 500

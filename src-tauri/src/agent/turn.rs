@@ -1450,7 +1450,7 @@ heading, one line per step, short summary) and save it with save_plan.",
     {
         system.push_str(
             "\n\nCHECKLIST: a plugin workflow has several steps, so BEFORE the first action \
-call update_plan with the COMPLETE list (short imperative items in the user's language). \
+call update_plan with the COMPLETE list (short imperative items in ENGLISH). \
 TICKS ARE YOURS TO MAKE: pass \"status\": \"completed\" for a step you really finished \
 — moving the in_progress mark to the next step also closes the one above it, never a row by \
 position. Put update_plan in the SAME step as your other tool calls, never alone.",

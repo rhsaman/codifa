@@ -1,5 +1,5 @@
 import { useMemo, useEffect, useRef, useState } from "react";
-import { APP_DIR, useStore } from "../lib/store";
+import { useAppDir, useStore } from "../lib/store";
 import { copyToClipboard } from "../lib/clipboard";
 import { isPlanDoc, latestPlanDoc } from "../lib/planDoc";
 import { fetchPlan } from "../lib/api";
@@ -24,8 +24,8 @@ export function PlanPanel({ chatId }: { chatId?: string } = {}) {
   // unread tick used to rebuild this panel.
   const chat = useStore((s) => s.chats.find((c) => c.id === activeChatId) ?? null);
   // The panel CHROME stays LTR (same docked layout as Git/Trace); only the
-  // plan TEXT follows the app's direction + bidi handling.
-  const dir = APP_DIR;
+  // plan TEXT follows the direction of what it contains.
+  const dir = useAppDir();
   const [copied, setCopied] = useState(false);
 
   const planDoc = useMemo(

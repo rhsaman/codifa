@@ -286,9 +286,10 @@
 
 /* Per-message text direction: every .chat-message element carries its own dir
    attribute (detectDir of its content — any Persian/Arabic char → rtl). The
-   transcript container keeps a STATIC data-dir="rtl" (APP_DIR) which only the
-   bubble-parking / chrome rules below key off, so bubble sides stay fixed
-   while the text direction follows the message language (the ChatGPT model). */
+   transcript container carries data-dir with the direction of THIS chat's own
+   text (see useAppDir), which only the bubble-parking / chrome rules below key
+   off, so bubble sides follow the chat while the text direction follows the
+   message language (the ChatGPT model). */
 .chat-message[dir="rtl"] {
   direction: rtl;
   text-align: right;

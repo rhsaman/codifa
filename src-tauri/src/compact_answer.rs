@@ -58,6 +58,31 @@ fn body(text: &str) -> &str {
     t.trim()
 }
 
+/// A template-only answer: every line is a numbered section heading or the
+/// `(none)` placeholder the template asks for on an empty section. Accepting one
+/// replaced the whole transcript with nothing (traced `my7ac9k1`: 109 messages
+/// compacted into 268 chars of `(none)`), and the chat "forgot" after compacting.
+fn has_substance(body: &str) -> bool {
+    body.lines().any(|line| {
+        let t = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("(none)") || t.eq_ignore_ascii_case("none") {
+            return false;
+        }
+        // "1. Task and scope:" — the template's own heading, nothing written under it.
+        let heading = match t.split_once('.') {
+            Some((n, rest)) => {
+                !n.is_empty()
+                    && n.chars().all(|c| c.is_ascii_digit())
+                    && rest.trim().ends_with(':')
+                    && rest.matches(':').count() == 1
+                    && rest.trim().len() < 80
+            }
+            None => false,
+        };
+        !heading
+    })
+}
+
 /// Why an answer cannot serve as the compaction's result, or `Ok` when it can.
 pub(crate) fn judge(text: &str, finish_reason: &str) -> Result<(), String> {
     if is_truncated(finish_reason) {
@@ -66,8 +91,12 @@ pub(crate) fn judge(text: &str, finish_reason: &str) -> Result<(), String> {
             finish_reason.trim()
         ));
     }
-    if body(text).is_empty() {
+    let body = body(text);
+    if body.is_empty() {
         return Err("returned an empty summary".into());
+    }
+    if !has_substance(body) {
+        return Err("returned an empty summary (every section was (none))".into());
     }
     Ok(())
 }

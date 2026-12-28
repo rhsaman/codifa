@@ -91,6 +91,22 @@ fn a_wrapper_with_no_body_is_refused() {
     assert!(judge("<summary>\n</summary>", "stop").is_err());
 }
 
+/// Traced `my7ac9k1`: the summarizer answered the bare template with `(none)` in
+/// every section and `finish_reason=stop`, so 109 messages were replaced by
+/// nothing and the chat forgot its task.
+#[test]
+fn a_template_with_every_section_none_is_refused() {
+    let empty = "<summary>\n1. Task and scope:\n   (none)\n2. Decisions and approach:\n   (none)\n3. Work completed (DURABLE LEDGER — never drop an entry):\n   (none)\n4. Current state:\n   (none)\n5. Next steps:\n   (none)\n6. Important context:\n   (none)\n</summary>";
+    let err = judge(empty, "stop").unwrap_err();
+    assert!(err.contains("empty summary"), "{err}");
+    // One filled section is enough to be a real summary.
+    let partial = empty.replace(
+        "5. Next steps:\n   (none)",
+        "5. Next steps:\n   - run the suite",
+    );
+    assert!(judge(&partial, "stop").is_ok());
+}
+
 /// The user's own database: a summary cut at the output limit stopped inside
 /// section 3 and every later section was lost. The same model finishes it.
 #[tokio::test]

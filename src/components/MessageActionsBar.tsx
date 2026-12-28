@@ -228,12 +228,12 @@ export function MessageActionsBar({
               onClick={onSpeak}
               title={
                 ttsStatus === "speaking"
-                  ? "توقف موقت"
+                  ? "Pause"
                   : ttsStatus === "paused"
-                    ? "ادامه پخش"
+                    ? "Resume"
                     : ttsStatus === "loading"
-                      ? "لغو"
-                      : "خواندن با صدا"
+                      ? "Cancel"
+                      : "Read aloud"
               }
               aria-label={
                 ttsStatus === "speaking"
@@ -300,7 +300,7 @@ export function MessageActionsBar({
             <button
               className="msg-copy msg-speak msg-tts-stop"
               onClick={onStopTts}
-              title="توقف پخش"
+              title="Stop playback"
               aria-label="Stop TTS"
             >
               <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">

@@ -367,17 +367,17 @@ console.log('۱۰) خطای TTS فارسی و قابل‌فهم است + دکم�
   check('Abort خالی برمی‌گرداند (بی‌صدا)', friendlyTtsError(new DOMException('Aborted', 'AbortError')) === '')
   check(
     '401 → خطای کلید فارسی',
-    friendlyTtsError(new Error('speech synthesis failed (401)')).includes('کلید'),
+    friendlyTtsError(new Error('speech synthesis failed (401)')).includes('key'),
     friendlyTtsError(new Error('speech synthesis failed (401)')),
   )
   check(
     'قطعی شبکه → پیام اتصال فارسی',
-    friendlyTtsError(new TypeError('Failed to fetch')).includes('ارتباط'),
+    friendlyTtsError(new TypeError('Failed to fetch')).includes('connection'),
     friendlyTtsError(new TypeError('Failed to fetch')),
   )
   check(
     'timeout → پیام تلاش مجدد فارسی',
-    friendlyTtsError(new Error('timeout of 120000ms exceeded')).includes('دوباره تلاش'),
+    friendlyTtsError(new Error('timeout of 120000ms exceeded')).includes('try again'),
     friendlyTtsError(new Error('timeout of 120000ms exceeded')),
   )
   check(

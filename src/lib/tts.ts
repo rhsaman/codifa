@@ -46,26 +46,26 @@ function notifyTts() {
   }
 }
 
-/** پیام خطای TTS را به فارسی قابل‌فهم برای کاربر تبدیل می‌کند. */
+/** Turns a TTS error into a plain message the user can act on. */
 export function friendlyTtsError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? '')
   const msg = raw.trim()
-  if (!msg) return 'پخش صدا ناموفق بود — دوباره تلاش کنید'
+  if (!msg) return 'Could not play audio — try again'
   const lower = msg.toLowerCase()
   // A TIMEOUT also says "aborted" ("The operation was aborted due to timeout"):
   // that is a real failure the user must see, not a silent user cancel — it was
   // swallowed here, so a stalled request ended with no error at all.
   const timedOut = lower.includes('timeout') || lower.includes('timed out')
   if (!timedOut && (lower.includes('aborted') || lower.includes('aborterror'))) return ''
-  if (msg.includes('the local backend is not ready')) return 'سرویس صوتی آماده نیست — برنامه را دوباره راه‌اندازی کنید'
+  if (msg.includes('the local backend is not ready')) return 'The audio service is not ready — restart the app'
   if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('load failed'))
-    return 'ارتباط با سرویس صوتی قطع شد — اتصال اینترنت/سرور محلی را بررسی کنید'
+    return 'Lost the connection to the audio service — check your network / local server'
   if (lower.includes('timeout') || lower.includes('timed out'))
-    return 'ساخت صدا طول کشید — دوباره تلاش کنید یا متن کوتاه‌تری بدهید'
+    return 'Audio generation took too long — try again or send a shorter text'
   if (msg.includes('401') || lower.includes('unauthorized') || lower.includes('invalid api key') || lower.includes('bad key'))
-    return 'کلید پروایدر TTS معتبر نیست — تنظیمات ← مدل‌ها را بررسی کنید'
+    return 'The TTS provider key is not valid — check Settings → Models'
   if (msg.includes('402') || msg.includes('429') || lower.includes('quota') || lower.includes('insufficient') || lower.includes('rate limit'))
-    return 'سهمیه TTS تمام شده یا محدود شد — اعتبار/پلن پروایدر را بررسی کنید'
+    return 'The TTS quota is used up or rate-limited — check the provider credit/plan'
   if (msg.includes('remote speech synthesis failed') || msg.includes('speech synthesis failed'))
     // The gateway's own wording (`…failed (502)`) names HTTP plumbing nobody
     // listening asked about. The text answer is already on screen, so the banner
@@ -1068,10 +1068,10 @@ export function useSpeakText(
       }
       const chain = buildTtsChain(st)
       if (chain.length === 0) {
-        return 'برای پخش صدا ابتدا یک پروایدر TTS در تنظیمات ← مدل‌ها انتخاب کنید'
+        return 'Select a TTS provider in Settings → Models before playing audio'
       }
       const text = stripBidiMarks(fixZwsp(rawText))
-      if (!text.trim()) return 'متن قابل خواندنی برای پخش نیست'
+      if (!text.trim()) return 'There is no readable text to play'
       try {
         await toggle(text, chain)
         return null

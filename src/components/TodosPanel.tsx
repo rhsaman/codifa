@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { APP_DIR, ensureChatTail, useStore } from "../lib/store";
 import { useViewerTabs } from "../lib/viewerTabs";
 import { prepareContent } from "../lib/bidi";
-import { dirByText, isolateLtrRuns } from "../lib/ltrIslands";
+import { dirByText } from "../lib/ltrIslands";
+import { ArrowText } from "./message/arrowText";
 import { listAgentTerminals, stopAgentTerminal } from "../lib/api";
 import type { AgentTerminalInfo } from "../lib/api";
 import {
@@ -336,7 +337,7 @@ export function TodosSection() {
                   ) : null}
                 </span>
                 <span className="sidebar-todo-content" dir={dirByText(t.content)}>
-                  {isolateLtrRuns(prepareContent(t.content))}
+                  <ArrowText text={prepareContent(t.content)} />
                 </span>
               </li>
             ))}

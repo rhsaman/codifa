@@ -772,7 +772,7 @@ pub(crate) fn save_schedule_for_desk(
             .get("title")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("تسک زمان‌بندی");
+            .unwrap_or("Scheduled task");
         obj.insert("name".into(), json!(name));
     }
     obj.entry("enabled".to_string()).or_insert(json!(true));

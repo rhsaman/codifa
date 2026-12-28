@@ -50,17 +50,17 @@ for (const text of [NOT_HEARD_NOTICE, NOT_HEARD_NOTICE_WITH_MODEL_HINT, AUDIO_UN
 
 console.log('\n2) It says what happened and what to do next:')
 {
-  check('says it did not hear them', NOT_HEARD_NOTICE.includes('نشنیدم'), NOT_HEARD_NOTICE)
-  check('offers a retry', NOT_HEARD_NOTICE.includes('دوباره'), NOT_HEARD_NOTICE)
-  check('offers typing instead', NOT_HEARD_NOTICE.includes('تایپ'), NOT_HEARD_NOTICE)
+  check('says it did not hear them', /didn.t hear/.test(NOT_HEARD_NOTICE), NOT_HEARD_NOTICE)
+  check('offers a retry', NOT_HEARD_NOTICE.includes('again'), NOT_HEARD_NOTICE)
+  check('offers typing instead', NOT_HEARD_NOTICE.includes('type'), NOT_HEARD_NOTICE)
   check(
     'the model hint names the fix',
-    NOT_HEARD_NOTICE_WITH_MODEL_HINT.includes('مدل رونویسی'),
+    NOT_HEARD_NOTICE_WITH_MODEL_HINT.includes('transcription model'),
     NOT_HEARD_NOTICE_WITH_MODEL_HINT,
   )
   check(
     'the audio notice says the text is there',
-    AUDIO_UNAVAILABLE_NOTICE.includes('متن'),
+    AUDIO_UNAVAILABLE_NOTICE.includes('read the answer'),
     AUDIO_UNAVAILABLE_NOTICE,
   )
 }
@@ -72,7 +72,7 @@ console.log('\n3) A microphone failure keeps its concrete reason (the user can a
   check('it stays a sentence, not a stack trace', !denied.includes('Error:'), denied)
   const bare = micUnavailableNotice('   ')
   check('a blank reason still reads clean', !bare.includes('()'), bare)
-  check('a blank reason still names the mic', bare.includes('میکروفون'), bare)
+  check('a blank reason still names the mic', bare.includes('microphone'), bare)
 }
 
 if (failed > 0) {

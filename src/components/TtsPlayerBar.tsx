@@ -73,7 +73,7 @@ export function TtsPlayerBar({ chatId }: { chatId: string | null }) {
         )}
       </span>
       <span className="tts-player-text" dir="auto" title={excerpt}>
-        {loading ? "در حال ساخت صدا…" : excerpt || "در حال پخش پاسخ"}
+        {loading ? "Preparing audio…" : excerpt || "Playing the reply"}
       </span>
       <span className="tts-player-actions">
         <button
@@ -81,7 +81,7 @@ export function TtsPlayerBar({ chatId }: { chatId: string | null }) {
           className="tts-player-btn"
           onClick={() => (speaking ? pauseTts() : resumeTts())}
           disabled={loading}
-          title={speaking ? "توقف موقت" : "ادامه پخش"}
+          title={speaking ? "Pause" : "Resume"}
           aria-label={speaking ? "Pause" : "Resume"}
         >
           {speaking ? (
@@ -119,7 +119,7 @@ export function TtsPlayerBar({ chatId }: { chatId: string | null }) {
           type="button"
           className="tts-player-btn"
           onClick={() => stopTts()}
-          title="توقف پخش"
+          title="Stop playback"
           aria-label="Stop"
         >
           <svg

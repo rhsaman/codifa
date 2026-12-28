@@ -6,6 +6,7 @@ import { detectDir } from "../lib/bidi";
 import { fmtSize } from "../lib/renderCap";
 import { mdComponents } from "./ChatMessage";
 import { rehypeLtrIslands } from "../lib/ltrIslands";
+import { rehypeArrowDirection } from "../lib/arrowDir";
 import { useVimScroll } from "../lib/useVimScroll";
 
 /** Never paint more than this many characters of ONE text: a multi-megabyte
@@ -118,7 +119,7 @@ export function TextViewerPanel({
                 diffs that may legally contain ``` runs, which prepareContent's
                 3-backtick fence splitting would corrupt. react-markdown never
                 executes raw HTML, so untrusted payloads stay inert. */}
-            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeLtrIslands]} components={mdComponents}>
+            <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeLtrIslands, rehypeArrowDirection]} components={mdComponents}>
               {mdShown}
             </ReactMarkdown>
           </div>

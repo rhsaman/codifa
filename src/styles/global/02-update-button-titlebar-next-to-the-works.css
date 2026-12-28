@@ -662,6 +662,15 @@
   unicode-bidi: isolate;
 }
 
+/* Arrow next to isolated operands (see lib/arrowDir.ts): the glyph itself is
+   never mirrored by Unicode, so RTL flow flips it here. The class is written
+   from the text direction at render time (rehypeArrowDirection / ArrowText),
+   never from a measured position. */
+.md-arrow-flip {
+  display: inline-block;
+  transform: scaleX(-1);
+}
+
 .markdown-body a:hover {
   text-decoration: none;
 }

@@ -8,6 +8,7 @@ import { ToolEditGroupView, ToolGroupView, isSubagentCard, subagentDisplayName }
 import { type PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react'
 
 import { cachedPrepareText } from './shared'
+import { ArrowText } from './arrowText'
 export const fmtTokens = (n?: number): string => {
   if (!n) return "0";
   return n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n);
@@ -100,7 +101,7 @@ export function ThinkingBlock({ text }: { text: string }) {
                 el.scrollHeight - el.scrollTop - el.clientHeight < 40;
             }}
           >
-            {cachedPrepareText(text)}
+            <ArrowText text={cachedPrepareText(text)} dir={detectDir(text)} />
           </div>
           <div
             className="thinking-resizer"

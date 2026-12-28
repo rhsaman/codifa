@@ -1,6 +1,7 @@
 import { Suspense, lazy, memo, useEffect, useMemo, useRef, useState } from "react";
 import { detectDir } from "../lib/bidi";
 import { rehypeLtrIslands } from "../lib/ltrIslands";
+import { rehypeArrowDirection } from "../lib/arrowDir";
 import { onGitChange } from "../lib/liveEvents";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
@@ -2141,7 +2142,7 @@ export function FileViewerPanel({
                   raw HTML (react-markdown never executes it, so a file is
                   inert). The raw view above keeps line numbers for search,
                   jumps and selection comments. */}
-              <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeLtrIslands]} components={mdComponents}>
+              <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeLtrIslands, rehypeArrowDirection]} components={mdComponents}>
                 {shown}
               </ReactMarkdown>
             </div>

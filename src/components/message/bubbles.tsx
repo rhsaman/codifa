@@ -9,6 +9,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { EditIcon, USER_COLLAPSE_CHARS, isCollapsibleText, textTabTitle } from './thinking'
 
 import { attachmentBasename, cachedPrepare, perLineDir } from './shared'
+import { ArrowText } from './arrowText'
 export function UserMessageBubble({
   message,
   onRetry,
@@ -391,12 +392,13 @@ export function QueuedCollapsibleText({
           >
             {quote && (
               <div className="user-quote-block" dir={detectDir(quote)}>
-                {cachedPrepare(`${id}:quote`, quote)}
+                <ArrowText text={cachedPrepare(`${id}:quote`, quote)} dir={detectDir(quote)} />
               </div>
             )}
-            {replyBody || quote
-              ? cachedPrepare(id, replyBody)
-              : cachedPrepare(id, replyBody) || "(empty)"}
+            <ArrowText
+              text={(replyBody || quote ? cachedPrepare(id, replyBody) : "") || "(empty)"}
+              dir={detectDir(replyBody)}
+            />
           </div>
           {isLong && (
             <button
@@ -545,7 +547,7 @@ export const SummaryBlock = memo(function SummaryBlock({ message }: { message: C
           </span>
           {preview && (
             <span className="summary-preview" dir="auto">
-              {cachedPrepare(`${message.id}:sum`, preview)}
+              <ArrowText text={cachedPrepare(`${message.id}:sum`, preview)} />
             </span>
           )}
         </span>

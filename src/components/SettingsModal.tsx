@@ -2291,7 +2291,7 @@ export function SettingsModal({
               </div>
               <div className="hint">Applies instantly to the whole app.</div>
               <div className="font-preview">
-                نمونه‌ای از متن فارسی و English preview.
+                A preview of body text at this size.
               </div>
             </div>
             <div className="field">

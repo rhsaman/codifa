@@ -126,7 +126,7 @@ export function forkSeedMessage(src: Chat, forkIndex: number): ChatMessage {
   }
 }
 
-// Persian label for live LSP install/update progress. Shown in the
+// Label for live LSP install/update progress. Shown in the
 // thinking/working row with a loading state so a pause reads as waiting.
 // Returns null when nothing should render (no status or terminal phase).
 // Pure for test.
@@ -135,8 +135,8 @@ export function lspStatusLabel(status: LspStatus | null | undefined): string | n
   if (status.phase === 'done' || status.phase === 'error') return null
   const lang = (status.language ?? '').trim()
   const suffix = lang ? ` ${lang}` : ''
-  if (status.phase === 'updating') return `در حال آپدیت LSP${suffix}...`
-  return `در حال نصب LSP${suffix}...`
+  if (status.phase === 'updating') return `Updating LSP${suffix}...`
+  return `Installing LSP${suffix}...`
 }
 
 // Normalize a backend status/tool event into LspStatus. Accepts the

@@ -22,9 +22,7 @@ import {
   prepareContent,
   stripBidiMarks,
 } from "../lib/bidi";
-import { fixArrowDirections, rehypeArrows } from "../lib/arrowDir";
 import { stripGoalMarkerLines, stripGoalMarkerSegments } from "../lib/goal";
-import { rehypeLtrIslands, isolateLtrRuns, dirByText } from "../lib/ltrIslands";
 import { copyToClipboard } from "../lib/clipboard";
 import { dedupDocPaths, extractInlinePathParts, filePathFromHref, isDocPath, looksLikeFilePath, splitPathLine } from "../lib/fileTypes";
 import { editTargetOf, hasRunningSubagent } from "../lib/toolActivity";
@@ -87,13 +85,12 @@ export async function forkChatWithConfirm(messageId: string): Promise<void> {
   const s = useStore.getState();
   const src = s.chats.find((c) => c.messages.some((m) => m.id === messageId));
   if (!src) return;
-  const label = (src.title || "").trim() || "این چت";
+  const label = (src.title || "").trim() || "this chat";
   const ok = await confirmAction({
-    dir: "rtl",
-    title: `از «${label}» یک چت جدید (فورک) ساخته شود؟`,
-    body: "فورک فقط تا همین نقطه را به‌صورت خلاصه به همراه می‌برد و چت فعلی دست‌نخورده می‌ماند.",
-    confirmLabel: "فورک کن",
-    cancelLabel: "انصراف",
+    title: `Create a new chat forked from "${label}"?`,
+    body: "The fork carries a summary of the conversation up to this point only; the current chat stays untouched.",
+    confirmLabel: "Fork",
+    cancelLabel: "Cancel",
   });
   if (!ok) return;
   useStore.getState().forkChatFromMessage(messageId);
@@ -155,6 +152,7 @@ export { summaryPreviewText } from './message/bubbles'
 
 import { QueuedCollapsibleText, SegSteerBubble, SummaryBlock, UserMessageBubble, isCaptionCandidate, isMidRunNarration } from './message/bubbles'
 import { PlanDocCard } from './message/doccard'
+import { ArrowText } from './message/arrowText'
 import { MarkdownProse } from './message/markdown'
 import { ALWAYS_VISIBLE_TOOLS, InlineRetryLine, ThinkingIndicator, isLiveSubagentRetry, subRetryInfo, textTabTitle } from './message/thinking'
 
@@ -607,7 +605,7 @@ export const ChatMessageView = memo(
     if (liveVoice === "live" || liveVoice === "speaking" || liveVoice === "connecting") {
       // Never a silent no-op: tell the user why the speaker button does nothing.
       const liveChatId = st.chats.find((c) => c.messages.some((m) => m.id === message.id))?.id;
-      if (liveChatId) postTtsError(liveChatId, "ویس لایو فعال است — ابتدا آن را متوقف کنید");
+      if (liveChatId) postTtsError(liveChatId, "Live voice is active — stop it first");
       return;
     }
     const providers = st.settings.providers ?? [];
@@ -632,7 +630,7 @@ export const ChatMessageView = memo(
       chain.push(toSpeakOpts(p, fb.model, fb.voice));
     }
     if (chain.length === 0) {
-      const msg = "برای پخش صدا ابتدا یک پروایدر TTS در تنظیمات ← مدل‌ها انتخاب کنید";
+      const msg = "Select a TTS provider in Settings → Models before playing audio";
       const bannerChatId = useStore.getState().chats.find((c) => c.messages.some((m) => m.id === message.id))?.id;
       if (bannerChatId) postTtsError(bannerChatId, msg);
       return;
@@ -641,7 +639,7 @@ export const ChatMessageView = memo(
     // status lines) shown mid-run is never read aloud.
     const speakable = stripBidiMarks(fixZwsp(speakableMessageText(message)));
     if (!speakable.trim()) {
-      const msg = "متن قابل خواندنی برای پخش نیست";
+      const msg = "There is no readable text to play";
       const bannerChatId = useStore.getState().chats.find((c) => c.messages.some((m) => m.id === message.id))?.id;
       if (bannerChatId) postTtsError(bannerChatId, msg);
       return;
@@ -834,7 +832,7 @@ export const ChatMessageView = memo(
                       : "○"}
                 </span>
                 <span className="plan-item-content" dir="auto">
-                  {cachedPrepare(`${message.id}:plan:${i}`, item.content)}
+                  <ArrowText text={cachedPrepare(`${message.id}:plan:${i}`, item.content)} />
                 </span>
               </li>
             ))}

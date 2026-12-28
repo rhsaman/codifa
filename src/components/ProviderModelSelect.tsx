@@ -563,10 +563,10 @@ export function ProviderModelSelect(props?: {
           }}
           title={
             pinned
-              ? `Unpin ${model} (از بالای لیست بردار)`
+              ? `Unpin ${model} (remove from the top of the list)`
               : pinFull
-                ? `سقف پین ${MAX_PINNED_RECENT_MODELS} مدل است — اول یکی را آنپین کن`
-                : `Pin ${model} (همیشه بالای لیست اخیر)`
+                ? `At most ${MAX_PINNED_RECENT_MODELS} models can be pinned — unpin one first`
+                : `Pin ${model} (always at the top of the recent list)`
           }
           aria-label={pinned ? `Unpin ${model}` : `Pin ${model}`}
           aria-pressed={pinned}

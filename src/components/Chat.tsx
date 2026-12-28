@@ -9355,7 +9355,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           if (id)
             useStore.getState().setChatCmdError(
               id,
-              "میکروفون در اختیار دیکتیت یا لایوِ چت دیگری است — اول آن سشن را از همان چت متوقف کن.",
+              "The microphone is in use by dictation or live voice in another chat — stop that session there first.",
             );
           return;
         }
@@ -9446,7 +9446,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             // invented words, so say nothing was heard instead.
             console.debug("[voice] clip holds no speech — skipping STT")
             const bannerId = chatIdRef.current
-            if (bannerId) useStore.getState().setChatLiveError(bannerId, "چیزی شنیده نشد — دوباره بگو")
+            if (bannerId) useStore.getState().setChatLiveError(bannerId, "Didn't hear anything — say it again")
             return
           }
           if (clip.kind === 'undecodable') {
@@ -9505,7 +9505,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             if (bannerId) {
               useStore.getState().setChatCmdError(
                 bannerId,
-                `مدل STT صدا را تشخیص نداد (خروجی: «${finalText}»). در Settings → Media Providers یک مدل رونویسی واقعی مثل whisper-1 انتخاب کن — مدل چت نمی‌تواند رونویسی کند.`,
+                `The STT model did not recognize the audio (output: "${finalText}"). Pick a real transcription model such as whisper-1 in Settings → Media Providers — a chat model cannot transcribe.`,
               );
             }
             return;
@@ -9825,7 +9825,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       const holder = liveVoiceLeaseHolder();
       if (holder && holder !== chatIdRef.current) {
         reportLiveError(
-          "میکروفون در اختیار دیکتیت یا لایوِ چت دیگری است — اول آن سشن را از همان چت متوقف کن.",
+          "The microphone is in use by dictation or live voice in another chat — stop that session there first.",
         );
         return;
       }
@@ -10353,7 +10353,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
         }
         setLiveVoiceSession(null, "idle");
         reportLiveError(
-          "میکروفون در اختیار دیکتیت یا لایوِ چت دیگری است — اول آن سشن را از همان چت متوقف کن.",
+          "The microphone is in use by dictation or live voice in another chat — stop that session there first.",
         );
         return;
       }
@@ -11884,62 +11884,34 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
             // the whole outside space — it is its own kind of card.
             const isPermAsk = permissionReq.scope === "permission";
             const title = isConfirm
-              ? fa
-                ? "تأیید عملیات"
-                : "Confirm action"
+              ? "Confirm action"
               : isComputer
-                ? fa
-                  ? "کنترل اپ‌های دسکتاپ"
-                  : "Desktop app control"
+                ? "Desktop app control"
                 : isMedia
-                  ? fa
-                    ? "تولید عکس یا ویدیو"
-                    : "Image / video generation"
-                : isSsh
-                  ? fa
-                    ? "اتصال به سرور (SSH)"
-                    : "SSH server connection"
-                  : isPermAsk
-                    ? fa
-                      ? "درخواست اجازه"
-                      : "Permission request"
-                    : fa
-                      ? "دسترسی بیرون از ورکاسپیس"
+                  ? "Image / video generation"
+                  : isSsh
+                    ? "SSH server connection"
+                    : isPermAsk
+                      ? "Permission request"
                       : "Outside workspace access";
             const note = isConfirm
-              ? fa
-                ? "عامل این عملیات را مهم یا غیرقابل بازگشت می‌داند و منتظر شماست."
-                : "The agent flagged this as important or hard to undo, and is waiting for you."
+              ? "The agent flagged this as important or hard to undo, and is waiting for you."
               : isComputer
-                ? fa
-                  ? "این اجازه فقط برای همین کار است؛ تا تأیید نکنید هیچ کلیک، تایپ یا اسکرین‌شاتی روی دسکتاپ انجام نمی‌شود."
-                  : "This covers this task only — nothing is clicked, typed or captured on your desktop until you allow it."
+                ? "This covers this task only — nothing is clicked, typed or captured on your desktop until you allow it."
                 : isMedia
-                  ? fa
-                    ? "تولید عکس یا ویدیو با سرویس پولی انجام می‌شود و اعتبار حساب شما را مصرف می‌کند؛ تا تأیید نکنید هیچ درخواستی به سرویس فرستاده نمی‌شود."
-                    : "Generation calls your paid media provider and spends your credit — no request is sent until you allow it."
-                : isSsh
-                  ? fa
-                    ? "این به عامل اجازه می‌دهد با SSH به این سرور متصل شود و آنجا دستور اجرا کند. تا زمانی که اجازه ندهید هیچ دستوری روی سرور اجرا نمی‌شود."
-                    : "This lets the agent open an SSH connection to this server and run commands there. Nothing runs on the server until you allow it."
-                  : isPermAsk
-                    ? fa
-                      ? "عامل برای ادامهٔ این کار از شما اجازه می‌خواهد."
-                      : "The agent asks for your permission before doing this."
-                    : fa
-                      ? "این به عامل اجازه می‌دهد بیرون از ورکاسپیس فعلی شما کار کند."
+                  ? "Generation calls your paid media provider and spends your credit — no request is sent until you allow it."
+                  : isSsh
+                    ? "This lets the agent open an SSH connection to this server and run commands there. Nothing runs on the server until you allow it."
+                    : isPermAsk
+                      ? "The agent asks for your permission before doing this."
                       : "This lets the agent work outside your current workspace.";
             const folderNote =
               !isConfirm && !isComputer && permissionReq.folder && !isSsh
-                ? fa
-                  ? "اجازه فقط برای همین پوشه و زیرپوشه‌هایش ثبت می‌شود؛ سایر مسیرهای بیرون از ورک‌اسپیس همچنان مجوز جداگانه می‌خواهند."
-                  : "The grant applies only to this folder and its subfolders; other outside-workspace paths still need a fresh permission."
+                ? "The grant applies only to this folder and its subfolders; other outside-workspace paths still need a fresh permission."
                 : isSsh
-                  ? fa
-                    ? "اجازه فقط برای همین مقصد (user@host) ثبت می‌شود؛ سرورهای دیگر همچنان مجوز جداگانه می‌خواهند."
-                    : "The grant applies only to this destination (user@host); other servers still need a fresh permission."
+                  ? "The grant applies only to this destination (user@host); other servers still need a fresh permission."
                   : null;
-            const denyLabel = fa ? "رد کردن" : "Deny";
+            const denyLabel = "Deny";
             return (
               <div className="perm-card perm-card-inline" dir={fa ? "rtl" : "ltr"}>
                 <div className="ask-card-head">
@@ -11981,18 +11953,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                     habit, so it must not push the two real answers off-screen. */}
                 <details className="perm-note-box">
                   <summary>
-                    {fa ? "توضیح یا دستور جایگزین…" : "Add a note or instruction…"}
+                    {"Add a note or instruction…"}
                   </summary>
                   <textarea
                     className="perm-note-input"
                     value={permNote}
                     dir={fa ? "rtl" : "ltr"}
                     rows={2}
-                    placeholder={
-                      fa
-                        ? "مثلاً: از /tmp استفاده کن، به این فایل دست نزن"
-                        : "e.g. use /tmp instead, leave that file alone"
-                    }
+                    placeholder="e.g. use /tmp instead, leave that file alone"
                     onChange={(e) => setPermNote(e.target.value)}
                   />
                 </details>
@@ -12009,11 +11977,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                       );
                     }}
                   >
-                    {permNote.trim()
-                      ? fa
-                        ? "رد کردن + دستور"
-                        : "Deny + instruction"
-                      : denyLabel}
+                    {permNote.trim() ? "Deny + instruction" : denyLabel}
                   </button>
                   {/* EVERY card offers the same pair: a one-shot allow, and an
                       "Always in THIS chat" grant stored on the chat (it dies
@@ -12030,7 +11994,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                       );
                     }}
                   >
-                    {fa ? "اجازه یکبار" : "Allow once"}
+                    {"Allow once"}
                   </button>
                   <button
                     type="button"
@@ -12073,7 +12037,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                       );
                     }}
                   >
-                    {fa ? "همیشه در این چت" : "Always in this chat"}
+                    {"Always in this chat"}
                   </button>
                   {(isSsh ||
                     (!isConfirm && !isComputer && !isPermAsk && permissionReq.scope === "outside")) && (
@@ -12114,7 +12078,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                         );
                       }}
                     >
-                      {fa ? "همیشه همه‌جا" : "Always everywhere"}
+                      {"Always everywhere"}
                     </button>
                   )}
                 </div>
@@ -12169,7 +12133,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 <div className="ask-card-head">
                   <span className="ask-card-icon ask-card-icon-question">?</span>
                   <span className="ask-card-title">
-                    {fa ? "سوال مشتری در انتظار پاسخ" : "Customer question waiting"}
+                    {"Customer question waiting"}
                   </span>
                   <span className={`social-owner-question-mode${isManual ? " manual" : ""}`}>
                     {isManual ? "Manual" : "Auto"}
@@ -12181,20 +12145,16 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 <div className="social-owner-question-actions">
                   <span className="social-owner-question-hint">
                     {isManual
-                      ? fa
-                        ? "پاسخ را همین‌جا در کادر پیام بنویسید — مستقیم برای همین مشتری می‌رود، بدون دخالت ایجنت."
-                        : "Write the reply in the composer below — it goes straight to this customer, with no agent involved."
-                      : fa
-                        ? "پاسخ را همین‌جا در کادر پیام بنویسید؛ ایجنت آن را برای همین مشتری می‌فرستد."
-                        : "Write the reply in the composer below — the agent sends it to this customer."}
+                      ? "Write the reply in the composer below — it goes straight to this customer, with no agent involved."
+                      : "Write the reply in the composer below — the agent sends it to this customer."}
                   </span>
                   <button
                     type="button"
                     className="social-owner-question-dismiss"
-                    title={fa ? "پاک کردن کارت بدون پاسخ" : "Dismiss without replying"}
+                    title={"Dismiss without replying"}
                     onClick={() => useStore.getState().clearChatOwnerQuestion(chat.id)}
                   >
-                    {fa ? "بستن" : "Dismiss"}
+                    {"Dismiss"}
                   </button>
                 </div>
               </div>
@@ -12992,7 +12952,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 <button
                   className="edit-target-x"
                   onClick={() => useStore.getState().clearChatEditTarget(chat.id)}
-                  title="پایان ویرایش — بازگشت به پوشهٔ ورک‌اسپیس و مود قبلی"
+                  title="End editing — back to the workspace folder and the previous mode"
                 >
                   ×
                 </button>
@@ -13016,7 +12976,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                   onClick={() =>
                     useStore.getState().clearChatPluginSession(chat.id, sess.slug)
                   }
-                  title="پایان استفاده از این پلاگین — از این بعد خودکار ضمیمه نمی‌شود"
+                  title="Stop using this plugin — it will no longer be attached automatically"
                 >
                   ×
                 </button>

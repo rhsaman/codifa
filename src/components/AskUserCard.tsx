@@ -158,7 +158,6 @@ export function AskUserCard({
 
   const question = (resolvedReq?.question ?? "").toString();
   const options = (resolvedReq?.options ?? []) as string[];
-  const fa = detectDir(question) === "rtl";
   const pendingId = resolvedReq?.id ?? "";
   // A flat card WITH options offers a "write my own answer" tick too: the
   // answer field stays hidden (and its text ignored) until the tick is on, so
@@ -296,10 +295,10 @@ export function AskUserCard({
           useStore.getState().setChatPendingAsk(chatId, null);
         }
       } else {
-        setError(fa ? "ارسال نشد. دوباره تلاش کنید." : "Failed to send. Try again.");
+        setError("Failed to send. Try again.");
       }
     } catch {
-      setError(fa ? "ارسال نشد. دوباره تلاش کنید." : "Failed to send. Try again.");
+      setError("Failed to send. Try again.");
     } finally {
       sendingRef.current = false;
       setSending(false);
@@ -326,14 +325,14 @@ export function AskUserCard({
     <div
       className={`ask-card${inline ? " ask-card-inline" : ""}`}
       role="region"
-      aria-label={fa ? "پرسش عامل" : "Agent question"}
-      dir={fa ? "rtl" : "ltr"}
+      aria-label="Agent question"
+      dir="ltr"
     >
       <div className="ask-header">
-        <span className="ask-badge">{fa ? "پرسش عامل" : "Agent Question"}</span>
+        <span className="ask-badge">"Agent Question"</span>
       </div>
       {question.length > 0 && (
-        <div className="ask-card-question" dir={fa ? "rtl" : "ltr"}>
+        <div className="ask-card-question" dir="ltr">
           {prepareContent(question)}
         </div>
       )}
@@ -388,8 +387,8 @@ export function AskUserCard({
                 <span className="ask-option-mark" aria-hidden>
                   {localSecOwn[si] ? "☑" : "☐"}
                 </span>
-                <span className="ask-option-text" dir={fa ? "rtl" : "ltr"}>
-                  {fa ? "پاسخ خودم را می‌نویسم…" : "Write my own answer…"}
+                <span className="ask-option-text" dir="ltr">
+                  "Write my own answer…"
                 </span>
               </button>
               {localSecOwn[si] && (
@@ -399,13 +398,13 @@ export function AskUserCard({
                     secFreeRefs.current[si] = el;
                   }}
                   rows={2}
-                  dir={detectDir(localSecFree[si] ?? "") === "rtl" || fa ? "rtl" : "ltr"}
+                  dir={detectDir(localSecFree[si] ?? "") === "rtl" ? "rtl" : "ltr"}
                   value={localSecFree[si] ?? ""}
-                  placeholder={fa ? "پاسخ خود را بنویسید…" : "Type your answer…"}
+                  placeholder="Type your answer…"
                   onChange={(e) => changeSectionFree(si, e.target.value)}
                   onKeyDown={handleKey}
                   disabled={!isActive && !isLive}
-                  aria-label={fa ? `پاسخ شما برای ${sec.title}` : `Your answer for ${sec.title}`}
+                  aria-label={`Your answer for ${sec.title}`}
                 />
               )}
             </div>
@@ -413,7 +412,7 @@ export function AskUserCard({
         </div>
       ) : (
         options.length > 0 && (
-          <div className="ask-options" role="group" aria-label={fa ? "گزینه‌ها" : "Options"}>
+          <div className="ask-options" role="group" aria-label="Options">
             {options.map((opt, i) => {
               const checked = localSelected.includes(i);
               return (
@@ -450,8 +449,8 @@ export function AskUserCard({
               <span className="ask-option-mark" aria-hidden>
                 {localOwn ? "☑" : "☐"}
               </span>
-              <span className="ask-option-text" dir={fa ? "rtl" : "ltr"}>
-                {fa ? "پاسخ خودم را می‌نویسم…" : "Write my own answer…"}
+              <span className="ask-option-text" dir="ltr">
+                "Write my own answer…"
               </span>
             </button>
             )}
@@ -465,7 +464,7 @@ export function AskUserCard({
         // empty and cannot be typed into.
         replyText ? (
           <div className="ask-answer" dir={detectDir(replyText)}>
-            <svg className="ask-answer-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-label={fa ? "پاسخ داده شد" : "Answered"}>
+            <svg className="ask-answer-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-label="Answered">
               <path d="M20 6 9 17l-5-5" />
             </svg>
             <span className="ask-answer-text" dir={detectDir(replyText)}>
@@ -482,16 +481,12 @@ export function AskUserCard({
               ref={freeRef}
               rows={2}
               autoFocus={isLive}
-              dir={detectDir(localFree) === "rtl" || fa ? "rtl" : "ltr"}
+              dir={detectDir(localFree) === "rtl" ? "rtl" : "ltr"}
               value={localFree}
               placeholder={
                 multiPart
-                  ? fa
-                    ? "توضیح اضافه (اختیاری)…"
-                    : "Anything to add? (optional)…"
-                  : fa
-                    ? "پاسخ خود را بنویسید…"
-                    : "Type your answer…"
+                  ? "Anything to add? (optional)…"
+                  : "Type your answer…"
               }
               onChange={(e) => changeFree(e.target.value)}
               onKeyDown={handleKey}
@@ -507,7 +502,7 @@ export function AskUserCard({
               disabled={sending || !readyToSubmit}
               onClick={() => void submit()}
             >
-              {sending ? (fa ? "در حال ارسال…" : "Sending…") : (fa ? "اعمال انتخاب" : "Apply")}
+              {sending ? ("Sending…") : ("Apply")}
             </button>
           </div>
         </>

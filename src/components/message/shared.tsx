@@ -4,7 +4,8 @@ import { prepareContent } from '../../lib/bidi'
 import { dedupDocPaths, extractInlinePathParts, filePathFromHref, isDocPath, looksLikeFilePath, splitPathLine } from '../../lib/fileTypes'
 import { RENDER_CAP } from '../../lib/renderCap'
 import { FileChip } from '../FileIcon'
-import { isolateLtrRuns, dirByText } from '../../lib/ltrIslands'
+import { dirByText } from '../../lib/ltrIslands'
+import { ArrowText } from './arrowText'
 import { editTargetOf } from '../../lib/toolActivity'
 
 export function attachmentBasename(a: string): string {
@@ -107,15 +108,19 @@ export let preparedCacheChars = 0;
  *  Tauri's WKWebView. */
 
 export function perLineDir(text: string): ReactNode {
-  return text.split("\n").map((ln, i) => (
+  return text.split("\n").map((ln, i) => {
     // dir = LANGUAGE MAJORITY of the line (dirByText): first-strong flips a
     // mostly-English line that merely contains a Persian word. Numbers/ranges
-    // get the LTR-island wrapper so ۳٫۷۵–۴٫۰۰٪ never reverses (plain user
-    // text never goes through the markdown pipeline where islands run).
-    <div key={i} className="user-text-line" dir={dirByText(ln)}>
-      {ln ? isolateLtrRuns(ln) : "\u00a0"}
-    </div>
-  ));
+    // get the LTR-island wrapper so ۳٫۷۵–۴٫۰۰٪ never reverses, and arrows get
+    // mirrored when the line runs RTL (plain user text never goes through the
+    // markdown pipeline where those plugins run).
+    const dir = dirByText(ln);
+    return (
+      <div key={i} className="user-text-line" dir={dir}>
+        {ln ? <ArrowText text={ln} dir={dir} /> : "\u00a0"}
+      </div>
+    );
+  });
 }
 
 export function dropPrepared(id: string): void {

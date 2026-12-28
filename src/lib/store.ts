@@ -5759,11 +5759,11 @@ export const useStore = create<State>((set, get) => ({
     if (src.providerId) {
       useStore.getState().setChatProvider(chatId, src.providerId, src.model ?? '')
     }
-    const label = sectionTitle.trim() || 'بخش'
+    const label = sectionTitle.trim() || 'Section'
     // Seed the new chat with the section's full content as its first message —
     // the agent receives the whole history, so it knows exactly what the
     // follow-up question is about without the rest of the long answer.
-    const context = `📌 بخش «${label}» از پاسخ قبلی:\n\n${sectionContent.trim()}`
+    const context = `📌 Section "${label}" of the previous answer:\n\n${sectionContent.trim()}`
     useStore.getState().addMessage(chatId, { role: 'user', content: context })
     useStore.getState().renameChat(chatId, label)
     // The ChatPanel remounts on the chat switch (key={activeChatId}); this flag

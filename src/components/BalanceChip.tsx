@@ -38,10 +38,10 @@ function BalanceChipImpl({
 }: BalanceChipProps) {
   const hasBalance = typeof amount === "number";
   const tooltip = hasBalance
-    ? `${providerName ?? "Provider"} balance — کلیک برای به‌روزرسانی`
+    ? `${providerName ?? "Provider"} balance — click to refresh`
     : providerName
-      ? `${providerName} — کلیک برای دریافت موجودی`
-      : "کلیک برای دریافت موجودی";
+      ? `${providerName} — click to fetch the balance`
+      : "Click to fetch the balance";
 
   return (
     <button

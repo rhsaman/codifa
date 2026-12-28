@@ -13,23 +13,23 @@
  *  junk response page, or a gateway that refused the request. The remedy is the
  *  same for all of them, so they share one sentence. */
 export const NOT_HEARD_NOTICE =
-  '🎙 صدای شما را نشنیدم — لطفاً دوباره بفرستید یا پیام‌تان را تایپ کنید.'
+  '🎙 I didn’t hear you — please send it again or type your message.'
 
 /** Same, plus the one-step fix only the OWNER of the app can act on (a chat
  *  model selected in the transcription slot cannot transcribe). */
 export const NOT_HEARD_NOTICE_WITH_MODEL_HINT =
-  '🎙 صدای شما را نشنیدم. در تنظیمات ← مدل‌های رسانه یک مدل رونویسی واقعی (مثل whisper-1) انتخاب کنید.'
+  '🎙 I didn’t hear you. In Settings → Media Providers, pick a real transcription model (such as whisper-1).'
 
 /** TTS could not produce audio. The text answer is already on screen, so this
  *  says what happened and what they are looking at — never "error". */
 export const AUDIO_UNAVAILABLE_NOTICE =
-  '🔈 پاسخ صوتی آماده نشد — متن پاسخ را می‌خوانید و می‌توانید دوباره بشنوید.'
+  '🔈 The spoken reply could not be prepared — you can read the answer and try again.'
 
 /** The microphone itself could not be opened (permission, another app holding
  *  it). That IS actionable by the user, so it keeps the concrete reason. */
 export function micUnavailableNotice(reason: string): string {
   const detail = reason.trim()
   return detail
-    ? `🎙 میکروفون در دسترس نیست (${detail}) — دسترسی میکروفون را بررسی کنید.`
-    : '🎙 میکروفون در دسترس نیست — دسترسی میکروفون را بررسی کنید.'
+    ? `🎙 The microphone is unavailable (${detail}) — check microphone access.`
+    : '🎙 The microphone is unavailable — check microphone access.'
 }

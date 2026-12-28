@@ -6,6 +6,7 @@ import { resolveLocalMedia } from '../../lib/mediaUrl'
 import { useStore } from '../../lib/store'
 import { useViewerTabs } from '../../lib/viewerTabs'
 import { ChartBlock } from '../ChartBlock'
+import { ArrowText } from './arrowText'
 import { FileChip, FileIcon, openWorkspaceFile } from '../FileIcon'
 import { Mermaid } from '../Mermaid'
 import { ReactNode, lazy, memo, useMemo, useRef, useState } from 'react'
@@ -109,7 +110,9 @@ export function PlanDocCard({
           )}
         </button>
       </div>
-      <div className="plan-doc-preview">{preview}</div>
+      <div className="plan-doc-preview">
+        <ArrowText text={preview} />
+      </div>
       <button
         type="button"
         className="plan-doc-open"

@@ -1,11 +1,11 @@
-import { fixArrowDirections, rehypeArrows } from '../../lib/arrowDir'
+import { rehypeArrowDirection, rehypeArrows } from '../../lib/arrowDir'
 import { detectDir } from '../../lib/bidi'
 import { extractInlinePathParts, filePathFromHref, looksLikeFilePath, splitPathLine } from '../../lib/fileTypes'
 import { FILE_REF_TAG, rehypeFilePathChips } from '../../lib/proseFilePathChips'
 import { handleLinkClick, splitTextByUrls } from '../../lib/link'
 import { rehypeLtrIslands } from '../../lib/ltrIslands'
 import { FileChip } from '../FileIcon'
-import { memo, useLayoutEffect, useRef } from 'react'
+import { memo } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { CodeBlock, MarkdownImage, VideoThumbnailCard, extractVideoEmbed, openExternalPreferred, textFromChildren } from './doccard'
@@ -211,6 +211,8 @@ export const PROSE_REHYPE_PLUGINS = [
   rehypeArrows,
   rehypeFilePathChips,
   rehypeLtrIslands,
+  // LAST: it reads the dir attribute rehypeLtrIslands just wrote on each block.
+  rehypeArrowDirection,
 ];
 
 /** react-markdown blanks the href of every scheme it does not know, which
@@ -222,31 +224,19 @@ export function keepFileUrls(url: string): string {
   return /^(file|codifa-media):/i.test(url) ? url : defaultUrlTransform(url);
 }
 
-/** One markdown prose block. Besides rendering, it fixes the direction of
- *  arrows in RTL text (see lib/arrowDir.ts).
- *
- *  The layout effect is keyed on `text` (the direction is already baked into it
- *  by `cachedPrepare`): with NO dependency array it re-ran after every commit,
- *  so a streaming reply walked the whole prose block —
- *  `querySelectorAll(".md-arrow")` plus a `createTreeWalker` per arrow — once per
- *  TOKEN, for every mounted message, defeating the point of the text cache. The
- *  arrow direction is a pure function of the text, so re-measuring it is only
- *  needed when the text actually changes.
+/** One markdown prose block. Arrow direction needs no post-layout pass: the
+ *  plugins tag each arrow from the block's own direction (see lib/arrowDir.ts).
  *
  *  `memo` keeps a parent re-render (dir toggle, sibling stream) from re-parsing
  *  markdown that did not change.
  *  Exported so ReadingMode renders through the exact same pipeline (plugins,
- *  components, arrow-direction effect) instead of a bare ReactMarkdown. */
+ *  components) instead of a bare ReactMarkdown. */
 export const MarkdownProse = memo(function MarkdownProse({ text }: { text: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (ref.current) fixArrowDirections(ref.current);
-  }, [text]);
   return (
     // dir from the WHOLE text (any Persian char → rtl), not dir="auto": a
     // mostly-Persian message that opens with a Latin word or heading
     // ("## EUR/USD تحلیل…") must not flip the whole block to LTR.
-    <div ref={ref} className="chat-message markdown-body" dir={detectDir(text)}>
+    <div className="chat-message markdown-body" dir={detectDir(text)}>
       <ReactMarkdown
         remarkPlugins={PROSE_REMARK_PLUGINS}
         rehypePlugins={PROSE_REHYPE_PLUGINS}

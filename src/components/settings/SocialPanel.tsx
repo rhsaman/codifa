@@ -552,9 +552,9 @@ export function SocialPanel() {
                   {b.ownerChat ? (
                     <>
                       <p className="social-field-hint">
-                        این ربات به حساب {b.ownerChat.platform} با شناسه{' '}
-                        <span dir="ltr">{b.ownerChat.id}</span> وصل است. سؤال مشتری‌ها همان‌جا
-                        برایش می‌آید.
+                        This bot is linked to the {b.ownerChat.platform} account{' '}
+                        <span dir="ltr">{b.ownerChat.id}</span>. Customer questions arrive
+                        there.
                       </p>
                       <div className="social-biz-prompt-actions">
                         <button
@@ -562,15 +562,16 @@ export function SocialPanel() {
                           disabled={busy === b.id}
                           onClick={() => void resetOwner(b.id)}
                         >
-                          قطع اتصال
+                          Disconnect
                         </button>
                       </div>
                     </>
                   ) : (
                     <>
                       <p className="social-field-hint">
-                        هنوز به حسابی وصل نیست. کد را بگیر و در همین ربات بفرست تا مالکش شوی.
-                        ربات بله و ربات تلگرام هر کدام مالک جدا دارند.
+                        Not linked to an account yet. Get a code and send it to this
+                        bot to become its owner. The Bale bot and the Telegram bot each
+                        have their own owner.
                       </p>
                       {ownerCodes[b.id] ? (
                         <CopyOwnerCode command={`/owner ${ownerCodes[b.id]}`} />
@@ -581,11 +582,11 @@ export function SocialPanel() {
                             disabled={busy === b.id}
                             onClick={() => void mintOwnerCode(b.id)}
                           >
-                            دریافت کد اتصال
+                            Get link code
                           </button>
                         </div>
                       )}
-                      <span className="social-field-hint">۱۰ دقیقه اعتبار · یک‌بار مصرف</span>
+                      <span className="social-field-hint">Valid for 10 minutes · single use</span>
                     </>
                   )}
                 </div>
@@ -602,7 +603,7 @@ export function SocialPanel() {
                     rows={4}
                     autoFocus
                     value={greetingDraft}
-                    placeholder="سلام! به فروشگاه … خوش آمدید — سوال‌تان را بنویسید تا کمکتان کنیم."
+                    placeholder="Hi! Welcome to … — write your question and we will help."
                     onChange={(e) => setGreetingDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') {

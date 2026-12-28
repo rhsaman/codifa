@@ -1,11 +1,9 @@
-// تست واحد برای arrowDir: تبدیل hast (دور فلش span می‌گذارد، کد را دست نمی‌زند) و
-// تصمیم mirror بر اساس جای واقعی دو کاراکتر کناریِ فلش.
-// اجرا: npx esbuild tests/arrowDir.test.ts --bundle --platform=node \
-//        --format=esm --outfile=tests/.tmp-arrowDir.mjs && node tests/.tmp-arrowDir.mjs
+// تست واحد برای arrowDir: تبدیل hast (دور فلش span می‌گذارد، کد را دست نمی‌زند)،
+// علامت‌گذاری فلش‌های داخل جریان RTL با کلاس md-arrow-flip، و تکه‌کردن متن ساده.
+// اجرا: node tests/arrowDir.test.ts (طریق tests/run-frontend.sh).
 
-import { flowRunsLeft, rehypeArrows } from "../src/lib/arrowDir"
-
-export {}
+import { FLIP_CLASS, arrowPieces, rehypeArrowDirection, rehypeArrows } from "../src/lib/arrowDir"
+import { rehypeLtrIslands } from "../src/lib/ltrIslands"
 
 let failed = 0
 function check(name: string, cond: boolean, extra?: unknown) {
@@ -64,13 +62,59 @@ check("ASCII -> and left arrows are left alone", flat(plain) === "[no arrows her
 const vs = run(el("p", [text("a →︎ b")]))
 check("variation selector stays attached to the arrow", flat(vs).includes("[→︎]"), flat(vs))
 
-console.log("flowRunsLeft")
-const box = (l: number, r: number, t = 0, b = 20) => ({ left: l, right: r, top: t, bottom: b })
-check("LTR flow: next is to the right -> do not mirror", flowRunsLeft(box(0, 40), box(80, 120)) === false)
-check("RTL flow: next is to the left -> mirror", flowRunsLeft(box(80, 120), box(0, 40)) === true)
-check("neighbours on different lines -> undecided", flowRunsLeft(box(80, 120, 0, 20), box(0, 40, 30, 50)) === null)
-check("zero-size boxes -> undecided", flowRunsLeft(box(0, 0, 0, 0), box(10, 10, 0, 0)) === null)
-check("same x -> undecided", flowRunsLeft(box(10, 20), box(10, 20)) === null)
+function direction(paragraph: string): N {
+  const tree: N = { type: "root", children: [el("p", [text(paragraph)])] }
+  rehypeArrows()(tree)
+  rehypeLtrIslands()(tree)
+  rehypeArrowDirection()(tree)
+  return tree
+}
+
+const classesOf = (tree: N, className: string): string[][] => {
+  const out: string[][] = []
+  const walk = (n: N) => {
+    if (n.type === "element" && (n.properties?.className as string[] | undefined)?.includes(className)) {
+      out.push(n.properties!.className as string[])
+    }
+    n.children?.forEach(walk)
+  }
+  walk(tree)
+  return out
+}
+
+console.log("rehypeArrowDirection")
+{
+  const rtl = direction("حجم از ۱۶۰۷MB → ~۴۰۰MB کم شود")
+  check("RTL paragraph mirrors its arrow", classesOf(rtl, "md-arrow").every((c) => c.includes(FLIP_CLASS)), flat(rtl))
+  const inverted = direction("در نمودار 1.1180 → 1.1300 حرکت کرد")
+  check("RTL paragraph with a Latin range mirrors too", classesOf(inverted, "md-arrow").every((c) => c.includes(FLIP_CLASS)), flat(inverted))
+  const ltr = direction("the price moved 1.1180 → 1.1300 today")
+  check("LTR paragraph keeps the arrow as written", classesOf(ltr, "md-arrow").every((c) => !c.includes(FLIP_CLASS)), flat(ltr))
+  const table = direction("| مرحله | نتیجه |\n| --- | --- |\n| اجرا | a → b |")
+  check("an arrow inside a dir-less element inherits the message direction", classesOf(table, "md-arrow").every((c) => c.includes(FLIP_CLASS)), flat(table))
+  const none = direction("هیچ فلشی اینجا نیست")
+  check("no arrow, nothing to tag", classesOf(none, "md-arrow").length === 0, flat(none))
+}
+
+console.log("arrowPieces")
+{
+  const pieces = arrowPieces("اجرا 1.1180 → 1.1300 شد")
+  check(
+    "plain text splits into text / operand / arrow",
+    JSON.stringify(pieces) === JSON.stringify([
+      { kind: "text", value: "اجرا " },
+      { kind: "operand", value: "1.1180" },
+      { kind: "text", value: " " },
+      { kind: "arrow", value: "→" },
+      { kind: "text", value: " " },
+      { kind: "operand", value: "1.1300" },
+      { kind: "text", value: " شد" },
+    ]),
+    JSON.stringify(pieces),
+  )
+  check("text without an arrow stays one piece", JSON.stringify(arrowPieces("سلام دنیا")) === JSON.stringify([{ kind: "text", value: "سلام دنیا" }]))
+  check("empty input yields no pieces", arrowPieces("").length === 0)
+}
 
 if (failed) {
   console.log(`\n${failed} check(s) failed`)

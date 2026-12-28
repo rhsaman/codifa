@@ -201,12 +201,12 @@ export function SelectionToolbar({
         className={`selection-toolbar-btn selection-toolbar-speak ${status === "speaking" ? "speaking" : ""} ${status === "loading" ? "loading" : ""} ${status === "paused" ? "paused" : ""}`}
         title={
           status === "speaking"
-            ? "توقف موقت"
+            ? "Pause"
             : status === "paused"
-              ? "ادامه پخش"
+              ? "Resume"
               : status === "loading"
-                ? "لغو"
-                : "خواندن متن انتخاب‌شده"
+                ? "Cancel"
+                : "Read the selected text aloud"
         }
         aria-label="Read the selected text aloud"
         onClick={readAloud}

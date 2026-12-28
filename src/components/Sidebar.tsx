@@ -1783,8 +1783,8 @@ function SidebarContent({
     <button
       type="button"
       className="sidebar-foot-icon sidebar-desk-chip"
-      title={`میزکار: ${deskUser.name} — تغییر کاربر`}
-      aria-label={`میزکار ${deskUser.name} — تغییر کاربر`}
+      title={`Desk: ${deskUser.name} — switch user`}
+      aria-label={`Desk ${deskUser.name} — switch user`}
       onClick={() => {
         // Keep the current desk signed in: the hub shows it as "current" and
         // its Back button returns here without a re-hydrate. Signing out is
@@ -1797,7 +1797,7 @@ function SidebarContent({
         style={{ background: deskUser.color || '#2f81c9' }}
         aria-hidden="true"
       >
-        {deskUser.name.trim().charAt(0) || 'ک'}
+        {deskUser.name.trim().charAt(0) || 'D'}
       </span>
       <span className="desk-name">{deskUser.name}</span>
     </button>
@@ -1809,8 +1809,8 @@ function SidebarContent({
       <button
         type="button"
         className="sidebar-foot-icon"
-        title="تلگرام"
-        aria-label="تلگرام"
+        title="Telegram"
+        aria-label="Telegram"
         aria-pressed={telegramActive}
         onClick={() => openSettings('telegram')}
       >
@@ -1832,8 +1832,8 @@ function SidebarContent({
       <button
         type="button"
         className="sidebar-foot-icon"
-        title="تنظیمات (⌘,)"
-        aria-label="باز کردن تنظیمات"
+        title="Settings (⌘,)"
+        aria-label="Open settings"
         onClick={() => openSettings('providers')}
       >
         <svg

@@ -1241,10 +1241,6 @@ interface State {
   isThinking: boolean
   /** Session-scoped "allow outside-workspace" (reset when the root changes). */
   outsideAllowed: boolean
-  /** Session-scoped outside-workspace folders approved per-folder ("Always
-   *  allow" on the per-folder permission dialog). Reset when the root changes,
-   *  same lifecycle as outsideAllowed. */
-  outsideFolders: string[]
   /** Persisted "desktop control enabled" hard switch (Settings → Tools →
    *  Computer use). Like an MCP connector: when OFF the `computer` tool is
    *  never bound — the agent cannot touch the desktop at all, even if the
@@ -1724,7 +1720,6 @@ interface State {
     chatId: string,
     patch: {
       desktop?: boolean
-      outsideAll?: boolean
       folders?: string[]
       hosts?: string[]
       confirm?: boolean
@@ -1765,9 +1760,6 @@ interface State {
   ownerQuestionsSeen: string[]
   markOwnerQuestionSeen: (key: string) => void
   setOutsideAllowed: (allowed: boolean) => void
-  /** Add a per-folder outside-workspace grant ("Always allow" on the per-folder
-   *  permission dialog). Idempotent; session-scoped like outsideAllowed. */
-  addOutsideFolder: (folder: string) => void
   setComputerUse: (v: boolean) => void
   setBrowserUse: (v: boolean) => void
   /** Whether any chat currently has a streaming assistant message (persist gate
@@ -2788,7 +2780,6 @@ export const useStore = create<State>((set, get) => ({
   isStreaming: false,
   isThinking: false,
   outsideAllowed: false,
-  outsideFolders: [],
   computerUse: false,
   browserUse: false,
   chatAborts: {},
@@ -3953,7 +3944,7 @@ export const useStore = create<State>((set, get) => ({
   },
 
   setRoot: (root) => {
-    set({ root, outsideAllowed: false, outsideFolders: [] })
+    set({ root, outsideAllowed: false })
     get().persist()
   },
 
@@ -4460,7 +4451,6 @@ export const useStore = create<State>((set, get) => ({
       // prompts, exactly like setRoot does.
       root: nextRoot,
       outsideAllowed: false,
-      outsideFolders: [],
     })
     // Keep the legacy single-workspace keys on the ACTIVE view so a restart
     // (and every legacy reader) sees the currently shown tabs.
@@ -4647,7 +4637,6 @@ export const useStore = create<State>((set, get) => ({
         workspaceLastUsedAt,
         root: workspaceRootForKey({ workspaces, chats }, fallbackKey),
         outsideAllowed: false,
-        outsideFolders: [],
         unreadChats: s.unreadChats.filter((cid) => !doomedIds.has(cid)),
         deletedChatIds: [...s.deletedChatIds, ...deletedChatIds],
         deletedWorkspaceRoots: [...s.deletedWorkspaceRoots, ...deletedWorkspaceRoots],
@@ -4803,7 +4792,6 @@ export const useStore = create<State>((set, get) => ({
           activeWorkspaceKey: nextKey,
           root: nextRoot,
           outsideAllowed: false,
-          outsideFolders: [],
         }
       }
       if (s.activeWorkspaceKey === nextKey) {
@@ -5650,7 +5638,6 @@ export const useStore = create<State>((set, get) => ({
           ...viewFields(dest),
           root: nextRoot,
           outsideAllowed: false,
-          outsideFolders: [],
         }
       }
       if (prevLive) {
@@ -6582,14 +6569,6 @@ export const useStore = create<State>((set, get) => ({
 
   setOutsideAllowed: (allowed) => set({ outsideAllowed: allowed }),
 
-  addOutsideFolder: (folder) =>
-    set((s) => ({
-      outsideFolders:
-        folder && !s.outsideFolders.includes(folder)
-          ? [...s.outsideFolders, folder]
-          : s.outsideFolders,
-    })),
-
   setComputerUse: (v) => set({ computerUse: v }),
 
   setBrowserUse: (v) => set({ browserUse: v }),
@@ -6639,7 +6618,6 @@ export const useStore = create<State>((set, get) => ({
 
 export type ChatGrantsPatch = {
   desktop?: boolean
-  outsideAll?: boolean
   folders?: string[]
   hosts?: string[]
   confirm?: boolean
@@ -6667,7 +6645,6 @@ export function mergeChatGrants(
   }
   const merged = {
     desktop: !!(a?.desktop || b?.desktop),
-    outsideAll: !!(a?.outsideAll || b?.outsideAll),
     confirm: !!(a?.confirm || b?.confirm),
     media: !!(a?.media || b?.media),
     folders,
@@ -6675,7 +6652,6 @@ export function mergeChatGrants(
   }
   const empty =
     !merged.desktop &&
-    !merged.outsideAll &&
     !merged.confirm &&
     !merged.media &&
     folders.length === 0 &&
@@ -6720,7 +6696,6 @@ export function resetDeskState(): void {
     isStreaming: false,
     isThinking: false,
     outsideAllowed: false,
-    outsideFolders: [],
     pinnedChats: [],
   } as Partial<State>))
   try {

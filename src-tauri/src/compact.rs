@@ -594,18 +594,31 @@ pub async fn compact_history_with_progress(
             tokio::time::timeout(rung_timeout, llm::complete(client, m, SYSTEM, &user_prompt))
                 .await
         {
-            Ok(Ok(r)) if !r.text.trim().is_empty() => {
-                // Attribute the answer to THIS rung, not to rung 0.
-                outcome = Some(CompactOutcome {
-                    summary: r.text.trim().to_string(),
-                    keep: recent.len(),
-                    usage: r.usage,
-                    provider_id: m.provider_id.clone(),
-                    model: m.model.clone(),
-                });
-                break 'rungs;
-            }
-            Ok(Ok(_)) => "returned an empty summary".to_string(),
+            Ok(Ok(r)) => match crate::compact_answer::settle(
+                client,
+                m,
+                SYSTEM,
+                SUMMARY_TEMPLATE,
+                r,
+                deadline,
+                std::time::Duration::from_secs(COMPACT_CALL_TIMEOUT_SECS),
+                std::time::Duration::from_secs(COMPACT_MIN_RUNG_SECS),
+            )
+            .await
+            {
+                Ok((summary, usage)) => {
+                    // Attribute the answer to THIS rung, not to rung 0.
+                    outcome = Some(CompactOutcome {
+                        summary,
+                        keep: recent.len(),
+                        usage,
+                        provider_id: m.provider_id.clone(),
+                        model: m.model.clone(),
+                    });
+                    break 'rungs;
+                }
+                Err(why) => why,
+            },
             Ok(Err(e)) => e,
             Err(_) => format!("gave no answer within {}s", rung_timeout.as_secs()),
         };

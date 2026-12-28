@@ -869,7 +869,7 @@ pub(super) fn extract_completion(provider: &str, v: &Value) -> Result<LlmResult,
     if let Some(msg) = provider_error_message(v) {
         return Err((0u16, msg));
     }
-    let (text, usage) = match provider {
+    let (text, usage, finish_reason) = match provider {
         "anthropic" => {
             let text: String = v["content"]
                 .as_array()
@@ -881,7 +881,8 @@ pub(super) fn extract_completion(provider: &str, v: &Value) -> Result<LlmResult,
                         .join("")
                 })
                 .unwrap_or_default();
-            (text, Some(v["usage"].clone()))
+            let reason = v["stop_reason"].as_str().unwrap_or_default().to_string();
+            (text, Some(v["usage"].clone()), reason)
         }
         "google" => {
             // Gemini may split the answer across several parts (and can carry
@@ -898,13 +899,21 @@ pub(super) fn extract_completion(provider: &str, v: &Value) -> Result<LlmResult,
                         .join("")
                 })
                 .unwrap_or_default();
-            (text, Some(v["usageMetadata"].clone()))
+            let reason = v["candidates"][0]["finishReason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            (text, Some(v["usageMetadata"].clone()), reason)
         }
         _ => {
             let choice = &v["choices"][0];
             let text = choice["message"]["content"].as_str().unwrap_or_default().to_string();
             let usage = v["usage"].as_object().map(|_| v["usage"].clone());
-            (text, usage)
+            let reason = choice["finish_reason"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            (text, usage, reason)
         }
     };
     // A 200 whose CONTENT is a billing/auth refusal: the provider used the
@@ -916,5 +925,9 @@ pub(super) fn extract_completion(provider: &str, v: &Value) -> Result<LlmResult,
             return Err((0u16, msg.to_string()));
         }
     }
-    Ok(LlmResult { text, usage })
+    Ok(LlmResult {
+        text,
+        usage,
+        finish_reason,
+    })
 }

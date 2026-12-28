@@ -1794,7 +1794,7 @@
                         .and_then(|e| e["id"].as_str().map(str::to_string))
                 };
                 if let Some(id) = gate_id {
-                    grant_desktop_chat(&chat);
+                    grant_chat(&chat, "computer", "");
                     answered = deliver_answer(&id, json!({ "allowed": true }));
                 }
                 if !answered {
@@ -3924,19 +3924,43 @@
         }
     }
 
+    /// An "Always in this chat" SSH grant is remembered against the CHAT and
+    /// nothing is written to disk: a fresh chat asks once more.
     #[test]
-    fn a_trusted_ssh_host_never_prompts_again() {
-        let dir = std::env::temp_dir().join(format!("codifa-ssh-hosts-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let root = dir.to_str().unwrap();
-        assert!(trusted_hosts(root).is_empty());
-        let stored = add_trusted_host(root, "deploy@203.0.113.7").unwrap();
-        assert_eq!(stored, "deploy@203.0.113.7");
-        // A duplicate stays a single entry; the file survives a re-read.
-        add_trusted_host(root, "deploy@203.0.113.7").unwrap();
-        assert_eq!(trusted_hosts(root), vec!["deploy@203.0.113.7".to_string()]);
-        assert!(add_trusted_host(root, "  ").is_err());
-        let _ = std::fs::remove_dir_all(&dir);
+    fn a_chat_ssh_grant_never_prompts_again_in_that_chat() {
+        let chat = format!("ssh-grant-{}", crate::state::now_ms());
+        let other = format!("ssh-grant-other-{}", crate::state::now_ms());
+        let dest = "deploy@203.0.113.7";
+        assert!(!host_granted_in_chat(&chat, dest));
+        grant_chat(&chat, "ssh", dest);
+        assert!(host_granted_in_chat(&chat, dest));
+        // A different chat (and a different host) is still asked about.
+        assert!(!host_granted_in_chat(&other, dest));
+        assert!(!host_granted_in_chat(&chat, "deploy@203.0.113.8"));
+        forget_chat(&chat);
+        assert!(!host_granted_in_chat(&chat, dest));
+    }
+
+    /// A chat folder grant opens that subtree in the sandbox without a permit
+    /// entry on disk, and dies with the chat.
+    #[test]
+    fn a_chat_folder_grant_opens_its_subtree_without_a_file() {
+        let chat = format!("folder-grant-{}", crate::state::now_ms());
+        let folder = std::env::temp_dir().join(format!("codifa-chat-grant-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(!folder_granted_in_chat(&chat, &folder));
+        grant_chat(&chat, "outside", &folder.to_string_lossy());
+        assert!(folder_granted_in_chat(&chat, &folder));
+        // A non-empty folder grant opens the permit even with no session grant.
+        let mut req = base_req();
+        req.allow_outside = false;
+        req.allow_outside_folders = vec![folder.to_string_lossy().to_string()];
+        let permit = outside_permit(&req).expect("a chat folder grant must open a permit");
+        assert!(permit["folders"].as_array().is_some_and(|f| !f.is_empty()));
+        forget_chat(&chat);
+        assert!(!folder_granted_in_chat(&chat, &folder));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]
@@ -4359,11 +4383,10 @@
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// "Always allow" must outlive the session: the folder is persisted in the
-    /// data root and merged into every later turn's permit — including a
-    /// headless one, which then never prompts on it.
+    /// An outside-workspace approval is per chat: it reaches the next turn of
+    /// THAT chat through the request, and nothing is written to disk.
     #[test]
-    fn an_always_allow_folder_survives_into_later_turns() {
+    fn a_chat_folder_grant_rides_the_next_turns_permit() {
         let data = std::env::temp_dir().join(format!("codifa-trust-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
         std::fs::create_dir_all(&data).unwrap();
@@ -4373,21 +4396,22 @@
 
         let mut req = base_req();
         req.data_root = data.to_string_lossy().to_string();
-        // No session grant and nothing persisted: no permit, old refusals stay.
+        // No grant at all: no permit, old refusals stay.
         assert!(outside_permit(&req).is_none());
-        // Approve for keeps… (the stored path is canonical: /var -> /private/var
-        // on macOS, so compare against the canonicalized temp root).
-        let stored = add_trusted_folder(&req.data_root, folder.to_str().unwrap()).unwrap();
-        let temp_canon = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-        assert!(std::path::Path::new(&stored).starts_with(&temp_canon));
-        // …and the NEXT turn (fresh request, no renderer grant) already has it.
-        let permit = outside_permit(&req).expect("a persisted grant must open a permit");
+        // The renderer re-sends the chat's own folder grant on the NEXT turn.
+        req.allow_outside_folders = vec![folder.to_string_lossy().to_string()];
+        let permit = outside_permit(&req).expect("a chat folder grant must open a permit");
         let folders = permit["folders"].as_array().cloned().unwrap_or_default();
         assert!(
-            folders.iter().any(|f| f.as_str() == Some(stored.as_str())),
-            "the permit must carry the trusted folder: {folders:?}"
+            folders.iter().any(|f| f.as_str() == Some(folder.to_string_lossy().as_ref())),
+            "the permit must carry the chat folder: {folders:?}"
         );
-        // And the sandbox actually accepts a path inside it, with no other grant.
+        // Nothing was persisted to the data root.
+        assert!(
+            !data.join("trusted-folders.json").exists(),
+            "a per-chat grant must not write a global trust file"
+        );
+        // And the sandbox accepts a path inside it, with no other grant.
         let root = std::env::temp_dir().join("codifa-trust-empty-root");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -4400,7 +4424,7 @@
                 Some(&permit),
             )
             .is_ok(),
-            "a trusted folder must open its subtree in resolve_safe"
+            "a chat folder grant must open its subtree in resolve_safe"
         );
         let _ = std::fs::remove_dir_all(&data);
         let _ = std::fs::remove_dir_all(&folder);

@@ -3991,8 +3991,8 @@ the Vision model's description instead.\n"
         // spends a round discovering it cannot.
         let mut denied: Vec<(String, String, Value, String)> = Vec::new();
         // SSH destinations the user approved for the rest of THIS turn ("Allow
-        // once"). "Always allow" persists through trusted-hosts.json instead,
-        // which the gate re-reads on every call.
+        // once"). An "Always in this chat" host lives in `req.allow_ssh_hosts`
+        // and in the live chat grants, not in a file on disk.
         let mut ssh_approved: Vec<String> = Vec::new();
         for (id, name, raw_args) in &tool_calls {
             let args: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
@@ -4008,11 +4008,13 @@ the Vision model's description instead.\n"
             // prompts: it reports back and the parent turn owns the question.
             if req.mode != "subagent" && !name.starts_with(crate::mcp::TOOL_PREFIX) {
                 if let Some(ask) = outside_target(name, &args, &root, permit.as_ref(), &caps) {
-                    if ask_outside_access(emit, &req.chat_id, cancel, name, &ask, req.headless)
-                        .await
+                    // A folder the chat already holds an "Always in this chat"
+                    // grant for (clicked mid-turn, so the frozen permit cannot
+                    // see it) passes silently instead of asking twice.
+                    if !folder_granted_in_chat(&req.chat_id, &ask.folder)
+                        && !ask_outside_access(emit, &req.chat_id, cancel, name, &ask, req.headless)
+                            .await
                     {
-                        grant_folder(&mut permit, &ask.folder);
-                    } else {
                         // The card must appear even when the call is refused:
                         // the renderer resolves it with the denial reason.
                         emit(&AgentEvent::ToolStart {
@@ -4024,6 +4026,7 @@ the Vision model's description instead.\n"
                         denied.push((id.clone(), name.clone(), args, denied_outside(&ask.target)));
                         continue;
                     }
+                    grant_folder(&mut permit, &ask.folder);
                 }
                 // An SSH connection is an outward-facing act the user owns:
                 // every destination the command would reach is asked about
@@ -4040,7 +4043,7 @@ the Vision model's description instead.\n"
                             // they live on the chat, not on disk, so they are
                             // merged here like the turn-local answers.
                             || req.allow_ssh_hosts.iter().any(|h| h == &dest)
-                            || trusted_hosts(&skill_root).iter().any(|h| h == &dest)
+                            || host_granted_in_chat(&req.chat_id, &dest)
                         {
                             continue;
                         }
@@ -5259,7 +5262,7 @@ user to ask for it. Available this turn: `list` and `run`."
                     // `chat_has_desktop_grant` covers a grant clicked mid-turn:
                     // this turn's frozen `req` cannot see it yet.
                     || req.allow_computer_chat
-                    || crate::agent::chat_has_desktop_grant(&req.chat_id)
+                    || chat_has_desktop_grant(&req.chat_id)
                 {
                     true
                 } else {
@@ -5723,7 +5726,9 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                             .to_string(),
                         false,
                     )
-                } else if req.allow_confirm_chat {
+                } else if req.allow_confirm_chat
+                    || chat_has_grant(&req.chat_id, &ChatGrant::Confirm)
+                {
                     // "Always in this chat": the user pre-approved the model's
                     // confirmation asks for the rest of THIS conversation, so
                     // no popup is raised. The grant deliberately covers future
@@ -5957,6 +5962,7 @@ Do NOT perform the action. Keep the work inside the workspace, the OS temp folde
                 // never again after this turn's user said no.
                 let media_denial = if arg_error.is_some()
                     || req.allow_media_chat
+                    || chat_has_grant(&req.chat_id, &ChatGrant::Media)
                     || (!req.headless && media_approved)
                 {
                     None

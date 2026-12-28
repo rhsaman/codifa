@@ -35,6 +35,7 @@ pub mod memory_store;
 pub mod backend_light;
 pub mod commands;
 pub mod compact;
+pub mod compact_answer;
 pub mod deskstore;
 pub mod docs;
 pub mod websearch;

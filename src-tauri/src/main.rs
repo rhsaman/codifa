@@ -29,6 +29,7 @@ mod memory_store;
 mod backend_light;
 mod commands;
 mod compact;
+mod compact_answer;
 mod deskstore;
 mod docs;
 mod websearch;

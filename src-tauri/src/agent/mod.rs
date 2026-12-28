@@ -72,9 +72,8 @@ pub use events::AgentEvent;
 #[allow(unused_imports)] // original API surface, preserved verbatim
 pub use steer::{
     SteerMessage, is_turn_running, forget_chat, deliver_answer, push_steer, cancel_steer,
-    grant_desktop_chat, chat_has_desktop_grant,
+    grant_chat, chat_has_grant, chat_has_desktop_grant, ChatGrant,
 };
-pub use trust::{add_trusted_folder, add_trusted_host};
 use shell_safety::*;
 pub use types::{AgentRequest, ToolCaps, caps_for_mode, plugin_store_roots};
 pub use turn::run_turn;

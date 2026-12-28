@@ -113,8 +113,6 @@ import {
   createRealtimeSession,
   respondPermission,
   respondAsk,
-  trustOutsideFolder,
-  trustSshHost,
   listSkills,
   listAvailableSkills,
   listSchedules,
@@ -1657,12 +1655,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
     chatId: string,
     note?: string,
     alwaysChat = false,
+    scope?: string,
+    value?: string,
   ) => {
     if (answerSendingRef.current) return;
     answerSendingRef.current = true;
     const typed = note?.trim() ?? "";
     try {
-      if (await respondPermission(id, allowed, typed, chatId, alwaysChat)) {
+      if (await respondPermission(id, allowed, typed, chatId, alwaysChat, scope, value)) {
         useStore.getState().setChatPendingPermission(chatId, null);
         setPermNote("");
         if (typed) {
@@ -6416,21 +6416,15 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           allowCreate,
           allowSubagents,
           cap: getMode(s.settings, chat.editTarget ? "build" : chat.mode).capabilities,
-          // Grants live on TWO levels: the session/composer state (outside
-          // switch, folders, the Computer Use switch) AND this chat's
-          // "Always in this chat" grants (chatGrants) — merged here so a grant
-          // the user gave on a permission card rides EVERY turn of this chat,
-          // while a fresh chat starts clean.
-          // Same live-store read as mcpActive above: a grant clicked mid-turn
-          // must ride the NEXT send of this chat, and the closure-captured
-          // `chat` still holds the render from before that click.
+          // Outside reach is granted ONLY per chat: the composer switch
+          // (`outsideAllowed`) is the session-wide "work anywhere" default, and
+          // this chat's own "Always in this chat" folders widen the turn
+          // request — a fresh chat starts clean.
           allowOutside:
             s.outsideAllowed ||
-            !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.outsideAll,
-          allowOutsideFolders: [
-            ...(s.outsideFolders ?? []),
-            ...(s.chats.find((c) => c.id === chat.id)?.chatGrants?.folders ?? []),
-          ],
+            (s.chats.find((c) => c.id === chat.id)?.chatGrants?.folders?.length ?? 0) > 0,
+          allowOutsideFolders:
+            s.chats.find((c) => c.id === chat.id)?.chatGrants?.folders ?? [],
           allowComputer:
             s.computerUse ||
             !!s.chats.find((c) => c.id === chat.id)?.chatGrants?.desktop,
@@ -12002,30 +11996,21 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                     onClick={() => {
                       // Per-chat grant — merged into chatGrants and re-sent
                       // with every turn of THIS conversation. ssh carries its
-                      // destination (`user@host`) in `folder`.
+                      // destination (`user@host`) in `folder`; an outside
+                      // grant carries the folder it covers; the rest are
+                      // scope-wide booleans.
+                      const value = permissionReq.folder || permissionReq.path || "";
                       if (isSsh) {
-                        useStore.getState().setChatGrant(chatIdRef.current, {
-                          hosts: [permissionReq.folder || permissionReq.path || ""],
-                        });
+                        useStore.getState().setChatGrant(chatIdRef.current, { hosts: [value] });
                       } else if (isComputer) {
-                        useStore.getState().setChatGrant(chatIdRef.current, {
-                          desktop: true,
-                        });
+                        useStore.getState().setChatGrant(chatIdRef.current, { desktop: true });
                       } else if (isMedia) {
-                        useStore.getState().setChatGrant(chatIdRef.current, {
-                          media: true,
-                        });
+                        useStore.getState().setChatGrant(chatIdRef.current, { media: true });
                       } else if (isConfirm || isPermAsk) {
-                        useStore.getState().setChatGrant(chatIdRef.current, {
-                          confirm: true,
-                        });
+                        useStore.getState().setChatGrant(chatIdRef.current, { confirm: true });
                       } else if (permissionReq.folder) {
                         useStore.getState().setChatGrant(chatIdRef.current, {
                           folders: [permissionReq.folder],
-                        });
-                      } else {
-                        useStore.getState().setChatGrant(chatIdRef.current, {
-                          outsideAll: true,
                         });
                       }
                       void answerPermission(
@@ -12033,54 +12018,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                         true,
                         chatIdRef.current,
                         undefined,
-                        isComputer,
+                        true,
+                        permissionReq.scope,
+                        isSsh || !permissionReq.folder ? value : permissionReq.folder,
                       );
                     }}
                   >
                     {"Always in this chat"}
                   </button>
-                  {(isSsh ||
-                    (!isConfirm && !isComputer && !isPermAsk && permissionReq.scope === "outside")) && (
-                    // The OLD "Always allow": a GLOBAL grant (trusted-hosts.json
-                    // / trusted-folders.json / the session outside flag) kept
-                    // for the two scopes that always had it. A model confirm
-                    // card never shows this — its "always" is the chat grant
-                    // above, which used to misfire here as
-                    // setOutsideAllowed(true) on every scope="permission" card.
-                    <button
-                      type="button"
-                      className="btn perm-allow-always"
-                      onClick={() => {
-                        if (isSsh) {
-                          // Per-host grant: the destination (`user@host`)
-                          // lands in trusted-hosts.json and never prompts
-                          // again — the host string must NOT go through the
-                          // folder trust (it would fail canonicalization).
-                          void trustSshHost(
-                            permissionReq.folder || permissionReq.path || "",
-                          );
-                        } else if (permissionReq.folder) {
-                          // Per-folder grant: only the requested folder's
-                          // subtree stays approved — NOT the whole
-                          // outside-workspace space. Persisted so the grant
-                          // survives relaunches.
-                          useStore
-                            .getState()
-                            .addOutsideFolder(permissionReq.folder);
-                          void trustOutsideFolder(permissionReq.folder);
-                        } else {
-                          useStore.getState().setOutsideAllowed(true);
-                        }
-                        void answerPermission(
-                          permissionReq.id,
-                          true,
-                          chatIdRef.current,
-                        );
-                      }}
-                    >
-                      {"Always everywhere"}
-                    </button>
-                  )}
                 </div>
               </div>
             );

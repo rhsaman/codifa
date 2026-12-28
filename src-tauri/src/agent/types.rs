@@ -159,9 +159,9 @@ pub struct AgentRequest {
     /// "path escapes project root" — after the round was already paid for.
     #[serde(default)]
     pub allow_outside: bool,
-    /// Folders individually approved with "Always allow" (`store.outsideFolders`,
-    /// the nearest existing parent of what was asked). Only these subtrees open
-    /// up; the flag above opens the whole space.
+    /// Folders approved "Always in this chat" (`chatGrants.folders`, the nearest
+    /// existing parent of what was asked). Only these subtrees open up; the
+    /// flag above opens the whole space.
     #[serde(default)]
     pub allow_outside_folders: Vec<String>,
     /// Per-chat blanket grant for the model's own `confirm_action` /
@@ -180,9 +180,9 @@ pub struct AgentRequest {
     #[serde(default)]
     pub allow_media_chat: bool,
     /// SSH destinations granted "Always in this chat". The `run_terminal` gate
-    /// skips them alongside the turn-local answers and the persisted
-    /// `trusted-hosts.json` hosts — this grant lives on the chat, not on disk,
-    /// so a fresh chat asks again.
+    /// skips them alongside the turn-local answers and any grant clicked
+    /// mid-turn — this grant lives on the chat, not on disk, so a fresh chat
+    /// asks again.
     #[serde(default)]
     pub allow_ssh_hosts: Vec<String>,
     /// Web-search engines from Settings → Plugins, verbatim and in priority

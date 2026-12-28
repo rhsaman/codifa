@@ -52,38 +52,76 @@ pub fn is_turn_running(chat_id: &str) -> bool {
 }
 
 
-/// "Always in this chat" desktop grants clicked MID-TURN, keyed by chat_id.
+/// One "Always in this chat" grant recorded while a turn is RUNNING.
 ///
-/// The turn request (`AgentRequest.allow_computer_chat`) is frozen when the turn
-/// starts, so a grant given on a permission card can only reach later turns
-/// through the renderer re-sending it. Without this registry the SECOND desktop
-/// delegation inside the very turn that asked still re-prompted — the user had
-/// just answered "always in this chat". `deliver_answer` records the grant (see
-/// `chat_has_desktop_grant`); `forget_chat` clears it with the chat.
-pub(super) fn desktop_chat_grants() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
-    static GRANTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
-        std::sync::OnceLock::new();
-    GRANTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+/// The turn request is frozen when the turn starts, so a grant given on a
+/// permission card can only reach later turns through the renderer re-sending
+/// it. Without this registry the SECOND gate of the same kind inside the very
+/// turn that asked still prompted — the user had just answered "always in this
+/// chat". Scopes mirror the card's own scopes; `forget_chat` clears them with
+/// the chat.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChatGrant {
+    /// Desktop control (per-action gate and the delegation gate).
+    Desktop,
+    /// The model's own `confirm_action` / `request_permission` asks.
+    Confirm,
+    /// Paid image/video generation.
+    Media,
+    /// One approved SSH destination (`user@host`).
+    Ssh(String),
+    /// One approved outside-workspace folder subtree.
+    Folder(String),
 }
 
-/// Record an "Always in this chat" desktop grant for `chat_id` (idempotent).
-pub fn grant_desktop_chat(chat_id: &str) {
+pub(super) fn chat_grants() -> &'static std::sync::Mutex<std::collections::HashMap<String, Vec<ChatGrant>>> {
+    static GRANTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Vec<ChatGrant>>>,
+    > = std::sync::OnceLock::new();
+    GRANTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record a live "Always in this chat" grant for `chat_id` (idempotent).
+///
+/// `scope`/`value` are the permission event's own fields, so a card that
+/// forwards its scope and value here covers every grant kind with ONE call.
+/// An unknown or empty scope records nothing: the renderer cannot name a grant
+/// the backend does not have.
+pub fn grant_chat(chat_id: &str, scope: &str, value: &str) {
     let chat_id = chat_id.trim();
     if chat_id.is_empty() {
         return;
     }
-    desktop_chat_grants()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(chat_id.to_string());
+    let value = value.trim();
+    let grant = match scope {
+        "computer" => ChatGrant::Desktop,
+        "confirm" | "permission" => ChatGrant::Confirm,
+        "media" => ChatGrant::Media,
+        "ssh" if !value.is_empty() => ChatGrant::Ssh(value.to_string()),
+        "outside" if !value.is_empty() => ChatGrant::Folder(value.to_string()),
+        _ => return,
+    };
+    let mut all = chat_grants().lock().unwrap_or_else(|e| e.into_inner());
+    let list = all.entry(chat_id.to_string()).or_default();
+    if !list.contains(&grant) {
+        list.push(grant);
+    }
 }
 
-/// Whether `chat_id` already holds a live "Always in this chat" desktop grant.
-pub fn chat_has_desktop_grant(chat_id: &str) -> bool {
-    desktop_chat_grants()
+/// Whether `chat_id` already holds a live "Always in this chat" grant.
+pub fn chat_has_grant(chat_id: &str, want: &ChatGrant) -> bool {
+    if chat_id.trim().is_empty() {
+        return false;
+    }
+    chat_grants()
         .lock()
-        .map(|g| g.contains(chat_id))
+        .map(|all| all.get(chat_id).is_some_and(|list| list.contains(want)))
         .unwrap_or(false)
+}
+
+/// Whether `chat_id` holds ANY "Always in this chat" desktop grant.
+pub fn chat_has_desktop_grant(chat_id: &str) -> bool {
+    chat_has_grant(chat_id, &ChatGrant::Desktop)
 }
 
 /// Mid-turn steer inbox: chat_id -> messages typed while that turn is running.
@@ -153,7 +191,7 @@ pub(super) fn release_chat_gates(chat_id: &str) {
 /// Called when a chat is deleted: nothing will ever answer its popups again.
 pub fn forget_chat(chat_id: &str) {
     release_chat_gates(chat_id);
-    desktop_chat_grants()
+    chat_grants()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(chat_id);

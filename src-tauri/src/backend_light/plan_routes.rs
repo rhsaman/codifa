@@ -100,7 +100,13 @@ pub(super) async fn permission_respond(Json(body): Json<Value>) -> Response<Body
     let always_chat = body["alwaysChat"].as_bool().unwrap_or(false);
     let chat_id_for_grant = body["chatId"].as_str().unwrap_or("").trim().to_string();
     if always_chat && allowed && !chat_id_for_grant.is_empty() {
-        crate::agent::grant_desktop_chat(&chat_id_for_grant);
+        // The card forwards its own scope and value (the SSH destination or the
+        // approved folder), so every grant kind reaches the running turn.
+        crate::agent::grant_chat(
+            &chat_id_for_grant,
+            body["scope"].as_str().unwrap_or(""),
+            body["value"].as_str().unwrap_or(""),
+        );
     }
     // A note typed on the card rides along: the answer is delivered first (the
     // tool loop resumes on it), then the note becomes the user's NEXT steer so
@@ -124,40 +130,18 @@ pub(super) async fn permission_respond(Json(body): Json<Value>) -> Response<Body
     Json(json!({ "ok": ok, "noteDelivered": note_delivered })).into_response()
 }
 
-/// POST /permission/trust — persist an "Always allow" folder grant.
+/// POST /permission/trust — retired.
 ///
-/// The popup's "Always allow" only updated the renderer's in-memory list, so the
-/// SAME folder was asked for again after every relaunch and workspace switch.
-/// This writes the canonical path into `<data-root>/trusted-folders.json`, which
-/// `outside_permit` merges into every later turn — interactive AND scheduled.
-pub(super) async fn permission_trust(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    let folder = body["folder"].as_str().unwrap_or("").trim().to_string();
-    if folder.is_empty() {
-        return bad_request("folder is required");
-    }
-    let root = st.root().to_string_lossy().to_string();
-    match crate::agent::add_trusted_folder(&root, &folder) {
-        Ok(stored) => Json(json!({ "ok": true, "folder": stored })).into_response(),
-        Err(e) => bad_request(&e),
-    }
+/// A folder grant is now per-chat ("Always in this chat"): nothing is persisted
+/// to disk, so there is no global trust file to write. The route answers 410 so
+/// an old renderer fails loudly instead of believing it was granted.
+pub(super) async fn permission_trust(Json(_body): Json<Value>) -> Response<Body> {
+    (StatusCode::GONE, "per-chat grants only").into_response()
 }
 
-/// POST /permission/trust-host — persist an "Always allow" SSH host grant.
-///
-/// The SSH connection gate (`agent::ask_ssh_access`) reads
-/// `<data-root>/trusted-hosts.json` on every `run_terminal` call, so a host
-/// approved here never prompts again — the SSH counterpart of the folder
-/// grant above.
-pub(super) async fn permission_trust_host(State(st): State<AppState>, Json(body): Json<Value>) -> Response<Body> {
-    let host = body["host"].as_str().unwrap_or("").trim().to_string();
-    if host.is_empty() {
-        return bad_request("host is required");
-    }
-    let root = st.root().to_string_lossy().to_string();
-    match crate::agent::add_trusted_host(&root, &host) {
-        Ok(stored) => Json(json!({ "ok": true, "host": stored })).into_response(),
-        Err(e) => bad_request(&e),
-    }
+/// POST /permission/trust-host — retired, same rule as `permission_trust`.
+pub(super) async fn permission_trust_host(Json(_body): Json<Value>) -> Response<Body> {
+    (StatusCode::GONE, "per-chat grants only").into_response()
 }
 
 #[derive(serde::Deserialize)]

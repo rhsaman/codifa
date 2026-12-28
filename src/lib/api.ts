@@ -1774,6 +1774,8 @@ export async function respondPermission(
   note?: string,
   chatId?: string,
   alwaysChat = false,
+  scope?: string,
+  value?: string,
 ): Promise<boolean> {
   const body: Record<string, unknown> = { id, allowed }
   const trimmed = note?.trim()
@@ -1782,35 +1784,16 @@ export async function respondPermission(
     if (chatId) body.chatId = chatId
   }
   // "Always in this chat" must reach the RUNNING backend turn too (its frozen
-  // request only learns about the grant on the NEXT turn): the backend records
-  // it against the chat so later delegations in this same turn skip the popup.
+  // request only learns about the grant on the NEXT turn): the scope and value
+  // of THIS card tell the backend which grant the user just gave, so the same
+  // gate in the same turn no longer asks.
   if (alwaysChat && chatId) {
     body.alwaysChat = true
     body.chatId = chatId
+    if (scope) body.scope = scope
+    if (value) body.value = value
   }
   return postAnswer('/permission/respond', body)
-}
-
-/**
- * Persist an "Always allow" folder grant for keeps.
- *
- * The renderer's own list is in-memory, so a folder approved "always" was asked
- * for again after every relaunch. The backend stores the canonical path in
- * `<data-root>/trusted-folders.json` and merges it into every later turn.
- */
-export async function trustOutsideFolder(folder: string): Promise<boolean> {
-  return postAnswer('/permission/trust', { folder })
-}
-
-/**
- * Persist an "Always allow" SSH host grant for keeps.
- *
- * The SSH connection gate stores the destination (`user@host`) in
- * `<data-root>/trusted-hosts.json` and re-reads it on every terminal call, so
- * a server approved here never asks again — in this workspace or a later one.
- */
-export async function trustSshHost(host: string): Promise<boolean> {
-  return postAnswer('/permission/trust-host', { host })
 }
 
 /** Answer a pending ask_user question (multiple-choice or free-text) from the agent. */

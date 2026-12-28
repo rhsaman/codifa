@@ -520,12 +520,10 @@ export interface Chat {
    *  `desktop` skips the per-task desktop popup, `confirm` covers the model's
    *  own confirm_action/request_permission asks, `media` skips the paid
    *  image/video generation popup, `folders`/`hosts` are the per-folder /
-   *  per-SSH-host grants, `outsideAll` opens the whole outside-workspace space
-   *  for this chat only. Cleared nowhere automatically: it dies with the chat
-   *  (delete/new chat). */
+   *  per-SSH-host grants. Cleared nowhere automatically: it dies with the chat
+   *  (delete/new chat). An outside-workspace approval is ALWAYS per folder. */
   chatGrants?: {
     desktop?: boolean
-    outsideAll?: boolean
     folders?: string[]
     hosts?: string[]
     confirm?: boolean

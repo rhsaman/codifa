@@ -3,6 +3,11 @@ use super::*;
 pub struct LlmResult {
     pub text: String,
     pub usage: Option<Value>,
+    /// Provider stop reason of a ONE-SHOT answer (`stop`, `length`,
+    /// `max_tokens`, `MAX_TOKENS`, …), empty when the provider's shape carries
+    /// none. A caller that needs a COMPLETE answer (the summarizer) refuses a
+    /// truncated one instead of storing half of it as the whole result.
+    pub finish_reason: String,
 }
 
 /// Sentinel meaning "no practical timeout" for `LlmConfig::timeout_secs`.

@@ -1,21 +1,16 @@
 use super::*;
 
-/// The turn's out-of-workspace permit, built ONCE from the renderer's grants
-/// PLUS the folders the user approved with "Always allow" in ANY earlier turn.
+/// The turn's out-of-workspace permit, built ONCE from the renderer's grants.
 ///
 /// `resolve_safe` has always honoured a `permit` (workspace, tmp and `~/.codifa`
 /// pass without one); the loop simply never built it, so the user's popup answer
 /// could not reach the sandbox.
 pub(super) fn outside_permit(req: &AgentRequest) -> Option<Value> {
-    // "Always allow" must outlive the session: the renderer's own grant list is
-    // in-memory state, so a folder approved for keeps was asked for AGAIN after
-    // every relaunch and every workspace switch — the ask the button exists to
-    // end. The persisted copy (data root, `trusted-folders.json`) rides along.
     let mut folders = req.allow_outside_folders.clone();
-    folders.extend(trusted_folders(&turn_data_root(req)));
     if !req.allow_outside && folders.is_empty() {
         return None;
     }
+    folders.retain(|f| !f.trim().is_empty());
     Some(json!({
         "outside": req.allow_outside,
         "folders": folders,
@@ -32,84 +27,22 @@ pub(super) fn turn_data_root(req: &AgentRequest) -> String {
     }
 }
 
-/// The persisted "Always allow" folder grants: `<data-root>/trusted-folders.json`,
-/// a JSON array of canonical absolute paths. Written by POST /permission/trust
-/// when the user clicks "Always allow" on an outside-workspace popup; read by
-/// every turn so the grant survives restarts. A headless (scheduled) run reads
-/// the SAME file, which is how a schedule keeps touching an approved folder
-/// without ever prompting.
-pub(super) fn trusted_folders(data_root: &str) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(trusted_folders_file(data_root)) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
+/// A folder granted "Always in this chat" MID-TURN.
+///
+/// The turn's permit was built before the click, so without this the next
+/// out-of-workspace call of the same turn asked again. The grant lives in the
+/// chat and is re-sent on later turns, so nothing is persisted to disk.
+pub(super) fn folder_granted_in_chat(chat_id: &str, folder: &std::path::Path) -> bool {
+    let canon = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let raw = folder.to_string_lossy().to_string();
+    chat_has_grant(chat_id, &ChatGrant::Folder(raw.clone()))
+        || chat_has_grant(chat_id, &ChatGrant::Folder(canon.to_string_lossy().to_string()))
 }
 
-pub(super) fn trusted_folders_file(data_root: &str) -> std::path::PathBuf {
-    std::path::Path::new(data_root).join("trusted-folders.json")
-}
-
-/// Persist one "Always allow" folder. The path is stored CANONICAL so the
-/// matcher in `resolve_safe` (which canonicalizes both sides) can never be
-/// defeated by a symlinked spelling of the same folder. Returns the stored path.
-pub fn add_trusted_folder(data_root: &str, folder: &str) -> Result<String, String> {
-    let trimmed = folder.trim();
-    if trimmed.is_empty() {
-        return Err("folder is required".into());
-    }
-    let canon = std::fs::canonicalize(trimmed)
-        .map_err(|_| format!("folder does not exist: {trimmed}"))?
-        .to_string_lossy()
-        .to_string();
-    let mut all = trusted_folders(data_root);
-    if all.iter().any(|f| f == &canon) {
-        return Ok(canon);
-    }
-    all.push(canon.clone());
-    let file = trusted_folders_file(data_root);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&file, serde_json::to_string_pretty(&all).unwrap_or_else(|_| "[]".into()))
-        .map_err(|e| format!("cannot write trusted folders: {e}"))?;
-    Ok(canon)
-}
-
-/// The persisted "Always allow" SSH hosts: `<data-root>/trusted-hosts.json`,
-/// a JSON array of destinations (`user@host`). Written by POST
-/// /permission/trust-host when the user clicks "Always allow" on the SSH
-/// connection popup; read by the `run_terminal` SSH gate so an approved server
-/// never asks again — the SAME semantics the folder grant has for paths.
-pub(super) fn trusted_hosts(data_root: &str) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(trusted_hosts_file(data_root)) else {
-        return Vec::new();
-    };
-    serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default()
-}
-
-pub(super) fn trusted_hosts_file(data_root: &str) -> std::path::PathBuf {
-    std::path::Path::new(data_root).join("trusted-hosts.json")
-}
-
-/// Persist one "Always allow" SSH destination. Stored verbatim (trimmed) — the
-/// gate compares it against the exact string `ssh_destination` extracted from
-/// the command, so no canonicalization is possible or needed.
-pub fn add_trusted_host(data_root: &str, host: &str) -> Result<String, String> {
-    let trimmed = host.trim();
-    if trimmed.is_empty() {
-        return Err("host is required".into());
-    }
-    let mut all = trusted_hosts(data_root);
-    if !all.iter().any(|h| h == trimmed) {
-        all.push(trimmed.to_string());
-    }
-    let file = trusted_hosts_file(data_root);
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&file, serde_json::to_string_pretty(&all).unwrap_or_else(|_| "[]".into()))
-        .map_err(|e| format!("cannot write trusted hosts: {e}"))?;
-    Ok(trimmed.to_string())
+/// An SSH destination granted "Always in this chat" MID-TURN. Labeled exactly:
+/// the gate compares the string `ssh_destinations` extracted from the command.
+pub(super) fn host_granted_in_chat(chat_id: &str, dest: &str) -> bool {
+    chat_has_grant(chat_id, &ChatGrant::Ssh(dest.to_string()))
 }
 
 /// Ask the user to approve an out-of-workspace path, then report whether the
@@ -118,8 +51,8 @@ pub fn add_trusted_host(data_root: &str, host: &str) -> Result<String, String> {
 /// This is what turns a burned round into a served one: the refusal used to
 /// arrive AFTER the model had already paid for the round, then the model spent
 /// another round re-asking with a different tool. Asking first means the answer
-/// is known before the work runs. `scope`/`folder` ride the event so "Always
-/// allow" can register exactly this subtree.
+/// is known before the work runs. `scope`/`folder` ride the event so "Always in
+/// this chat" can register exactly this subtree.
 pub(super) async fn ask_outside_access(
     emit: &mut (dyn FnMut(&AgentEvent) + Send),
     chat_id: &str,
@@ -185,8 +118,8 @@ fn outside_reason(action: &str, target: &str, exists: bool) -> String {
 /// Every command that would open an SSH session passes through here the FIRST
 /// time it names a server the user has not yet approved — the connection is an
 /// outward-facing act the user must own, the same class as the
-/// out-of-workspace popup above. The popup's "Always allow" persists the host
-/// (POST /permission/trust-host), so ONE answer covers the whole project;
+/// out-of-workspace popup above. A host approved with "Always in this chat"
+/// lives in the chat's own grant list, so a fresh chat asks once more;
 /// a denied connection returns false and the call answers with
 /// [`denied_ssh`].
 pub(super) async fn ask_ssh_access(

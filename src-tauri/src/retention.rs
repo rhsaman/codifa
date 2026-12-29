@@ -43,6 +43,20 @@ const ORPHAN_GRACE_HOURS: u64 = 24;
 /// backstop sweep removes them, so a session running from the previous build
 /// is not pulled out from under the user.
 const OLD_BROWSER_GRACE_HOURS: u64 = 24;
+/// Hand-taken safety copies of the data root (`codifa.db.bak-knowledge-*`,
+/// `provider-restore-<stamp>/`, `settings.json.bak-*`): each is a copy of the
+/// whole database or settings document, so a few of them are gigabytes. The
+/// live files are rewritten constantly, so a week covers a rollback window.
+const MANUAL_BACKUP_TTL_DAYS: u64 = 7;
+
+/// The names a manual safety copy can take in the data root. `codifa.db.bak-`
+/// also covers its `-wal`/`-shm` sidecars by prefix.
+const MANUAL_BACKUP_PREFIXES: [&str; 4] = [
+    "codifa.db.bak-",
+    "settings.json.bak-",
+    "settings.json.pre-",
+    "provider-restore-",
+];
 
 /// Snapshots kept per chat, regardless of age.
 ///
@@ -559,6 +573,52 @@ fn sweep_old_browsers(root: &Path, grace: Duration) -> usize {
     removed
 }
 
+/// A manual safety copy sitting in the data root, as opposed to a file the app
+/// reads: `codifa.db.bak-*` (plus its `-wal`/`-shm` sidecars),
+/// `settings.json.bak-*` / `settings.json.pre-*`, and the
+/// `provider-restore-*` folders.
+pub(crate) fn is_manual_backup(name: &str) -> bool {
+    MANUAL_BACKUP_PREFIXES
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// Delete stale manual safety copies from the root (non-recursive: a backup
+/// folder goes as a whole). `secrets.key` is deliberately not a pattern here.
+fn sweep_manual_backups(root: &Path, ttl: Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_manual_backup(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let is_dir = path.is_dir();
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|m| now().duration_since(m).map(|age| age > ttl).unwrap_or(false))
+            .unwrap_or(false);
+        if !stale {
+            continue;
+        }
+        let gone = if is_dir {
+            std::fs::remove_dir_all(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if gone {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// The dead husks: `checkpoints/` has no writer anymore (the removed Python
 /// sidecar wrote it; only this sweeper remains) and `vector-db/` was retired
 /// outright. Removed only when EMPTY — legacy content still ages out through
@@ -584,6 +644,7 @@ pub fn run_sweep(data_root: &Path) -> String {
     let run_ttl = Duration::from_secs(SCHEDULE_RUN_TTL_DAYS * 24 * 3600);
     let cache_ttl = Duration::from_secs(MARKETPLACE_TTL_DAYS * 24 * 3600);
     let tmp_ttl = Duration::from_secs(TMP_FILE_TTL_HOURS * 3600);
+    let manual_ttl = Duration::from_secs(MANUAL_BACKUP_TTL_DAYS * 24 * 3600);
     let turn_ckpt_ttl = Duration::from_secs(TURN_CHECKPOINT_TTL_HOURS * 3600);
     let grace = Duration::from_secs(ORPHAN_GRACE_HOURS * 3600);
     let browser_grace = Duration::from_secs(OLD_BROWSER_GRACE_HOURS * 3600);
@@ -601,6 +662,7 @@ pub fn run_sweep(data_root: &Path) -> String {
     let market = sweep_files(&data_root.join("cache"), cache_ttl);
     let browsers = sweep_old_browsers(data_root, browser_grace);
     let dead = sweep_dead_dirs(data_root);
+    let manual = sweep_manual_backups(data_root, manual_ttl);
     // The archived pre-SQLite body tree goes once it is older than its own
     // window (the DB has held every chat for that long by then).
     let pre_sqlite_ttl = Duration::from_secs(PRE_SQLITE_TTL_DAYS * 24 * 3600);
@@ -627,7 +689,7 @@ pub fn run_sweep(data_root: &Path) -> String {
 {capped} capped checkpoints ({} MB freed), {uploads} uploads, {tmp} temp debris, \
 {turn_ckpts} abandoned turn snapshots, \
 {term_logs} terminal logs, {runs} schedule runs, {market} marketplace caches, \
-{browsers} old browsers, {dead} dead dirs, \
+{browsers} old browsers, {dead} dead dirs, {manual} manual backups, \
 {pre_sqlite} pre-sqlite archives, {legacy_memory} legacy memory folders, \
 {plans} orphan plans, {chat_dirs} orphan chat dirs removed",
         freed / (1024 * 1024)

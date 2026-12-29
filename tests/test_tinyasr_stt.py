@@ -46,4 +46,36 @@ class NoInternals:
 
 assert tinyasr_stt._transcribe_chunked(NoInternals(), "missing.wav", "fa") is None
 
+
+# Every module the server folder carries must reach the bundle: a hand-kept
+# list falling behind means a new module never ships, the runtime copy under
+# the data root keeps running yesterday's code, and the opening word is dropped.
+import json
+from fnmatch import fnmatchcase
+
+tauri_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src-tauri")
+with open(os.path.join(tauri_dir, "tauri.conf.json"), encoding="utf-8") as fh:
+    resources = json.load(fh)["bundle"]["resources"]
+
+
+def bundled(rel):
+    folder = rel.rsplit("/", 1)[0]
+    for pattern, dest in resources.items():
+        if "*" in pattern:
+            if fnmatchcase(rel, pattern) and dest.rstrip("/") == folder:
+                return True
+        elif pattern == rel and dest == rel:
+            return True
+    return False
+
+
+modules = sorted(
+    name
+    for name in os.listdir(os.path.join(tauri_dir, "local-models-server"))
+    if name.endswith(".py")
+)
+assert modules, "no server modules found"
+missing = [name for name in modules if not bundled("local-models-server/" + name)]
+assert not missing, (missing, sorted(resources))
+
 print("tinyasr stt tests passed")

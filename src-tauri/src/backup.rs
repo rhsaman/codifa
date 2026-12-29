@@ -817,6 +817,11 @@ fn collect(
             if EXCLUDED_DIRS.contains(&name.as_str()) {
                 continue;
             }
+            // A manual safety copy of the data root is never packed: it is a
+            // stale duplicate of the live database.
+            if crate::retention::is_manual_backup(&name) {
+                continue;
+            }
             // A crashed restore's staging folder is not data (the restore
             // cleans it up; this is defense in depth for future backups).
             if name.starts_with(".restore-staging") {
@@ -826,6 +831,9 @@ fn collect(
             dirs.push(rel);
         } else if ft.is_file() {
             if EXCLUDED_FILES.contains(&name.as_str()) {
+                continue;
+            }
+            if crate::retention::is_manual_backup(&name) {
                 continue;
             }
             // Any prior backup in the tree is skipped: with the default

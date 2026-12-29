@@ -343,6 +343,60 @@ fn abandoned_turn_snapshots_are_swept() {
 }
 
 #[test]
+fn manual_backups_are_swept_once_stale() {
+    let root = tmp_dir("manualbak");
+    let ttl = Duration::from_secs(MANUAL_BACKUP_TTL_DAYS * 24 * 3600);
+    let old_db = root.join("codifa.db.bak-knowledge-20260101");
+    let old_shm = root.join("codifa.db.bak-knowledge-20260101-shm");
+    let old_dir = root.join("provider-restore-20260101-000000");
+    let fresh_dir = root.join("provider-restore-20990101-000000");
+    let live = root.join("codifa.db");
+    let key = root.join("secrets.key");
+    fs::write(&old_db, "x").unwrap();
+    fs::write(&old_shm, "x").unwrap();
+    fs::write(&live, "x").unwrap();
+    fs::write(&key, "x").unwrap();
+    fs::create_dir_all(old_dir.join("inner")).unwrap();
+    fs::write(old_dir.join("inner").join("codifa.db"), "x").unwrap();
+    fs::create_dir_all(&fresh_dir).unwrap();
+    fs::write(fresh_dir.join("codifa.db"), "x").unwrap();
+    backdate(&old_db, 30);
+    backdate(&old_shm, 30);
+    backdate(&live, 30);
+    backdate(&key, 30);
+    backdate(&old_dir.join("inner").join("codifa.db"), 30);
+    // `backdate` appends to a file; a directory is opened read-only instead.
+    let old = UNIX_EPOCH
+        + Duration::from_secs(
+            now().duration_since(UNIX_EPOCH).unwrap().as_secs().saturating_sub(30 * 24 * 3600),
+        );
+    fs::File::open(&old_dir)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old))
+        .unwrap();
+
+    assert_eq!(sweep_manual_backups(&root, ttl), 3);
+    assert!(!old_db.exists());
+    assert!(!old_shm.exists(), "the stale sidecar of a backup goes with it");
+    assert!(!old_dir.exists(), "a backup folder is removed whole");
+    assert!(fresh_dir.exists());
+    assert!(live.exists(), "the live database is never a backup");
+    assert!(key.exists(), "the install key is never touched");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn is_manual_backup_matches_only_backup_names() {
+    assert!(is_manual_backup("codifa.db.bak-knowledge-20261204122113"));
+    assert!(is_manual_backup("settings.json.bak-tts"));
+    assert!(is_manual_backup("settings.json.pre-sqlite-migration"));
+    assert!(is_manual_backup("provider-restore-20261124-081930"));
+    for name in ["codifa.db", "settings.json", "settings.json.bak", "secrets.key"] {
+        assert!(!is_manual_backup(name), "{name} is not a manual backup");
+    }
+}
+
+#[test]
 fn live_index_marks_schedule_chat_dirs_live() {
     let root = tmp_dir("schedlive");
     live_index_fixture(&root);

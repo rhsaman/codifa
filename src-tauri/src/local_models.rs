@@ -264,33 +264,49 @@ pub fn kill_sidecar(app: &AppHandle) {
 // paths
 // ---------------------------------------------------------------------------
 
-/// Source files the sidecar needs. ONLY these are shipped: a virtualenv is
-/// machine-specific (its `python3` loads `@executable_path/../lib/libpython3.12
-/// .dylib`), so a venv copied into the bundle aborts with SIGABRT and `uv run`
-/// dies before it prints anything. `uv` builds the environment on first launch.
+/// Directories a bundled copy must not carry: a virtualenv is machine-specific
+/// (its `python3` loads `@executable_path/../lib/libpython3.12.dylib`), so a venv
+/// copied into the bundle aborts with SIGABRT and `uv run` dies before it prints
+/// anything. `uv` builds the environment on first launch. Every dot-prefixed
+/// directory (`.venv`, `.git`, …) is skipped for the same reason.
+const SERVER_SKIP_DIRS: [&str; 1] = ["__pycache__"];
+
+fn server_skip_dir(name: &str) -> bool {
+    name.starts_with('.') || SERVER_SKIP_DIRS.contains(&name)
+}
+
+fn server_skip_file(name: &str) -> bool {
+    name == ".DS_Store" || name.ends_with(".pyc")
+}
+
+/// Every file the sidecar needs, relative to `root`.
 ///
-/// Every module the sidecar imports has to be listed: a missing one fails at
-/// `import`, after the app has already reported the server as started.
-const SERVER_FILES: [&str; 13] = [
-    "stt-server.py",
-    "server.py",
-    "config.py",
-    "stt.py",
-    // Second STT backend: without it `STT_ENGINE=tinyasr` fails at import.
-    "tinyasr_stt.py",
-    "tts.py",
-    "pocket.py",
-    "pocket_config.py",
-    // Persian-only speech prep for the pocket engine (cilla-lite): without it
-    // every Latin word/digit/symbol reaches the model raw and is read as babble.
-    "pocket_text.py",
-    "pyproject.toml",
-    "uv.lock",
-    // Pins the interpreter `uv` provisions, so a machine with a newer Python
-    // still resolves against the lock instead of re-resolving it.
-    ".python-version",
-    "README.md",
-];
+/// Read off the folder instead of a hand-kept list: a module missing from a list
+/// fails at `import`, after the app already reported the server as started, and
+/// nothing ever notices.
+pub fn server_files(root: &Path) -> Vec<PathBuf> {
+    fn walk(root: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                if server_skip_dir(&name) {
+                    continue;
+                }
+                walk(root, &rel.join(&name), out);
+            } else if !server_skip_file(&name) {
+                out.push(rel.join(&name));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, Path::new(""), &mut out);
+    out.sort();
+    out
+}
 
 /// The bundled Python project: a Tauri resource in a shipped app, or the repo
 /// folder while running `tauri dev`. Read-only - the app never writes here.
@@ -314,28 +330,78 @@ fn server_dir(app: &AppHandle) -> PathBuf {
     crate::state::get_data_root(app).join(SERVER_DIR)
 }
 
-/// Newest mtime across the shipped server sources, as epoch seconds.
+fn mix_hash(hash: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *hash = hash.wrapping_mul(33) ^ u64::from(*b);
+    }
+}
+
+/// Content identity of the shipped sources: path, size and mtime per file.
 ///
 /// Part of the freshness stamp: version + source path alone NEVER change while
-/// developing (the source dir stays the repo folder), so an edited
-/// `stt-server.py` would never be re-copied into the runtime tree and the
-/// sidecar would keep running yesterday's Python. In a shipped app the
-/// resources are read-only and versioned, so this costs one stat and changes
-/// nothing.
-fn source_fingerprint(source: &std::path::Path) -> String {
-    let newest = SERVER_FILES
-        .iter()
-        .filter_map(|name| {
-            std::fs::metadata(source.join(name))
-                .ok()?
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|d| d.as_secs())
-        })
-        .max();
-    newest.map(|s| s.to_string()).unwrap_or_default()
+/// developing (the source dir stays the repo folder), so an edited or added
+/// module would never be re-copied into the runtime tree and the sidecar would
+/// keep running yesterday's Python. Hashing the whole folder also catches a
+/// removed file, not only a newer one.
+pub fn source_fingerprint(source: &Path, files: &[PathBuf]) -> String {
+    let mut hash: u64 = 5381;
+    for rel in files {
+        mix_hash(&mut hash, rel.to_string_lossy().as_bytes());
+        let meta = std::fs::metadata(source.join(rel)).ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let secs = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        mix_hash(&mut hash, &len.to_le_bytes());
+        mix_hash(&mut hash, &secs.to_le_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+/// Mirror the shipped sources into `target`: copy every file in `files`, then
+/// drop whatever `target` still carries that `source` no longer has — a retired
+/// module would stay importable, and its bytes would sit on disk forever.
+pub fn sync_server_tree(source: &Path, target: &Path, files: &[PathBuf]) -> Result<(), String> {
+    for rel in files {
+        let to = target.join(rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(source.join(rel), &to)
+            .map_err(|e| format!("cannot copy {} into {}: {e}", rel.display(), target.display()))?;
+    }
+    prune_server_tree(target, files, Path::new(""));
+    Ok(())
+}
+
+/// `.venv/` is the environment `uv` builds in place, and the version marker is
+/// the caller's — neither belongs to the shipped file set.
+fn prune_server_tree(target: &Path, files: &[PathBuf], rel: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(target.join(rel)) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child = rel.join(&name);
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            if name == ".venv" {
+                continue;
+            }
+            removed += prune_server_tree(target, files, &child);
+            let _ = std::fs::remove_dir(target.join(&child));
+        } else if name != ".server-source" && !files.contains(&child) {
+            if std::fs::remove_file(target.join(&child)).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
 }
 
 /// Copy the shipped sources into the writable folder when missing or stale.
@@ -349,11 +415,12 @@ fn ensure_server_tree(app: &AppHandle) -> Result<PathBuf, String> {
         ));
     }
     let target = server_dir(app);
+    let files = server_files(&source);
     let stamp = format!(
         "{}\n{}\n{}",
         env!("CARGO_PKG_VERSION"),
         source.display(),
-        source_fingerprint(&source)
+        source_fingerprint(&source, &files)
     );
     let marker = target.join(".server-source");
     let fresh = std::fs::read_to_string(&marker)
@@ -365,13 +432,7 @@ fn ensure_server_tree(app: &AppHandle) -> Result<PathBuf, String> {
     }
     std::fs::create_dir_all(&target)
         .map_err(|e| format!("cannot create {}: {e}", target.display()))?;
-    for name in SERVER_FILES {
-        let from = source.join(name);
-        if from.is_file() {
-            std::fs::copy(&from, target.join(name))
-                .map_err(|e| format!("cannot copy {name} into {}: {e}", target.display()))?;
-        }
-    }
+    sync_server_tree(&source, &target, &files)?;
     let _ = std::fs::remove_file(&marker);
     std::fs::write(&marker, &stamp)
         .map_err(|e| format!("cannot write {}: {e}", marker.display()))?;

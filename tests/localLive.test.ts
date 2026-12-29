@@ -52,6 +52,7 @@ const {
   PEAK_RMS_DECAY,
   LocalLiveSession,
 } = await import('../src/lib/localLive')
+const { warmLiveCapture, primeLiveCapture } = await import('../src/lib/localLive')
 
 type Reply = string | ((blob: Blob, lang?: string) => string | Promise<string>)
 
@@ -1128,6 +1129,84 @@ console.log('27) a dictation stopped before its first preview still transcribes:
   await call<Promise<void>>(session, 'finishDictation')
   check('the turn audio survived the mic teardown', calls.length === 1 && calls[0] > 44, { calls })
   check('the short dictation is delivered', finals.length === 1 && finals[0] === 'کلمه کوتاه', { finals })
+}
+
+console.log('28) the pointer-down warm-up stream is adopted, not re-opened:')
+{
+  const mkStream = (deviceId: string, ended = false) => ({
+    getTracks: () => [{ stop: () => {}, readyState: ended ? 'ended' : 'live' }],
+    getAudioTracks: () => [{ readyState: ended ? 'ended' : 'live', getSettings: () => ({ deviceId }) }],
+  }) as unknown as MediaStream
+  const session = (deviceId?: string, warmStream?: MediaStream) =>
+    new LocalLiveSession({ deviceId, warmStream, transcribe: async () => '', onUserText: () => {} })
+
+  const live = mkStream('mic-a')
+  const fitting = session(undefined, live) as unknown as Priv
+  check('a live warm stream is taken as-is', call(fitting, 'takePrewarmedStream') === live)
+  check('the warm stream is handed over only once', call(fitting, 'takePrewarmedStream') === null)
+
+  const other = mkStream('mic-b')
+  const mismatched = session('mic-a', other) as unknown as Priv
+  check('a warm stream for another device is refused', call(mismatched, 'takePrewarmedStream') === null)
+
+  const dead = mkStream('mic-a', true)
+  const ended = session(undefined, dead) as unknown as Priv
+  check('an ended warm stream is refused', call(ended, 'takePrewarmedStream') === null)
+}
+
+console.log('29) pointer-down primes ONE capture graph and reuses it:')
+{
+  const built: unknown[] = []
+  let modules = 0
+  class FakeCtx {
+    state = 'running'
+    sampleRate = 48000
+    audioWorklet = {
+      addModule: async () => {
+        modules++
+      },
+    }
+    resume(): Promise<void> {
+      return Promise.resolve()
+    }
+    constructor() {
+      built.push(this)
+    }
+  }
+  const savedWindow = (globalThis as { window?: unknown }).window
+  ;(globalThis as { window?: unknown }).window = { AudioContext: FakeCtx }
+  warmLiveCapture()
+  warmLiveCapture()
+  await tick()
+  check('the capture context is built once, not per press', built.length === 1, { built: built.length })
+  check('the worklet module is registered once', modules === 1, { modules })
+  // The session awaits the SAME priming: a second registration would throw.
+  await primeLiveCapture(built[0] as AudioContext)
+  check('priming again does not re-register', modules === 1, { modules })
+  // Regression: WebKit parks a context that sat unused for hours in
+  // 'interrupted' — not 'suspended', and it never recovers by itself. The
+  // shared context was reused as-is, so the press ran on a dead graph: mic
+  // open, no frame ever produced, nothing transcribed.
+  const stale = built[0] as { state: string; resume: () => Promise<void> }
+  stale.state = 'interrupted'
+  stale.resume = () => Promise.reject(new Error('interrupted'))
+  warmLiveCapture()
+  await tick()
+  check('an interrupted capture context is replaced', built.length === 2, { built: built.length })
+  check(
+    'the replacement context is the one running',
+    (built[1] as { state: string }).state === 'running',
+    built[1],
+  )
+  ;(globalThis as { window?: unknown }).window = {}
+  let threw = false
+  try {
+    warmLiveCapture()
+  } catch {
+    threw = true
+  }
+  check('a WebView without Web Audio is not an error here', !threw)
+  ;(globalThis as { window?: unknown }).window = savedWindow
 }
 
 if (failed > 0) {

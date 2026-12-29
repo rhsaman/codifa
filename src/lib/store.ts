@@ -136,6 +136,7 @@ import { DEFAULT_THEME } from './themes'
 import { normalizeUsageEntry, normalizeUsageModel } from './usage'
 import { modelReasoning } from './context'
 import { supportsReasoning } from './thinking'
+import { DEFAULT_THINKING_LEVEL } from './thinking-options'
 import { TOOL_FALLBACK_SLOTS as TOOL_SLOT_KEYS, toolFallbackEntries, withOtherSlotsFilled } from './toolSlots'
 import { normalizeToolActivity } from './toolActivity'
 import { focusChatInputSoon } from './chatFocus'
@@ -2270,11 +2271,10 @@ function makeChat(mode: AgentMode = 'ask'): Chat {
     id,
     title: 'New chat',
     mode,
-    // A new chat starts at the strongest reasoning level. Users who want a
-    // cheaper/faster turn can drop it with the composer pill, and the choice is
-    // remembered per chat — so the default only decides where a fresh chat
-    // starts, never overrides an explicit pick.
-    thinkingLevel: 'xhigh',
+    // A new chat starts at the balanced default. Users can move it with the
+    // composer pill and the choice is remembered per chat — so this only
+    // decides where a fresh chat starts, never overrides an explicit pick.
+    thinkingLevel: DEFAULT_THINKING_LEVEL,
     providerId,
     model,
     messages: [],

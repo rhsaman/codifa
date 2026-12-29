@@ -2,6 +2,7 @@
 import { supportsReasoning, kindThinkingLevels } from '../src/lib/thinking.ts'
 import { modelReasoning, modelThinkingLevels } from '../src/lib/context.ts'
 import {
+  DEFAULT_THINKING_LEVEL,
   THINKING_OPTIONS,
   levelFromSource,
   thinkingOptionsFor,
@@ -229,6 +230,32 @@ console.log('7) فقط سطحی که یک منبع برای همان مدل نا
   check('خاموش‌بودن همیشه مجاز است', levelFromSource(named, 'none') === 'none')
   check('خالی یعنی پیش‌فرض پروایدر', levelFromSource(named, '') === '')
   check('max با xhigh یکی است', levelFromSource(['xhigh'], 'max') === 'xhigh')
+}
+
+console.log('')
+console.log('8) پیل تفکر برای هر مدلی که پروایدر تهی‌اش نگفته دیده می‌شود:')
+{
+  const provider = (over: Partial<ProviderConfig>): ProviderConfig =>
+    ({ id: 'custom-1', kind: 'custom', thinkingLevelsMap: {}, ...over }) as ProviderConfig
+
+  // گیت قبلی به هیوریستیک نام مدل وابسته بود و pill را برای مدل‌های ساکت پنهان
+  // می‌کرد؛ الان فقط «تهیِ صریح» آن را می‌بندد.
+  const silent = provider({})
+  check(
+    'مدل ساکت pill را می‌گیرد (بدون گیت نام مدل)',
+    thinkingOptionsFor(modelThinkingLevels(silent, 'hy3-free')).length === THINKING_OPTIONS.length,
+  )
+  check(
+    'مدلی که نامش هیچ الگویی ندارد هم pill می‌گیرد',
+    thinkingOptionsFor(modelThinkingLevels(silent, 'gpt-4o')).length === THINKING_OPTIONS.length,
+  )
+  check(
+    'مدلی که پروایدر تهی اعلام کرده pill را نمی‌گیرد',
+    thinkingOptionsFor(modelThinkingLevels(provider({ thinkingLevelsMap: { 'm-plain': [] } }), 'm-plain'))
+      .length === 0,
+  )
+  check('پیش‌فرض سطح تفکر چت جدید medium است', DEFAULT_THINKING_LEVEL === 'medium')
+  check('سطح پیش‌فرض در لیست مشترک گزینه‌ها هست', THINKING_OPTIONS.some(([v]) => v === DEFAULT_THINKING_LEVEL))
 }
 
 if (failed > 0) {

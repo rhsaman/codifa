@@ -609,7 +609,10 @@ pub async fn compact_history_with_progress(
                 Ok((summary, usage)) => {
                     // Attribute the answer to THIS rung, not to rung 0.
                     outcome = Some(CompactOutcome {
-                        summary,
+                        summary: crate::compact_answer::carry_ledger(
+                            summary,
+                            &existing_summary,
+                        ),
                         keep: recent.len(),
                         usage,
                         provider_id: m.provider_id.clone(),

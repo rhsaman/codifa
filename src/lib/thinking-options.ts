@@ -39,6 +39,10 @@ export const THINKING_DESCS: Record<ThinkingLevel, string> = {
   max: 'Maximum reasoning — strongest answers',
 }
 
+/** Level a fresh chat starts at: balanced cost/quality, and the user can pick
+ *  another one from the composer pill (the pick is remembered per chat). */
+export const DEFAULT_THINKING_LEVEL: ThinkingLevel = 'medium'
+
 /** Collapse a legacy/variant level onto the canonical stored value.
  *  `max` (the old separate option) is an exact alias of `xhigh`. */
 export function canonThinkingLevel(level: string | undefined | null): ThinkingLevel {

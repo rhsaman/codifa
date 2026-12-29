@@ -3056,6 +3056,12 @@ answer the task."
                         {
                             summary_text = format!("[Compacted earlier context]\n\n{summary_text}");
                         }
+                        // The moved rounds leave the wire with their tool results, so
+                        // without this list the model re-runs calls it already paid for.
+                        summary_text = super::compacted_actions::attach_compacted_actions(
+                            summary_text,
+                            &older,
+                        );
                         // Rebuild the conversation: system + summary + the
                         // verbatim tail. The tail always starts at an assistant
                         // entry (see compact_prefix_len), so every `tool` result

@@ -1795,7 +1795,21 @@ the question yourself."
                             continue;
                         }
                         // No wrapper and no stray keys: a genuinely argument-less
-                        // op (`current_time`) is legitimate.
+                        // op (`current_time`) is legitimate — anything else
+                        // arrived with its arguments clipped, so say so instead
+                        // of running `{}` and reporting "empty pattern".
+                        if let Some(primary) =
+                            op.get(super::op_infer::MISSING_ARGS_KEY).and_then(Value::as_str)
+                        {
+                            out.push_str(&format!(
+                                "\n=== {label} → REFUSED ===\nthis op sent `tool` only — no \
+                                 `args` object arrived at all, so `{tool}` never got its \
+                                 `{primary}`. Resend ONLY this op as \
+                                 {{\"tool\":\"{tool}\",\"args\":{{\"{primary}\":\"…\"}}}}; the \
+                                 other ops in this batch already ran.\n"
+                            ));
+                            continue;
+                        }
                         json!({})
                     }
                 };

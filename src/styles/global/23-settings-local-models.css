@@ -86,6 +86,14 @@
   transition: width 0.2s ease;
 }
 
+/* ---- catalog search ---- */
+
+/* Reuses .settings-search for the field itself; this only keeps it aligned with
+   the padded card list below it. */
+.lm-search {
+  padding: 12px 14px 0;
+}
+
 /* ---- model cards ---- */
 
 .lm-cards {

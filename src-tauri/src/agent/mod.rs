@@ -31,6 +31,7 @@ pub(crate) fn test_set_turn_running(chat_id: &str, running: bool) {
 mod batch_guard;
 mod caps;
 mod checkpoint;
+mod compacted_actions;
 mod context;
 mod events;
 mod project_rules;
@@ -46,6 +47,8 @@ mod vision;
 
 #[cfg(test)]
 mod batch_guard_tests;
+#[cfg(test)]
+mod compacted_actions_tests;
 #[cfg(test)]
 mod tests;
 use turn::*;

@@ -39,6 +39,8 @@ export interface LiveVoiceOptions {
   captureMode?: LiveCaptureMode;
   // Preferred microphone device id. When set, getUserMedia requests this device.
   deviceId?: string;
+  // Microphone stream already opened by the caller (pointer-down warm-up).
+  warmStream?: MediaStream;
   // Start the microphone automatically after connect(). Default true.
   autoStartMic?: boolean;
   onStateChange?: (state: LiveVoiceState) => void;
@@ -334,19 +336,21 @@ export class LiveVoiceSession {
   async startMicrophone(): Promise<void> {
     if (this.micStream || this.recorder) return;
     const deviceId = this.microphoneDeviceId;
-    let stream: MediaStream;
-    if (!deviceId) {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } else {
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } } });
-      } catch (err) {
-        const name = err instanceof DOMException ? err.name : (err as { name?: unknown }).name;
-        const constraint = (err as { constraint?: unknown }).constraint;
-        const isOverconstrained =
-          name === 'OverconstrainedError' || name === 'OverconstrainedConstraint' || constraint === 'deviceId';
-        if (!isOverconstrained) throw err;
+    let stream = this.takeWarmStream(deviceId);
+    if (!stream) {
+      if (!deviceId) {
         stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } else {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } } });
+        } catch (err) {
+          const name = err instanceof DOMException ? err.name : (err as { name?: unknown }).name;
+          const constraint = (err as { constraint?: unknown }).constraint;
+          const isOverconstrained =
+            name === 'OverconstrainedError' || name === 'OverconstrainedConstraint' || constraint === 'deviceId';
+          if (!isOverconstrained) throw err;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        }
       }
     }
     this.micStream = stream;
@@ -355,6 +359,27 @@ export class LiveVoiceSession {
     } else {
       await this.startPcmCapture(stream);
     }
+  }
+
+  /**
+   * Adopt the pointer-down warm-up stream, once, when it is still live and
+   * belongs to the requested device.
+   */
+  private takeWarmStream(deviceId: string | undefined): MediaStream | null {
+    const warm = this.options.warmStream;
+    if (!warm) return null;
+    this.options.warmStream = undefined;
+    const track = warm.getAudioTracks()[0];
+    if (!track || track.readyState === 'ended') {
+      warm.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+    const actual = track.getSettings().deviceId;
+    if (deviceId && actual && deviceId !== actual) {
+      warm.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+    return warm;
   }
 
   // Stop the mic tracks and tear down the capture graph.

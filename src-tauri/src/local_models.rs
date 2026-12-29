@@ -768,6 +768,12 @@ pub fn local_models_start(
     if state.is_running().0 {
         return Ok(local_models_server_status(app, state));
     }
+    // A leftover sidecar from an earlier run holds the port; spawning beside it
+    // would bind-fail while `wait_until_healthy` sees the OLD process and
+    // reports a start that never happened.
+    if port_open(request.port) {
+        kill_port_holders(request.port);
+    }
     let dir = ensure_server_tree(&app)?;
     let script = dir.join("stt-server.py");
     if !script.is_file() {
@@ -906,11 +912,54 @@ pub fn local_models_start(
 
 #[tauri::command]
 pub fn local_models_stop(app: AppHandle, state: State<'_, LocalModels>) -> ServerStatus {
+    let port = state.port.lock().map(|p| *p).unwrap_or(0);
     if let Some(mut child) = state.take_child() {
         terminate(&mut child);
     }
+    // A sidecar the app no longer owns — adopted after a restart, or one whose
+    // start timed out — is not in `child`, so the group signal above never
+    // reaches it and the port stays held. That looked like "Stop does nothing".
+    if port != 0 && port_open(port) {
+        kill_port_holders(port);
+    }
     local_models_server_status(app, state)
 }
+
+/// SIGTERM whatever still listens on `port`, then SIGKILL it if it stays up.
+///
+/// Same shape as the whisper-server squatter handling in the Python sidecar: a
+/// model server left over from an earlier run must never block the port.
+#[cfg(unix)]
+fn kill_port_holders(port: u16) {
+    let pids = std::process::Command::new("lsof")
+        .args(["-ti", &format!("tcp:{port}"), "-sTCP:LISTEN"])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .unwrap_or_default();
+    let pids: Vec<&str> = pids.split_whitespace().collect();
+    if pids.is_empty() {
+        return;
+    }
+    for pid in &pids {
+        let _ = std::process::Command::new("kill").arg(pid).status();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if !port_open(port) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for pid in &pids {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", pid])
+            .status();
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_port_holders(_port: u16) {}
 
 #[tauri::command]
 pub async fn local_models_list(app: AppHandle, models_dir: String) -> Result<Vec<ModelStatus>, String> {

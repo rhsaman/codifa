@@ -32,7 +32,7 @@ import { normalizeUsageModel } from "../lib/usage";
 import { otherSlotLevel, otherSlotModel, toolFallbackEntries } from "../lib/toolSlots";
 import { supportsReasoning } from "../lib/thinking";
 import { modelReasoning, modelThinkingLevels } from "../lib/context";
-import { levelFromSource } from "../lib/thinking-options";
+import { DEFAULT_THINKING_LEVEL, levelFromSource } from "../lib/thinking-options";
 import { DiffView } from "./ToolCallView";
 import { FileIcon } from "./FileIcon";
 import { splitWorkspaceFiles, toWorkspacePath } from "../lib/fileTree";
@@ -388,7 +388,7 @@ export function ReviewPanel(props?: {
               )
                 ? otherEntry
                   ? otherSlotLevel(st.subagentThinking)
-                  : gitChat.thinkingLevel ?? "xhigh"
+                  : gitChat.thinkingLevel ?? DEFAULT_THINKING_LEVEL
                 : "",
             ),
             modelReasoning:

@@ -1,7 +1,7 @@
 //! Regression tests for `op_infer`: the traced `{"args": {…}}` ops with no
 //! `tool` key must run instead of costing a retry round.
 
-use super::op_infer::{infer_op_tool, normalize_op, MALFORMED_ARGS_KEY};
+use super::op_infer::{infer_op_tool, normalize_op, MALFORMED_ARGS_KEY, MISSING_ARGS_KEY};
 use super::{batch_ops, dispatch};
 use serde_json::{json, Map, Value};
 
@@ -187,6 +187,33 @@ fn a_batch_whose_every_op_failed_is_an_error() {
         .unwrap();
     assert!(ok.contains("unix_ms"), "{ok}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tool_only_ops_are_marked_missing_args_not_run_empty() {
+    // Traced (`my7ac9k1-x8zul1mc`, `my720zok-oqmd5nny`): 73 ops arrived as
+    // `{"tool":"grep"}` with the whole argument object missing. They ran as `{}`
+    // and answered "empty pattern" / "produced NO output".
+    let op = normalize_op(json!({"tool": "grep"}));
+    assert!(op.get("args").is_none(), "{op}");
+    assert_eq!(op[MISSING_ARGS_KEY], json!("pattern"), "{op}");
+    // Normalization runs in the caps gate AND the executor: a second pass must
+    // not change anything.
+    assert_eq!(normalize_op(op.clone()), op);
+    // Tools that really take no arguments stay real ops.
+    assert!(normalize_op(json!({"tool": "current_time"})).get(MISSING_ARGS_KEY).is_none());
+    assert!(normalize_op(json!({"tool": "system_stats"})).get(MISSING_ARGS_KEY).is_none());
+}
+
+#[test]
+fn tool_only_op_is_refused_by_name_while_the_rest_run() {
+    let root = std::env::temp_dir().to_string_lossy().to_string();
+    let args = json!({"ops": [{"tool": "grep"}, {"tool": "current_time"}]});
+    let out = dispatch(&root, "batch_search", &args, None).unwrap();
+    assert!(out.contains("`args`"), "{out}");
+    assert!(out.contains("`pattern`"), "{out}");
+    assert!(!out.contains("empty pattern"), "never reaches grep: {out}");
+    assert!(out.contains("unix_ms"), "the sane op still ran: {out}");
 }
 
 #[test]

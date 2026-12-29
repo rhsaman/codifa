@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import threading
 import time
+from pathlib import Path
 
 from fastapi import HTTPException
 
@@ -33,6 +34,49 @@ _load_lock = threading.Lock()
 # The recognizer is not documented as re-entrant, and the app pipelines clips
 # (composer prefetch + a Telegram voice note), so decoding is serialized.
 _decode_lock = threading.Lock()
+
+
+# Seconds of audio handed to the engine in one decode chunk. `Model.transcribe`
+# feeds the engine the frames ffmpeg emits (~1024 samples, 64 ms); at that
+# granularity the recognizer drops the opening word of a clip — and sometimes
+# the whole clip — on the `en-fa` pack. The same PCM grouped into 4-second
+# chunks transcribes in full, at the same cost.
+DECODE_CHUNK_SECONDS = 4.0
+
+# The pack is 16 kHz mono, so 4 bytes is one float32 sample.
+PCM_BYTES_PER_SECOND = 16000 * 4
+
+
+def _join_words(words) -> str:
+    """Engine words joined the way `Result.text` does: `join` glues a clitic."""
+    return "".join(
+        (" " if i and not word[3] else "") + word[0] for i, word in enumerate(words)
+    ).strip()
+
+
+def _group_pcm(pcm: bytes) -> list[bytes]:
+    """Split float32 PCM into the chunk size the batch pass decodes cleanly."""
+    step = int(PCM_BYTES_PER_SECOND * DECODE_CHUNK_SECONDS)
+    return [pcm[i : i + step] for i in range(0, len(pcm), step)]
+
+
+def _transcribe_chunked(model, path: str, language: str | None) -> str | None:
+    """Decode `path` with the engine's batch pass over regrouped PCM chunks.
+
+    Returns None when the engine's internals are not the ones this regroup was
+    written against, so the caller falls back to the public entry point instead
+    of failing a request over an upstream rename.
+    """
+    try:
+        from tinyasr import _audio
+    except ImportError:
+        return None
+    native = getattr(model, "_native", None)
+    if native is None:
+        return None
+    pcm = b"".join(_audio.chunks(Path(path)))
+    pieces = native.transcribe(_group_pcm(pcm), [language] if language else [])
+    return _join_words([word for _, words in pieces for word in words])
 
 
 def _vad_file() -> str:
@@ -136,10 +180,11 @@ async def transcribe_audio(
             with _decode_lock:
                 t0 = time.perf_counter()
                 try:
-                    result = model.transcribe(path, language=language)
+                    text = _transcribe_chunked(model, path, language)
+                    if text is None:
+                        text = model.transcribe(path, language=language).text.strip()
                 except ValueError as err:
                     raise HTTPException(status_code=400, detail=str(err)) from err
-                text = result.text.strip()
                 _engine["last_used"] = time.time()
                 print(
                     f"[stt:tinyasr] {len(audio_data)}B "

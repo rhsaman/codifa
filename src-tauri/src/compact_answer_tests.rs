@@ -107,6 +107,57 @@ fn a_template_with_every_section_none_is_refused() {
     assert!(judge(&partial, "stop").is_ok());
 }
 
+/// Traced `my720zok-oqmd5nny`: the summarizer spent its whole output budget on
+/// section 2 and stopped before writing section 3's body — the answer was
+/// `1. Task...` then `2. Decisions and approach:` with nothing under it. That
+/// is not a summary, it is the template with two sections filled.
+#[test]
+fn an_answer_that_only_reached_the_headings_is_refused() {
+    let cut = "<summary>\n1. Task and scope:\n   - user wants a fix\n2. Decisions and approach:\n   (none)\n3. Work completed (DURABLE LEDGER — never drop an entry):\n   (none)\n4. Current state:\n   (none)\n5. Next steps:\n   (none)\n6. Important context:\n   (none)\n</summary>";
+    assert!(judge(cut, "stop").is_ok(), "section 1 has content");
+    let headings_only = "<summary>\n1. Task and scope:\n2. Decisions and approach:\n3. Work completed:\n4. Current state:\n5. Next steps:\n6. Important context:\n</summary>";
+    let err = judge(headings_only, "stop").unwrap_err();
+    assert!(err.contains("empty summary"), "{err}");
+}
+
+/// The reported `my720zok-oqmd5nny` failure: compaction #2 answered `(none)` in
+/// the ledger and every finished item vanished, so the next turn redid work the
+/// user had already closed. The ledger is reconciled from the prior summary.
+#[test]
+fn a_ledger_entry_the_new_summary_dropped_is_carried_forward() {
+    let prior = "<summary>\n1. Task and scope:\n   - fix the button\n2. Decisions and approach:\n   - none\n3. Work completed (DURABLE LEDGER — never drop an entry):\n   - Added `#mtBtn` in web/metatrader.js\n   - Fixed the missing `+` in web/settings.js\n4. Current state:\n   - open\n</summary>";
+    let answered = "<summary>\n1. Task and scope:\n   - fix the button\n2. Decisions and approach:\n   - none\n3. Work completed (DURABLE LEDGER — never drop an entry):\n   (none)\n4. Current state:\n   - still open\n</summary>";
+    let merged = carry_ledger(answered.to_string(), prior);
+    assert!(merged.contains("#mtBtn"), "{merged}");
+    assert!(merged.contains("missing `+`"), "{merged}");
+    assert!(merged.contains("4. Current state:"), "section 4 must survive");
+    assert!(
+        merged.find("#mtBtn").unwrap() < merged.find("4. Current state:").unwrap(),
+        "carried entries must sit inside section 3: {merged}"
+    );
+}
+
+/// A first compaction has nothing to carry; a summary whose ledger is intact is
+/// returned byte-for-byte so the model's own newest entries stay first.
+#[test]
+fn an_intact_ledger_is_left_alone() {
+    let prior = "<summary>\n3. Work completed:\n   - did A\n   - did B\n</summary>";
+    let answered = "<summary>\n3. Work completed:\n   - did A\n   - did B\n   - did C\n</summary>";
+    assert_eq!(carry_ledger(answered.to_string(), prior), answered);
+    assert_eq!(carry_ledger(answered.to_string(), ""), answered);
+}
+
+/// The model dropped section 3's heading outright: the entries are still owed
+/// and get a heading of their own.
+#[test]
+fn a_summary_missing_the_ledger_heading_gets_one() {
+    let prior = "<summary>\n3. Work completed:\n   - did A\n</summary>";
+    let answered = "<summary>\n1. Task and scope:\n   - fix it\n4. Current state:\n   - open\n</summary>";
+    let merged = carry_ledger(answered.to_string(), prior);
+    assert!(merged.contains("did A"), "{merged}");
+    assert!(merged.contains("3. Work completed"), "{merged}");
+}
+
 /// The user's own database: a summary cut at the output limit stopped inside
 /// section 3 and every later section was lost. The same model finishes it.
 #[tokio::test]
@@ -194,6 +245,43 @@ async fn an_empty_continuation_never_unblocks_a_cut_summary() {
         "SYSTEM",
         "<template/>",
         answer("<summary>\n1. Task and scope:\n   - a", "length"),
+        Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(10),
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("output limit"), "{err}");
+}
+
+/// Traced `my720zok-oqmd5nny`: the summarizer answered the continuation request
+/// itself — "I'm sorry, but I don't have the text that was cut off…" — and that
+/// apology became the chat's only memory, so the user's request was gone.
+#[test]
+fn a_refusal_is_never_accepted_as_the_summary() {
+    let apology = "<summary>\nI’m sorry, but I don’t have the text that was cut off, so I can’t continue the summary from that exact point. If you can provide the portion that was omitted, I’ll pick up right where it left off.\n</summary>";
+    let err = judge(apology, "stop").unwrap_err();
+    assert!(err.contains("refusal"), "{err}");
+    // A real summary that merely mentions an apology keeps working.
+    let real = "<summary>\n1. Task and scope:\n   - user asked why the app says sorry\n</summary>";
+    assert!(judge(real, "stop").is_ok());
+}
+
+/// A refusal arriving as the continuation must not be glued onto the cut text:
+/// the rung fails so the fallback walk can finish the summary on another model.
+#[tokio::test]
+async fn a_refused_continuation_fails_the_rung() {
+    let url = scripted_stub(vec![
+        truncated("<summary>\n1. Task and scope:\n   - کار نیمه"),
+        complete("I'm sorry, but I don't have the text that was cut off."),
+    ]);
+    let model = cfg(&url);
+    let err = settle(
+        &llm::http_client(),
+        &model,
+        "SYSTEM",
+        "<template/>",
+        answer("<summary>\n1. Task and scope:\n   - کار نیمه", "length"),
         Instant::now() + Duration::from_secs(30),
         Duration::from_secs(10),
         Duration::from_secs(1),

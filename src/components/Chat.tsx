@@ -163,6 +163,7 @@ import { isBrowserTool } from "../lib/mcpTools";
 
 import type { SkillRow, TranscribeProviderOpts } from "../lib/api";import { supportsReasoning } from "../lib/thinking";
 import {
+  DEFAULT_THINKING_LEVEL,
   THINKING_OPTIONS,
   THINKING_LABELS,
   THINKING_DESCS,
@@ -274,7 +275,7 @@ import { useViewerTabs } from "../lib/viewerTabs";
 // graph.py's PLAN_APPROVE_TOKEN / PLAN_DISMISS_TOKEN. The visible option label
 // is never sent, so localization can't break the protocol; free text goes
 // through verbatim as planner revision feedback.
-import { LocalLiveSession, isHallucinatedTranscript, liveEditDelta, releaseWarmLiveMic, sanitizeLocalTranscript } from "../lib/localLive";
+import { LocalLiveSession, isHallucinatedTranscript, liveEditDelta, releaseWarmLiveMic, sanitizeLocalTranscript, warmLiveCapture } from "../lib/localLive";
 import { analyzeClip16k, normalizeTranscript, resolveSttLanguage, sttChainError } from "../lib/stt";
 import { localSttRung } from "../lib/localModels";
 import { NOT_HEARD_NOTICE, NOT_HEARD_NOTICE_WITH_MODEL_HINT } from "../lib/voiceNotices";
@@ -1609,6 +1610,8 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   // pointer-down hides the delay behind the user's own reaction time.
   const warmMicRef = useRef<MediaStream | null>(null);
   const warmMicTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** A warm-up still opening: handed to whoever asks next instead of racing it. */
+  const warmMicPendingRef = useRef<Promise<MediaStream | null> | null>(null);
   // Pending ask/permission requests live on the chat in the store
   // (Chat.pendingAsk / Chat.pendingPermission), NOT local state:
   // `<ChatPanel key={activeChatId} />` fully unmounts/remounts on every chat
@@ -2192,7 +2195,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
   }, [chat?.id, turnStreaming, compacting, skillNotice, undoNotice]);
   /** The Ctrl+X prefix is app-wide (managed in App.tsx) with NO in-chat
    *  banner: the user asked for it removed (the chord is feedback enough). */
-  const thinkingLevel = chat?.thinkingLevel ?? "xhigh";
+  const thinkingLevel = chat?.thinkingLevel ?? DEFAULT_THINKING_LEVEL;
   const setThinkingLevel = (lv: ThinkingLevel) => {
     if (chat) useStore.getState().setChatThinkingLevel(chat.id, lv);
   };
@@ -9064,30 +9067,49 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
    * microphone's start-up delay.
    */
   const acquireMic = async (): Promise<MediaStream> => {
+    const warm = await takeWarmMic();
+    if (warm) return warm;
+    return navigator.mediaDevices.getUserMedia({ audio: voiceAudioConstraints });
+  };
+
+  /**
+   * Hand the pointer-down warm-up stream to a session that is about to open the
+   * microphone itself. Returns null when nothing usable is warm.
+   */
+  const takeWarmMic = async (): Promise<MediaStream | null> => {
     if (warmMicTimerRef.current !== null) {
       clearTimeout(warmMicTimerRef.current);
       warmMicTimerRef.current = null;
     }
-    const warm = warmMicRef.current;
-    if (warm && warm.getAudioTracks().some((t) => t.readyState === "live")) {
-      warmMicRef.current = null;
-      return warm;
-    }
+    const pending = warmMicPendingRef.current;
+    const ready = await (pending ?? Promise.resolve(warmMicRef.current));
+    const warm = ready ?? warmMicRef.current;
     warmMicRef.current = null;
-    return navigator.mediaDevices.getUserMedia({ audio: voiceAudioConstraints });
+    if (warm && warm.getAudioTracks().some((t) => t.readyState === "live")) return warm;
+    if (warm) warm.getTracks().forEach((t) => t.stop());
+    return null;
   };
 
   /** Open the microphone ahead of the press so the first word is never lost. */
   const warmMic = () => {
-    if (warmMicRef.current || recordingRef.current || transcribing) return;
+    // The STT provider is warmed on the pointer-down too: the press used to pay
+    // the sidecar probe and a cold model load on top of the microphone open.
+    const warmChain = resolveSttChain().chains[0];
+    if (warmChain) void warmStt(warmChain);
+    // The capture GRAPH, not just the device: compiling the worklet module was
+    // still paid at connect time, so the first word was spoken before any
+    // sample existed and never reached the model.
+    warmLiveCapture();
+    if (warmMicRef.current || warmMicPendingRef.current || recordingRef.current || transcribing) return;
     if (!navigator.mediaDevices?.getUserMedia) return;
-    void navigator.mediaDevices
+    const pending = navigator.mediaDevices
       .getUserMedia({ audio: voiceAudioConstraints })
       .then((stream) => {
+        warmMicPendingRef.current = null;
         // A real recording may have started while the stream was opening.
         if (recordingRef.current || warmMicRef.current) {
           stream.getTracks().forEach((t) => t.stop());
-          return;
+          return warmMicRef.current;
         }
         warmMicRef.current = stream;
         // Safety valve: an abandoned warm-up must not hold the microphone.
@@ -9098,10 +9120,14 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           warmMicRef.current = null;
           if (held) held.getTracks().forEach((t) => t.stop());
         }, 6000);
+        return stream;
       })
       .catch(() => {
         // Permission denied or no device: startRecording reports it properly.
+        warmMicPendingRef.current = null;
+        return null;
       });
+    warmMicPendingRef.current = pending;
   };
 
   // Never leave a microphone held after the composer goes away.
@@ -9223,6 +9249,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           void warmStt(target);
           const s = new LocalLiveSession({
             deviceId: selectedMicId || undefined,
+            warmStream: (await takeWarmMic()) || undefined,
             dictate: true,
             chatId: chatIdRef.current,
             lang: lang || undefined,
@@ -9951,6 +9978,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
           url: session.websocketUrl,
           token: session.ephemeralToken,
           deviceId: selectedMicId || undefined,
+          warmStream: (await takeWarmMic()) || undefined,
           onStateChange: (s) => {
             if (s === 'closed' || s === 'error') {
               // A bubble left streaming would read as "still answering".
@@ -10163,6 +10191,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
       });
       const live = new LocalLiveSession({
         deviceId: selectedMicId || undefined,
+        warmStream: (await takeWarmMic()) || undefined,
         /**
          * Chat this panel runs live voice for.
          *
@@ -13350,10 +13379,10 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 </button>
               </>
             )}
-              {provider &&
-                thinkingOptionsFor(activeThinkingLevels).length > 0 &&
-                (modelReasoning(provider, activeModel) ??
-                  supportsReasoning(activeModel, provider.kind)) && (
+              {/* The pill stays reachable for every model: only a provider that
+                  EXPLICITLY enumerated no thinking level hides it, never a
+                  name-based guess. */}
+              {provider && thinkingOptionsFor(activeThinkingLevels).length > 0 && (
                   <span
                     className={`thinking-pill${thinkingLevel ? " on" : ""}`}
                     ref={thinkingRef}
@@ -13438,6 +13467,7 @@ export function ChatPanel(props?: { chatId?: string; dimmed?: boolean }) {
                 <button
                   type="button"
                   className="icon-btn attach-btn live-btn"
+                  onPointerDown={warmMic}
                   onClick={toggleLive}
                   title="Live voice conversation (Ctrl+X then L)"
                 >

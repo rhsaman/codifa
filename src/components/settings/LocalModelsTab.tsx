@@ -65,6 +65,8 @@ export function LocalModelsTab() {
   const [portText, setPortText] = useState(String(settings.port))
   /** The catalog is read from Hugging Face too, so a refresh is a network call. */
   const [refreshing, setRefreshing] = useState(false)
+  /** Free-text filter over the catalog (name, note, repo, engine). */
+  const [filter, setFilter] = useState('')
 
   // The chosen folder is the source of truth: the sidecar's own dir only exists
   // after a start and then keeps reporting the folder it was launched with, so
@@ -134,6 +136,20 @@ export function LocalModelsTab() {
     }),
     [models],
   )
+
+  /** Cards to render: the filter applied, installed models on top. */
+  const shown = useMemo(() => {
+    const q = filter.trim().toLowerCase()
+    const matched = q
+      ? models.filter((m) =>
+          [m.name, m.note, m.repo, m.id, m.engine].some((field) =>
+            field.toLowerCase().includes(q),
+          ),
+        )
+      : models
+    // Weights already on disk are what a user reaches for, so they lead.
+    return [...matched].sort((a, b) => Number(b.installed) - Number(a.installed))
+  }, [models, filter])
 
   const chosenId: Record<Kind, string> = {
     tts: settings.ttsModelId,
@@ -221,6 +237,10 @@ export function LocalModelsTab() {
       setModels(await downloadLocalModel(id, settings.modelsDir, settings.hfToken))
     } catch (e) {
       setError(String(e))
+    } finally {
+      // The progress event usually clears this first, but a finished download
+      // that never emitted `done` used to leave `pending` set for good — which
+      // disabled EVERY button in the panel, Stop included.
       setPending(null)
     }
   }
@@ -299,11 +319,14 @@ export function LocalModelsTab() {
             >
               {pending === 'start' ? 'Starting…' : 'Start'}
             </button>
+            {/* Stop stays clickable while a download is in flight: it kills a
+                separate process, and a wedged sidecar is exactly what a user
+                reaches for while a multi-GB fetch is still running. */}
             <button
               type="button"
               className="btn tiny"
               onClick={stop}
-              disabled={pending !== null || !running}
+              disabled={pending === 'stop' || !running}
             >
               {pending === 'stop' ? 'Stopping…' : 'Stop'}
             </button>
@@ -517,7 +540,10 @@ export function LocalModelsTab() {
           <div>
             <div className="settings-group-title">Downloadable models</div>
             <div className="settings-group-desc">
-              {models.length} available · {models.filter((m) => m.installed).length} on disk
+              {models.filter((m) => m.installed).length} on disk ·{' '}
+              {filter.trim()
+                ? `${shown.length} of ${models.length} shown`
+                : `${models.length} available`}
               {refreshing ? ' · reading the catalog…' : ''}
             </div>
           </div>
@@ -532,8 +558,19 @@ export function LocalModelsTab() {
           </button>
         </div>
 
+        <div className="settings-search lm-search">
+          <input
+            type="search"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Search models…"
+            dir="ltr"
+            aria-label="Search speech models"
+          />
+        </div>
+
         <div className="lm-cards">
-          {models.map((m) => {
+          {shown.map((m) => {
             const pct = progress[m.id]
             const busy = pending === m.id || pct !== undefined
             return (
@@ -598,9 +635,13 @@ export function LocalModelsTab() {
             )
           })}
 
-          {models.length === 0 && (
+          {shown.length === 0 && (
             <div className="lm-empty">
-              {loaded ? 'The model catalog could not be read.' : 'Loading catalog…'}
+              {models.length > 0
+                ? `No model matches “${filter.trim()}”.`
+                : loaded
+                  ? 'The model catalog could not be read.'
+                  : 'Loading catalog…'}
             </div>
           )}
         </div>

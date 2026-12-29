@@ -101,6 +101,7 @@ link|tests/link.test.ts|-
 skills|tests/skills.test.ts|--packages=external --external:electron
 skillsCache|tests/skillsCache.test.ts|--packages=external --external:electron
 thinking|tests/thinking.test.ts|--packages=external --external:electron
+newChatThinking|tests/newChatThinking.test.ts|--packages=external --external:electron
 ensureSidecar|tests/ensureSidecar.test.ts|--packages=external --external:electron
 marketplaceBrowse|tests/marketplaceBrowse.test.ts|--packages=external --external:electron
 marketplaceDefaults|tests/marketplaceDefaults.test.ts|-

@@ -1124,6 +1124,50 @@ if (params.get("scenario") === "schedules") {
     coder.getSidecarUrl = () => Promise.resolve(`http://127.0.0.1:${sidecarPort}`);
     coder.probeSidecar = () => Promise.resolve(true);
   }
+  if (params.get("tab") === "localModels") {
+    // Catalog stubbed so the search box and the installed-first ordering can be
+    // driven without a live Hugging Face listing. The stub deliberately lists
+    // the downloaded models LAST, so only the component's own sort can move
+    // them to the top.
+    const entry = (over: Record<string, unknown>) => ({
+      id: "",
+      kind: "stt",
+      name: "",
+      note: "",
+      engine: "whisper.cpp",
+      repo: "owner/repo",
+      revision: "main",
+      prefix: "",
+      files: [],
+      gated: false,
+      installed: false,
+      installedBytes: 0,
+      target: "",
+      ...over,
+    });
+    const coder = (window as unknown as { coder: Record<string, unknown> }).coder;
+    coder.localModelsList = () =>
+      Promise.resolve([
+        entry({ id: "tinyasr-en-fa", kind: "stt", name: "TinyASR — Persian + English", note: "Fast CPU pack", engine: "tinyasr", repo: "TelegramMessenger/TinyASR", installed: false }),
+        entry({ id: "silero-vad", kind: "vad", name: "Silero VAD", note: "Voice activity", repo: "snakers4/silero-vad", installed: false }),
+        entry({ id: "omni-voice", kind: "tts", name: "OmniVoice", note: "Text to speech", engine: "omnivoice", repo: "owner/omnivoice", installed: true, installedBytes: 3200000000 }),
+        entry({ id: "tinyasr-fa", kind: "stt", name: "TinyASR — Persian", note: "Fast CPU pack", engine: "tinyasr", repo: "TelegramMessenger/TinyASR", installed: true, installedBytes: 35815690 }),
+      ]);
+    coder.localModelsStatus = () =>
+      Promise.resolve({
+        running: false,
+        port: 8000,
+        baseUrl: "http://127.0.0.1:8000",
+        serverReady: true,
+        serverDir: "/stub/server",
+        modelsDir: "/stub/models",
+        logPath: "/stub/server.log",
+      });
+    // The generic stub answers every `on*` prop with a synchronous unsubscribe,
+    // but this subscription's contract is Promise<unsubscribe> (see CoderApi),
+    // so the tab's `.then` threw until the real shape was given here.
+    coder.onLocalModelsProgress = () => Promise.resolve(() => {});
+  }
   const { SettingsModal } = await import("../../src/components/SettingsModal");
   if (params.get("tab") === "tools") {
     (useStore as any).setState({

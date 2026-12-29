@@ -21,7 +21,24 @@ const GREP_ONLY_KEYS: &[&str] = &["include", "context", "max_results", "ignore_c
 const READ_WINDOW_KEYS: &[&str] = &["ranges", "offset", "limit"];
 
 /// Keys the batch executor and the caps gate attach to an op themselves.
-const CONTROL_KEYS: &[&str] = &["tool", "args", "refused", "answered", "failed", "malformed_args"];
+const CONTROL_KEYS: &[&str] =
+    &["tool", "args", "refused", "answered", "failed", "malformed_args", "missing_args"];
+
+/// Tools that cannot do anything without an argument. An op naming one of these
+/// with no `args` at all is a clipped call — never a real op.
+const ARG_REQUIRED: &[&str] = &[
+    "read",
+    "grep",
+    "glob",
+    "find_symbol",
+    "lsp_symbols",
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_diagnostics",
+    "run_terminal",
+    "update_plan",
+];
 
 /// Key this module sets when an op's arguments arrived under an unusable
 /// spelling and could not be recovered. The batch executor refuses such an op
@@ -34,6 +51,16 @@ const CONTROL_KEYS: &[&str] = &["tool", "args", "refused", "answered", "failed",
 /// next key name and the loop ran for 60 rounds. A single recovered wrapper or
 /// a refusal naming the key ends the loop on the first round.
 pub(super) const MALFORMED_ARGS_KEY: &str = "malformed_args";
+
+/// Key set when the op named a tool and carried NOTHING else — the value is the
+/// one argument that tool cannot run without.
+///
+/// Traced (`my7ac9k1-x8zul1mc`, `my720zok-oqmd5nny`): 73 ops arrived as
+/// `{"tool":"grep"}` / `{"tool":"glob"}` / `{"tool":"run_terminal"}` with the
+/// whole argument object missing. They ran as `{}` and answered "empty
+/// pattern" / "produced NO output", so the model never saw that its arguments
+/// had not arrived and guessed again, round after round.
+pub(super) const MISSING_ARGS_KEY: &str = "missing_args";
 
 /// The argument names each batchable tool really takes (including the spellings
 /// its dispatcher accepts as aliases). Used to rebuild an op whose `args` key
@@ -70,6 +97,13 @@ fn known_args(tool: &str) -> &'static [&'static str] {
         .find(|(name, _)| *name == tool)
         .map(|(_, args)| *args)
         .unwrap_or(&[])
+}
+
+fn primary_arg(tool: &str) -> Option<&'static str> {
+    ARG_REQUIRED
+        .contains(&tool)
+        .then(|| known_args(tool).first().copied())
+        .flatten()
 }
 
 /// The canonical argument name for `name` on `tool`, when there is one.
@@ -240,6 +274,12 @@ fn recover_args(map: &mut Map<String, Value>) {
             .collect();
         if !stray.is_empty() {
             map.insert(MALFORMED_ARGS_KEY.into(), Value::Array(stray));
+        } else if !map.contains_key(MISSING_ARGS_KEY) && !map.contains_key(MALFORMED_ARGS_KEY) {
+            // Nothing but the tool name: the call was clipped before its
+            // arguments were written. Running `{}` hides that.
+            if let Some(primary) = primary_arg(&tool) {
+                map.insert(MISSING_ARGS_KEY.into(), Value::String(primary.into()));
+            }
         }
     }
 }

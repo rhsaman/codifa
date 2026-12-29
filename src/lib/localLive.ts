@@ -47,6 +47,12 @@ const SPECULATIVE_DECODE_MS = 300;
 export interface LocalLiveOptions {
   deviceId?: string;
   /**
+   * A microphone stream already opened by the caller (a pointer-down warm-up).
+   * Adopted instead of calling getUserMedia, which is what makes the button
+   * feel instant: permission + device start-up is the whole delay.
+   */
+  warmStream?: MediaStream;
+  /**
    * Chat this session runs for.
    *
    * Doubles as the microphone lease: every open chat mounts its own panel and
@@ -127,7 +133,7 @@ export const LOCAL_LIVE_DEFAULTS = {
    * ("سلام" — a low-energy /s/) was dropped in live voice while dictation of
    * the same sentence kept it. 3x the onset window covers a soft onset too.
    */
-  preRollMs: 1500,
+  preRollMs: 1600,
   /** Decode requests (previews, checkpoints) allowed in flight at once. Two,
    *  not three: the
    *  local CPU decode takes ~4 threads per call, so a third concurrent call
@@ -205,9 +211,9 @@ const PRE_ROLL_WINDOW_MS = 20;
 /** Audio always kept before the turn start: the onset frames plus margin. */
 const PRE_ROLL_MIN_KEEP_MS = 600;
 /** A pre-roll window counts as the user's own voice from this fraction of the onset level. */
-const PRE_ROLL_VOICE_FRACTION = 0.25;
+const PRE_ROLL_VOICE_FRACTION = 0.12;
 /** A quiet stretch this long ends the user's lead-in (a pause, not a dip). */
-const PRE_ROLL_GAP_MS = 240;
+const PRE_ROLL_GAP_MS = 420;
 /** Extra audio kept ahead of the first voiced window (soft consonants). */
 const PRE_ROLL_PAD_MS = 140;
 
@@ -781,6 +787,118 @@ const LIVE_MIC_HOLD_MS = 4000;
 let heldMic: { stream: MediaStream; ctx: AudioContext } | null = null;
 let heldMicTimer: ReturnType<typeof setTimeout> | null = null;
 
+/** Worklet registration per context, so it happens once and can be awaited
+ *
+ * more than once. `addModule` is the expensive part of starting capture in
+ * WKWebView (a fresh context plus module compile sits ahead of the first
+ * sample), and calling it twice for the same context throws. Caching the
+ * pending promise lets the pointer-down warm-up start compiling while the
+ * press is still on its way, and the session await that SAME promise instead
+ * of paying for a second registration. */
+const workletPriming = new WeakMap<AudioContext, Promise<void>>();
+
+/** Register the capture worklet on `ctx` once; resolves when it is usable. */
+export function primeLiveCapture(ctx: AudioContext): Promise<void> {
+  const existing = workletPriming.get(ctx);
+  if (existing) return existing;
+  if (!ctx.audioWorklet) return Promise.resolve();
+  const moduleUrl = URL.createObjectURL(
+    new Blob([CAPTURE_WORKLET_CODE], { type: 'application/javascript' }),
+  );
+  const pending = ctx.audioWorklet.addModule(moduleUrl).finally(() => {
+    URL.revokeObjectURL(moduleUrl);
+  });
+  workletPriming.set(ctx, pending);
+  return pending;
+}
+
+/**
+ * One AudioContext shared by every capture session.
+ *
+ * Creating the context AND compiling the capture worklet sit ahead of the first
+ * sample a press can produce; both were rebuilt on every press. Keeping the
+ * context alive with its worklet already registered turns that wait into zero
+ * for every press after the first — the opening word then lands in the buffer
+ * instead of being spoken before capture exists. */
+let captureCtx: AudioContext | null = null;
+
+/** The shared capture context, created (and primed) on first use. */
+function sharedCaptureCtx(): AudioContext {
+  if (captureCtx && captureCtx.state !== 'closed') return captureCtx;
+  const Ctx =
+    window.AudioContext ??
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!Ctx) throw new Error('Web Audio is not supported in this browser');
+  captureCtx = new Ctx();
+  return captureCtx;
+}
+
+/**
+ * True when a capture context is really rendering.
+ *
+ * WebKit adds an 'interrupted' state (device sleep, Bluetooth drop, a system
+ * audio change) that is NOT 'suspended' and does not recover on its own. The
+ * context is shared for the whole app session, so after the mic sat unused for
+ * hours it can sit in exactly that state: the press then opens a live stream on
+ * a dead graph, no frame ever arrives and nothing is transcribed.
+ */
+function captureCtxRunning(ctx: AudioContext): boolean {
+  return (ctx.state as string) === 'running';
+}
+
+/** Bring `ctx` back to 'running', replacing the shared context when it will not
+ *  come back (see captureCtxRunning). Returns the context to build the graph on. */
+async function ensureCaptureCtxRunning(ctx: AudioContext): Promise<AudioContext> {
+  if (captureCtxRunning(ctx)) return ctx;
+  try {
+    await ctx.resume();
+  } catch {
+    // Resume is best-effort; the state check below decides.
+  }
+  if (captureCtxRunning(ctx)) return ctx;
+  if (captureCtx === ctx) captureCtx = null;
+  try {
+    if (ctx.state !== 'closed') void ctx.close();
+  } catch {
+    // Close is best-effort.
+  }
+  const fresh = sharedCaptureCtx();
+  try {
+    // Worklet registration is per context: the replacement starts unprimed.
+    await primeLiveCapture(fresh);
+  } catch {
+    // Capture falls back to the ScriptProcessor path without a worklet.
+  }
+  if (!captureCtxRunning(fresh)) {
+    try {
+      await fresh.resume();
+    } catch {
+      // The caller's watchdog reports a context that still cannot render.
+    }
+  }
+  return fresh;
+}
+
+/**
+ * Prepare the capture graph BEFORE the press: called on pointer-down.
+ *
+ * Only the device was warmed before, so the context, the worklet module and the
+ * `AudioWorkletNode` were all still paid at connect time — the user pressed,
+ * started talking, and the first word was captured after it had already been
+ * said. Priming the shared context here makes `startPcmCapture` resolve at
+ * once. */
+export function warmLiveCapture(): void {
+  try {
+    const ctx = sharedCaptureCtx();
+    // Pointer-down IS the user gesture: the one moment a context left
+    // 'interrupted' while the mic sat unused can be revived or replaced.
+    if (!captureCtxRunning(ctx)) void ensureCaptureCtxRunning(ctx).catch(() => {});
+    void primeLiveCapture(ctx).catch(() => {});
+  } catch {
+    // No Web Audio in this WebView: connect() reports it properly.
+  }
+}
+
 function dropHeldMic(): void {
   if (heldMicTimer !== null) {
     clearTimeout(heldMicTimer);
@@ -795,7 +913,10 @@ function dropHeldMic(): void {
     // Tracks already stopped.
   }
   try {
-    void held.ctx.close();
+    // The context is SHARED and primed once: closing it here would throw away
+    // the worklet registration and put the press-time cost back on every
+    // dictation. Only the device is released.
+    if (held.ctx !== captureCtx) void held.ctx.close();
   } catch {
     // Close is best-effort.
   }
@@ -1111,22 +1232,61 @@ export class LocalLiveSession {
     };
   }
 
+  /**
+   * Hand over the caller's pre-warmed stream, if it still fits this session.
+   *
+   * A stream is only adopted when the requested device matches: an explicit
+   * deviceId must equal the warmed track's id, otherwise the user's chosen
+   * microphone would silently be ignored.
+   */
+  private takePrewarmedStream(): MediaStream | null {
+    const pre = this.options.warmStream;
+    if (!pre) return null;
+    this.options.warmStream = undefined;
+    const track = pre.getAudioTracks()[0];
+    if (!track || track.readyState === 'ended') {
+      try {
+        pre.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Tracks already stopped.
+      }
+      return null;
+    }
+    const wanted = this.deviceId;
+    const actual = track.getSettings().deviceId;
+    if (wanted && actual && wanted !== actual) {
+      try {
+        pre.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Tracks already stopped.
+      }
+      return null;
+    }
+    return pre;
+  }
+
+  private newAudioContext(): AudioContext {
+    return sharedCaptureCtx();
+  }
+
   private async openMic(): Promise<void> {
     // A device opened moments ago is reused as-is: getUserMedia plus a fresh
     // AudioContext costs hundreds of ms in WKWebView, and every frame before
     // that resolves is a word the user already spoke into a dead microphone.
+    const prewarmed = this.takePrewarmedStream();
     const warm = heldMicUsable();
-    if (warm && !this.deviceId) {
+    if (prewarmed) {
+      this.micStream = prewarmed;
+      if (warm) dropHeldMic();
+      this.audioCtx = this.newAudioContext();
+    } else if (warm && !this.deviceId) {
       this.micStream = warm.stream;
       this.audioCtx = warm.ctx;
-      heldMic = null;
-      if (this.audioCtx.state === 'suspended') {
-        try {
-          await this.audioCtx.resume();
-        } catch {
-          // Resume is best-effort; monitoring still works when running.
-        }
+      if (heldMicTimer !== null) {
+        clearTimeout(heldMicTimer);
+        heldMicTimer = null;
       }
+      heldMic = null;
     } else {
       if (warm) dropHeldMic();
       // An exact deviceId can go stale (OverconstrainedError) while plain
@@ -1148,22 +1308,19 @@ export class LocalLiveSession {
           throw err;
         }
       }
-      const Ctx =
-        window.AudioContext ??
-        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-      if (!Ctx) throw new Error('Web Audio is not supported in this browser');
-      this.audioCtx = new Ctx();
-      if (this.audioCtx.state === 'suspended') {
-        try {
-          await this.audioCtx.resume();
-        } catch {
-          // Resume is best-effort; monitoring still works when running.
-        }
-      }
+      this.audioCtx = this.newAudioContext();
     }
-    this.captureRate = this.audioCtx.sampleRate || STT_SAMPLE_RATE;
-    this.source = this.audioCtx.createMediaStreamSource(this.micStream);
-    this.analyser = this.audioCtx.createAnalyser();
+    const openedCtx = this.audioCtx;
+    const stream = this.micStream;
+    if (!openedCtx || !stream) throw new Error('the microphone could not be opened');
+    // The shared context may have been interrupted while the mic sat unused:
+    // resume it, and replace it outright when it refuses to come back.
+    const ctx = await ensureCaptureCtxRunning(openedCtx);
+    this.audioCtx = ctx;
+    this.captureRate = ctx.sampleRate || STT_SAMPLE_RATE;
+    const source = ctx.createMediaStreamSource(stream);
+    this.source = source;
+    this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 2048;
     // Web Audio only renders nodes that reach the destination. The mic graph
     // used to stop at the analyser, which WebKit (the WKWebView this app runs
@@ -1223,13 +1380,22 @@ export class LocalLiveSession {
     this.capturing = true;
     try {
       if (ctx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-        const moduleUrl = URL.createObjectURL(
-          new Blob([CAPTURE_WORKLET_CODE], { type: 'application/javascript' }),
-        );
+        // Bridge tap BEFORE the await: `addModule` is asynchronous, and every
+        // sample that arrives while it settles used to be dropped — the user
+        // pressed, said the opening word, and the model only ever heard what
+        // came after the worklet was wired up. A ScriptProcessor is created
+        // synchronously, so it buffers that window; the worklet replaces it
+        // once it is ready.
+        const bridge = ctx.createScriptProcessor(1024, 1, 1);
+        bridge.onaudioprocess = (ev) => {
+          this.pushPcm(new Float32Array(ev.inputBuffer.getChannelData(0)));
+        };
+        source.connect(bridge);
+        if (this.sink) bridge.connect(this.sink);
         try {
-          await ctx.audioWorklet.addModule(moduleUrl);
-        } finally {
-          URL.revokeObjectURL(moduleUrl);
+          await primeLiveCapture(ctx);
+        } catch {
+          // Registration is cached per context; nothing to revoke here.
         }
         const node = new AudioWorkletNode(ctx, CAPTURE_WORKLET_NAME, {
           numberOfInputs: 1,
@@ -1243,6 +1409,13 @@ export class LocalLiveSession {
         node.port.onmessage = (ev: MessageEvent<Float32Array>) => this.pushPcm(ev.data);
         source.connect(node);
         if (this.sink) node.connect(this.sink);
+        try {
+          bridge.onaudioprocess = null;
+          source.disconnect(bridge);
+          bridge.disconnect();
+        } catch {
+          // Already disconnected.
+        }
         this.captureNode = node;
         this.captureKind = 'worklet';
         return;

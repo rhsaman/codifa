@@ -243,7 +243,7 @@ pub(super) fn tool_schemas(allow_create: bool, allow_browser: bool) -> Vec<Value
                             "tool": {"type": "string", "description": "One of the batchable lookup tools"},
                             "args": {"type": "object", "description": "That tool's normal arguments"}
                         },
-                        "required": ["tool"]
+                        "required": ["tool", "args"]
                     }
                 }
             }),
@@ -1544,7 +1544,7 @@ pub(super) fn research_schemas() -> Vec<Value> {
                             "tool": {"type": "string"},
                             "args": {"type": "object"}
                         },
-                        "required": ["tool"]
+                        "required": ["tool", "args"]
                     }
                 }
             }),

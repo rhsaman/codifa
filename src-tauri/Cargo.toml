@@ -1,6 +1,6 @@
 [package]
 name = "codifa"
-version = "2.2.5"
+version = "2.2.6"
 description = "Offline-first AI coding assistant"
 authors = ["rhsaman"]
 license = "MIT"

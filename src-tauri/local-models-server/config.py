@@ -43,6 +43,12 @@ TTS_IDLE_TTL = int(os.environ.get("TTS_IDLE_TTL", "300"))
 #   omnivoice  k2-fsa/OmniVoice   (~3 GB, cloning + voice design, best quality)
 #   pocket     kyutai/pocket-tts  (~200 MB, CPU, very fast, tiny voices)
 TTS_ENGINE = os.environ.get("TTS_ENGINE", "omnivoice").strip().lower()
+# Which recognizer answers /transcribe. Same idea as TTS_ENGINE: one switch, so a
+# third engine is a branch in the route and never an HTTP change.
+#
+#   whisper.cpp  whisper-server child process, GGML weights, Metal/GPU
+#   tinyasr      ~35 MB INT4 pack decoded in-process (~46 MB resident, CPU)
+STT_ENGINE = os.environ.get("STT_ENGINE", "whisper.cpp").strip().lower()
 # Only ONE thread may load a model. The app prefetches the next sentences and
 # retries timed-out ones, so several /audio/speech requests arrive while the
 # ~2 min cold load is still running; with no lock each of them started its OWN

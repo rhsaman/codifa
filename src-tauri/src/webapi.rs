@@ -364,12 +364,19 @@ fn dispatch_sync(app: tauri::AppHandle, cmd: &str, args: Value) -> Result<Value,
         // of the bare array `window.coder.localModelsList` promises, so the
         // result is unwrapped first, like every other arm here.
         "local_models_list" => Ok(json!(
-            crate::local_models::local_models_list(app.clone(), s("modelsDir"))
-                .map_err(|e| e.to_string())?
+            tauri::async_runtime::block_on(crate::local_models::local_models_list(
+                app.clone(),
+                s("modelsDir")
+            ))
+            .map_err(|e| e.to_string())?
         )),
         "local_models_delete" => Ok(json!(
-            crate::local_models::local_models_delete(app.clone(), s("modelId"), s("modelsDir"))
-                .map_err(|e| e.to_string())?
+            tauri::async_runtime::block_on(crate::local_models::local_models_delete(
+                app.clone(),
+                s("modelId"),
+                s("modelsDir")
+            ))
+            .map_err(|e| e.to_string())?
         )),
         "local_models_log_tail" => {
             let lines = arg("lines").as_u64().unwrap_or(200) as usize;

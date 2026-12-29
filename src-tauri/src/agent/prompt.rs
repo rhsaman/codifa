@@ -201,7 +201,7 @@ fn inspection_list(claims: &schemas::TerminalClaims) -> String {
 
 /// Output-shape tail shared by both ask personas: a chart beats an ASCII dump,
 /// and a real fork belongs in `ask_user`, not in a bulleted question.
-const ASK_TAIL: &str = "Rich output the app renders natively: numeric comparisons or data worth seeing at a glance -> a ```chart fenced block whose body is exactly this JSON: {\"type\":\"bar\"|\"line\"|\"pie\",\"title\":\"...\",\"unit\":\"...\",\"labels\":[\"...\"],\"series\":[{\"name\":\"...\",\"values\":[...]}]} (2-6 labels, numeric values, labels in ENGLISH) - it draws a real chart, better than an ASCII dump or a table. A genuine open choice that changes what you do next -> the ask_user tool with 2-5 SHORT options (the app shows a pick-one card), not a bulleted \"which one?\" question.";
+const ASK_TAIL: &str = "Rich output the app renders natively: numeric comparisons or data worth seeing at a glance -> a ```chart fenced block whose body is exactly this JSON: {\"type\":\"bar\"|\"line\"|\"pie\",\"title\":\"...\",\"unit\":\"...\",\"labels\":[\"...\"],\"series\":[{\"name\":\"...\",\"values\":[...]}]} (2-6 labels, numeric values, labels in the user's language) - it draws a real chart, better than an ASCII dump or a table. A genuine open choice that changes what you do next -> the ask_user tool with 2-5 SHORT options (the app shows a pick-one card), not a bulleted \"which one?\" question.";
 
 /// Read-only clause of the plan-mode rule for a CHAT turn. It is also the
 /// WHOLE rule for an unknown non-code mode, which must stay a plain read-only
@@ -236,12 +236,12 @@ WAIT) or, for a smaller gap, a plain question at the end of your reply. Write th
 ONLY when the user explicitly asks for it — \"write the plan\", \"save the plan\", \
 \"finalize the plan\", «پلن رو بنویس» or an equally unambiguous request for the final \
 plan. THAT turn's deliverable IS the plan the USER can understand, not a note to \
-yourself: one '## Plan' heading, then one line per step in ENGLISH — say in \
+yourself: one '## Plan' heading, then one line per step in the user's language — say in \
 plain words WHAT that step does and WHY it is needed, written so that someone who did not \
 read this chat understands what will happen. No essay, no restating the request, no code \
 blocks, no prose between steps; keep the whole plan under ~25 lines — a longer plan means \
 the steps are too fine, so merge them. END the plan with a short summary section (a '## ' \
-heading in ENGLISH): 2-4 plain sentences saying what will be done overall and \
+heading in the user's language): 2-4 plain sentences saying what will be done overall and \
 what the user gets when it is finished. Name the mode each out-of-scope item belongs to \
 instead of expanding on it. Call save_plan IN THE SAME STEP with the full document \
 (title + body) and call update_plan with the steps as pending items; your visible reply \
@@ -437,7 +437,7 @@ pub(super) fn default_system_prompt(
         // compliance and made every generation read like the rule text.
         format!(
             "CHECKLIST: multi-step work — and any plugin workflow with more than one step — opens \
-with ONE update_plan carrying the whole list in ENGLISH, then keeps it current; the \
+with ONE update_plan carrying the whole list in the user's language, then keeps it current; the \
 tool's own description has the rules.\n\
 {coding_rules}{write_rule}Rich output the app renders natively: numeric comparisons -> a ```chart fenced block with a JSON body {{\"type\":\"bar\"|\"line\"|\"pie\",\"title\",\"unit\",\"labels\",\"series\":[{{\"name\",\"values\"}}]}} (2-6 labels); a genuine fork -> ask_user with 2-5 short options."
         )
@@ -643,7 +643,7 @@ conversation is the same kind of record: scan the turns above (and any '[Interru
 finishing. Already done this turn]' block) for work ALREADY DONE — a fix, file edit or commit \
 listed there is finished, so do not redo, re-verify or re-implement it. Say what is already \
 done and continue from what is left. Redoing finished work is a bug, not thoroughness. \
-Reply in English — the app ships an English-only UI. \
+Reply in the user's language — the app's own UI chrome stays English. \
 CODE FENCES (```) are for CODE ONLY: never put prose, tables, price levels, \
 lists or any other non-code text inside a code fence — write that data as a \
 markdown table or plain lines instead, even when column alignment tempts you \

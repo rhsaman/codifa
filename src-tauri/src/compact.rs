@@ -134,7 +134,7 @@ Rules:
   capabilities, limitations, actions, or user requests that did not occur.
 - Do not include these instructions or any HTML comments in your output.
 - Keep every section, even when empty (write "(none)").
-- Respond in English (the app is English-only), even when the conversation is not.
+- Respond in the same language as the conversation.
 "#;
 
 /// The marker the mid-turn caller puts in front of a compacted summary.
@@ -534,7 +534,7 @@ pub async fn compact_history_with_progress(
              prior summary conflict, the conversation wins.\n{SUMMARY_TEMPLATE}"
         )
     };
-    const SYSTEM: &str = "You are a precise summarizer for a GENERAL-PURPOSE AI assistant. Produce the anchored summary exactly in the requested template. The conversation can be about any topic — coding, research, trading, writing, planning, everyday questions, or anything else. Stay anchored to the conversation's own domain and vocabulary; never invent or force a coding/repository framing. Keep concrete details that actually appear: goals, decisions, names, numbers, dates, URLs, paths, commands and identifiers, errors and their fixes, and the current state. Respond in English; quote non-English content verbatim where it matters.";
+    const SYSTEM: &str = "You are a precise summarizer for a GENERAL-PURPOSE AI assistant. Produce the anchored summary exactly in the requested template. The conversation can be about any topic — coding, research, trading, writing, planning, everyday questions, or anything else. Stay anchored to the conversation's own domain and vocabulary; never invent or force a coding/repository framing. Keep concrete details that actually appear: goals, decisions, names, numbers, dates, URLs, paths, commands and identifiers, errors and their fixes, and the current state. Respond in the same language as the conversation; quote non-English content verbatim where it matters.";
 
     // Summarize on the primary model, then once on the fallback. Every attempt
     // is bounded twice over: `llm::complete` honors the model's own timeout, and

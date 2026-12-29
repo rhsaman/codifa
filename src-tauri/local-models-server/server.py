@@ -14,8 +14,23 @@ from pydantic import BaseModel
 
 import pocket
 import stt
+import tinyasr_stt
 import tts
-from config import TTS_ENGINE
+from config import STT_ENGINE, TTS_ENGINE
+
+
+# One dispatch point per STT operation: the routes below never name an engine,
+# so a new backend only touches this block and its own module.
+def _stt_ensure():
+    if STT_ENGINE == "tinyasr":
+        return tinyasr_stt.ensure_engine()
+    return stt.ensure_engine()
+
+
+def _stt_loaded() -> bool:
+    if STT_ENGINE == "tinyasr":
+        return tinyasr_stt.model_loaded()
+    return stt.whisper_alive()
 
 
 async def watchdog():
@@ -35,8 +50,8 @@ async def boot_warm():
     """
     await asyncio.sleep(0.5)
     try:
-        await asyncio.get_running_loop().run_in_executor(None, stt.ensure_engine)
-        print("[stt] warm on boot")
+        await asyncio.get_running_loop().run_in_executor(None, _stt_ensure)
+        print(f"[stt] {STT_ENGINE} warm on boot")
     except HTTPException as err:
         print(f"[stt] boot warm skipped: {err.detail}")
     except Exception as err:
@@ -96,7 +111,12 @@ async def transcribe(
     # turned "چت نقطه تی اس" into "Chat نقطه T". It is forwarded by stt.py.
     # `model` stays accepted-and-ignored (the weight file is fixed at spawn, and
     # an unspecified model must not become a 422).
-    text = await stt.transcribe_audio(audio_data, lang_code, prompt, temperature)
+    if STT_ENGINE == "tinyasr":
+        text = await tinyasr_stt.transcribe_audio(
+            audio_data, lang_code, prompt, temperature
+        )
+    else:
+        text = await stt.transcribe_audio(audio_data, lang_code, prompt, temperature)
     return {"text": text}
 
 
@@ -150,25 +170,25 @@ async def speech(body: SpeechBody):
 @app.get("/v1/warm")
 async def warm(warm_tts: int = Query(0, alias="tts")):
     loop = asyncio.get_running_loop()
-    await loop.run_in_executor(None, stt.ensure_engine)
+    await loop.run_in_executor(None, _stt_ensure)
     if warm_tts:
         # Loads the ~2.3 GB model out of band so the first utterance does not
         # pay the ~48 s cold load + ~13 s first synthesis.
         await loop.run_in_executor(None, tts.get_model)
     return {
         "ok": True,
-        "engine": "whisper.cpp",
-        "model_loaded": stt.whisper_alive(),
+        "engine": STT_ENGINE,
+        "model_loaded": _stt_loaded(),
         "tts_loaded": tts.loaded(),
     }
 
 
 @app.get("/health")
 def health():
-    alive = stt.whisper_alive()
+    alive = _stt_loaded()
     return {
         "ok": True,
-        "engine": "whisper.cpp" if alive else "down",
+        "engine": STT_ENGINE if alive else "down",
         "model_loaded": alive,
         "tts_loaded": tts.loaded(),
         "tts_engine": TTS_ENGINE,

@@ -27,6 +27,12 @@ pub const PROGRESS_EVENT: &str = "local-models:progress";
 
 /// Bundled Python project (Tauri resource, also present in the repo during dev).
 const SERVER_DIR: &str = "local-models-server";
+/// STT backends the sidecar knows (`STT_ENGINE`), and the weight file each one
+/// falls back to when the settings document names none.
+const WHISPER_ENGINE: &str = "whisper.cpp";
+const TINYASR_ENGINE: &str = "tinyasr";
+const DEFAULT_WHISPER_WEIGHT: &str = "ggml-persian-v3-turbo-q5_0.bin";
+const DEFAULT_TINYASR_WEIGHT: &str = "models/fa.tzf.gz";
 /// Model registry shipped with the app.
 const REGISTRY: &str = "local-models/models.json";
 
@@ -75,6 +81,10 @@ fn default_revision() -> String {
 pub struct ModelRegistry {
     #[serde(default)]
     pub version: u32,
+    /// Files several models share (TinyASR ships one Silero VAD beside every
+    /// pack): the download fetches it once, and deleting a model keeps it.
+    #[serde(default)]
+    pub shared: Vec<String>,
     pub models: Vec<ModelEntry>,
 }
 
@@ -122,7 +132,11 @@ pub struct LaunchRequest {
     /// Folder name of the chosen TTS model (`omnivoice`, `cilla-lite`, …).
     #[serde(default)]
     pub tts_model_prefix: String,
-    /// Whisper GGML file name of the chosen STT model.
+    /// STT backend: `whisper.cpp` or `tinyasr`.
+    #[serde(default)]
+    pub stt_engine: String,
+    /// Weight file name of the chosen STT model (`models/fa.tzf.gz`, a GGML
+    /// `.bin`, …). Resolved against the models root, alternates included.
     #[serde(default)]
     pub stt_model_file: String,
     /// Silero VAD GGML file name; empty disables VAD.
@@ -257,11 +271,13 @@ pub fn kill_sidecar(app: &AppHandle) {
 ///
 /// Every module the sidecar imports has to be listed: a missing one fails at
 /// `import`, after the app has already reported the server as started.
-const SERVER_FILES: [&str; 12] = [
+const SERVER_FILES: [&str; 13] = [
     "stt-server.py",
     "server.py",
     "config.py",
     "stt.py",
+    // Second STT backend: without it `STT_ENGINE=tinyasr` fails at import.
+    "tinyasr_stt.py",
     "tts.py",
     "pocket.py",
     "pocket_config.py",
@@ -395,6 +411,126 @@ fn load_registry(app: &AppHandle) -> Result<ModelRegistry, String> {
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("model registry {} unreadable: {e}", path.display()))?;
     serde_json::from_str(&raw).map_err(|e| format!("model registry {} invalid: {e}", path.display()))
+}
+
+// ---------------------------------------------------------------------------
+// dynamic TinyASR catalog (no hard-coded model list)
+// ---------------------------------------------------------------------------
+
+/// Which files of a Hugging Face repository folder become one downloadable model.
+///
+/// TinyASR publishes its packs under `models/*.tzf.gz`; the pattern keeps the
+/// list OUT of this code, so a pack added upstream appears here with no release.
+struct AutoSource {
+    id_prefix: &'static str,
+    name_prefix: &'static str,
+    engine: &'static str,
+    folder: &'static str,
+    suffix: &'static str,
+    /// Extra repository file every generated model needs beside its weights.
+    companion: &'static str,
+}
+
+const AUTO_SOURCES: [AutoSource; 1] = [AutoSource {
+    id_prefix: "tinyasr-",
+    name_prefix: "TinyASR — ",
+    engine: "tinyasr",
+    folder: "models",
+    suffix: ".tzf.gz",
+    companion: "silero_vad.onnx.gz",
+}];
+
+/// Every pack currently published in one repository folder, as a model entry.
+///
+/// Fetched live instead of shipped, so a new pack or a new quantized release is
+/// downloadable the day it lands upstream, not on the next app release. A
+/// network failure returns nothing: the catalog then holds only the registry.
+async fn dynamic_models(
+    client: &reqwest::Client,
+    source: &AutoSource,
+    repo: &str,
+    revision: &str,
+) -> Vec<ModelEntry> {
+    #[derive(serde::Deserialize)]
+    struct TreeItem {
+        #[serde(rename = "type")]
+        kind: String,
+        path: String,
+    }
+    let url = format!("https://huggingface.co/api/models/{repo}/tree/{revision}/{}", source.folder);
+    let Ok(res) = client.get(url).send().await else { return Vec::new() };
+    if !res.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(items) = res.json::<Vec<TreeItem>>().await else { return Vec::new() };
+    let mut out = Vec::new();
+    for item in items {
+        if item.kind != "file" || !item.path.ends_with(source.suffix) {
+            continue;
+        }
+        let file = item.path.rsplit('/').next().unwrap_or(&item.path).to_string();
+        let stem = file.trim_end_matches(source.suffix).to_string();
+        if stem.is_empty() {
+            continue;
+        }
+        let companion = format!("{}/{}", source.folder, source.companion);
+        let languages = stem.replace('-', ", ");
+        out.push(ModelEntry {
+            id: format!("{}{}", source.id_prefix, stem),
+            kind: "stt".to_string(),
+            name: format!("{}{}", source.name_prefix, stem),
+            note: format!(
+                "INT4 pack, language codes: {languages}. Decoded in-process."
+            ),
+            engine: source.engine.to_string(),
+            repo: repo.to_string(),
+            revision: revision.to_string(),
+            prefix: source.id_prefix.trim_end_matches('-').to_string(),
+            files: vec![item.path.clone(), companion.clone()],
+            alternates: vec![vec![file.clone(), source.companion.to_string()]],
+            gated: false,
+        });
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Registry entries first, then every dynamic pack the registry does not have.
+fn merge_catalog(mut registry: ModelRegistry, dynamic: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    for entry in dynamic {
+        if !registry.models.iter().any(|m| m.id == entry.id || m.files == entry.files) {
+            registry.models.push(entry);
+        }
+    }
+    registry.models
+}
+
+/// The whole catalog: the shipped registry merged with what upstream publishes.
+async fn catalog(app: &AppHandle) -> Result<Vec<ModelEntry>, String> {
+    let registry = load_registry(app)?;
+    let Ok(client) = reqwest::Client::builder()
+        .user_agent("codifa-local-models")
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+    else {
+        return Ok(registry.models);
+    };
+    let mut dynamic = Vec::new();
+    for source in &AUTO_SOURCES {
+        // The repository is read off any registry entry already using the engine,
+        // so the Hugging Face location is a value, not a constant.
+        let Some(repo) = registry
+            .models
+            .iter()
+            .find(|m| m.engine == source.engine)
+            .map(|m| (m.repo.clone(), m.revision.clone()))
+        else {
+            continue;
+        };
+        dynamic.extend(dynamic_models(&client, source, &repo.0, &repo.1).await);
+    }
+    Ok(merge_catalog(registry, dynamic))
 }
 
 /// Default models root under the app data dir.
@@ -652,8 +788,18 @@ pub fn local_models_start(
     } else {
         request.tts_model_prefix.trim().to_string()
     };
+    let stt_engine = if request.stt_engine.trim().is_empty() {
+        WHISPER_ENGINE.to_string()
+    } else {
+        request.stt_engine.trim().to_string()
+    };
+    // Only used when the renderer sent no file (an older settings document).
     let stt_file = if request.stt_model_file.trim().is_empty() {
-        "ggml-persian-v3-turbo-q5_0.bin".to_string()
+        if stt_engine == TINYASR_ENGINE {
+            DEFAULT_TINYASR_WEIGHT.to_string()
+        } else {
+            DEFAULT_WHISPER_WEIGHT.to_string()
+        }
     } else {
         request.stt_model_file.trim().to_string()
     };
@@ -692,16 +838,22 @@ pub fn local_models_start(
             "POCKET_MODEL_DIR",
             child_dir(&models, &tts_prefix).unwrap_or_else(|| models.join(&tts_prefix)),
         )
-        .env(
-            "WHISPER_CPP_MODEL",
-            resolve_model_weight(&models, registry.as_ref(), &stt_file),
-        )
+        .env("STT_ENGINE", &stt_engine)
         .stdin(Stdio::null())
         // Both streams land in the log file: a sidecar that dies on its first
         // import must leave its traceback somewhere a user can read.
         .stdout(Stdio::from(out))
         .stderr(Stdio::from(err));
-    if !request.vad_model_file.trim().is_empty() {
+    // Each backend reads its own variable; the other one stays unset so the
+    // sidecar cannot load a model the user did not pick.
+    let stt_weight = resolve_model_weight(&models, registry.as_ref(), &stt_file);
+    if stt_engine == TINYASR_ENGINE {
+        cmd.env("TINYASR_MODEL_FILE", stt_weight);
+    } else {
+        cmd.env("WHISPER_CPP_MODEL", stt_weight);
+    }
+    // The VAD below is whisper.cpp's; TinyASR finds its own next to the pack.
+    if stt_engine != TINYASR_ENGINE && !request.vad_model_file.trim().is_empty() {
         cmd.env(
             "WHISPER_CPP_VAD_MODEL",
             resolve_model_weight(&models, registry.as_ref(), request.vad_model_file.trim()),
@@ -761,11 +913,10 @@ pub fn local_models_stop(app: AppHandle, state: State<'_, LocalModels>) -> Serve
 }
 
 #[tauri::command]
-pub fn local_models_list(app: AppHandle, models_dir: String) -> Result<Vec<ModelStatus>, String> {
-    let registry = load_registry(&app)?;
+pub async fn local_models_list(app: AppHandle, models_dir: String) -> Result<Vec<ModelStatus>, String> {
+    let models = catalog(&app).await?;
     let root = resolve_models_dir(&app, &models_dir);
-    Ok(registry
-        .models
+    Ok(models
         .into_iter()
         .map(|model| {
             let found = resolve_model_dir(&root, &model);
@@ -836,12 +987,10 @@ async fn download_inner(
     models_dir: String,
     hf_token: String,
 ) -> Result<Vec<ModelStatus>, String> {
-    let registry = load_registry(&app)?;
-    let model = registry
-        .models
-        .iter()
+    let model = catalog(&app)
+        .await?
+        .into_iter()
         .find(|m| m.id == model_id)
-        .cloned()
         .ok_or_else(|| format!("unknown model id {model_id}"))?;
     let root = resolve_models_dir(&app, &models_dir);
     let target = root.join(&model.prefix);
@@ -930,7 +1079,7 @@ async fn download_inner(
         emit_progress(&app, &model.id, file, received, total, true, None);
     }
 
-    local_models_list(app, models_dir)
+    local_models_list(app, models_dir).await
 }
 
 /// Last download tick, mirrored for the BROWSER: a Tauri event never leaves
@@ -978,27 +1127,47 @@ pub fn last_progress() -> serde_json::Value {
 
 /// Remove the downloaded files of one model.
 #[tauri::command]
-pub fn local_models_delete(
+pub async fn local_models_delete(
     app: AppHandle,
     model_id: String,
     models_dir: String,
 ) -> Result<Vec<ModelStatus>, String> {
     let registry = load_registry(&app)?;
-    let model = registry
-        .models
-        .iter()
+    let model = catalog(&app)
+        .await?
+        .into_iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| format!("unknown model id {model_id}"))?;
     let root = resolve_models_dir(&app, &models_dir);
-    let target = resolve_model_dir(&root, model).unwrap_or_else(|| root.join(&model.prefix));
+    // Failing loudly beats the old fallback to `<root>/<prefix>`: that path is
+    // usually absent, every `is_file()` was false, and the command reported
+    // success having deleted nothing.
+    let Some(target) = resolve_model_dir(&root, &model) else {
+        return Err(format!("{} is not installed in {}", model.name, root.display()));
+    };
+    let mut removed = 0usize;
     for file in model.files.iter().chain(model.alternates.iter().flatten()) {
+        // Shared files outlive any single model: deleting one pack must not
+        // break the next one that expects the same VAD beside it.
+        if registry.shared.iter().any(|s| s == file) {
+            continue;
+        }
         let path = target.join(file);
         if path.is_file() {
             std::fs::remove_file(&path)
                 .map_err(|e| format!("cannot delete {}: {e}", path.display()))?;
+            removed += 1;
         }
     }
-    local_models_list(app, models_dir)
+    if removed == 0 {
+        return Err(format!("no weights of {} found in {}", model.name, target.display()));
+    }
+    // The files are gone, so the folder holds nothing this registry knows. Leave
+    // it only when something else lives there (a hand-placed VAD, a second pack).
+    if std::fs::read_dir(&target).is_ok_and(|mut d| d.next().is_none()) {
+        let _ = std::fs::remove_dir(&target);
+    }
+    local_models_list(app, models_dir).await
 }
 
 /// Open the models folder in the OS file manager.

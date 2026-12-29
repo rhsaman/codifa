@@ -215,6 +215,8 @@ export function launchRequest(
     modelsDir: settings.modelsDir,
     ttsEngine: tts?.engine ?? settings.ttsEngine,
     ttsModelPrefix: tts?.prefix ?? '',
+    // Empty means "let the backend pick", i.e. whisper.cpp.
+    sttEngine: stt?.engine ?? '',
     sttModelFile: stt?.files[0] ?? '',
     vadModelFile: vad?.files[0] ?? '',
     hfToken: settings.hfToken,

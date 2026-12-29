@@ -86,6 +86,42 @@ async function main() {
   })
   check('خاموش یا روشن بودن سرور محلی ترتیب Media provider را تغییر نمی‌دهد', noLocal.length === 1, noLocal.length)
 
+  console.log('5) درخواست اجرا موتور STT را حمل می‌کند:')
+  const modelEntry = (over: Record<string, unknown>) => ({
+    kind: 'stt',
+    name: '',
+    note: '',
+    revision: 'main',
+    prefix: 'tinyasr',
+    files: ['models/fa.tzf.gz'],
+    gated: false,
+    installed: true,
+    installedBytes: 0,
+    target: '',
+    ...over,
+  })
+  const tiny = lm.launchRequest(
+    { ...cfg, sttModelId: 'tinyasr-fa' },
+    [modelEntry({ id: 'tinyasr-fa', engine: 'tinyasr', repo: 'TelegramMessenger/TinyASR' })] as never,
+  )
+  check('موتور tinyasr منتقل می‌شود', tiny.sttEngine === 'tinyasr', tiny.sttEngine)
+  check('فایل وزن مدل انتخاب‌شده', tiny.sttModelFile === 'models/fa.tzf.gz', tiny.sttModelFile)
+  const bilingual = lm.launchRequest(
+    { ...cfg, sttModelId: 'tinyasr-en-fa' },
+    [
+      modelEntry({
+        id: 'tinyasr-en-fa',
+        engine: 'tinyasr',
+        repo: 'TelegramMessenger/TinyASR',
+        files: ['models/en-fa.tzf.gz'],
+      }),
+    ] as never,
+  )
+  check('نسخهٔ دوزبانه هم همان موتور', bilingual.sttEngine === 'tinyasr', bilingual.sttEngine)
+  check('فایل وزن دوزبانه', bilingual.sttModelFile === 'models/en-fa.tzf.gz', bilingual.sttModelFile)
+  const missing = lm.launchRequest({ ...cfg, sttModelId: 'gone' }, [])
+  check('مدل ناشناس → موتور پیش‌فرض بک‌اند', missing.sttEngine === '', missing.sttEngine)
+
   if (failed > 0) {
     console.error(`\n${failed} تست شکست خورد`)
     process.exit(1)

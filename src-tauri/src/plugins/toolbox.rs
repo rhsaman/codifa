@@ -170,7 +170,7 @@ pub fn plugin_toolbox(root: &Path, wanted: &str) -> Result<PluginToolbox, String
          This plugin is ONE toolbox: every skill body is below, its connector tools are loaded, \
          and its scripts/commands are listed. Do not load a skill of this plugin separately. \
          If the task it covers needs more than one step, call update_plan BEFORE your next \
-         action with the complete checklist in ENGLISH, then keep it current as \
+         action with the complete checklist in the user's language, then keep it current as \
          you go.\n"
     );
     if skills.is_empty() {
@@ -548,7 +548,7 @@ pub fn active_plugin_note(root: &Path, slugs: &[String]) -> String {
              The user attached this plugin to the turn. Everything inside it — every skill \
              body and every connector tool — is already available. Treat it as one toolbox. \
              If its workflow needs more than one step, call update_plan BEFORE the first action \
-             with the complete checklist in ENGLISH, then keep it current:\n{}",
+             with the complete checklist in the user's language, then keep it current:\n{}",
             lines.join("\n")
         )
     }

@@ -51,7 +51,9 @@ export interface LaunchRequest {
   ttsEngine: string
   /** Folder name of the chosen TTS model (`omnivoice`, `cilla-lite`, …). */
   ttsModelPrefix: string
-  /** Whisper GGML file name of the chosen STT model. */
+  /** STT backend: `whisper.cpp` or `tinyasr`; empty lets the backend decide. */
+  sttEngine: string
+  /** Weight file name of the chosen STT model (`models/fa.tzf.gz`, a GGML `.bin`). */
   sttModelFile: string
   /** Silero VAD GGML file name; empty disables VAD. */
   vadModelFile: string

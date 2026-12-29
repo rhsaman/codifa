@@ -63,6 +63,8 @@ export function LocalModelsTab() {
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [logText, setLogText] = useState<string | null>(null)
   const [portText, setPortText] = useState(String(settings.port))
+  /** The catalog is read from Hugging Face too, so a refresh is a network call. */
+  const [refreshing, setRefreshing] = useState(false)
 
   // The chosen folder is the source of truth: the sidecar's own dir only exists
   // after a start and then keeps reporting the folder it was launched with, so
@@ -72,6 +74,7 @@ export function LocalModelsTab() {
   const running = status?.running ?? false
 
   const refresh = useCallback(async () => {
+    setRefreshing(true)
     try {
       const [list, next] = await Promise.all([
         listLocalModels(settings.modelsDir),
@@ -84,6 +87,7 @@ export function LocalModelsTab() {
       setError(String(e))
     } finally {
       setLoaded(true)
+      setRefreshing(false)
     }
   }, [settings.modelsDir])
 
@@ -514,8 +518,18 @@ export function LocalModelsTab() {
             <div className="settings-group-title">Downloadable models</div>
             <div className="settings-group-desc">
               {models.length} available · {models.filter((m) => m.installed).length} on disk
+              {refreshing ? ' · reading the catalog…' : ''}
             </div>
           </div>
+          <button
+            type="button"
+            className="btn tiny"
+            onClick={() => void refresh()}
+            disabled={refreshing || pending !== null}
+            title="Re-read the language packs published upstream"
+          >
+            Refresh
+          </button>
         </div>
 
         <div className="lm-cards">
@@ -572,8 +586,7 @@ export function LocalModelsTab() {
                           type="button"
                           className="btn tiny danger"
                           onClick={() => setConfirmId(m.id)}
-                          disabled={pending !== null || running}
-                          title={running ? 'Stop the server first' : undefined}
+                          disabled={pending !== null}
                         >
                           Delete
                         </button>

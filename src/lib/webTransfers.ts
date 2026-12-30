@@ -1,4 +1,10 @@
 import type { PluginInfo } from '../types'
+import { nodePrefix } from './fleet'
+
+/** Every web transfer goes through the selected hub node when there is one. */
+function base(): string {
+  return `${window.location.origin}${nodePrefix()}`
+}
 
 async function responseError(response: Response): Promise<string> {
   const text = await response.text()
@@ -26,7 +32,7 @@ function saveBlob(blob: Blob, filename: string): void {
 async function uploadFile<T>(endpoint: string, file: File): Promise<T> {
   const form = new FormData()
   form.append('file', file, file.name)
-  const response = await fetch(`${window.location.origin}${endpoint}`, {
+  const response = await fetch(`${base()}${endpoint}`, {
     method: 'POST',
     body: form,
     credentials: 'same-origin',
@@ -42,14 +48,14 @@ export async function uploadPluginBundle(file: File): Promise<PluginInfo> {
 
 export async function downloadPluginBundle(slug: string): Promise<void> {
   const query = new URLSearchParams({ slug })
-  const response = await fetch(`${window.location.origin}/web/plugin-download?${query.toString()}`, { credentials: 'same-origin' })
+  const response = await fetch(`${base()}/web/plugin-download?${query.toString()}`, { credentials: 'same-origin' })
   if (!response.ok) throw new Error(await responseError(response))
   const blob = await response.blob()
   saveBlob(blob, `codifa-plugin-${slug}.zip`)
 }
 
 export async function downloadWebBackup(): Promise<void> {
-  const response = await fetch(`${window.location.origin}/web/backup-download`, {
+  const response = await fetch(`${base()}/web/backup-download`, {
     method: 'GET',
     credentials: 'same-origin',
   })

@@ -392,3 +392,29 @@
   color: var(--text);
   background: color-mix(in srgb, var(--text) 6%, transparent);
 }
+
+/* Hub node picker: sits beside the desk chip in the footer, and only a hub that
+   actually has nodes renders it. */
+.sidebar-node-picker {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+.sidebar-node-picker select {
+  max-width: 120px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+  color: var(--text-dim, inherit);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--text) 14%, transparent);
+  border-radius: 999px;
+  text-overflow: ellipsis;
+}
+.sidebar-node-picker select:hover {
+  color: var(--text);
+}
+.sidebar-node-picker option {
+  color: #111;
+  background: #fff;
+}

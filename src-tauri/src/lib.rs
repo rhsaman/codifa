@@ -33,6 +33,8 @@ pub mod memory;
 #[path = "memory_store.rs"]
 pub mod memory_store;
 pub mod backend_light;
+pub mod cli;
+pub mod fleet;
 pub mod commands;
 pub mod compact;
 pub mod compact_answer;

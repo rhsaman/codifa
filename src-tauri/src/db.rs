@@ -235,6 +235,22 @@ fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
         CREATE INDEX IF NOT EXISTS idx_memories_scope
             ON memories(scope, business_id, owner_id, updated_at DESC);
 
+        -- One row per signed-in BROWSER (a "device"). The session cookie
+        -- already carries the sid; this table is what makes a device list and a
+        -- per-device sign-out possible, which the revocation list alone cannot
+        -- do because it only knows ids that were revoked.
+        CREATE TABLE IF NOT EXISTS web_sessions (
+            sid          TEXT PRIMARY KEY,
+            user_id      TEXT NOT NULL DEFAULT '',
+            label        TEXT NOT NULL DEFAULT '',
+            user_agent   TEXT NOT NULL DEFAULT '',
+            ip           TEXT NOT NULL DEFAULT '',
+            created_at   REAL NOT NULL DEFAULT 0,
+            last_seen_at REAL NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_web_sessions_user
+            ON web_sessions(user_id, last_seen_at DESC);
+
         "#,
     )?;
     // Ownership arrived after the multi-desk hub did: `role` promotes exactly
@@ -295,6 +311,105 @@ fn ensure_column(
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Signed-in devices
+// ---------------------------------------------------------------------------
+
+/// Record a freshly issued web session as a device.
+///
+/// `sid` is the same id inside the signed cookie, so the row and the cookie
+/// name the same browser: revoking the row's sid signs exactly that one out.
+pub fn web_session_create(
+    data_root: &Path,
+    sid: &str,
+    user_id: &str,
+    label: &str,
+    user_agent: &str,
+    ip: &str,
+) -> Result<(), String> {
+    if sid.is_empty() || user_id.is_empty() {
+        return Err("a session needs both an id and a desk".to_string());
+    }
+    let now = now_ms() as f64;
+    with_conn(data_root, |conn| {
+        conn.execute(
+            "INSERT INTO web_sessions (sid, user_id, label, user_agent, ip, created_at, last_seen_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) \
+             ON CONFLICT(sid) DO UPDATE SET last_seen_at = ?6",
+            rusqlite::params![sid, user_id, label, user_agent, ip, now],
+        )?;
+        Ok(())
+    })
+}
+
+/// Bump the device's `last_seen_at`, so the list can be ordered by real use.
+///
+/// Called on every authenticated request, so it only writes when the stamp is
+/// more than a minute stale — a write per request would turn every read into a
+/// SQLite transaction.
+pub fn web_session_touch(data_root: &Path, sid: &str) -> Result<(), String> {
+    if sid.is_empty() {
+        return Ok(());
+    }
+    let now = now_ms() as f64;
+    with_conn(data_root, |conn| {
+        conn.execute(
+            "UPDATE web_sessions SET last_seen_at = ?2 \
+             WHERE sid = ?1 AND last_seen_at < ?2 - 60000",
+            rusqlite::params![sid, now],
+        )?;
+        Ok(())
+    })
+}
+
+/// Every device `user_id` is signed in on, newest use first.
+pub fn web_sessions_list(data_root: &Path, user_id: &str) -> Vec<Value> {
+    let rows = with_conn(data_root, |conn| {
+        let mut stmt = conn.prepare(
+            "SELECT sid, label, user_agent, ip, created_at, last_seen_at FROM web_sessions \
+             WHERE user_id = ?1 ORDER BY last_seen_at DESC, created_at DESC",
+        )?;
+        let out = stmt
+            .query_map(rusqlite::params![user_id], |r| {
+                Ok(json!({
+                    "sid": r.get::<_, String>(0)?,
+                    "label": r.get::<_, String>(1)?,
+                    "userAgent": r.get::<_, String>(2)?,
+                    "ip": r.get::<_, String>(3)?,
+                    "createdAt": (r.get::<_, f64>(4)? / 1000.0) as u64,
+                    "lastSeenAt": (r.get::<_, f64>(5)? / 1000.0) as u64,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<Value>>>()?;
+        Ok(out)
+    });
+    rows.unwrap_or_default()
+}
+
+/// Whether `sid` is a session of `user_id` (not somebody else's).
+pub fn web_session_belongs_to(data_root: &Path, sid: &str, user_id: &str) -> bool {
+    with_conn(data_root, |conn| {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM web_sessions WHERE sid = ?1 AND user_id = ?2",
+            rusqlite::params![sid, user_id],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
+    })
+    .unwrap_or(false)
+}
+
+/// Drop one device row (after its session was revoked).
+pub fn web_session_delete(data_root: &Path, sid: &str) -> Result<(), String> {
+    with_conn(data_root, |conn| {
+        conn.execute(
+            "DELETE FROM web_sessions WHERE sid = ?1",
+            rusqlite::params![sid],
+        )?;
+        Ok(())
+    })
 }
 
 fn now_ms() -> f64 {

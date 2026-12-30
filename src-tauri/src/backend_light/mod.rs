@@ -297,6 +297,16 @@ pub fn router(state: AppState) -> Router {
         .route("/telegram/code", post(telegram_create_code))
         .route("/telegram/unlink", post(telegram_unlink))
         .route("/telegram/apply", post(telegram_apply))
+        // Fleet: the hub's node roster and pairing. Reachable in BOTH modes so a
+        // desktop machine can be a node (and a hub) without a server install.
+        .route("/fleet/connect", get(crate::fleet::hub::connect))
+        .route("/fleet/pair", post(crate::fleet::pair))
+        .route("/fleet/code", post(crate::fleet::create_code))
+        .route("/fleet/nodes", get(crate::fleet::nodes))
+        .route("/fleet/forget", post(crate::fleet::forget))
+        .route("/fleet/join", post(crate::fleet::join))
+        .route("/fleet/leave", post(crate::fleet::leave))
+        .route("/fleet/status", get(crate::fleet::status))
         .route("/health", get(health))
         .fallback(mode_fallback);
 
@@ -324,6 +334,9 @@ pub fn router(state: AppState) -> Router {
             .route("/web/auth/password", post(crate::webauth::password))
             .route("/web/auth/switch", post(crate::webauth::switch_desk))
             .route("/web/auth/token", post(crate::webauth::regenerate_token))
+            // Signed-in devices: list a desk's browsers and sign ONE of them out.
+            .route("/web/auth/devices", get(crate::webauth::devices))
+            .route("/web/auth/devices/revoke", post(crate::webauth::revoke_device))
             .route("/ws/terminal", get(crate::webapi::terminal_ws));
     }
 

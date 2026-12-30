@@ -17,8 +17,8 @@
 mod routes;
 
 pub use routes::{
-    dev_desk, login, login_page, logout, operator_token, password, regenerate_token, session_desk, status,
-    switch_desk, token_cookie,
+    dev_desk, devices, login, login_page, logout, operator_token, password, regenerate_token,
+    revoke_device, session_desk, status, switch_desk, token_cookie,
 };
 
 use std::path::Path;
@@ -366,7 +366,31 @@ pub struct Session {
 /// Both ids are INSIDE the signed payload, not separate cookies: a request
 /// cannot claim another desk without forging the HMAC, and a sign-out can revoke
 /// one browser without touching the others.
+#[cfg(test)]
 pub fn issue_session(root: &Path, user_id: &str) -> Result<String, String> {
+    issue_session_for(root, user_id, &DeviceInfo::default())
+}
+
+/// What the device list shows beside a session.
+///
+/// `label` is a readable name derived from the user agent; the raw header is
+/// kept too, because the label is a guess and the header is evidence.
+#[derive(Default, Clone)]
+pub struct DeviceInfo {
+    pub label: String,
+    pub user_agent: String,
+    pub ip: String,
+}
+
+/// Sign a session AND record it as a device.
+///
+/// The device row is keyed by the same `sid` the cookie carries, so the row a
+/// user revokes from Settings → Security is exactly the browser that goes dark.
+pub fn issue_session_for(
+    root: &Path,
+    user_id: &str,
+    device: &DeviceInfo,
+) -> Result<String, String> {
     if user_id.is_empty() || user_id.contains('.') {
         return Err("invalid desk id for a session".to_string());
     }
@@ -375,7 +399,54 @@ pub fn issue_session(root: &Path, user_id: &str) -> Result<String, String> {
     let sid = hex(&sid_bytes);
     let payload = format!("{SESSION_VERSION}.{sid}.{user_id}");
     let mac = hmac_sha256(&secret, payload.as_bytes());
+    crate::db::web_session_create(
+        root,
+        &sid,
+        user_id,
+        &device.label,
+        &device.user_agent,
+        &device.ip,
+    )?;
     Ok(format!("{payload}.{}", hex(&mac)))
+}
+
+/// A readable device name from the request's User-Agent.
+///
+/// Deliberately coarse: the point is for a person to recognise "their phone"
+/// versus "the office browser", not to fingerprint the browser.
+pub fn device_label(user_agent: &str) -> String {
+    let ua = user_agent.to_lowercase();
+    let platform = if ua.contains("iphone") {
+        "iPhone"
+    } else if ua.contains("ipad") {
+        "iPad"
+    } else if ua.contains("android") {
+        "Android"
+    } else if ua.contains("mac os") || ua.contains("macintosh") {
+        "Mac"
+    } else if ua.contains("windows") {
+        "Windows"
+    } else if ua.contains("linux") {
+        "Linux"
+    } else {
+        "Browser"
+    };
+    let browser = if ua.contains("edg/") {
+        "Edge"
+    } else if ua.contains("firefox") {
+        "Firefox"
+    } else if ua.contains("chrome") {
+        "Chrome"
+    } else if ua.contains("safari") {
+        "Safari"
+    } else {
+        ""
+    };
+    if browser.is_empty() {
+        platform.to_string()
+    } else {
+        format!("{browser} on {platform}")
+    }
 }
 
 /// The session a valid token names, or `None` when it is not ours or was
@@ -406,6 +477,9 @@ pub fn read_session(root: &Path, token: &str) -> Option<Session> {
     if session_revoked(&load(root), sid) {
         return None;
     }
+    // A valid signature is enough to act, but the device list must reflect REAL
+    // use, so the stamp is bumped here (throttled inside).
+    let _ = crate::db::web_session_touch(root, sid);
     Some(Session {
         sid: sid.to_string(),
         user_id: user_id.to_string(),

@@ -31,6 +31,39 @@ pub struct ServeConfig {
     pub daemon: bool,
 }
 
+/// What this process IS in a fleet.
+///
+/// `Hub` routes for other machines and holds no data of its own; `Worker` dials
+/// out to a hub and serves its own router through that socket. A standalone
+/// node (the default) is both a complete app and reachable on its own address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Standalone,
+    Hub,
+}
+
+static ROLE: std::sync::RwLock<Option<Role>> = std::sync::RwLock::new(None);
+
+/// The fleet role this process runs as. Read by the fleet routes and the UI.
+pub fn role() -> Role {
+    ROLE.read().ok().and_then(|r| *r).unwrap_or(Role::Standalone)
+}
+
+pub fn is_hub() -> bool {
+    role() == Role::Hub
+}
+
+/// `codifa hub` — the same binary in the routing role.
+///
+/// A hub is a serve-mode process with a different purpose, so it keeps the web
+/// surface (sign-in, session, static frontend) and only gains the node routes.
+/// One command and one auth model for both roles.
+pub fn set_role(role: Role) {
+    if let Ok(mut r) = ROLE.write() {
+        *r = Some(role);
+    }
+}
+
 static SERVE: OnceLock<ServeConfig> = OnceLock::new();
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static TOKEN: OnceLock<String> = OnceLock::new();
@@ -56,7 +89,11 @@ static EXIT_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// `None` for a normal desktop launch.
 pub fn from_env_and_args() -> Option<ServeConfig> {
     let args: Vec<String> = std::env::args().collect();
-    let serve_arg = args.iter().any(|a| a == "serve" || a == "--serve");
+    let hub_arg = args.iter().any(|a| a == "hub" || a == "--hub");
+    if hub_arg {
+        set_role(Role::Hub);
+    }
+    let serve_arg = hub_arg || args.iter().any(|a| a == "serve" || a == "--serve");
     let serve_env = std::env::var("CODIFA_SERVE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);

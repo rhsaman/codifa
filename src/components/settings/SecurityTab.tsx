@@ -1,11 +1,23 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   fetchWebAuthStatus,
+  fetchWebDevices,
+  loginUrl,
   regenerateAccessToken,
+  revokeWebDevice,
   saveWebPassword,
   signOutOfWeb,
   type WebAuthStatus,
+  type WebDevice,
 } from '../../lib/webAuth'
+
+/** "2026-06-01 12:40" from a unix timestamp in seconds. */
+function when(ts: number): string {
+  if (!ts) return '—'
+  const d = new Date(ts * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
 
 /**
  * Settings → Security: the password that protects the served app.
@@ -31,6 +43,35 @@ export function SecurityTab() {
       .then(setStatus)
       .catch((e: Error) => setError(e.message))
   }, [])
+
+  const [devices, setDevices] = useState<WebDevice[]>([])
+
+  const loadDevices = useCallback(() => {
+    if (!status?.authenticated) return
+    fetchWebDevices()
+      .then((r) => setDevices(r.devices))
+      .catch(() => setDevices([]))
+  }, [status?.authenticated])
+
+  useEffect(loadDevices, [loadDevices])
+
+  async function signOutDevice(sid: string) {
+    setError('')
+    setBusy(true)
+    try {
+      await revokeWebDevice(sid)
+      if (devices.find((d) => d.sid === sid)?.current) {
+        window.location.replace(loginUrl())
+        return
+      }
+      setDone('That device is signed out.')
+      loadDevices()
+    } catch (e) {
+      setError((e as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
 
   useEffect(load, [load])
 
@@ -157,6 +198,38 @@ export function SecurityTab() {
 
       {/* Access link: rotating it revokes every previously saved `?token=` URL,
           which is the only way to cut off someone who kept a copy of it. */}
+      {status?.authenticated && devices.length > 0 && (
+        <div className="field">
+          <div className="field-head">
+            <label>Signed-in devices</label>
+          </div>
+          <div className="hint">
+            Every browser signed in as this account. Signing one out ends its session
+            server-side, so a device you no longer hold stops working immediately.
+          </div>
+          {devices.map((d) => (
+            <div key={d.sid} style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '4px 0' }}>
+              <span>
+                {d.label || 'Browser'}
+                {d.current ? ' (this device)' : ''}
+                <span className="hint">
+                  {' '}— last used {when(d.lastSeenAt)}
+                  {d.ip ? ` · ${d.ip}` : ''}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => void signOutDevice(d.sid)}
+              >
+                {d.current ? 'Sign out here' : 'Sign out'}
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       <div className="field">
         <div className="field-head">
           <label>Access link</label>

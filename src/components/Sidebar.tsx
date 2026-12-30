@@ -15,6 +15,7 @@ import { useSidebarView, type SidebarView } from "../lib/sidebarView";
 import { clampSidebarWidth } from "../lib/sidebarLayout";
 import { isSocialChat } from "../lib/store/normalize";
 import { TelegramSourceBadge } from "./TelegramBadge";
+import { NodePicker } from "./NodePicker";
 
 // The explorer is only parsed once the Files view is first shown.
 const FilesPanel = lazy(() => import("./FilesPanel").then((m) => ({ default: m.FilesPanel })));
@@ -1806,6 +1807,7 @@ function SidebarContent({
   const foot = (
     <div className="sidebar-footer">
       {deskChip}
+      <NodePicker />
       <button
         type="button"
         className="sidebar-foot-icon"

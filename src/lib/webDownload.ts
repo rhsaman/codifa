@@ -7,9 +7,10 @@
  */
 
 /** Same-origin download URL for `path` (absolute, or relative to `root`). */
+import { nodePrefix } from './fleet'
 export function webDownloadUrl(root: string, path: string): string {
   const q = new URLSearchParams({ root, path })
-  return `${window.location.origin}/web/download?${q.toString()}`
+  return `${window.location.origin}${nodePrefix()}/web/download?${q.toString()}`
 }
 
 /** Start the browser download of one server file. */

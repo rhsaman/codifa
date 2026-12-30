@@ -149,6 +149,16 @@ pub(super) async fn web_auth(req: Request<Body>, next: Next) -> Response<Body> {
         // data and lets uptime probes work without the token.
         return next.run(req).await;
     }
+    // Fleet traffic authenticates ITSELF: a node holds a node token, not the
+    // operator link, and a routed `/n/<node>/` request belongs to that node's
+    // own session gate — the hub holds no data for either to protect.
+    let fleet_path = req.uri().path();
+    if fleet_path == "/fleet/connect"
+        || fleet_path == "/fleet/pair"
+        || crate::fleet::proto::split_node_path(fleet_path).is_some()
+    {
+        return next.run(req).await;
+    }
 
     // DEBUG BUILDS ONLY, and only when `CODIFA_DEV_NO_AUTH=1` was set: the
     // request runs as the machine's owner. The access link is still required —
@@ -254,6 +264,11 @@ pub(super) async fn web_auth(req: Request<Body>, next: Next) -> Response<Body> {
 /// Desktop router: unknown paths are real 404s (see `not_found`). Serve mode
 /// falls through to the built frontend instead.
 pub(super) async fn mode_fallback(req: Request<Body>) -> Response<Body> {
+    // A hub path routed to a node: `/n/<node>/…` never falls through to the
+    // hub's own frontend, because the node serves its own.
+    if crate::fleet::proto::split_node_path(req.uri().path()).is_some() {
+        return crate::fleet::proxy(req).await;
+    }
     if crate::webmode::active().is_some() {
         return static_file(req).await;
     }

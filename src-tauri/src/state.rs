@@ -13,6 +13,9 @@ use tauri::Manager;
 
 const DEFAULT_DATA_DIR: &str = ".codifa";
 const LEGACY_DATA_DIR: &str = ".coder";
+/// Mirrors `identifier` in tauri.conf.json: Tauri puts `app_data_dir()` under
+/// `<OS data dir>/<identifier>`, which is where the pointer file lives.
+const APP_ID: &str = "com.codifa.app";
 
 pub struct DataRoot(Mutex<Option<PathBuf>>);
 
@@ -67,25 +70,32 @@ pub fn get_data_root(app: &tauri::AppHandle) -> PathBuf {
 }
 
 fn resolve(app: &tauri::AppHandle) -> PathBuf {
+    explicit_or_default(Some(&pointer_file(app)))
+}
+
+/// The data root when no `AppHandle` exists — a CLI subcommand that answers
+/// before the app is built. Gives the same answer as [`resolve`].
+pub fn data_root_headless() -> PathBuf {
+    let pointer = dirs::data_dir().map(|d| d.join(APP_ID).join("data-root.json"));
+    explicit_or_default(pointer.as_deref())
+}
+
+fn explicit_or_default(pointer: Option<&Path>) -> PathBuf {
     // An explicit data root wins over everything. The rest of the codebase
     // already honours this (`tools/paths.rs`, `trace.rs`, `browser`), so a
     // process that sets it must not end up with the store in ~/.codifa while
     // its traces sit somewhere else. It is also what makes a throwaway
     // instance possible without touching the owner's real data.
-    for key in ["CODIFA_DATA_DIR", "CODER_DATA_DIR"] {
-        if let Ok(dir) = std::env::var(key) {
-            let dir = dir.trim();
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
+    if let Some(root) = env_data_root() {
+        return root;
     }
-    let pf = pointer_file(app);
-    if let Ok(raw) = fs::read_to_string(&pf) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
-            if let Some(p) = v.get("path").and_then(|p| p.as_str()) {
-                if !p.trim().is_empty() {
-                    return PathBuf::from(p);
+    if let Some(pf) = pointer {
+        if let Ok(raw) = fs::read_to_string(pf) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(p) = v.get("path").and_then(|p| p.as_str()) {
+                    if !p.trim().is_empty() {
+                        return PathBuf::from(p);
+                    }
                 }
             }
         }
@@ -94,6 +104,18 @@ fn resolve(app: &tauri::AppHandle) -> PathBuf {
     let root = home.join(DEFAULT_DATA_DIR);
     migrate_legacy_root_once(&root, &home);
     root
+}
+
+fn env_data_root() -> Option<PathBuf> {
+    for key in ["CODIFA_DATA_DIR", "CODER_DATA_DIR"] {
+        if let Ok(dir) = std::env::var(key) {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                return Some(PathBuf::from(dir));
+            }
+        }
+    }
+    None
 }
 
 /// One-time, non-destructive copy of the legacy ~/.coder root into the new

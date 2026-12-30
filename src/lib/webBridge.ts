@@ -36,15 +36,25 @@ import type {
 // The serve-mode session switch lives in the auth client: it is the same
 // cookie the sign-in sets, so one import keeps the credential in one place.
 import { switchDesk } from './webAuth'
+import { nodePrefix } from './fleet'
 
 // SSR/test harnesses provide a bare `window` with no `location`: read the
 // origin defensively so importing this module never throws.
 const ORIGIN =
   typeof window === 'undefined' || !window.location ? '' : window.location.origin
 
+/** The origin every request goes to: the hub, plus the node the picker chose.
+ *
+ * On a hub this is `/n/<node>` so the hub relays to that machine; anywhere
+ * else it is the bare origin and the app is the machine itself.
+ */
+function base(): string {
+  return `${ORIGIN}${nodePrefix()}`
+}
+
 /** One round-trip to the server command dispatcher. Throws like invoke does. */
 async function call<T>(cmd: string, args: Record<string, unknown> = {}): Promise<T> {
-  const res = await fetch(`${ORIGIN}/web/call`, {
+  const res = await fetch(`${base()}/web/call`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ cmd, args }),
@@ -86,7 +96,7 @@ class TerminalChannel {
 
   private url(): string {
     const proto = window.location.protocol === 'https:' ? 'wss' : 'ws'
-    return `${proto}://${window.location.host}/ws/terminal`
+    return `${proto}://${window.location.host}${nodePrefix()}/ws/terminal`
   }
 
   /** Connected socket, opening one on demand. Reconnects while callbacks exist. */
@@ -200,7 +210,7 @@ async function uploadWebFile(id: string): Promise<string | null> {
   if (!file) return null
   const form = new FormData()
   form.append('file', file, file.name)
-  const res = await fetch(`${ORIGIN}/web/upload`, { method: 'POST', body: form })
+  const res = await fetch(`${base()}/web/upload`, { method: 'POST', body: form })
   if (!res.ok) throw new Error(`upload: HTTP ${res.status}`)
   const data = (await res.json()) as { ok: boolean; path?: string }
   if (!data.ok || !data.path) return null
@@ -273,11 +283,12 @@ async function promptForServerPath(
 }
 
 const bridge: CoderApi = {
-  // The server IS the sidecar in web mode: same origin as this page.
-  getSidecarUrl: () => Promise.resolve(ORIGIN),
+  // The server IS the sidecar in web mode: same origin as this page, prefixed
+  // with the selected hub node when there is one.
+  getSidecarUrl: () => Promise.resolve(base()),
   probeSidecar: async () => {
     try {
-      const res = await fetch(`${ORIGIN}/health`, { signal: AbortSignal.timeout(2500) })
+      const res = await fetch(`${base()}/health`, { signal: AbortSignal.timeout(2500) })
       return res.ok
     } catch {
       return false
@@ -300,7 +311,7 @@ const bridge: CoderApi = {
     if (targetUser) q.set('user', targetUser)
     if (botId) q.set('bot', botId)
     const qs = q.toString()
-    return fetch(`${ORIGIN}/telegram/code${qs ? `?${qs}` : ''}`, {
+    return fetch(`${base()}/telegram/code${qs ? `?${qs}` : ''}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}',
@@ -365,7 +376,7 @@ const bridge: CoderApi = {
     const tick = async (): Promise<void> => {
       while (!stop) {
         try {
-          const p = await fetch(`${ORIGIN}/web/local-models-progress`, {
+          const p = await fetch(`${base()}/web/local-models-progress`, {
             credentials: 'same-origin',
           }).then((r) => (r.ok ? r.json() : null))
           if (p && typeof p.modelId === 'string' && p.modelId) {
@@ -580,7 +591,7 @@ const bridge: CoderApi = {
     const tick = async (): Promise<void> => {
       while (!stop) {
         try {
-          const p = await fetch(`${ORIGIN}/web/backup-progress`, {
+          const p = await fetch(`${base()}/web/backup-progress`, {
             credentials: 'same-origin',
           }).then((r) => (r.ok ? r.json() : null))
           if (p && typeof p.pct === 'number') {
@@ -621,7 +632,7 @@ const bridge: CoderApi = {
     for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 1000))
       try {
-        const res = await fetch(`${ORIGIN}/health`, { signal: AbortSignal.timeout(1500) })
+        const res = await fetch(`${base()}/health`, { signal: AbortSignal.timeout(1500) })
         if (res.ok) break
       } catch {
         /* still restarting */

@@ -27,6 +27,8 @@ mod memory;
 #[path = "memory_store.rs"]
 mod memory_store;
 mod backend_light;
+mod cli;
+mod command_line;
 mod commands;
 mod compact;
 mod compact_answer;
@@ -63,6 +65,7 @@ mod store;
 mod tools;
 mod webapi;
 mod webauth;
+mod fleet;
 mod webmode;
 
 use std::time::Duration;
@@ -176,6 +179,11 @@ fn rotate_log(path: &std::path::Path, max_bytes: u64) {
 }
 
 fn main() {
+    // `codifa --help`, `--version` and `codifa fleet connect …` answer in the
+    // terminal and exit, before any window or server starts.
+    if command_line::run() {
+        return;
+    }
     // Serve/web mode MUST be decided first: it decides whether logs go to the
     // terminal (the printed access URL is how the user connects) and whether
     // setup shows a window at all.
@@ -457,6 +465,28 @@ fn main() {
                 if let Err(e) = backend_light::serve(router_handle) {
                     eprintln!("[router] failed to start: {e}");
                 }
+            });
+            // Fleet: a node that was paired at some point dials OUT to its hub
+            // and keeps that socket open. Started for every launch (desktop
+            // included) because it does nothing until a pairing exists — and
+            // because the node's own work never depends on it.
+            {
+                let root = state::get_data_root(app.handle());
+                fleet::worker::spawn(root);
+            }
+            // The OS starts a desktop bundle by path (and a serve/hub install
+            // may be started by a supervisor), so `codifa hub` / `codifa serve`
+            // answered `command not found`. Link the command into a directory
+            // the user's shell already searches, in every mode.
+            std::thread::spawn(|| match cli::install() {
+                Ok(found) if found.on_path => {}
+                Ok(found) => eprintln!(
+                    "[cli] linked `codifa` into {} — add that to PATH to use it: \
+                     export PATH=\"{}$PATH\"",
+                    found.dir.display(),
+                    found.dir.display()
+                ),
+                Err(e) => eprintln!("[cli] could not install the codifa command: {e}"),
             });
             // Serve mode: the router must find the app handle (the web command
             // dispatcher calls the same fns the Tauri commands wrap) and the

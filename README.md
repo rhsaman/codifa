@@ -241,12 +241,16 @@ schedules. The token is persisted in `~/.codifa/web-token`, the first
 `?token=` visit plants a session cookie, and a daemonized server logs to
 `~/.codifa/serve.log`.
 
-**From a packaged app** (the frontend is embedded, no flags needed):
+**From a packaged app** (the frontend is embedded, no flags needed). The app
+links itself onto your PATH on launch — a symlink at `~/.local/bin/codifa`
+on macOS/Linux, a `codifa.cmd` in `%LOCALAPPDATA%\Microsoft\WindowsApps` on
+Windows — so the plain command works in a new terminal, in every mode:
 
 ```bash
-# macOS
-./Codifa.app/Contents/MacOS/codifa serve
-# Windows / Linux (release zips named codifa-server-<platform>.zip)
+codifa --help               # every subcommand and flag
+codifa serve                 # any OS, once the app has been opened
+./Codifa.app/Contents/MacOS/codifa serve   # before that, or on a machine with no link
+# Windows / Linux server zips name the binary codifa directly
 codifa serve
 ```
 
@@ -288,6 +292,80 @@ listens on the network until you deliberately change that. Desktop-only
 capabilities degrade gracefully in the browser: opening a workspace asks for
 an absolute server path, files open in the in-app viewer, and screen capture
 is disabled. Google sign-in needs the desktop app; use API keys on a server.
+
+### 🛰️ Fleet: one hub, many machines
+
+The same binary can act as a **hub** that routes to other machines while each
+machine keeps its own work. That is the point of the split: a machine dials
+**out** to the hub, so it needs no public address and no open port, and the
+**hub holds no chats, no API keys and no workspaces** — it only knows the list
+of nodes and which socket belongs to which. Turning the hub off cuts remote
+access and stops nothing else: a worker keeps running its chats, agent,
+schedules and bots exactly as before.
+
+**Start the hub** (on a Mac mini, a laptop or a VPS — anywhere that is always
+on):
+
+```bash
+codifa hub                       # same as: codifa serve --hub
+codifa hub --host 0.0.0.0 --port 8787 --foreground
+codifa stop                      # stop the background hub, as with serve
+```
+
+It prints the usual access URL (`http://…?token=…`). A hub is a serve-mode
+process with the node routes added, so the worker/multi-user sign-in and the
+frontend are the same.
+
+**Pair a new node** — two ways, one code:
+
+1. On the **hub**: Settings → Fleet → **Pair a new node**. The code works once
+   and expires after 15 minutes.
+2. On the machine that becomes a **work node**, either in the app — Settings →
+   Fleet → **Become a work node**, enter the hub address (`http://100.64.0.2:8787`
+   over Tailscale, `https://hub.example.com` behind TLS), a node name and the
+   code, then **Pair** — or in a terminal, no UI needed:
+
+```bash
+codifa fleet connect --hub http://100.64.0.2:8787 --code AB12CD34
+codifa fleet status          # what this machine is paired to, if anything
+```
+
+`--name` picks the node name (default: this machine's hostname, lower-cased);
+the pairing is written to `<data root>/fleet-node.json`, so a background
+`codifa serve` on that machine picks it up after a restart (`codifa stop`, then
+start it again).
+
+The node stores its hub address, name and its own **node token** in
+`<data root>/fleet-node.json` (`0600`). That token is deliberately NOT your
+access link: it can only authenticate the node's socket, never call the API or
+add a user. Forget a node on the hub and its token stops working at once.
+
+**Use a node from the browser**: every node is served under its own prefix,
+`http://hub:8787/n/<node>/`, so each node keeps its own sign-in and its session
+cookie is scoped to that prefix (one node's cookie never reaches another). When
+the hub has online nodes, a picker appears in the sidebar footer; picking one
+is a navigation to `/n/<node>/` on the web and a remembered prefix on all
+loopback calls in the desktop app. A standalone install with no hub shows no
+picker at all.
+
+**Several people**: the fleet does not merge desks. Each node keeps its own
+users, PINs and per-desk stores (`desks/<desk>/`), and the hub's own sign-in is
+only the hub's. A user who wants a node signs in there with their account on
+that node; the hub never learns a desk id and the `X-Node` header only chooses a
+machine, never a user.
+
+**When the hub goes away**: the node keeps working. Its reconnect loop dials
+again with backoff from 1 s up to 30 s, so a laptop waking from sleep is back
+within a minute without a restart. Nothing a node does on its own (a running
+turn, a schedule, a bot) goes through the hub.
+
+**Network**: for “my Mac is the hub”, Tailscale is the simplest path — nothing
+is exposed and the tunnel is encrypted. On a public IP, bind `--host 0.0.0.0`
+and put TLS in front (Caddy or nginx), because the binary itself speaks plain
+HTTP and the session cookie is only `Secure` behind a TLS proxy. In serve mode
+`/fleet/code` and `/fleet/forget` require the operator token; `/fleet/connect`,
+`/fleet/pair` and the routed `/n/<node>/…` paths authenticate on their own — a
+node token for the socket, the node's own session gate for its routes.
 
 ### ⌨️ Keyboard shortcuts
 
@@ -529,11 +607,15 @@ codifa serve --foreground   # چسبیده به ترمینال (خاموشی ب�
 توکن در `~/.codifa/web-token` ذخیره می‌شود، اولین بازدیدِ `?token=` یک کوکی
 نشست نصب می‌کند و لاگ سرور بک‌گراند در `~/.codifa/serve.log` است.
 
-**از بسته‌ی نصبی** (فرانت داخل باینری embed شده، بدون هیچ فلگی):
+**از بسته‌ی نصبی** (فرانت داخل باینری embed شده، بدون هیچ فلگی). اپ در هر اجرا
+خودش فرمان را روی PATH می‌گذارد — سیم‌لینک `~/.local/bin/codifa` روی مک و لینوکس،
+و `codifa.cmd` در `%LOCALAPPDATA%\Microsoft\WindowsApps` روی ویندوز — پس در ترمینال
+تازه همین `codifa` کافی است، در هر حالتی که اجرا شود:
 
 ```bash
-# مک
-./Codifa.app/Contents/MacOS/codifa serve
+codifa --help               # همه‌ی زیرفرمان‌ها و فلگ‌ها
+codifa serve                 # هر سیستم‌عامل، بعد از یک بار باز کردن اپ
+./Codifa.app/Contents/MacOS/codifa serve   # پیش از آن، یا روی ماشینی که لینک ندارد
 # ویندوز / لینوکس (زیپ‌های codifa-server-<platform>.zip در ریلیزها)
 codifa serve
 ```
@@ -570,6 +652,78 @@ loopback، سندباکس systemd دور آن، و دسترسی از راه SSH 
 مسیر مطلق سمت سرور را می‌پرسد، فایل‌ها در نمایشگر داخلی باز می‌شوند و ضبط صفحه
 از دسترس خارج است. ورود گوگل به اپ دسکتاپ نیاز دارد؛ روی سرور از کلید API
 استفاده کنید.
+
+### 🛰️ ناوگان: یک هاب، چند ماشین
+
+همین باینری می‌تواند نقش **هاب** بگیرد و ترافیک را به ماشین‌های دیگر برساند،
+در حالی که هر ماشین کار خودش را جدا نگه می‌دارد. نکته‌ی اصلی همین جدایی است:
+ماشین‌ها **خروجی** به هاب وصل می‌شوند، پس نه آدرس عمومی لازم دارند نه پورت باز، و
+**هاب هیچ گفتگو، هیچ کلید API و هیچ ورک‌اسپیس‌ای نگه نمی‌دارد** — فقط فهرست
+نودها را می‌داند و این‌که کدام سوکت مال کدام ماشین است. خاموش‌شدن هاب فقط دسترسی
+از بیرون را قطع می‌کند: ورکر گفتگوها، عامل، زمان‌بندها و بات‌هایش را دقیقاً مثل
+قبل ادامه می‌دهد.
+
+**روشن‌کردن هاب** (روی مک‌مینی، لپ‌تاپ یا VPS — هر ماشینی که همیشه روشن است):
+
+```bash
+codifa hub                       # همان: codifa serve --hub
+codifa hub --host 0.0.0.0 --port 8787 --foreground
+codifa stop                      # خاموش‌کردن هاب بک‌گراند، مثل serve
+```
+
+آدرس دسترسی معمولی را چاپ می‌کند (`http://…?token=…`). هاب یک پروسه‌ی
+حالت‌سرور است که مسیرهای نود به آن اضافه شده، پس ورود چندکاربره و فرانت همان
+قبلی است.
+
+**جفت‌کردن یک نود تازه** — یک کد، دو مرحله:
+
+۱. روی **هاب**: تنظیمات ← Fleet ← **Pair a new node**. کد یک بار مصرف می‌شود و
+بعد از ۱۵ دقیقه منقضی می‌شود.
+۲. روی ماشینی که **ورکر** می‌شود، یا در خود اپ — تنظیمات ← Fleet ← **Become a work
+node**، آدرس هاب را بدهید (`http://100.64.0.2:8787` روی Tailscale، یا
+`https://hub.example.com` پشت TLS)، یک نام نود و همان کد، بعد **Pair** — یا در
+ترمینال، بدون هیچ پنجره‌ای:
+
+```bash
+codifa fleet connect --hub http://100.64.0.2:8787 --code AB12CD34
+codifa fleet status          # این ماشین به چه هابی جفت شده (یا هیچ)
+```
+
+`--name` نام نود را تعیین می‌کند (پیش‌فرض: نام میزبان همین ماشین، با حروف کوچک)؛
+جفت‌شدن در `<data root>/fleet-node.json` نوشته می‌شود، پس یک `codifa serve` بک‌گراند
+روی همان ماشین بعد از ری‌استارت آن را برمی‌دارد (`codifa stop` و بعد اجرا دوباره).
+
+نود آدرس هاب، نامش و **توکن مستقل خودش** را در `<data root>/fleet-node.json` با
+دسترسی `0600` ذخیره می‌کند. این توکن عمداً توکن دسترسی شما نیست: فقط می‌تواند
+سوکت نود را احراز کند، نه API صدا بزند و نه کاربر اضافه کند. نودی را روی هاب
+«Forget» کنید، توکنش همان لحظه بی‌اثر می‌شود.
+
+**استفاده از نود در مرورگر**: هر نود زیر پیشوند خودش سرو می‌شود،
+`http://hub:8787/n/<node>/`، پس هر نود ورود خودش را دارد و کوکی نشستش به همان
+پیشوند محدود است (کوکی یک نود هرگز به نود دیگر نمی‌رسد). وقتی هاب نودِ وصل
+دارد، انتخاب‌گر نود در پایین نوار کناری ظاهر می‌شود؛ انتخاب آن در وب یک
+ناوبری به `/n/<node>/` است و در دسکتاپ پیشوندی که روی همه‌ی فراخوانی‌های
+loopback می‌نشیند و به خاطر سپرده می‌شود. نصب تک‌ماشینه و بدون هاب اصلاً این
+انتخاب‌گر را نشان نمی‌دهد.
+
+**چند کاربر**: ناوگان دسک‌ها را ادغام نمی‌کند. هر نود کاربران، PINها و
+استورهای هر دسک (`desks/<desk>/`) را خودش نگه می‌دارد و ورود خود هاب فقط مال
+خودش است. کسی که نودی می‌خواهد، با حساب خودش روی همان نود وارد می‌شود؛ هاب
+هیچ‌وقت شناسه‌ی دسک را نمی‌فهمد و هدر `X-Node` فقط ماشین را انتخاب می‌کند، نه
+کاربر را.
+
+**وقتی هاب خاموش شود**: نود سر جایش کار می‌کند. حلقه‌ی اتصال دوباره با فاصله‌ی
+۱ ثانیه تا ۳۰ ثانیه دوباره وصل می‌شود، پس لپ‌تاپی که از خواب بیدار شود بدون
+ری‌استارت زیر یک دقیقه برمی‌گردد. هیچ‌کدام از کارهای خود نود (ترنِ در حال
+اجرا، زمان‌بند، بات) از هاب رد نمی‌شود.
+
+**شبکه**: برای «هاب روی مک»، Tailscale ساده‌ترین راه است — نه چیزی بیرون باز
+می‌شود و نه تونل رمزنگاری‌اش کار دارد. روی IP عمومی، با `--host 0.0.0.0`
+گوش بدهید و TLS را جلوش بگذارید (Caddy یا nginx)، چون خود باینری فقط HTTP حرف
+می‌زند و کوکی نشست تنها پشت پراکسی TLS پرچم `Secure` می‌گیرد. در حالت سرور،
+`/fleet/code` و `/fleet/forget` توکن اپراتور می‌خواهند؛ اما `/fleet/connect`،
+`/fleet/pair` و مسیرهای `/n/<node>/…` احراز خودشان را دارند — توکن نود برای
+سوکت و گیت نشست خود نود برای مسیرهایش.
 
 ### ⌨️ میان‌برهای صفحه‌کلید
 

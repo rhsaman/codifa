@@ -38,6 +38,42 @@ fn secure(headers: &HeaderMap) -> bool {
         .unwrap_or(false)
 }
 
+/// The caller's address, for the device list.
+///
+/// `X-Forwarded-For` wins because the common deployment puts a reverse proxy in
+/// front; the first entry is the client it saw. Only used as a LABEL — never as
+/// an authorization input.
+fn client_ip(headers: &HeaderMap) -> String {
+    if let Some(fwd) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+    {
+        let ip = fwd.trim();
+        if !ip.is_empty() {
+            return ip.to_string();
+        }
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn device_of(headers: &HeaderMap) -> webauth::DeviceInfo {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    webauth::DeviceInfo {
+        label: webauth::device_label(&ua),
+        user_agent: ua,
+        ip: client_ip(headers),
+    }
+}
+
 /// `HttpOnly; SameSite=Strict` — a cookie the page cannot read and another
 /// site cannot send, which is what makes the CSRF surface small.
 ///
@@ -346,7 +382,7 @@ pub async fn login(headers: HeaderMap, Json(body): Json<LoginBody>) -> Response 
         })
         .await;
     }
-    match webauth::issue_session(&root, &cred.user_id) {
+    match webauth::issue_session_for(&root, &cred.user_id, &device_of(&headers)) {
         Ok(token) => {
             let mut res = Json(json!({ "ok": true, "desk": cred.user_id })).into_response();
             if let Ok(hv) = header::HeaderValue::from_str(&session_cookie(&token, &headers)) {
@@ -427,7 +463,7 @@ pub async fn switch_desk(headers: HeaderMap, Json(body): Json<SwitchBody>) -> Re
         )
             .into_response();
     }
-    match webauth::issue_session(&root, target) {
+    match webauth::issue_session_for(&root, target, &device_of(&headers)) {
         Ok(token) => {
             // The owner opened this desk: seed its private store before the
             // page loads, exactly like a first sign-in.
@@ -469,10 +505,87 @@ pub async fn logout(headers: HeaderMap) -> Response {
                 )
                     .into_response();
             }
+            // The device row goes with it: a signed-out browser is not a device
+            // anyone is signed in on.
+            let _ = crate::db::web_session_delete(&root, &session.sid);
         }
     }
     if let Ok(hv) = header::HeaderValue::from_str(&clear_cookie(&headers)) {
         res.headers_mut().append(header::SET_COOKIE, hv);
+    }
+    res
+}
+
+/// `GET /web/auth/devices` — the browsers this desk is signed in on.
+///
+/// A desk signs in from more than one place (a laptop, a phone, a browser left
+/// signed in on a shared machine), and until now the only way to end one of
+/// them was to sign them ALL out. Each row names the session id that
+/// `/web/auth/devices/revoke` takes.
+pub async fn devices(headers: HeaderMap) -> Response {
+    let Some(root) = data_root() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no data root").into_response();
+    };
+    let Some(desk) = session_desk(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "sign in first" })),
+        )
+            .into_response();
+    };
+    let current = session_of(&headers).map(|s| s.sid);
+    let mut list = crate::db::web_sessions_list(&root, &desk);
+    for row in list.iter_mut() {
+        let is_current = row.get("sid").and_then(serde_json::Value::as_str) == current.as_deref();
+        if let Some(obj) = row.as_object_mut() {
+            obj.insert("current".to_string(), json!(is_current));
+        }
+    }
+    Json(json!({ "devices": list, "current": current })).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct RevokeBody {
+    sid: String,
+}
+
+/// `POST /web/auth/devices/revoke` — sign ONE browser out.
+///
+/// Only a device of the caller's OWN desk can be revoked: a session id from
+/// another desk must not be reachable through this route, or knowing a sid
+/// would be a way to sign somebody else out.
+pub async fn revoke_device(headers: HeaderMap, Json(body): Json<RevokeBody>) -> Response {
+    let Some(root) = data_root() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "no data root").into_response();
+    };
+    let Some(desk) = session_desk(&headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "sign in first" })),
+        )
+            .into_response();
+    };
+    let sid = body.sid.trim();
+    if sid.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "sid is required" })))
+            .into_response();
+    }
+    if !crate::db::web_session_belongs_to(&root, sid, &desk) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "no such device for this desk" })),
+        )
+            .into_response();
+    }
+    if let Err(e) = webauth::revoke_session(&root, sid) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))).into_response();
+    }
+    let _ = crate::db::web_session_delete(&root, sid);
+    let mut res = Json(json!({ "ok": true, "sid": sid })).into_response();
+    if session_of(&headers).map(|s| s.sid).as_deref() == Some(sid) {
+        if let Ok(hv) = header::HeaderValue::from_str(&clear_cookie(&headers)) {
+            res.headers_mut().append(header::SET_COOKIE, hv);
+        }
     }
     res
 }
@@ -530,7 +643,7 @@ pub async fn password(headers: HeaderMap, Json(body): Json<PasswordBody>) -> Res
         match crate::db::claim_first_credential(&root, &handle, &hash, &salt) {
             Ok(user_id) => {
                 let mut res = Json(json!({ "ok": true, "desk": user_id })).into_response();
-                if let Ok(token) = webauth::issue_session(&root, &user_id) {
+                if let Ok(token) = webauth::issue_session_for(&root, &user_id, &device_of(&headers)) {
                     if let Ok(hv) = header::HeaderValue::from_str(&session_cookie(&token, &headers)) {
                         res.headers_mut().append(header::SET_COOKIE, hv);
                     }
@@ -672,6 +785,10 @@ mod tests {
     }
 }
 /// Static on purpose (no interpolation): nothing user-supplied reaches it.
+///
+/// Every URL in this document is RELATIVE: a fleet node serves the same page
+/// under `/n/<node>/login`, and an absolute `/web/auth/login` would post to the
+/// hub instead of the node the form belongs to.
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -745,7 +862,7 @@ function needLink() {
   $('f').hidden = true
 }
 
-fetch('/web/auth/status').then(r => r.json()).then(s => {
+fetch('web/auth/status').then(r => r.json()).then(s => {
   setupMode = !!s.needsSetup
   $('pw').autocomplete = setupMode ? 'new-password' : 'current-password'
   setupBox.hidden = !setupMode
@@ -771,7 +888,7 @@ $('f').addEventListener('submit', async (e) => {
   const auth = { 'Content-Type': 'application/json', Authorization: 'Bearer ' + urlToken }
   try {
     if (setupMode) {
-      const res = await fetch('/web/auth/password', {
+      const res = await fetch('web/auth/password', {
         method: 'POST', headers: auth,
         body: JSON.stringify({ username: user, next: pw, current: '' }),
       })
@@ -779,19 +896,19 @@ $('f').addEventListener('submit', async (e) => {
       if (!res.ok) { fail(body.error || ('could not create the account (' + res.status + ')')); return }
       // The setup call claims the owner desk; sign in as it right away so the
       // browser lands on the app instead of the form it just filled.
-      const signin = await fetch('/web/auth/login', {
+      const signin = await fetch('web/auth/login', {
         method: 'POST', headers: auth,
         body: JSON.stringify({ username: user, password: pw }),
       })
-      if (signin.ok) { location.replace('/'); return }
+      if (signin.ok) { location.replace('./'); return }
       fail('The account was created — sign in again.')
     } else {
-      const res = await fetch('/web/auth/login', {
+      const res = await fetch('web/auth/login', {
         method: 'POST', headers: auth,
         body: JSON.stringify({ username: user, password: pw }),
       })
       const body = await res.json().catch(() => ({}))
-      if (res.ok) { location.replace('/'); return }
+      if (res.ok) { location.replace('./'); return }
       fail(body.error || ('sign in failed (' + res.status + ')'))
     }
   } catch (e) {

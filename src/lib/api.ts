@@ -2,6 +2,7 @@ import type { AgentMode, CustomSubagent, McpServerConfig, ModeCapabilities, Prov
 import { api } from './fs'
 import { modelContextWindow } from './context'
 import { retryBackoffMs } from './retry'
+import { withNodePrefix } from './fleet'
 import { sttDecodeFields } from './stt'
 
 let sidecarUrl: string | null = null
@@ -132,7 +133,7 @@ export async function ensureSidecar(): Promise<string | null> {
           timer = setTimeout(() => resolve(null), SIDECAR_RESOLVE_TIMEOUT_MS)
         }),
       ])
-      if (url) sidecarUrl = url
+      if (url) sidecarUrl = withNodePrefix(url)
       // `getSidecarUrl` hands back a PORT, not proof the process is running. A
       // resolve triggered by a crash/restart must not hand that port straight
       // to the caller: one request against a dead socket is exactly the
